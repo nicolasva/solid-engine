@@ -458,17 +458,24 @@ impl Engine {
     pub fn try_claim(&self, channel_id: u16, lease_ms: u32) -> Result<Option<ClaimedJob>> {
         let n = self.shards.len();
         let start = self.next_claim_shard.fetch_add(1, Ordering::Relaxed);
+        let mut first_err = None;
         for i in 0..n {
             let shard = (start + i) % n;
-            if let Some(job) = self.call(shard, |reply| Cmd::Claim {
+            match self.call(shard, |reply| Cmd::Claim {
                 channel_id,
                 lease_ms,
                 reply,
-            })? {
-                return Ok(Some(job));
+            }) {
+                Ok(Some(job)) => return Ok(Some(job)),
+                Ok(None) => {}
+                // Un shard en échec ne masque pas les jobs des autres ; la première erreur reste celle rendue.
+                Err(e) if e.code == ErrorCode::Internal => {
+                    first_err.get_or_insert(e);
+                }
+                Err(e) => return Err(first_err.take().unwrap_or(e)),
             }
         }
-        Ok(None)
+        first_err.map_or(Ok(None), Err)
     }
 
     /// Réserve jusqu'à `max` jobs sans attendre, avec une seule commande par shard visité.
@@ -481,6 +488,7 @@ impl Engine {
         let n = self.shards.len();
         let start = self.next_claim_shard.fetch_add(1, Ordering::Relaxed);
         let mut jobs = Vec::new();
+        let mut first_err = None;
         for i in 0..n {
             if jobs.len() >= max {
                 break;
@@ -494,10 +502,16 @@ impl Engine {
             }) {
                 Ok(mut got) => jobs.append(&mut got),
                 Err(_) if !jobs.is_empty() => break,
-                Err(e) => return Err(e),
+                Err(e) if e.code == ErrorCode::Internal => {
+                    first_err.get_or_insert(e);
+                }
+                Err(e) => return Err(first_err.take().unwrap_or(e)),
             }
         }
-        Ok(jobs)
+        match first_err {
+            Some(e) if jobs.is_empty() => Err(e),
+            _ => Ok(jobs),
+        }
     }
 
     /// Réserve jusqu'à `max` jobs, déjà encodés en trames `Dispatch` bornées en octets.
@@ -511,6 +525,7 @@ impl Engine {
         let start = self.next_claim_shard.fetch_add(1, Ordering::Relaxed);
         let mut bodies: Vec<solid_engine_protocol::DispatchBody> = Vec::new();
         let mut got = 0;
+        let mut first_err = None;
         for i in 0..n {
             if got >= max {
                 break;
@@ -527,10 +542,16 @@ impl Engine {
                     bodies.extend(b);
                 }
                 Err(_) if !bodies.is_empty() => break,
-                Err(e) => return Err(e),
+                Err(e) if e.code == ErrorCode::Internal => {
+                    first_err.get_or_insert(e);
+                }
+                Err(e) => return Err(first_err.take().unwrap_or(e)),
             }
         }
-        Ok(bodies)
+        match first_err {
+            Some(e) if bodies.is_empty() => Err(e),
+            _ => Ok(bodies),
+        }
     }
 
     /// Comme `try_claim_dispatch`, mais sollicite tous les shards en parallèle (quota équitable chacun,
@@ -742,6 +763,7 @@ impl Engine {
             },
             0,
             Vec::new(),
+            None,
             Box::new(done),
         );
     }
@@ -751,6 +773,7 @@ impl Engine {
         a: ClaimManyArgs,
         mut i: usize,
         acc: Vec<ClaimedJob>,
+        first_err: Option<EngineError>,
         done: Box<dyn FnOnce(Result<Vec<ClaimedJob>>) + Send>,
     ) {
         let n = self.shards.len();
@@ -758,7 +781,10 @@ impl Engine {
             i += 1;
         }
         if i >= n || acc.len() >= a.max {
-            return done(Ok(acc));
+            return match first_err {
+                Some(e) if acc.is_empty() => done(Err(e)),
+                _ => done(Ok(acc)),
+            };
         }
         let me = self.clone();
         let want = a.max - acc.len();
@@ -772,15 +798,20 @@ impl Engine {
             },
             move |r| {
                 let mut acc = acc;
+                let mut first_err = first_err;
                 match r {
                     Ok(mut got) => {
                         acc.append(&mut got);
-                        me.claim_many_step(a, i + 1, acc, done)
+                        me.claim_many_step(a, i + 1, acc, first_err, done)
                     }
                     Err(e) if e.code == ErrorCode::Overloaded => {
-                        me.claim_many_step(a, i + 1, acc, done)
+                        me.claim_many_step(a, i + 1, acc, first_err, done)
                     }
-                    Err(e) if acc.is_empty() => done(Err(e)),
+                    Err(e) if e.code == ErrorCode::Internal && acc.is_empty() => {
+                        first_err.get_or_insert(e);
+                        me.claim_many_step(a, i + 1, acc, first_err, done)
+                    }
+                    Err(e) if acc.is_empty() => done(Err(first_err.unwrap_or(e))),
                     Err(_) => done(Ok(acc)),
                 }
             },
@@ -795,7 +826,7 @@ impl Engine {
         done: impl FnOnce(Result<Option<ClaimedJob>>) + Send + 'static,
     ) {
         let start = self.next_claim_shard.fetch_add(1, Ordering::Relaxed);
-        self.claim_step(channel_id, lease_ms, start, 0, Box::new(done));
+        self.claim_step(channel_id, lease_ms, start, 0, None, Box::new(done));
     }
 
     /// Comme `try_claim_async`, mais en commençant par `start` (le balayage couvre toujours tous les shards).
@@ -806,7 +837,7 @@ impl Engine {
         start: usize,
         done: impl FnOnce(Result<Option<ClaimedJob>>) + Send + 'static,
     ) {
-        self.claim_step(channel_id, lease_ms, start, 0, Box::new(done));
+        self.claim_step(channel_id, lease_ms, start, 0, None, Box::new(done));
     }
 
     fn claim_step(
@@ -815,11 +846,12 @@ impl Engine {
         lease_ms: u32,
         start: usize,
         i: usize,
+        first_err: Option<EngineError>,
         done: Box<dyn FnOnce(Result<Option<ClaimedJob>>) + Send>,
     ) {
         let n = self.shards.len();
         if i >= n {
-            return done(Ok(None));
+            return done(first_err.map_or(Ok(None), Err));
         }
         let me = self.clone();
         self.call_async(
@@ -830,7 +862,12 @@ impl Engine {
                 reply,
             },
             move |r| match r {
-                Ok(None) => me.claim_step(channel_id, lease_ms, start, i + 1, done),
+                Ok(None) => me.claim_step(channel_id, lease_ms, start, i + 1, first_err, done),
+                Err(e) if e.code == ErrorCode::Internal => {
+                    let first_err = first_err.or(Some(e));
+                    me.claim_step(channel_id, lease_ms, start, i + 1, first_err, done)
+                }
+                Err(e) => done(Err(first_err.unwrap_or(e))),
                 other => done(other),
             },
         );
@@ -1270,6 +1307,7 @@ pub static SNAP_LIVE_CAP: std::sync::atomic::AtomicUsize = std::sync::atomic::At
 pub static SNAP_LIVE_CAP_MAX: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
 pub static SNAP_COPY_LIVE: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
 pub static SNAP_TOTAL_LIVE_MAX: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+pub static SNAP_LEN_SUM: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
 pub static SNAP_COUNT: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
 pub static SNAPSHOTS_IN_FLIGHT_MAX: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
 
@@ -1672,11 +1710,9 @@ impl WalWriter {
                             diag_add(shard_id, 7, 1);
                         }
                     }
-                    if let (true, Ok(m)) = (carry_none && wal_trace::on(), &msg) {
-                        wal_trace::received(match m {
-                            WalMsg::Append(r) | WalMsg::Commit(r, _) => r.len(),
-                            _ => 0,
-                        });
+                    // Seuls Append et Commit passent par before_send : les autres messages ne doivent pas décrémenter.
+                    if let (true, Ok(WalMsg::Append(r) | WalMsg::Commit(r, _))) = (carry_none && wal_trace::on(), &msg) {
+                        wal_trace::received(r.len());
                     }
                     if msg.is_ok() {
                         tally.add(crate::stats::C::WalMsgs, 1);
@@ -1727,10 +1763,17 @@ impl WalWriter {
                             while batch.len() < 1024 {
                                 match rx.try_recv() {
                                     Ok(WalMsg::Commit(r, p)) => {
+                                        if wal_trace::on() {
+                                            wal_trace::received(r.len());
+                                        }
                                         write(r);
                                         batch.push(p);
                                     }
                                     Ok(other) => {
+                                        // Le message reporté est compté ici ; la boucle ne le recompte pas (carry_none).
+                                        if let (true, WalMsg::Append(r)) = (wal_trace::on(), &other) {
+                                            wal_trace::received(r.len());
+                                        }
                                         carry = Some(other);
                                         break;
                                     }
@@ -1767,6 +1810,7 @@ impl WalWriter {
                         }
                         Ok(WalMsg::Snapshot(state)) if worker => {
                             snap_cnt(0);
+                            // Frontière de l'état reçu : voir « INVARIANT DE CAPTURE » à l'encodage (writer = ordre du canal).
                             let upto = wal.last_seq();
                             if slot.lock().unwrap().is_some() {
                                 snapshot_release(shard_id, state, Some(&writer_flag));
@@ -2113,6 +2157,10 @@ pub(crate) fn flush(
             let t_snap = Instant::now();
             let enc = SNAP_ENCODING.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1;
             SNAP_ENCODING_MAX.fetch_max(enc, std::sync::atomic::Ordering::Relaxed);
+            // INVARIANT DE CAPTURE : `take_log` a vidé toutes les mutations dans `records`, déjà envoyés au writer
+            // (même canal, même thread) avant cet encodage. Le message `Snapshot` suit donc exactement ces records :
+            // à sa réception, `wal.last_seq()` est la frontière de l'état encodé. Ne jamais encoder hors de ce thread,
+            // ni envoyer le snapshot par un autre canal, ni encoder avec des records encore non émis.
             let state = shard.encode_snapshot();
             SNAP_ENCODING.fetch_sub(1, std::sync::atomic::Ordering::Relaxed);
             {
@@ -2120,6 +2168,9 @@ pub(crate) fn flush(
                 SNAP_LEN_MAX.fetch_max(state.len(), Relaxed);
                 SNAP_CAP_MAX.fetch_max(state.capacity(), Relaxed);
                 SNAP_COUNT.fetch_add(1, Relaxed);
+                if wal_trace::on() {
+                    SNAP_LEN_SUM.fetch_add(state.len(), Relaxed);
+                }
                 let live = SNAP_LIVE_CAP.fetch_add(state.capacity(), Relaxed) + state.capacity();
                 SNAP_LIVE_CAP_MAX.fetch_max(live, Relaxed);
             }
@@ -2444,6 +2495,31 @@ fn shard_thread(
 }
 
 #[cfg(test)]
+mod wal_depth_tests {
+    use super::wal_trace::{before_send, received, report, DEPTH};
+    use std::sync::atomic::Ordering;
+
+    // Les compteurs sont globaux : un seul test les manipule.
+    #[test]
+    fn depth_returns_to_zero_once_the_queue_is_drained() {
+        assert_eq!(DEPTH.load(Ordering::Relaxed), 0);
+        // 5 envois (Append/Commit), dont 3 absorbés par le group commit, 1 reporté, 1 reçu normalement.
+        for _ in 0..5 {
+            before_send();
+        }
+        for _ in 0..5 {
+            received(1);
+        }
+        assert_eq!(DEPTH.load(Ordering::Relaxed), 0);
+        assert!(report().contains("wal_depth_unpaired=0"));
+        // Un décrément sans envoi est signalé et ne fait pas passer le compteur sous zéro.
+        received(1);
+        assert_eq!(DEPTH.load(Ordering::Relaxed), 0);
+        assert!(report().contains("wal_depth_unpaired=1"));
+    }
+}
+
+#[cfg(test)]
 mod spin_tests {
     use super::*;
 
@@ -2550,6 +2626,7 @@ pub mod wal_trace {
     static DEPTH_MAX: AtomicU64 = AtomicU64::new(0);
     static DEPTH_SUM: AtomicU64 = AtomicU64::new(0);
     static DEPTH_N: AtomicU64 = AtomicU64::new(0);
+    static DEPTH_UNPAIRED: AtomicU64 = AtomicU64::new(0);
     static SEND: Hist = Hist::new();
     static APPEND: Hist = Hist::new();
     static SYNC: Hist = Hist::new();
@@ -2569,7 +2646,10 @@ pub mod wal_trace {
         SEND.record(wait);
     }
     pub fn received(records: usize) {
-        let d = DEPTH.fetch_sub(1, Ordering::Relaxed);
+        let Ok(d) = DEPTH.fetch_update(Ordering::Relaxed, Ordering::Relaxed, |d| d.checked_sub(1)) else {
+            DEPTH_UNPAIRED.fetch_add(1, Ordering::Relaxed);
+            return;
+        };
         DEPTH_SUM.fetch_add(d, Ordering::Relaxed);
         DEPTH_N.fetch_add(1, Ordering::Relaxed);
         RECORDS.fetch_add(records as u64, Ordering::Relaxed);
@@ -2595,11 +2675,13 @@ pub mod wal_trace {
     pub fn report() -> String {
         let n = DEPTH_N.load(Ordering::Relaxed).max(1);
         format!(
-            "wal_msgs={} wal_records={} wal_depth_mean={:.1} wal_depth_max={} wal_syncs={} wal_sync_batch_max={} wal_send_wait_us[{}] wal_append_us[{}] wal_sync_us[{}] snapshot_total_ms={} snapshot_us[{}] snap_encode_us[{}] snap_io_us[{}]",
+            "wal_msgs={} wal_records={} wal_depth_mean={:.1} wal_depth_max={} wal_depth_unpaired={} wal_depth_now={} wal_syncs={} wal_sync_batch_max={} wal_send_wait_us[{}] wal_append_us[{}] wal_sync_us[{}] snapshot_total_ms={} snapshot_us[{}] snap_encode_us[{}] snap_io_us[{}]{}",
             DEPTH_N.load(Ordering::Relaxed),
             RECORDS.load(Ordering::Relaxed),
             DEPTH_SUM.load(Ordering::Relaxed) as f64 / n as f64,
             DEPTH_MAX.load(Ordering::Relaxed),
+            DEPTH_UNPAIRED.load(Ordering::Relaxed),
+            DEPTH.load(Ordering::Relaxed),
             SYNCS.load(Ordering::Relaxed),
             PENDING_MAX.load(Ordering::Relaxed),
             SEND.report(),
@@ -2608,7 +2690,8 @@ pub mod wal_trace {
             SNAP_NS.load(Ordering::Relaxed) / 1_000_000,
             SNAP.report(),
             SNAP_ENC.report(),
-            SNAP_IO.report()
+            SNAP_IO.report(),
+            solid_engine_storage::phase_trace::report()
         )
     }
 }

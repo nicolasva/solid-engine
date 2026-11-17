@@ -1002,3 +1002,562 @@ fn c2_f8h_concurrent_cancel() {
     let _ = std::fs::remove_dir_all(sm0.join("shard-0"));
     assert!(bad.is_empty(), "INVARIANTS VIOLÉS : {:?}", &bad[..bad.len().min(5)]);
 }
+
+// F8-I1..I4 (modèle mémoire, sans réseau) : ce que fait un Shard quand on continue à lui appliquer des
+// Claim + tick sans que rien ne soit journalisé (ce que fait apply_cmd après fail-stop). Aucun disque.
+#[test]
+fn c2_f8i_memory_model_claims_without_delivery() {
+    use solid_engine_core::shard::Shard;
+    let mut cfg = Config::default();
+    cfg.jobs.retry.jitter = 0.0;
+    for max_attempts in [1u32, 3, 5] {
+        let mut s = Shard::new(0, Arc::new(cfg.clone()));
+        let mut now = 1_000u64;
+        s.push(PushRequest { job_id: 1, channel_id: 1, priority: 0, max_attempts, delay_ms: 0, partition_key: vec![], payload: vec![1] }, now).unwrap();
+        let mut cycles = 0;
+        loop {
+            now += 1;
+            // Le résultat est jeté : le client n'a jamais le job (réponse Internal).
+            let claimed = s.claim(1, 100, now).unwrap();
+            if claimed.is_none() {
+                now += 3_600_000;
+                s.tick(now);
+                if s.get(1, now).unwrap().state == JobState::Dead || cycles > 50 {
+                    break;
+                }
+                continue;
+            }
+            cycles += 1;
+            now += 101;
+            s.tick(now);
+            if s.get(1, now).unwrap().state == JobState::Dead {
+                break;
+            }
+        }
+        let v = s.get(1, now).unwrap();
+        println!("C2F8I I1-I4 modèle mémoire max_attempts={max_attempts} : {cycles} claims jetés -> état {:?}, attempts {}", v.state, v.attempts);
+        assert_eq!(v.state, JobState::Dead, "le job atteint Dead sans livraison");
+    }
+}
+
+fn st(g: &str) -> String {
+    let f = |k: &str| g.split(k).nth(1).map(|r| r.split([',', ' ']).next().unwrap_or("?").to_string()).unwrap_or_else(|| g.chars().take(40).collect());
+    if g.starts_with("Job(") {
+        format!("{}/a{}", f("state: "), f("attempts: "))
+    } else {
+        f("Error(")
+    }
+}
+
+// F8-I (serveur, tmpfs) : mutations appliquées à un shard en fail-stop, puis état après redémarrage.
+#[test]
+#[ignore]
+fn c2_f8i_mutations_after_failstop() {
+    let base = PathBuf::from(std::env::var("SE_T7_DIR").expect("SE_T7_DIR"));
+    guard(&base);
+    let small = PathBuf::from(std::env::var("SE_ISO_SMALL").expect("SE_ISO_SMALL"));
+    let shards = 2;
+    let (root, srv) = iso_start(&base, &[(0, small.clone())], shards);
+    ballast(&small, 40_000);
+    let mut c: C = Client::connect_tcp(srv.tcp_addr().unwrap()).unwrap();
+    let pushm = |c: &mut C, id: u128, max: u32| {
+        matches!(
+            c.call(&Request::PushJob(PushRequest { job_id: id, channel_id: 1, priority: 0, max_attempts: max, delay_ms: 0, partition_key: vec![], payload: vec![7; 200] })),
+            Ok(Response::Push(_))
+        )
+    };
+    let a_ids: Vec<u128> = (0..20).map(|i| id_for_shard(0, shards, 100 + 10 * i)).collect();
+    let b_ids: Vec<u128> = (0..100).map(|i| id_for_shard(1, shards, 10_000 + 10 * i)).collect();
+    for id in &a_ids {
+        assert!(pushm(&mut c, *id, 1), "push A");
+    }
+    for id in &b_ids {
+        assert!(pushm(&mut c, *id, 5), "push B");
+    }
+    // C : un job de s0 réservé durablement AVANT la panne, bail long.
+    let mut held = None;
+    for _ in 0..50 {
+        if let Ok(Response::Claim(Some(j))) = c.call(&Request::ClaimNextJob { channel_id: 1, lease_ms: 600_000, wait_ms: 0 }) {
+            if a_ids.contains(&j.job_id) {
+                held = Some(j);
+                break;
+            }
+        }
+    }
+    let held = held.expect("aucun job de s0 réservé");
+    println!("C2F8I C réservé avant panne : job {} (shard 0), attempts {}", held.job_id, held.attempts);
+    // Panne : on remplit s0.
+    let mut s_ids = Vec::new();
+    let mut next = 1_000_000u128;
+    loop {
+        let id = id_for_shard(0, shards, next);
+        next = id + 1;
+        if !pushm(&mut c, id, 1) {
+            break;
+        }
+        s_ids.push(id);
+        assert!(s_ids.len() < 50_000, "s0 n'a pas saturé");
+    }
+    std::thread::sleep(Duration::from_millis(400));
+    println!("C2F8I panne de s0 après {} pushes de remplissage ; libre = {} o", s_ids.len(), free_bytes(&small));
+
+    // I5 : push après panne.
+    let p0 = id_for_shard(0, shards, 9_000_000);
+    let p1 = id_for_shard(1, shards, 9_000_000);
+    let r0 = pushm(&mut c, p0, 1);
+    let r1 = pushm(&mut c, p1, 5);
+    println!("C2F8I I5 push après panne : s0 accepté={r0} (Internal attendu), s1 accepté={r1}");
+    // I6 : ack du job réservé avant la panne.
+    let ack = show(&c.call(&Request::AckJob(Reservation { job_id: held.job_id, reservation_id: held.reservation_id, fencing_token: held.fencing_token })));
+    println!("C2F8I I6 ack après panne : {ack}");
+    // I1/I2/I8 : tempête de Claim, bail court.
+    let (mut got_b, mut got_a, mut none, mut internal) = (0, 0, 0, 0);
+    for n_call in 0..400 {
+        match c.call(&Request::ClaimNextJob { channel_id: 1, lease_ms: 100, wait_ms: 0 }) {
+            Ok(Response::Claim(Some(j))) => {
+                if shard_for(1, &j.job_id.to_le_bytes(), shards) == 1 {
+                    got_b += 1
+                } else {
+                    got_a += 1;
+                    println!("C2F8I job de s0 rendu après panne : {} (appel {n_call})", j.job_id);
+                }
+            }
+            Ok(Response::Claim(None)) => none += 1,
+            Ok(Response::Error(e)) if e.code == ErrorCode::Internal => internal += 1,
+            other => println!("C2F8I autre réponse : {}", show(&other)),
+        }
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    println!("C2F8I I1/I2/I8 400 claims : jobs de s1 rendus={got_b} jobs de s0 rendus={got_a} aucun={none} Internal={internal}");
+    std::thread::sleep(Duration::from_millis(500));
+    srv.shutdown();
+
+    // I7 : redémarrage après libération d'espace.
+    let _ = std::fs::remove_file(small.join("ballast"));
+    for e in std::fs::read_dir(small.join("shard-0")).unwrap() {
+        let p = e.unwrap().path();
+        if p.extension().is_some_and(|x| x == "tmp") {
+            let _ = std::fs::remove_file(p);
+        }
+    }
+    let srv = Server::start(cfg(&root, shards, 300)).expect("restart");
+    std::thread::sleep(Duration::from_millis(800));
+    let mut c: C = Client::connect_tcp(srv.tcp_addr().unwrap()).unwrap();
+    let mut hist = std::collections::BTreeMap::<String, u32>::new();
+    for id in &a_ids {
+        *hist.entry(format!("A {}", st(&get(&mut c, *id)))).or_default() += 1;
+    }
+    for id in &s_ids {
+        *hist.entry(format!("S {}", st(&get(&mut c, *id)))).or_default() += 1;
+    }
+    for id in &b_ids {
+        *hist.entry(format!("B {}", st(&get(&mut c, *id)))).or_default() += 1;
+    }
+    for (k, v) in &hist {
+        println!("C2F8I I7 après redémarrage : {k} x{v}");
+    }
+    println!("C2F8I I7 job réservé avant panne ({}) : {}", held.job_id, st(&get(&mut c, held.job_id)));
+    println!("C2F8I I5 push après panne : s0 -> {} ; s1 -> {}", st(&get(&mut c, p0)), st(&get(&mut c, p1)));
+    srv.shutdown();
+    let _ = std::fs::remove_dir_all(&root);
+    let _ = std::fs::remove_dir_all(small.join("shard-0"));
+}
+
+// C2-R (préparation, moteur inchangé) : ClaimNextJob / ClaimBatch avec s0 en fail-stop.
+// Échoue volontairement tant que l'agrégation des 5 sites n'est pas corrigée (phase 2).
+#[test]
+#[ignore]
+fn c2_r_claim_routing_with_failed_shard() {
+    let base = PathBuf::from(std::env::var("SE_T7_DIR").expect("SE_T7_DIR"));
+    guard(&base);
+    let small = PathBuf::from(std::env::var("SE_ISO_SMALL").expect("SE_ISO_SMALL"));
+    let shards = 4;
+    let (root, srv) = iso_start(&base, &[(0, small.clone())], shards);
+    ballast(&small, 40_000);
+    let mut c: C = Client::connect_tcp(srv.tcp_addr().unwrap()).unwrap();
+    let n = saturate(&mut c, 0, shards, 1_000_000);
+    std::thread::sleep(Duration::from_millis(400));
+    let claim = |c: &mut C| c.call(&Request::ClaimNextJob { channel_id: 1, lease_ms: 600_000, wait_ms: 0 });
+    let kind = |r: &std::result::Result<Response, _>| match r {
+        Ok(Response::Claim(Some(_))) => "job",
+        Ok(Response::Claim(None)) => "none",
+        Ok(Response::Error(e)) if e.code == ErrorCode::Internal => "internal",
+        _ => "autre",
+    };
+
+    // Phase 1 (C4/C9) : seuls les jobs de s0 existent (tous inaccessibles) -> jamais « aucun job » ; jamais un job de s0.
+    let mut p1 = std::collections::BTreeMap::<&str, u32>::new();
+    for _ in 0..40 {
+        let r = claim(&mut c);
+        if let Ok(Response::Claim(Some(j))) = &r {
+            assert_ne!(shard_for(1, &j.job_id.to_le_bytes(), shards), 0, "job de s0 livré");
+        }
+        *p1.entry(kind(&r)).or_default() += 1;
+    }
+    println!("C2R phase 1 (s0 KO, autres vides), 40 ClaimNextJob : {p1:?}");
+
+    // Phase 2 (C1) : 10 jobs sur chacun de s1..s3.
+    let healthy: Vec<u128> = (1..shards).flat_map(|k| (0..10).map(move |i| id_for_shard(k, shards, 5_000 + 1_000 * k as u128 + 10 * i))).collect();
+    for id in &healthy {
+        assert!(push_ok(&mut c, *id), "push sain refusé");
+    }
+    let mut p2 = std::collections::BTreeMap::<&str, u32>::new();
+    let mut seen = std::collections::HashSet::new();
+    for _ in 0..30 {
+        let r = claim(&mut c);
+        if let Ok(Response::Claim(Some(j))) = &r {
+            assert!(seen.insert(j.job_id), "double livraison de {}", j.job_id);
+            assert_ne!(shard_for(1, &j.job_id.to_le_bytes(), shards), 0, "job de s0 livré");
+        }
+        *p2.entry(kind(&r)).or_default() += 1;
+    }
+    println!("C2R phase 2 (s0 KO, s1..s3 ont 30 jobs), 30 ClaimNextJob : {p2:?} (s0 avait {n} jobs)");
+
+    // ClaimBatch (C6/C7) : la phase 2 a épuisé les jobs sains ; on en ajoute 20 avant le lot.
+    for k in 1..shards {
+        for i in 0..7 {
+            assert!(push_ok(&mut c, id_for_shard(k, shards, 8_000_000 + 1_000 * k as u128 + 10 * i)));
+        }
+    }
+    let b = c.call(&Request::ClaimBatch { channel_id: 1, lease_ms: 600_000, max: 100, wait_ms: 0 });
+    let batch = match &b {
+        Ok(Response::ClaimBatch(v)) => format!("{} jobs", v.len()),
+        other => show(other),
+    };
+    println!("C2R ClaimBatch(100) avec s0 KO : {batch}");
+    let batch_ok = matches!(&b, Ok(Response::ClaimBatch(v)) if !v.is_empty());
+    srv.shutdown();
+    let _ = std::fs::remove_dir_all(&root);
+    let _ = std::fs::remove_dir_all(small.join("shard-0"));
+
+    assert_eq!(p1.get("none").copied().unwrap_or(0), 0, "faux « aucun job » alors que s0 est KO");
+    assert_eq!(p1.get("job").copied().unwrap_or(0), 0, "phase 1 : aucun job attendu");
+    assert_eq!(p2.get("internal").copied().unwrap_or(0), 0, "phase 2 : Internal alors que des shards sains ont des jobs");
+    assert_eq!(p2.get("job").copied().unwrap_or(0), 30, "phase 2 : 30 jobs attendus");
+    assert!(batch_ok, "ClaimBatch : jobs sains non rendus ({batch})");
+}
+
+// ---- C2-R : matrice complète au niveau Engine (les 5 chemins synchrones publics) ----
+use solid_engine_server::Engine;
+
+type Got = std::result::Result<(usize, Vec<u128>), ErrorCode>;
+type Site = (&'static str, Box<dyn Fn(&Arc<Engine>) -> Got>);
+
+fn sites(big: usize) -> Vec<Site> {
+    let lease = 600_000;
+    vec![
+        ("try_claim", Box::new(move |e| match e.try_claim(1, lease) {
+            Ok(Some(j)) => Ok((1, vec![j.job_id])),
+            Ok(None) => Ok((0, vec![])),
+            Err(x) => Err(x.code),
+        })),
+        ("try_claim_many(4)", Box::new(move |e| match e.try_claim_many(1, lease, 4) {
+            Ok(v) => Ok((v.len(), v.iter().map(|j| j.job_id).collect())),
+            Err(x) => Err(x.code),
+        })),
+        ("try_claim_fanout", Box::new(move |e| match e.try_claim_fanout(1, lease, big) {
+            Ok(v) => Ok((v.len(), v.iter().map(|j| j.job_id).collect())),
+            Err(x) => Err(x.code),
+        })),
+        ("try_claim_dispatch(4)", Box::new(move |e| match e.try_claim_dispatch(1, lease, 4) {
+            Ok(b) => Ok((b.iter().map(|x| x.count()).sum(), vec![])),
+            Err(x) => Err(x.code),
+        })),
+        ("try_claim_dispatch_fanout", Box::new(move |e| match e.try_claim_dispatch_fanout(1, lease, big) {
+            Ok(b) => Ok((b.iter().map(|x| x.count()).sum(), vec![])),
+            Err(x) => Err(x.code),
+        })),
+    ]
+}
+
+fn iso_engine(base: &Path, smalls: &[(usize, PathBuf)], shards: usize, mailbox: usize) -> (PathBuf, Arc<Engine>) {
+    let root = base.join("iso3");
+    let _ = std::fs::remove_dir_all(&root);
+    std::fs::create_dir_all(root.join("data")).unwrap();
+    for (k, s) in smalls {
+        guard(s);
+        let _ = std::fs::remove_dir_all(s.join(format!("shard-{k}")));
+        std::fs::create_dir_all(s.join(format!("shard-{k}"))).unwrap();
+        std::os::unix::fs::symlink(s.join(format!("shard-{k}")), root.join(format!("data/shard-{k}"))).unwrap();
+    }
+    let mut c = cfg(&root, shards, 300);
+    c.engine.mailbox_capacity = mailbox;
+    (root, Engine::start(c).expect("Engine::start"))
+}
+
+fn saturate_engine(e: &Arc<Engine>, k: usize, shards: usize, from: u128) -> usize {
+    let (mut n, mut next) = (0, from);
+    loop {
+        let id = id_for_shard(k, shards, next);
+        next = id + 1;
+        if e.push(preq(id, 600)).is_err() {
+            return n;
+        }
+        n += 1;
+        assert!(n < 100_000, "shard {k} n'a pas saturé");
+    }
+}
+
+#[derive(Default, Debug)]
+struct Tally {
+    jobs: usize,
+    ok_jobs: u32,
+    ok_empty: u32,
+    internal: u32,
+    overloaded: u32,
+    other: u32,
+}
+
+fn tally(t: &mut Tally, g: Got, seen: &mut std::collections::HashSet<u128>, dup: &mut u32) {
+    match g {
+        Ok((0, _)) => t.ok_empty += 1,
+        Ok((n, ids)) => {
+            t.ok_jobs += 1;
+            t.jobs += n;
+            for i in ids {
+                if !seen.insert(i) {
+                    *dup += 1;
+                }
+            }
+        }
+        Err(ErrorCode::Internal) => t.internal += 1,
+        Err(ErrorCode::Overloaded) => t.overloaded += 1,
+        Err(_) => t.other += 1,
+    }
+}
+
+// C2-R complet : s0 en fail-stop, s1..s3 sains. Échoue volontairement sur S2 avant correctif.
+#[test]
+#[ignore]
+fn c2_r_matrix_with_failed_shard() {
+    let base = PathBuf::from(std::env::var("SE_T7_DIR").expect("SE_T7_DIR"));
+    guard(&base);
+    let small = PathBuf::from(std::env::var("SE_ISO_SMALL").expect("SE_ISO_SMALL"));
+    let shards = 4;
+    let (root, e) = iso_engine(&base, &[(0, small.clone())], shards, 2);
+    ballast(&small, 40_000);
+    let mut failures: Vec<String> = Vec::new();
+
+    // Réservations obtenues AVANT la panne : r0 sur s0, r1 sur s1.
+    let (p0, p1) = (id_for_shard(0, shards, 500), id_for_shard(1, shards, 600));
+    e.push(preq(p0, 100)).unwrap();
+    let r0 = e.try_claim(1, 600_000).unwrap().expect("claim s0");
+    e.push(preq(p1, 100)).unwrap();
+    let r1 = e.try_claim(1, 600_000).unwrap().expect("claim s1");
+    assert_eq!((r0.job_id, r1.job_id), (p0, p1));
+    let n = saturate_engine(&e, 0, shards, 1_000_000);
+    std::thread::sleep(Duration::from_millis(400));
+    println!("C2R matrice : s0 saturé après {n} pushes");
+
+    // S5 : ack/fencing après panne.
+        let a1 = e.ack(Reservation { job_id: r1.job_id, reservation_id: r1.reservation_id, fencing_token: r1.fencing_token });
+    let a1b = e.ack(Reservation { job_id: r1.job_id, reservation_id: r1.reservation_id, fencing_token: r1.fencing_token });
+    let a0 = e.ack(Reservation { job_id: r0.job_id, reservation_id: r0.reservation_id, fencing_token: r0.fencing_token });
+    println!("C2R S5 ack job s1 (shard sain) : {:?} ; second ack : {:?} ; ack job s0 : {:?}", a1.as_ref().map(|_| "Ok").map_err(|x| x.code), a1b.as_ref().map(|_| "Ok").map_err(|x| x.code), a0.as_ref().map(|_| "Ok").map_err(|x| x.code));
+    if a1.is_err() {
+        failures.push("S5 : ack d'un job réservé sur shard sain refusé".into());
+    }
+    if a1b.is_ok() {
+        failures.push("S5 : second ack accepté".into());
+    }
+
+    // S1 (C4) : s1..s3 vides -> toujours Internal, jamais « aucun job ».
+    for (name, f) in sites(16) {
+        let (mut t, mut seen, mut dup) = (Tally::default(), std::collections::HashSet::new(), 0);
+        for _ in 0..20 {
+            tally(&mut t, f(&e), &mut seen, &mut dup);
+        }
+        println!("C2R S1 {name:28} 20 appels : {t:?}");
+        if t.internal != 20 {
+            failures.push(format!("S1 {name} : attendu 20 Internal, obtenu {t:?}"));
+        }
+    }
+
+    // S2 (C1/C6) : s1..s3 ont des jobs ; s0 KO. Aucun Internal attendu après correctif.
+    let mut pushed = Vec::new();
+    let (mut delivered, mut next) = (0usize, 100_000u128);
+    for (name, f) in sites(16) {
+        for i in 0..240 {
+            let id = id_for_shard(1 + (i % 3), shards, next);
+            next = id + 1;
+            e.push(preq(id, 100)).unwrap();
+            pushed.push(id);
+        }
+        let (mut t, mut seen, mut dup) = (Tally::default(), std::collections::HashSet::new(), 0);
+        for _ in 0..12 {
+            tally(&mut t, f(&e), &mut seen, &mut dup);
+        }
+        delivered += t.jobs;
+        println!("C2R S2 {name:28} 12 appels : {t:?} doublons={dup}");
+        if t.internal > 0 || t.ok_empty > 0 || dup > 0 {
+            failures.push(format!("S2 {name} : {t:?} doublons={dup}"));
+        }
+        if seen.iter().any(|i| shard_for(1, &i.to_le_bytes(), shards) == 0) {
+            failures.push(format!("S2 {name} : job de s0 livré"));
+        }
+    }
+    // Invariant : tout job passé à Claimed sur un shard sain a été livré (aucun job réservé puis perdu).
+    let claimed = pushed.iter().filter(|id| matches!(e.get(**id), Ok(v) if v.state == JobState::Claimed)).count();
+    println!("C2R S2 invariant : livrés={delivered} Claimed sur shards sains={claimed}");
+    if claimed != delivered {
+        failures.push(format!("S2 invariant : livrés {delivered} != Claimed {claimed}"));
+    }
+
+    // S4 : Overloaded (shard s1 inondé, mailbox=2) mêlé à Internal (s0) ; caractérisation, sans assertion.
+    let stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let mut flood = Vec::new();
+    for t in 0..6u128 {
+        let (e, stop) = (e.clone(), stop.clone());
+        flood.push(std::thread::spawn(move || {
+            let mut next = 50_000_000 + t * 10_000_000;
+            for _ in 0..2_000 {
+                if stop.load(std::sync::atomic::Ordering::Relaxed) {
+                    break;
+                }
+                let id = id_for_shard(1, 4, next);
+                next = id + 1;
+                let _ = e.push(preq(id, 50));
+            }
+        }));
+    }
+    let mut nx = 900_000u128;
+    for i in 0..1500 {
+        let id = id_for_shard(2 + (i % 2), shards, nx);
+        nx = id + 1;
+        let _ = e.push(preq(id, 50));
+    }
+    for (name, f) in sites(16) {
+        let (mut t, mut seen, mut dup) = (Tally::default(), std::collections::HashSet::new(), 0);
+        for _ in 0..60 {
+            tally(&mut t, f(&e), &mut seen, &mut dup);
+        }
+        println!("C2R S4 (s0 KO + s1 inondé) {name:28} 60 appels : {t:?}");
+    }
+    stop.store(true, std::sync::atomic::Ordering::Relaxed);
+    for h in flood {
+        let _ = h.join();
+    }
+    e.shutdown();
+    let _ = std::fs::remove_dir_all(&root);
+    let _ = std::fs::remove_dir_all(small.join("shard-0"));
+    assert!(failures.is_empty(), "C2-R : {} écarts :\n{}", failures.len(), failures.join("\n"));
+}
+
+// C9 : tous les shards en fail-stop -> jamais « aucun job », jamais de job.
+#[test]
+#[ignore]
+fn c2_r_all_shards_failed() {
+    let base = PathBuf::from(std::env::var("SE_T7_DIR").expect("SE_T7_DIR"));
+    guard(&base);
+    let s0 = PathBuf::from(std::env::var("SE_ISO_SMALL").expect("SE_ISO_SMALL"));
+    let s1 = PathBuf::from(std::env::var("SE_ISO_SMALL2").expect("SE_ISO_SMALL2"));
+    let shards = 2;
+    let (root, e) = iso_engine(&base, &[(0, s0.clone()), (1, s1.clone())], shards, 2);
+    ballast(&s0, 40_000);
+    ballast(&s1, 40_000);
+    let n0 = saturate_engine(&e, 0, shards, 1_000_000);
+    let n1 = saturate_engine(&e, 1, shards, 2_000_000);
+    std::thread::sleep(Duration::from_millis(400));
+    println!("C2R C9 : s0 saturé ({n0} jobs), s1 saturé ({n1} jobs)");
+    let mut bad = Vec::new();
+    for (name, f) in sites(8) {
+        let (mut t, mut seen, mut dup) = (Tally::default(), std::collections::HashSet::new(), 0);
+        for _ in 0..20 {
+            tally(&mut t, f(&e), &mut seen, &mut dup);
+        }
+        println!("C2R C9 {name:28} 20 appels : {t:?}");
+        if t.internal != 20 {
+            bad.push(format!("{name}: {t:?}"));
+        }
+    }
+    e.shutdown();
+    let _ = std::fs::remove_dir_all(&root);
+    let _ = std::fs::remove_dir_all(s0.join("shard-0"));
+    let _ = std::fs::remove_dir_all(s1.join("shard-1"));
+    assert!(bad.is_empty(), "C9 : {bad:?}");
+}
+
+// ---- C8 déterministe : Overloaded (fsync du shard retenu + mailbox pleine) contre Internal (ENOSPC) ----
+fn async_site(start: usize) -> Box<dyn Fn(&Arc<Engine>) -> Got> {
+    Box::new(move |e: &Arc<Engine>| {
+        let (tx, rx) = std::sync::mpsc::channel();
+        e.try_claim_async_from(1, 600_000, start, move |r| {
+            let _ = tx.send(r);
+        });
+        match rx.recv_timeout(Duration::from_secs(5)).expect("callback try_claim_async_from perdu") {
+            Ok(Some(j)) => Ok((1, vec![j.job_id])),
+            Ok(None) => Ok((0, vec![])),
+            Err(x) => Err(x.code),
+        }
+    })
+}
+
+fn all_sites(big: usize) -> Vec<Site> {
+    let mut v = sites(big);
+    v.push(("claim_step(start=0)", async_site(0)));
+    v.push(("claim_step(start=1)", async_site(1)));
+    v
+}
+
+fn push_n(e: &Arc<Engine>, shard: usize, shards: usize, n: usize, next: &mut u128) {
+    for _ in 0..n {
+        let id = id_for_shard(shard, shards, *next);
+        *next = id + 1;
+        e.push(preq(id, 50)).unwrap();
+    }
+}
+
+fn phase(label: &str, prep: Option<usize>, want: &dyn Fn(&Tally) -> bool, why: &str, e: &Arc<Engine>, next: &mut u128, failures: &mut Vec<String>) {
+    let calls = 8;
+    for (name, f) in all_sites(8) {
+        if let Some(k) = prep {
+            push_n(e, k, 2, 150, next);
+        }
+        let (mut t, mut seen, mut dup) = (Tally::default(), std::collections::HashSet::new(), 0);
+        for _ in 0..calls {
+            tally(&mut t, f(e), &mut seen, &mut dup);
+        }
+        let ok = want(&t) && dup == 0;
+        println!("C2R C8 {label:28} {name:26} {} {t:?}", if ok { "OK   " } else { "ÉCART" });
+        if !ok {
+            failures.push(format!("{label} / {name} : attendu {why}, obtenu {t:?}"));
+        }
+    }
+}
+
+const N: u32 = 8;
+
+// Internal seul : s0 en ENOSPC, s1 sain.
+#[test]
+#[ignore]
+fn c2_r_c8_internal() {
+    let base = PathBuf::from(std::env::var("SE_T7_DIR").expect("SE_T7_DIR"));
+    guard(&base);
+    let small = PathBuf::from(std::env::var("SE_ISO_SMALL").expect("SE_ISO_SMALL"));
+    let (root, e) = iso_engine(&base, &[(0, small.clone())], 2, 2);
+    ballast(&small, 40_000);
+    let (mut failures, mut next) = (Vec::new(), 100_000u128);
+    phase("vide/vide", None, &|t| t.ok_empty == N, "aucun job", &e, &mut next, &mut failures);
+    let sat = saturate_engine(&e, 0, 2, 1_000_000);
+    std::thread::sleep(Duration::from_millis(400));
+    println!("C2R C8 : s0 saturé après {sat} pushes");
+    phase("s0 Internal / s1 vide", None, &|t| t.internal == N, "Internal", &e, &mut next, &mut failures);
+    phase("s0 Internal / s1 jobs", Some(1), &|t| t.ok_jobs == N, "des jobs", &e, &mut next, &mut failures);
+    e.shutdown();
+    let _ = std::fs::remove_dir_all(&root);
+    let _ = std::fs::remove_dir_all(small.join("shard-0"));
+    assert!(failures.is_empty(), "C8 : {} écarts :\n{}", failures.len(), failures.join("\n"));
+}
+
+fn dir_bytes(d: &Path) -> u64 {
+    std::fs::read_dir(d).map(|r| r.filter_map(|e| e.ok()).filter_map(|e| e.metadata().ok()).filter(|m| m.is_file()).map(|m| m.len()).sum()).unwrap_or(0)
+}
+
+// Les lectures (Get -> Internal après panne) réveillent la boucle du shard sans la muter, ce qui force l'affichage de mem_stats.
+fn settle(c: &mut C, id: u128, ms: u64) {
+    let end = Instant::now() + Duration::from_millis(ms);
+    while Instant::now() < end {
+        let _ = c.call(&Request::GetJob { job_id: id });
+        std::thread::sleep(Duration::from_millis(100));
+    }
+}

@@ -259,7 +259,7 @@ fn snap_stats() -> String {
     use crate::engine::*;
     use std::sync::atomic::Ordering::Relaxed;
     format!(
-        "snap_n={} snap_len_max={} snap_cap_max={} snap_live_cap={} snap_live_cap_max={} snap_copy_live={} snap_total_live_max={} snap_gate_deferred={} snap_backlog_max={} snap_encoding_max={} snap_inflight_max={} snap_def_by_shard={} snap_done_by_shard={} snap_backlog_now={}",
+        "snap_n={} snap_len_max={} snap_cap_max={} snap_live_cap={} snap_live_cap_max={} snap_copy_live={} snap_total_live_max={} snap_gate_deferred={} snap_backlog_max={} snap_encoding_max={} snap_inflight_max={} snap_def_by_shard={} snap_done_by_shard={} snap_backlog_now={}{}",
         SNAP_COUNT.load(Relaxed),
         SNAP_LEN_MAX.load(Relaxed),
         SNAP_CAP_MAX.load(Relaxed),
@@ -273,7 +273,9 @@ fn snap_stats() -> String {
         SNAPSHOTS_IN_FLIGHT_MAX.load(Relaxed),
         (0..4).map(|i| SNAP_DEFERRED_BY_SHARD[i].load(Relaxed).to_string()).collect::<Vec<_>>().join("/"),
         (0..4).map(|i| SNAP_DONE_BY_SHARD[i].load(Relaxed).to_string()).collect::<Vec<_>>().join("/"),
-        (0..4).map(|i| SNAP_BACKLOG_NOW[i].load(Relaxed).to_string()).collect::<Vec<_>>().join("/")
+        (0..4).map(|i| SNAP_BACKLOG_NOW[i].load(Relaxed).to_string()).collect::<Vec<_>>().join("/"),
+        // Diagnostic expérimental (SOLID_ENGINE_DISPATCH_TRACE) : histogrammes des phases de snapshot ; vide sinon.
+        if wal_trace::on() { format!(" snap_len_sum={} {}", SNAP_LEN_SUM.load(Relaxed), wal_trace::report()) } else { String::new() }
     )
 }
 
