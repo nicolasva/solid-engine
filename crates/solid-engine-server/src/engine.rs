@@ -2238,6 +2238,9 @@ fn apply_cmd(
     cmd: Cmd,
     now: u64,
 ) -> bool {
+    if let Some(e) = failed {
+        return refuse_cmd(cmd, e);
+    }
     match cmd {
         Cmd::Push(r, tx) => defer(pending, tx, shard.push(r, now)),
         Cmd::PushMany(rs, tx) => {
@@ -2326,6 +2329,29 @@ fn apply_cmd(
     false
 }
 
+/// Shard en échec : chaque commande reçoit immédiatement l'erreur, sans toucher à l'état. Rend `true` pour `Shutdown`.
+fn refuse_cmd(cmd: Cmd, e: &EngineError) -> bool {
+    fn no<T>(tx: Reply<T>, e: &EngineError) {
+        let _ = tx.send(Err(e.clone()));
+    }
+    match cmd {
+        Cmd::Push(_, tx) => no(tx, e),
+        Cmd::PushMany(_, tx) => no(tx, e),
+        Cmd::Claim { reply, .. } => no(reply, e),
+        Cmd::ClaimMany { reply, .. } => no(reply, e),
+        Cmd::ClaimDispatch { reply, .. } => no(reply, e),
+        Cmd::AckMany(_, tx) => no(tx, e),
+        Cmd::Ack(_, tx) => no(tx, e),
+        Cmd::Nack(_, _, tx) => no(tx, e),
+        Cmd::Extend(_, _, tx) => no(tx, e),
+        Cmd::Cancel(_, tx) => no(tx, e),
+        Cmd::Get(_, tx) => no(tx, e),
+        Cmd::Stats(_, tx) => no(tx, e),
+        Cmd::Shutdown => return true,
+    }
+    false
+}
+
 /// Épingle le thread du shard sur un cœur si SOLID_PIN_THREADS=1 (désactivé par défaut : les conteneurs
 /// restreignent souvent l'affinité). Un refus du système n'est qu'un avertissement.
 fn pin_shard_thread(id: usize) {
@@ -2377,7 +2403,10 @@ fn shard_thread(
 
     loop {
         let now = now_ms();
-        shard.tick(now);
+        // Après un fail-stop, plus aucune transition métier (expirations incluses) : elle ne pourrait pas être journalisée.
+        if failed.is_none() {
+            shard.tick(now);
+        }
         if shard.take_shrink_finished() {
             crate::stats::trim_memory();
         }
@@ -2395,8 +2424,10 @@ fn shard_thread(
             notifier.notify();
         }
 
+        // Les échéances ne sont plus traitées en échec : s'y réveiller tournerait à vide.
         let wait = shard
             .next_deadline()
+            .filter(|_| failed.is_none())
             .map(|t| Duration::from_millis(t.saturating_sub(now)));
         let wait = if mem_stats {
             Some(wait.map_or(Duration::from_secs(5), |w| w.min(Duration::from_secs(5))))

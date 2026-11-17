@@ -386,7 +386,7 @@ impl Reactor {
                 if !d.pending.is_empty() || !self.shared.responses.lock().unwrap().is_empty() {
                     return 0;
                 }
-                let wake = d.waiters.iter().map(|w| w.deadline).chain(d.shard.next_deadline()).min();
+                let wake = d.waiters.iter().map(|w| w.deadline).chain(d.shard.next_deadline().filter(|_| d.failed.is_none())).min();
                 wake.map_or(100, |t| t.saturating_sub(now_ms()).min(100) as i32)
             }
             None => 100,
@@ -399,7 +399,10 @@ impl Reactor {
         let Direct { shard, durable, failed, pending, waiters, mailbox, .. } = &mut *d;
         let now = now_ms();
         mailbox.apply(shard, pending, failed, now);
-        shard.tick(now);
+        // Après un fail-stop, plus de transition métier (expirations incluses) : elle ne pourrait pas être journalisée.
+        if failed.is_none() {
+            shard.tick(now);
+        }
         if shard.take_shrink_finished() {
             crate::stats::trim_memory();
         }
@@ -666,6 +669,7 @@ impl Reactor {
             let Direct { shard, pending, next_id, failed, waiters, .. } = &mut *d;
             let now = now_ms();
             let resp = match req.clone() {
+                ref r if failed.is_some() && is_mutation(r) => Response::Error(failed.clone().unwrap()),
                 Request::Ping => Response::Pong,
                 Request::Auth(_) => Response::Authed,
                 Request::PushJob(mut p) => {
@@ -809,7 +813,8 @@ impl Reactor {
             Ok(Request::ClaimNextJob { channel_id, lease_ms, wait_ms }) => {
                 c.claims = c.claims.wrapping_add(1);
                 // Un job local est servi sans changer de thread ; un tour sur 8 balaie d'abord les autres shards.
-                if self.direct.is_some()
+                // Shard local en échec : le balayage des autres shards passe par le chemin asynchrone.
+                if self.direct.as_ref().is_some_and(|d| d.borrow().failed.is_none())
                     && c.claims % 8 != 0
                     && self.run_local(c, id, ty, rid, |sh, now| match sh.claim(channel_id, lease_ms, now) {
                         Ok(None) => None,
@@ -859,7 +864,10 @@ impl Reactor {
             let now = now_ms();
             for (i, r) in rs.into_iter().take(n).enumerate() {
                 if self.engine.reservation_shard(&r).is_ok_and(|s| s == me) {
-                    results[i] = d.shard.ack(r, now).err();
+                    results[i] = match d.failed.clone() {
+                        Some(e) => Some(e),
+                        None => d.shard.ack(r, now).err(),
+                    };
                     local.push(i);
                 } else {
                     remote_idx.push(i);
@@ -941,7 +949,13 @@ impl Reactor {
         f: impl FnOnce(&mut solid_engine_core::shard::Shard, u64) -> Option<Response>,
     ) -> bool {
         let mut d = self.direct.as_ref().unwrap().borrow_mut();
-        let Some(resp) = f(&mut d.shard, now_ms()) else { return false };
+        let resp = match d.failed.clone() {
+            Some(e) => Response::Error(e),
+            None => match f(&mut d.shard, now_ms()) {
+                Some(resp) => resp,
+                None => return false,
+            },
+        };
         c.inflight += 1;
         let shared = self.shared.clone();
         d.pending.push(Box::new(move |failure| {
@@ -1174,6 +1188,21 @@ fn pin_to_core(index: usize) {
     let mut mask = [0u64; 16];
     mask[cpu / 64] = 1 << (cpu % 64);
     unsafe { sched_setaffinity(0, std::mem::size_of_val(&mask), mask.as_ptr()) };
+}
+
+/// Requêtes qui modifient l'état du shard : refusées sans effet quand il est en échec.
+fn is_mutation(r: &Request) -> bool {
+    matches!(
+        r,
+        Request::PushJob(_)
+            | Request::PushBatch(_)
+            | Request::AckJob(_)
+            | Request::NackJob { .. }
+            | Request::ExtendLease { .. }
+            | Request::CancelJob { .. }
+            | Request::ClaimNextJob { .. }
+            | Request::AckBatch(_)
+    )
 }
 
 fn to_response(r: Result<Response>) -> Response {
