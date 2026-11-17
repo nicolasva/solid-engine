@@ -2769,3 +2769,189 @@ pub mod shard_phase {
         )
     }
 }
+
+// C2-C8 : propagation d'`Overloaded` / `Internal` dans les balayages de claim (caractérisation, aucune modification du moteur).
+// Mode direct sans réacteur : les boîtes aux lettres ne sont vidées que par `serve`, ce qui rend « mailbox pleine » (capacité 1) déterministe.
+// `SOLID_ENGINE_REACTOR_DIRECT` est positionné par chaque test avant `Engine::start` (lu à chaque démarrage).
+#[cfg(test)]
+mod c8_routing_tests {
+    use super::*;
+    use solid_engine_core::config::Config;
+    use solid_engine_core::PushRequest;
+    use std::sync::mpsc::{channel, Receiver};
+
+    struct H {
+        e: Arc<Engine>,
+        served: Vec<Option<(Shard, Arc<Mailbox>)>>,
+    }
+
+    fn start(n: usize, serve: &[usize], jobs: &[(usize, u32)]) -> H {
+        std::env::set_var("SOLID_ENGINE_REACTOR_DIRECT", "1");
+        let mut cfg = Config::default();
+        cfg.engine.shards = n;
+        cfg.engine.mailbox_capacity = 1;
+        let e = Engine::start(cfg).unwrap();
+        let mut served: Vec<Option<(Shard, Arc<Mailbox>)>> = (0..n).map(|_| None).collect();
+        for &i in serve {
+            let (shard, _, mb) = e.take_direct(i).unwrap();
+            served[i] = Some((shard, mb));
+        }
+        let mut h = H { e, served };
+        for &(i, count) in jobs {
+            let (s, _) = h.served[i].as_mut().unwrap();
+            for k in 0..count {
+                let p = PushRequest { job_id: (i as u128) * 1000 + k as u128 + 1, channel_id: 1, priority: 0, max_attempts: 3, delay_ms: 0, partition_key: vec![], payload: vec![1] };
+                s.push(p, 0).unwrap();
+            }
+        }
+        h
+    }
+
+    impl H {
+        /// Vide la boîte de `i` ; renvoie le nombre de commandes appliquées. `failed` simule un fail-stop.
+        fn serve(&mut self, i: usize, failed: Option<EngineError>) -> usize {
+            let (shard, mb) = self.served[i].as_mut().unwrap();
+            let mut pending: Pending = Vec::new();
+            mb.apply(shard, &mut pending, &failed, 1);
+            let n = pending.len();
+            for p in pending {
+                p(failed.as_ref());
+            }
+            n
+        }
+        /// Occupe la boîte du shard `i` (jamais vidée si `i` n'est pas servi).
+        fn fill(&self, i: usize) {
+            self.e.try_claim_async_from(1, 1000, i, |_| {});
+        }
+    }
+
+    fn code<T>(r: &Result<T>) -> String {
+        match r {
+            Ok(_) => "Ok".into(),
+            Err(e) => format!("{:?}", e.code),
+        }
+    }
+
+    fn wait<T>(h: &mut H, rx: &Receiver<T>, failed0: bool) -> Option<T> {
+        for _ in 0..20 {
+            if let Ok(v) = rx.try_recv() {
+                return Some(v);
+            }
+            for i in 0..h.served.len() {
+                if h.served[i].is_some() {
+                    let f = (failed0 && i == 0).then(|| EngineError::new(ErrorCode::Internal, "WAL failure"));
+                    h.serve(i, f);
+                }
+            }
+        }
+        rx.try_recv().ok()
+    }
+
+    #[test]
+    fn c8_1_local_overload_claim_next_job() {
+        // S0 pleine (jamais servie), S1 saine avec 3 jobs.
+        let mut h = start(2, &[1], &[(1, 3)]);
+        h.fill(0);
+        let (tx, rx) = channel();
+        h.e.try_claim_async_from(1, 1000, 0, move |r| tx.send(r).unwrap());
+        let r = wait(&mut h, &rx, false);
+        let served_by_s1 = h.serve(1, None);
+        println!("C8.1 ClaimNextJob (S0 pleine, S1 a 3 jobs) : résultat={:?} ; commandes reçues par S1={served_by_s1} ; souhaité : continuer vers S1 (job)", r.as_ref().map(code));
+        assert_eq!(r.as_ref().map(code).as_deref(), Some("Overloaded"));
+        assert_eq!(served_by_s1, 0);
+    }
+
+    #[test]
+    fn c8_1b_local_overload_claim_many() {
+        let mut h = start(2, &[1], &[(1, 3)]);
+        h.fill(0);
+        h.e.next_claim_shard.store(0, Ordering::Relaxed);
+        let (tx, rx) = channel();
+        h.e.claim_many_async(1, 1000, 5, usize::MAX, move |r| tx.send(r).unwrap());
+        let r = wait(&mut h, &rx, false).unwrap();
+        println!("C8.1b ClaimMany async (S0 pleine, S1 a 3 jobs) : {:?} ; souhaité : continuer, 3 jobs", r.as_ref().map(|j| j.len()).map_err(|e| e.code));
+        assert_eq!(r.unwrap().len(), 3);
+    }
+
+    #[test]
+    fn c8_1c_sync_sweeps_stop_on_overload() {
+        let h = start(2, &[], &[]);
+        h.fill(0);
+        h.e.next_claim_shard.store(0, Ordering::Relaxed);
+        let (a, b) = (h.e.try_claim(1, 1000), {
+            h.e.next_claim_shard.store(0, Ordering::Relaxed);
+            h.e.try_claim_many(1, 1000, 5)
+        });
+        h.e.next_claim_shard.store(0, Ordering::Relaxed);
+        let c = h.e.try_claim_dispatch(1, 1000, 5);
+        println!("C8.1c sync, S0 pleine en premier : try_claim={} try_claim_many={} try_claim_dispatch={} (retours immédiats : S1 jamais interrogée) ; souhaité : continuer vers S1", code(&a), code(&b), code(&c));
+        assert_eq!((code(&a), code(&b), code(&c)), ("Overloaded".into(), "Overloaded".into(), "Overloaded".into()));
+    }
+
+    #[test]
+    fn c8_2_failstop_local_does_not_block() {
+        let mut h = start(2, &[0, 1], &[(0, 3), (1, 3)]);
+        let (tx, rx) = channel();
+        h.e.try_claim_async_from(1, 1000, 0, move |r| tx.send(r).unwrap());
+        let r = wait(&mut h, &rx, true).unwrap();
+        println!("C8.2 ClaimNextJob (S0 en fail-stop, S1 saine) : {:?}", r.as_ref().map(|j| j.as_ref().map(|j| j.job_id)).map_err(|e| e.code));
+        assert!(matches!(r, Ok(Some(j)) if j.job_id / 1000 == 1));
+        let (tx, rx) = channel();
+        h.e.next_claim_shard.store(0, Ordering::Relaxed);
+        h.e.claim_many_async(1, 1000, 5, usize::MAX, move |r| tx.send(r).unwrap());
+        let r = wait(&mut h, &rx, true).unwrap();
+        println!("C8.2 ClaimMany (S0 en fail-stop, S1 saine) : {:?}", r.as_ref().map(|j| j.len()).map_err(|e| e.code));
+        assert_eq!(r.unwrap().len(), 2);
+    }
+
+    #[test]
+    fn c8_3_all_overloaded() {
+        let h = start(2, &[], &[]);
+        h.fill(0);
+        h.fill(1);
+        let (tx, rx) = channel();
+        h.e.try_claim_async_from(1, 1000, 0, move |r| tx.send(r).unwrap());
+        let one = rx.try_recv().unwrap();
+        h.e.next_claim_shard.store(0, Ordering::Relaxed);
+        let (tx, rx) = channel();
+        h.e.claim_many_async(1, 1000, 5, usize::MAX, move |r| tx.send(r).unwrap());
+        let many = rx.try_recv().unwrap();
+        h.e.next_claim_shard.store(0, Ordering::Relaxed);
+        let (s1, s2) = (h.e.try_claim(1, 1000), h.e.try_claim_many(1, 1000, 5));
+        println!(
+            "C8.3 tous pleins : claim_async={} claim_many_async={} (vide trompeuse si Ok) try_claim={} try_claim_many={} ; souhaité : Overloaded partout",
+            code(&one),
+            many.as_ref().map(|j| format!("Ok({} jobs)", j.len())).unwrap_or_else(|e| format!("{:?}", e.code)),
+            code(&s1),
+            code(&s2)
+        );
+        assert_eq!(code(&one), "Overloaded");
+        assert!(matches!(many, Ok(ref j) if j.is_empty()));
+        assert_eq!((code(&s1), code(&s2)), ("Overloaded".into(), "Overloaded".into()));
+    }
+
+    #[test]
+    fn c8_4_prefix_kept_when_later_shard_overloaded() {
+        let mut h = start(2, &[1], &[(1, 3)]);
+        h.fill(0);
+        h.e.next_claim_shard.store(1, Ordering::Relaxed);
+        let (tx, rx) = channel();
+        h.e.claim_many_async(1, 1000, 5, usize::MAX, move |r| tx.send(r).unwrap());
+        let r = wait(&mut h, &rx, false).unwrap();
+        println!("C8.4 ClaimMany async (S1 sert 3 jobs, puis S0 pleine) : {:?}", r.as_ref().map(|j| j.len()).map_err(|e| e.code));
+        assert_eq!(r.unwrap().len(), 3);
+        // version synchrone : S1 servie par ce thread pendant que l'appel est en cours
+        let mut h = start(2, &[1], &[(1, 3)]);
+        h.fill(0);
+        h.e.next_claim_shard.store(1, Ordering::Relaxed);
+        let e = h.e.clone();
+        let t = std::thread::spawn(move || e.try_claim_many(1, 1000, 5));
+        while !t.is_finished() {
+            h.serve(1, None);
+            std::thread::yield_now();
+        }
+        let r = t.join().unwrap();
+        println!("C8.4 try_claim_many sync (S1 puis S0 pleine) : {:?}", r.as_ref().map(|j| j.len()).map_err(|e| e.code));
+        assert_eq!(r.unwrap().len(), 3);
+    }
+}
