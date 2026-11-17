@@ -1017,19 +1017,28 @@ impl Engine {
         self.first_found(|i| self.call(i, |r| Cmd::Get(job_id, r)))
     }
 
+    /// Localise le job par une lecture sans effet de bord, puis n'annule que sur ce shard :
+    /// une erreur de mutation n'est jamais traitée comme une absence.
     pub fn cancel(&self, job_id: u128) -> Result<()> {
-        self.first_found(|i| self.call(i, |r| Cmd::Cancel(job_id, r)))
+        let shard = self.first_found(|i| self.call(i, |r| Cmd::Get(job_id, r)).map(|_| i))?;
+        self.call(shard, |r| Cmd::Cancel(job_id, r))
     }
 
     /// Le shard d'un job dépend de sa clé de partition : on interroge tous les shards.
+    /// Une erreur autre que NotFound ne prouve rien sur les autres shards : la recherche continue,
+    /// et l'erreur n'est renvoyée que si aucun shard ne trouve le job (jamais de faux NotFound).
     fn first_found<T>(&self, f: impl Fn(usize) -> Result<T>) -> Result<T> {
+        let mut first_error = None;
         for i in 0..self.shards.len() {
             match f(i) {
-                Err(e) if e.code == ErrorCode::NotFound => continue,
-                other => return other,
+                Ok(v) => return Ok(v),
+                Err(e) if e.code == ErrorCode::NotFound => {}
+                Err(e) => {
+                    first_error.get_or_insert(e);
+                }
             }
         }
-        Err(EngineError::new(ErrorCode::NotFound, "job not found"))
+        Err(first_error.unwrap_or_else(|| EngineError::new(ErrorCode::NotFound, "job not found")))
     }
 
     pub fn stats(&self, channel_id: Option<u16>) -> Result<Stats> {
