@@ -155,6 +155,24 @@ Diagnostics : `SOLID_ENGINE_DISPATCH_TRACE=<fichier>` écrit les temps du dispat
 
 Le contrat de `strict` repose sur la sémantique du système et du matériel : voir « Limites ».
 
+#### Résultat inconnu après une erreur de persistance
+
+Quand une écriture ou un `fsync` du WAL échoue, le shard passe en **fail-stop** : toute commande qu'il reçoit ensuite est refusée avec `Internal`, il n'expire plus de baux et ne mute plus son état, jusqu'au redémarrage (les autres shards restent disponibles). Une réponse `Internal` due à un échec de persistance doit être lue comme **résultat inconnu**, pas comme une annulation. L'opération peut :
+
+- ne pas avoir été journalisée ;
+- avoir été écrite partiellement, sans former un record valide (la récupération tronque cette queue) ;
+- avoir été journalisée en entier et réapparaître après redémarrage, bien que le client ait reçu une erreur.
+
+Un client doit donc vérifier l'état (`GetJob`) ou rejouer l'opération de façon idempotente (même `job_id`) avant de la considérer comme échouée. Le shard en échec ne publie pas de snapshot contenant des mutations non journalisées (voir les tests B1/B2 ci-dessous). Les autres causes possibles de `Internal` ne portent pas cette garantie.
+
+En `balanced`, l'ACK précède l'écriture : des opérations acquittées peuvent être perdues si le writer échoue avec du retard, et des pushes peuvent encore être acceptés entre l'échec du writer et sa détection (fenêtre de détection tardive). Mesures expérimentales (tests B2, retard du writer avec payloads de 60 ko) : 18 à 60 jobs acquittés perdus, 1 à 19 pushes acceptés après l'injection. Ce ne sont pas des bornes maximales.
+
+Campagnes C2-F cas B (moteur inchangé, tests ignorés par défaut `c2_b1_partial_wal` et `c2_b2_snapshot_failstop`) :
+
+- **B1**, ENOSPC sur tmpfs, 12 scénarios en `strict` : écriture partielle réellement produite dans 12/12 ; 0 job confirmé perdu, 0 doublon, 0 trou de séquence ; préfixe valide conservé, deuxième redémarrage identique ; jobs refusés mais présents après redémarrage dans 7 scénarios sur 12.
+- **B2**, `INJECT_IO_ERROR` avec et sans `SOLID_ENGINE_SNAPSHOT_WORKER=1`, `strict` et `balanced` : aucun job jamais journalisé n'est devenu durable (16/16 exécutions).
+- **Non démontré** : zéro octet écrit et record complet sans confirmation (B1.1, B1.3 purs, tmpfs écrivant par pages) ; l'ordre `SnapDone` / échec WAL de B2.3 n'est qu'observé par minutage ; B2.2 en `strict` sans worker n'a jamais eu de snapshot en vol ; pas d'append partiel dans B2 ; pas de faute snapshot combinée à un échec WAL ; un seul shard. La fenêtre entre mutation en mémoire et détection de l'échec n'est pas supprimée : elle ne produit que des résultats inconnus dans le périmètre testé.
+
 ### Temps de récupération (RTO) : ce qui a été mesuré
 
 Ces valeurs sont des **temps de reconstruction de l'état après SIGKILL dans les bancs de test**, pas un RTO garanti. Un RTO de production inclut aussi la détection de la panne, le redémarrage du processus et le retour au service, qui ne sont pas mesurés ici.
