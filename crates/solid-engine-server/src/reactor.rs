@@ -1214,6 +1214,8 @@ fn to_response(r: Result<Response>) -> Response {
 mod tests {
     use super::*;
     use solid_engine_core::{NackKind, PushRequest, Reservation};
+    use solid_engine_core::config::Config;
+    use solid_engine_core::shard::Shard;
 
     // Toute requête qui peut atteindre `Shard::{push,claim,ack,nack,extend_lease,cancel}` doit être refusée après un fail-stop.
     #[test]
@@ -1237,5 +1239,146 @@ mod tests {
         for r in [Request::Ping, Request::GetJob { job_id: 1 }, Request::GetQueueStats { channel_id: None }, Request::WaitForJob { channel_id: 1, timeout_ms: 0 }] {
             assert!(!is_mutation(&r), "{r:?} est en lecture seule");
         }
+    }
+
+    /// C8 / B : un abonné Hyperlane dont la réservation distante rend `Overloaded` garde son abonnement et reprend.
+    struct SubRig {
+        e: Arc<Engine>,
+        s0: Shard,
+        s1: Shard,
+        mb1: Arc<crate::engine::Mailbox>,
+        shared: Arc<Shared>,
+        conns: HashMap<u64, Conn>,
+        subs: Vec<u64>,
+        st: Arc<SubState>,
+        rr: usize,
+        hungry: Arc<AtomicBool>,
+        _peer: UnixStream,
+    }
+
+    impl SubRig {
+        fn new(credits: u64) -> Self {
+            std::env::set_var("SOLID_ENGINE_REACTOR_DIRECT", "1");
+            let mut cfg = Config::default();
+            cfg.engine.shards = 2;
+            cfg.engine.mailbox_capacity = 1;
+            let e = Engine::start(cfg).unwrap();
+            let (s0, _, _) = e.take_direct(0).unwrap();
+            let (s1, _, mb1) = e.take_direct(1).unwrap();
+            let shared = Arc::new(Shared { efd: unsafe { eventfd(0, 0) }, responses: Mutex::new(Vec::new()), new_conns: Mutex::new(Vec::new()) });
+            let (a, peer) = UnixStream::pair().unwrap();
+            let st = Arc::new(SubState {
+                credits: AtomicU64::new(credits),
+                remote_busy: AtomicBool::new(false),
+                remote_empty: AtomicBool::new(false),
+                remote_gen: AtomicU64::new(0),
+                retry_at: AtomicU64::new(0),
+            });
+            let conn = Conn {
+                stream: Stream::Unix(a),
+                inbuf: Vec::new(),
+                pos: 0,
+                out: Vec::new(),
+                out_pos: 0,
+                inflight: 0,
+                interest: 0,
+                closing: false,
+                last_push_shard: None,
+                claims: 0,
+                authed: true,
+                sub: Some(Sub { channel_id: 1, lease_ms: 60_000, rid: 7, st: st.clone() }),
+            };
+            Self { e, s0, s1, mb1, shared, conns: HashMap::from([(1, conn)]), subs: vec![1], st, rr: 0, hungry: Arc::new(AtomicBool::new(false)), _peer: peer }
+        }
+
+        fn dispatch(&mut self) {
+            let mut pending: crate::engine::Pending = Vec::new();
+            dispatch_subs(&mut self.conns, &mut self.subs, &mut self.rr, &self.hungry, (&self.shared, &self.e, true, 0), &mut self.s0, &mut pending, &None, now_ms());
+            for p in pending {
+                p(None);
+            }
+        }
+
+        /// Fait servir S1 : les commandes distantes reçues sont exécutées et leurs réponses libérées.
+        fn serve_s1(&mut self) {
+            let mut pending: crate::engine::Pending = Vec::new();
+            self.mb1.apply(&mut self.s1, &mut pending, &None, now_ms());
+            for p in pending {
+                p(None);
+            }
+        }
+
+        fn push_s1(&mut self, n: u128) {
+            for k in 0..n {
+                let p = PushRequest { job_id: 1000 + k + 1, channel_id: 1, priority: 0, max_attempts: 3, delay_ms: 0, partition_key: vec![], payload: vec![1] };
+                self.s1.push(p, now_ms()).unwrap();
+            }
+        }
+
+        /// Trames DISPATCH relevées : (erreurs, ids de jobs livrés).
+        fn drain(&self) -> (Vec<ErrorCode>, Vec<u128>) {
+            let (mut errors, mut ids) = (Vec::new(), Vec::new());
+            for (_, f) in self.shared.responses.lock().unwrap().drain(..) {
+                match Response::decode(f.msg_type, &f.body).unwrap() {
+                    Response::Error(e) => errors.push(e.code),
+                    Response::Dispatch(jobs) => ids.extend(jobs.iter().map(|j| j.job_id)),
+                    other => panic!("trame inattendue {other:?}"),
+                }
+            }
+            (errors, ids)
+        }
+
+        /// Sature S1 (une commande en attente dans sa boîte), puis provoque `Overloaded` dans la réservation distante.
+        fn overload(&mut self) {
+            self.e.claim_many_async(1, 1000, 1, 0, |_| {});
+            self.dispatch();
+            let (errors, ids) = self.drain();
+            assert_eq!((errors, ids), (vec![ErrorCode::Overloaded], vec![]), "trame d'erreur DISPATCH attendue, sans job");
+            let c = &self.conns[&1];
+            assert!(c.sub.is_some() && !c.closing, "l'abonnement doit survivre");
+            assert_eq!(self.st.credits.load(Ordering::SeqCst), 10, "crédits restitués");
+            assert!(!self.st.remote_busy.load(Ordering::SeqCst));
+            self.serve_s1();
+        }
+    }
+
+    #[test]
+    fn subscription_survives_overload_and_resumes_on_ready_event() {
+        let mut r = SubRig::new(10);
+        r.overload();
+        r.push_s1(3);
+        r.dispatch();
+        r.serve_s1();
+        assert_eq!(r.drain(), (vec![], vec![]), "pas de nouvelle tentative avant l'événement ou l'échéance");
+        r.e.notify_ready();
+        r.dispatch();
+        r.serve_s1();
+        let (errors, mut ids) = r.drain();
+        ids.sort();
+        println!("B reprise sur événement : erreurs={errors:?} jobs={ids:?} crédits={}", r.st.credits.load(Ordering::SeqCst));
+        assert_eq!((errors, ids), (vec![], vec![1001, 1002, 1003]));
+        assert_eq!(r.st.credits.load(Ordering::SeqCst), 7);
+        r.dispatch();
+        r.serve_s1();
+        assert_eq!(r.drain(), (vec![], vec![]), "aucun doublon");
+    }
+
+    #[test]
+    fn subscription_survives_overload_and_resumes_on_deadline() {
+        let mut r = SubRig::new(10);
+        r.overload();
+        r.push_s1(3);
+        let t0 = std::time::Instant::now();
+        let mut got = Vec::new();
+        while got.is_empty() && t0.elapsed() < std::time::Duration::from_secs(3) {
+            std::thread::sleep(std::time::Duration::from_millis(10));
+            r.dispatch();
+            r.serve_s1();
+            got = r.drain().1;
+        }
+        println!("B reprise sur échéance : {} jobs après {} ms", got.len(), t0.elapsed().as_millis());
+        got.sort();
+        assert_eq!(got, vec![1001, 1002, 1003]);
+        assert!(t0.elapsed() < std::time::Duration::from_millis(1500), "reprise bornée par le backoff de 1000 ms");
     }
 }
