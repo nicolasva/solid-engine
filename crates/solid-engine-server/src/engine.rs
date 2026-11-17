@@ -468,11 +468,11 @@ impl Engine {
             }) {
                 Ok(Some(job)) => return Ok(Some(job)),
                 Ok(None) => {}
-                // Un shard en échec ne masque pas les jobs des autres ; la première erreur reste celle rendue.
-                Err(e) if e.code == ErrorCode::Internal => {
-                    first_err.get_or_insert(e);
+                // Un shard en échec ou saturé ne masque pas les jobs des autres.
+                Err(e) if matches!(e.code, ErrorCode::Internal | ErrorCode::Overloaded) => {
+                    note_sweep_error(&mut first_err, e);
                 }
-                Err(e) => return Err(first_err.take().unwrap_or(e)),
+                Err(e) => return Err(merge_terminal(first_err.take(), e)),
             }
         }
         first_err.map_or(Ok(None), Err)
@@ -501,11 +501,10 @@ impl Engine {
                 reply,
             }) {
                 Ok(mut got) => jobs.append(&mut got),
+                Err(e) if e.code == ErrorCode::Overloaded => note_sweep_error(&mut first_err, e),
                 Err(_) if !jobs.is_empty() => break,
-                Err(e) if e.code == ErrorCode::Internal => {
-                    first_err.get_or_insert(e);
-                }
-                Err(e) => return Err(first_err.take().unwrap_or(e)),
+                Err(e) if e.code == ErrorCode::Internal => note_sweep_error(&mut first_err, e),
+                Err(e) => return Err(merge_terminal(first_err.take(), e)),
             }
         }
         match first_err {
@@ -541,11 +540,10 @@ impl Engine {
                     got += b.iter().map(|x| x.count()).sum::<usize>();
                     bodies.extend(b);
                 }
+                Err(e) if e.code == ErrorCode::Overloaded => note_sweep_error(&mut first_err, e),
                 Err(_) if !bodies.is_empty() => break,
-                Err(e) if e.code == ErrorCode::Internal => {
-                    first_err.get_or_insert(e);
-                }
-                Err(e) => return Err(first_err.take().unwrap_or(e)),
+                Err(e) if e.code == ErrorCode::Internal => note_sweep_error(&mut first_err, e),
+                Err(e) => return Err(merge_terminal(first_err.take(), e)),
             }
         }
         match first_err {
@@ -599,7 +597,7 @@ impl Engine {
                     got += c;
                     bodies.extend(b);
                 }
-                Err(e) => error = Some(e),
+                Err(e) => note_sweep_error(&mut error, e),
             }
         }
         if bodies.is_empty() {
@@ -692,7 +690,7 @@ impl Engine {
                     full |= got.len() == want;
                     jobs.append(&mut got);
                 }
-                Err(e) => error = Some(e),
+                Err(e) => note_sweep_error(&mut error, e),
             }
         }
         if jobs.is_empty() {
@@ -805,13 +803,14 @@ impl Engine {
                         me.claim_many_step(a, i + 1, acc, first_err, done)
                     }
                     Err(e) if e.code == ErrorCode::Overloaded => {
+                        note_sweep_error(&mut first_err, e);
                         me.claim_many_step(a, i + 1, acc, first_err, done)
                     }
                     Err(e) if e.code == ErrorCode::Internal && acc.is_empty() => {
-                        first_err.get_or_insert(e);
+                        note_sweep_error(&mut first_err, e);
                         me.claim_many_step(a, i + 1, acc, first_err, done)
                     }
-                    Err(e) if acc.is_empty() => done(Err(first_err.unwrap_or(e))),
+                    Err(e) if acc.is_empty() => done(Err(merge_terminal(first_err, e))),
                     Err(_) => done(Ok(acc)),
                 }
             },
@@ -863,11 +862,12 @@ impl Engine {
             },
             move |r| match r {
                 Ok(None) => me.claim_step(channel_id, lease_ms, start, i + 1, first_err, done),
-                Err(e) if e.code == ErrorCode::Internal => {
-                    let first_err = first_err.or(Some(e));
+                Err(e) if matches!(e.code, ErrorCode::Internal | ErrorCode::Overloaded) => {
+                    let mut first_err = first_err;
+                    note_sweep_error(&mut first_err, e);
                     me.claim_step(channel_id, lease_ms, start, i + 1, first_err, done)
                 }
-                Err(e) => done(Err(first_err.unwrap_or(e))),
+                Err(e) => done(Err(merge_terminal(first_err, e))),
                 other => done(other),
             },
         );
@@ -1116,6 +1116,30 @@ struct ClaimManyArgs {
     max: usize,
     skip: usize,
     start: usize,
+}
+
+/// Priorité des erreurs d'un balayage de claim sans job obtenu : `ShuttingDown` > `Internal` > `Overloaded`.
+/// Une surcharge locale n'est jamais lue comme « aucun job » : le balayage la mémorise et continue.
+fn sweep_rank(e: &EngineError) -> u8 {
+    match e.code {
+        ErrorCode::Overloaded => 1,
+        ErrorCode::ShuttingDown => 3,
+        _ => 2,
+    }
+}
+
+fn note_sweep_error(slot: &mut Option<EngineError>, e: EngineError) {
+    if slot.as_ref().map_or(true, |prev| sweep_rank(&e) > sweep_rank(prev)) {
+        *slot = Some(e);
+    }
+}
+
+/// Erreur rendue quand `e` interrompt le balayage : la plus prioritaire, la première à rang égal.
+fn merge_terminal(first: Option<EngineError>, e: EngineError) -> EngineError {
+    match first {
+        Some(prev) if sweep_rank(&prev) >= sweep_rank(&e) => prev,
+        _ => e,
+    }
 }
 
 pub(crate) type Pending = Vec<Box<dyn FnOnce(Option<&EngineError>) + Send>>;
@@ -2783,9 +2807,11 @@ mod c8_routing_tests {
     struct H {
         e: Arc<Engine>,
         served: Vec<Option<(Shard, Arc<Mailbox>)>>,
+        /// Erreur rendue par S0 quand le test le déclare en échec.
+        code0: ErrorCode,
     }
 
-    fn start(n: usize, serve: &[usize], jobs: &[(usize, u32)]) -> H {
+    fn start_h(n: usize, serve: &[usize], jobs: &[(usize, u32)]) -> H {
         std::env::set_var("SOLID_ENGINE_REACTOR_DIRECT", "1");
         let mut cfg = Config::default();
         cfg.engine.shards = n;
@@ -2796,7 +2822,7 @@ mod c8_routing_tests {
             let (shard, _, mb) = e.take_direct(i).unwrap();
             served[i] = Some((shard, mb));
         }
-        let mut h = H { e, served };
+        let mut h = H { e, served, code0: ErrorCode::Internal };
         for &(i, count) in jobs {
             let (s, _) = h.served[i].as_mut().unwrap();
             for k in 0..count {
@@ -2825,13 +2851,6 @@ mod c8_routing_tests {
         }
     }
 
-    fn code<T>(r: &Result<T>) -> String {
-        match r {
-            Ok(_) => "Ok".into(),
-            Err(e) => format!("{:?}", e.code),
-        }
-    }
-
     fn wait<T>(h: &mut H, rx: &Receiver<T>, failed0: bool) -> Option<T> {
         for _ in 0..20 {
             if let Ok(v) = rx.try_recv() {
@@ -2839,7 +2858,7 @@ mod c8_routing_tests {
             }
             for i in 0..h.served.len() {
                 if h.served[i].is_some() {
-                    let f = (failed0 && i == 0).then(|| EngineError::new(ErrorCode::Internal, "WAL failure"));
+                    let f = (failed0 && i == 0).then(|| EngineError::new(h.code0, "S0 failure"));
                     h.serve(i, f);
                 }
             }
@@ -2847,111 +2866,227 @@ mod c8_routing_tests {
         rx.try_recv().ok()
     }
 
-    #[test]
-    fn c8_1_local_overload_claim_next_job() {
-        // S0 pleine (jamais servie), S1 saine avec 3 jobs.
-        let mut h = start(2, &[1], &[(1, 3)]);
-        h.fill(0);
-        let (tx, rx) = channel();
-        h.e.try_claim_async_from(1, 1000, 0, move |r| tx.send(r).unwrap());
-        let r = wait(&mut h, &rx, false);
-        let served_by_s1 = h.serve(1, None);
-        println!("C8.1 ClaimNextJob (S0 pleine, S1 a 3 jobs) : résultat={:?} ; commandes reçues par S1={served_by_s1} ; souhaité : continuer vers S1 (job)", r.as_ref().map(code));
-        assert_eq!(r.as_ref().map(code).as_deref(), Some("Overloaded"));
-        assert_eq!(served_by_s1, 0);
+    /// Exécute un balayage synchrone dans un thread ; le thread de test sert les shards pris en charge.
+    fn sync<T: Send + 'static>(h: &mut H, failed0: bool, f: impl FnOnce(Arc<Engine>) -> T + Send + 'static) -> T {
+        let e = h.e.clone();
+        let t = std::thread::spawn(move || f(e));
+        for _ in 0..200_000 {
+            if t.is_finished() {
+                break;
+            }
+            for i in 0..h.served.len() {
+                if h.served[i].is_some() {
+                    h.serve(i, (failed0 && i == 0).then(|| EngineError::new(h.code0, "S0 failure")));
+                }
+            }
+            std::thread::yield_now();
+        }
+        assert!(t.is_finished(), "balayage bloqué : un shard non servi a été interrogé sans réponse");
+        t.join().unwrap()
     }
 
-    #[test]
-    fn c8_1b_local_overload_claim_many() {
-        let mut h = start(2, &[1], &[(1, 3)]);
-        h.fill(0);
-        h.e.next_claim_shard.store(0, Ordering::Relaxed);
-        let (tx, rx) = channel();
-        h.e.claim_many_async(1, 1000, 5, usize::MAX, move |r| tx.send(r).unwrap());
-        let r = wait(&mut h, &rx, false).unwrap();
-        println!("C8.1b ClaimMany async (S0 pleine, S1 a 3 jobs) : {:?} ; souhaité : continuer, 3 jobs", r.as_ref().map(|j| j.len()).map_err(|e| e.code));
-        assert_eq!(r.unwrap().len(), 3);
+    fn from(h: &H, start: usize) {
+        h.e.next_claim_shard.store(start, Ordering::Relaxed);
     }
 
+    fn one(h: &mut H, failed0: bool, start: usize) -> Result<Option<u128>> {
+        let (tx, rx) = channel();
+        h.e.try_claim_async_from(1, 1000, start, move |r| tx.send(r.map(|j| j.map(|j| j.job_id))).unwrap());
+        wait(h, &rx, failed0).expect("callback jamais appelé")
+    }
+
+    fn many(h: &mut H, failed0: bool, start: usize) -> Result<Vec<u128>> {
+        from(h, start);
+        let (tx, rx) = channel();
+        h.e.claim_many_async(1, 1000, 5, usize::MAX, move |r| tx.send(r.map(|v| v.into_iter().map(|j| j.job_id).collect())).unwrap());
+        wait(h, &rx, failed0).expect("callback jamais appelé")
+    }
+
+    fn show<T: std::fmt::Debug>(r: &Result<T>) -> String {
+        match r {
+            Ok(v) => format!("Ok({v:?})"),
+            Err(e) => format!("{:?}", e.code),
+        }
+    }
+
+    // Les deux ordres de départ : l'issue ne doit pas dépendre du shard par lequel commence le balayage.
     #[test]
-    fn c8_1c_sync_sweeps_stop_on_overload() {
-        let h = start(2, &[], &[]);
-        h.fill(0);
-        h.e.next_claim_shard.store(0, Ordering::Relaxed);
-        let (a, b) = (h.e.try_claim(1, 1000), {
-            h.e.next_claim_shard.store(0, Ordering::Relaxed);
-            h.e.try_claim_many(1, 1000, 5)
-        });
-        h.e.next_claim_shard.store(0, Ordering::Relaxed);
-        let c = h.e.try_claim_dispatch(1, 1000, 5);
-        println!("C8.1c sync, S0 pleine en premier : try_claim={} try_claim_many={} try_claim_dispatch={} (retours immédiats : S1 jamais interrogée) ; souhaité : continuer vers S1", code(&a), code(&b), code(&c));
-        assert_eq!((code(&a), code(&b), code(&c)), ("Overloaded".into(), "Overloaded".into(), "Overloaded".into()));
+    fn c8_1_local_overload_does_not_hide_healthy_shard() {
+        for start in [0, 1] {
+            let mut h = start_h(2, &[1], &[(1, 30)]);
+            h.fill(0);
+            let a = one(&mut h, false, start);
+            let b = many(&mut h, false, start);
+            let (c, d, e) = (
+                {
+                    from(&h, start);
+                    sync(&mut h, false, |e| e.try_claim(1, 1000).map(|j| j.map(|j| j.job_id)))
+                },
+                {
+                    from(&h, start);
+                    sync(&mut h, false, |e| e.try_claim_many(1, 1000, 5).map(|v| v.len()))
+                },
+                {
+                    from(&h, start);
+                    sync(&mut h, false, |e| e.try_claim_dispatch(1, 1000, 5).map(|v| v.iter().map(|b| b.count()).sum::<usize>()))
+                },
+            );
+            println!("C8.1 départ S{start}, S0 pleine, S1 saine : claim_async={} claim_many_async={} try_claim={} try_claim_many={} dispatch={}", show(&a), show(&b), show(&c), show(&d), show(&e));
+            assert!(matches!(a, Ok(Some(_))) && matches!(c, Ok(Some(_))));
+            assert!(b.is_ok() && d.is_ok() && e.is_ok());
+        }
     }
 
     #[test]
     fn c8_2_failstop_local_does_not_block() {
-        let mut h = start(2, &[0, 1], &[(0, 3), (1, 3)]);
-        let (tx, rx) = channel();
-        h.e.try_claim_async_from(1, 1000, 0, move |r| tx.send(r).unwrap());
-        let r = wait(&mut h, &rx, true).unwrap();
-        println!("C8.2 ClaimNextJob (S0 en fail-stop, S1 saine) : {:?}", r.as_ref().map(|j| j.as_ref().map(|j| j.job_id)).map_err(|e| e.code));
-        assert!(matches!(r, Ok(Some(j)) if j.job_id / 1000 == 1));
-        let (tx, rx) = channel();
-        h.e.next_claim_shard.store(0, Ordering::Relaxed);
-        h.e.claim_many_async(1, 1000, 5, usize::MAX, move |r| tx.send(r).unwrap());
-        let r = wait(&mut h, &rx, true).unwrap();
-        println!("C8.2 ClaimMany (S0 en fail-stop, S1 saine) : {:?}", r.as_ref().map(|j| j.len()).map_err(|e| e.code));
-        assert_eq!(r.unwrap().len(), 2);
+        for start in [0, 1] {
+            let mut h = start_h(2, &[0, 1], &[(0, 3), (1, 3)]);
+            let a = one(&mut h, true, start);
+            let b = many(&mut h, true, start);
+            println!("C8.2 départ S{start}, S0 fail-stop : claim_async={} claim_many_async={}", show(&a), show(&b));
+            assert!(matches!(a, Ok(Some(id)) if id / 1000 == 1));
+            assert!(matches!(&b, Ok(v) if v.len() == 2 && v.iter().all(|id| id / 1000 == 1)));
+        }
     }
 
     #[test]
-    fn c8_3_all_overloaded() {
-        let h = start(2, &[], &[]);
+    fn c8_3_all_overloaded_never_empty() {
+        let mut h = start_h(2, &[], &[]);
         h.fill(0);
         h.fill(1);
-        let (tx, rx) = channel();
-        h.e.try_claim_async_from(1, 1000, 0, move |r| tx.send(r).unwrap());
-        let one = rx.try_recv().unwrap();
-        h.e.next_claim_shard.store(0, Ordering::Relaxed);
-        let (tx, rx) = channel();
-        h.e.claim_many_async(1, 1000, 5, usize::MAX, move |r| tx.send(r).unwrap());
-        let many = rx.try_recv().unwrap();
-        h.e.next_claim_shard.store(0, Ordering::Relaxed);
-        let (s1, s2) = (h.e.try_claim(1, 1000), h.e.try_claim_many(1, 1000, 5));
-        println!(
-            "C8.3 tous pleins : claim_async={} claim_many_async={} (vide trompeuse si Ok) try_claim={} try_claim_many={} ; souhaité : Overloaded partout",
-            code(&one),
-            many.as_ref().map(|j| format!("Ok({} jobs)", j.len())).unwrap_or_else(|e| format!("{:?}", e.code)),
-            code(&s1),
-            code(&s2)
-        );
-        assert_eq!(code(&one), "Overloaded");
-        assert!(matches!(many, Ok(ref j) if j.is_empty()));
-        assert_eq!((code(&s1), code(&s2)), ("Overloaded".into(), "Overloaded".into()));
+        let a = one(&mut h, false, 0);
+        let b = many(&mut h, false, 0);
+        from(&h, 0);
+        let (c, d) = (h.e.try_claim(1, 1000), h.e.try_claim_many(1, 1000, 5));
+        println!("C8.3 tous pleins : claim_async={} claim_many_async={} try_claim={} try_claim_many={}", show(&a), show(&b), show(&c), show(&d));
+        for code in [a.map(|_| ()).unwrap_err().code, b.map(|_| ()).unwrap_err().code, c.map(|_| ()).unwrap_err().code, d.map(|_| ()).unwrap_err().code] {
+            assert_eq!(code, ErrorCode::Overloaded);
+        }
     }
 
     #[test]
     fn c8_4_prefix_kept_when_later_shard_overloaded() {
-        let mut h = start(2, &[1], &[(1, 3)]);
+        let mut h = start_h(2, &[1], &[(1, 3)]);
         h.fill(0);
-        h.e.next_claim_shard.store(1, Ordering::Relaxed);
-        let (tx, rx) = channel();
-        h.e.claim_many_async(1, 1000, 5, usize::MAX, move |r| tx.send(r).unwrap());
-        let r = wait(&mut h, &rx, false).unwrap();
-        println!("C8.4 ClaimMany async (S1 sert 3 jobs, puis S0 pleine) : {:?}", r.as_ref().map(|j| j.len()).map_err(|e| e.code));
-        assert_eq!(r.unwrap().len(), 3);
-        // version synchrone : S1 servie par ce thread pendant que l'appel est en cours
-        let mut h = start(2, &[1], &[(1, 3)]);
-        h.fill(0);
-        h.e.next_claim_shard.store(1, Ordering::Relaxed);
-        let e = h.e.clone();
-        let t = std::thread::spawn(move || e.try_claim_many(1, 1000, 5));
-        while !t.is_finished() {
-            h.serve(1, None);
-            std::thread::yield_now();
+        let a = many(&mut h, false, 1);
+        let b = {
+            let mut h = start_h(2, &[1], &[(1, 3)]);
+            h.fill(0);
+            from(&h, 1);
+            sync(&mut h, false, |e| e.try_claim_many(1, 1000, 5).map(|j| j.len()))
+        };
+        println!("C8.4 préfixe puis S0 pleine : claim_many_async={} try_claim_many={}", show(&a), show(&b));
+        assert_eq!(a.unwrap().len(), 3);
+        assert_eq!(b.unwrap(), 3);
+    }
+
+    #[test]
+    fn c8_6_really_empty_is_empty() {
+        let mut h = start_h(2, &[0, 1], &[]);
+        let a = one(&mut h, false, 0);
+        let b = many(&mut h, false, 0);
+        from(&h, 0);
+        let (c, d) = (
+            sync(&mut h, false, |e| e.try_claim(1, 1000).map(|j| j.is_some())),
+            sync(&mut h, false, |e| e.try_claim_many(1, 1000, 5).map(|v| v.len())),
+        );
+        println!("C8.6 tous vides : claim_async={} claim_many_async={} try_claim={} try_claim_many={}", show(&a), show(&b), show(&c), show(&d));
+        assert!(matches!(a, Ok(None)) && matches!(&b, Ok(v) if v.is_empty()) && matches!(c, Ok(false)) && matches!(d, Ok(0)));
+    }
+
+    #[test]
+    fn c8_7_mixed_empty_and_overloaded_is_overloaded() {
+        for start in [0, 1] {
+            let mut h = start_h(2, &[1], &[]);
+            h.fill(0);
+            let a = one(&mut h, false, start);
+            let b = many(&mut h, false, start);
+            let c = {
+                from(&h, start);
+                sync(&mut h, false, |e| e.try_claim(1, 1000).map(|j| j.is_some()))
+            };
+            let d = {
+                from(&h, start);
+                sync(&mut h, false, |e| e.try_claim_many(1, 1000, 5).map(|v| v.len()))
+            };
+            println!("C8.7 départ S{start}, S0 pleine, S1 vide : claim_async={} claim_many_async={} try_claim={} try_claim_many={}", show(&a), show(&b), show(&c), show(&d));
+            for code in [a.map(|_| ()), b.map(|_| ()), c.map(|_| ()), d.map(|_| ())] {
+                assert_eq!(code.unwrap_err().code, ErrorCode::Overloaded);
+            }
         }
-        let r = t.join().unwrap();
-        println!("C8.4 try_claim_many sync (S1 puis S0 pleine) : {:?}", r.as_ref().map(|j| j.len()).map_err(|e| e.code));
-        assert_eq!(r.unwrap().len(), 3);
+    }
+
+    #[test]
+    fn c8_8_mixed_internal_and_overloaded_is_internal() {
+        // S0 en fail-stop (servie), S1 pleine (non servie), aucun job : Internal prime, quel que soit l'ordre.
+        for start in [0, 1] {
+            let mut h = start_h(2, &[0], &[]);
+            h.fill(1);
+            let a = one(&mut h, true, start);
+            let b = many(&mut h, true, start);
+            println!("C8.8 départ S{start}, S0 fail-stop, S1 pleine : claim_async={} claim_many_async={}", show(&a), show(&b));
+            assert_eq!(a.map(|_| ()).unwrap_err().code, ErrorCode::Internal);
+            assert_eq!(b.map(|_| ()).unwrap_err().code, ErrorCode::Internal);
+        }
+    }
+
+    #[test]
+    fn c8_10_shutting_down_is_not_masked_by_overload() {
+        // S0 rend ShuttingDown (servie), S1 pleine (non servie), aucun job : ShuttingDown prime, quel que soit l'ordre.
+        for start in [0, 1] {
+            let mut h = start_h(2, &[0], &[]);
+            h.code0 = ErrorCode::ShuttingDown;
+            h.fill(1);
+            let a = one(&mut h, true, start);
+            let b = many(&mut h, true, start);
+            let c = {
+                from(&h, start);
+                sync(&mut h, true, |e| e.try_claim(1, 1000).map(|j| j.map(|j| j.job_id)))
+            };
+            let d = {
+                from(&h, start);
+                sync(&mut h, true, |e| e.try_claim_many(1, 1000, 5).map(|v| v.len()))
+            };
+            let f = {
+                from(&h, start);
+                sync(&mut h, true, |e| e.try_claim_dispatch(1, 1000, 5).map(|v| v.len()))
+            };
+            println!("C8.10 départ S{start}, S0 ShuttingDown, S1 pleine : claim_async={} claim_many_async={} try_claim={} try_claim_many={} dispatch={}", show(&a), show(&b), show(&c), show(&d), show(&f));
+            for code in [a.map(|_| ()), b.map(|_| ()), c.map(|_| ()), d.map(|_| ()), f.map(|_| ())] {
+                assert_eq!(code.unwrap_err().code, ErrorCode::ShuttingDown);
+            }
+        }
+    }
+
+    #[test]
+    fn c8_11_error_priority() {
+        let e = |c| EngineError::new(c, "x");
+        let m = |first: Option<ErrorCode>, c| merge_terminal(first.map(e), e(c)).code;
+        assert_eq!(m(Some(ErrorCode::Overloaded), ErrorCode::ShuttingDown), ErrorCode::ShuttingDown);
+        assert_eq!(m(Some(ErrorCode::Internal), ErrorCode::ShuttingDown), ErrorCode::ShuttingDown);
+        assert_eq!(m(Some(ErrorCode::ShuttingDown), ErrorCode::Overloaded), ErrorCode::ShuttingDown);
+        assert_eq!(m(Some(ErrorCode::Overloaded), ErrorCode::Internal), ErrorCode::Internal);
+        assert_eq!(m(None, ErrorCode::Overloaded), ErrorCode::Overloaded);
+        let mut slot = Some(e(ErrorCode::Internal));
+        note_sweep_error(&mut slot, e(ErrorCode::Overloaded));
+        assert_eq!(slot.unwrap().code, ErrorCode::Internal);
+    }
+
+    #[test]
+    fn c8_9_successive_sweeps_no_duplicate_no_loss() {
+        let mut h = start_h(2, &[1], &[(1, 6)]);
+        h.fill(0);
+        let mut seen = Vec::new();
+        for k in 0..6 {
+            match one(&mut h, false, k % 2) {
+                Ok(Some(id)) => seen.push(id),
+                other => panic!("claim {k} : {}", show(&other)),
+            }
+        }
+        let last = one(&mut h, false, 0);
+        seen.sort();
+        println!("C8.9 6 claims successifs (S0 pleine) : {seen:?} ; 7e claim : {}", show(&last));
+        assert_eq!(seen, vec![1001, 1002, 1003, 1004, 1005, 1006]);
+        assert_eq!(last.map(|_| ()).unwrap_err().code, ErrorCode::Overloaded);
     }
 }
