@@ -1201,10 +1201,41 @@ fn is_mutation(r: &Request) -> bool {
             | Request::ExtendLease { .. }
             | Request::CancelJob { .. }
             | Request::ClaimNextJob { .. }
+            | Request::ClaimBatch { .. }
             | Request::AckBatch(_)
     )
 }
 
 fn to_response(r: Result<Response>) -> Response {
     r.unwrap_or_else(Response::Error)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use solid_engine_core::{NackKind, PushRequest, Reservation};
+
+    // Toute requête qui peut atteindre `Shard::{push,claim,ack,nack,extend_lease,cancel}` doit être refusée après un fail-stop.
+    #[test]
+    fn is_mutation_covers_every_shard_mutating_request() {
+        let res = Reservation { job_id: 1, reservation_id: 1, fencing_token: 1 };
+        let push = PushRequest { job_id: 1, channel_id: 1, priority: 0, max_attempts: 1, delay_ms: 0, partition_key: vec![], payload: vec![] };
+        let mutating = [
+            Request::PushJob(push.clone()),
+            Request::PushBatch(vec![push]),
+            Request::ClaimNextJob { channel_id: 1, lease_ms: 1, wait_ms: 0 },
+            Request::ClaimBatch { channel_id: 1, lease_ms: 1, max: 1, wait_ms: 0 },
+            Request::AckJob(res),
+            Request::AckBatch(vec![res]),
+            Request::NackJob { reservation: res, kind: NackKind::Fail },
+            Request::ExtendLease { reservation: res, lease_ms: 1 },
+            Request::CancelJob { job_id: 1 },
+        ];
+        for r in &mutating {
+            assert!(is_mutation(r), "{r:?} doit être gardé après fail-stop");
+        }
+        for r in [Request::Ping, Request::GetJob { job_id: 1 }, Request::GetQueueStats { channel_id: None }, Request::WaitForJob { channel_id: 1, timeout_ms: 0 }] {
+            assert!(!is_mutation(&r), "{r:?} est en lecture seule");
+        }
+    }
 }
