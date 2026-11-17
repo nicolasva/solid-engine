@@ -17,6 +17,11 @@ use std::time::{Duration, Instant};
 // SNAPSHOT_FAIL_AT est global au processus : les tests de ce fichier ne doivent pas s'exécuter en parallèle.
 static SERIAL: Mutex<()> = Mutex::new(());
 
+// SE_TEST_STRICT=1 : mêmes scénarios en durabilité strict (matrice C1).
+fn strict() -> bool {
+    std::env::var("SE_TEST_STRICT").is_ok_and(|v| v == "1")
+}
+
 fn push_req(id: u128) -> Request {
     Request::PushJob(PushRequest { job_id: id, channel_id: 1, priority: 0, max_attempts: 0, delay_ms: 0, partition_key: vec![], payload: vec![9; 32] })
 }
@@ -25,7 +30,7 @@ fn config(dir: &Path) -> Config {
     let mut cfg = Config::default();
     cfg.server.tcp_addr = Some("127.0.0.1:0".into());
     cfg.engine.shards = 1;
-    cfg.storage.durability = Durability::Balanced;
+    cfg.storage.durability = if strict() { Durability::Strict } else { Durability::Balanced };
     cfg.storage.data_dir = Some(dir.join("data").to_string_lossy().into());
     cfg.storage.snapshot_every_records = 20;
     cfg
@@ -61,15 +66,16 @@ fn fresh_dir(tag: &str) -> std::path::PathBuf {
 #[test]
 fn worker_crash_at_each_boundary_recovers_consistently() {
     let _serial = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
-    for boundary in 1..=6u8 {
+    for boundary in (1..=6u8).chain([9]) {
         let dir = fresh_dir(&format!("crash{boundary}"));
         let sock = dir.join("e.sock");
         let toml = dir.join("engine.toml");
         std::fs::write(
             &toml,
             format!(
-                "[engine]\nshards = 1\n\n[server]\nunix_socket = \"{}\"\n\n[storage]\ndurability = \"balanced\"\ndata_dir = \"{}\"\nsnapshot_every_records = 20\n",
+                "[engine]\nshards = 1\n\n[server]\nunix_socket = \"{}\"\n\n[storage]\ndurability = \"{}\"\ndata_dir = \"{}\"\nsnapshot_every_records = 20\n",
                 sock.display(),
+                if strict() { "strict" } else { "balanced" },
                 dir.join("data").display()
             ),
         )
@@ -103,6 +109,7 @@ fn worker_crash_at_each_boundary_recovers_consistently() {
         let _ = child.wait();
         let present = check_recovery(&dir, sent + 50, &format!("crash@{boundary}"));
         println!("crash@{boundary}: envoyés={sent} présents={present}");
+        assert!(!strict() || present >= sent, "strict : ACK perdu à la frontière {boundary} ({present} < {sent})");
         let _ = std::fs::remove_dir_all(&dir);
     }
 }
@@ -111,7 +118,7 @@ fn worker_crash_at_each_boundary_recovers_consistently() {
 fn worker_injected_errors_fail_shard_and_recover() {
     let _serial = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
     std::env::set_var("SOLID_ENGINE_SNAPSHOT_WORKER", "1");
-    for boundary in 1..=6u8 {
+    for boundary in (1..=6u8).chain([9]) {
         let dir = fresh_dir(&format!("err{boundary}"));
         let mut sent = 0u128;
         {
@@ -146,6 +153,7 @@ fn worker_injected_errors_fail_shard_and_recover() {
         }
         let present = check_recovery(&dir, sent + 50, &format!("err@{boundary}"));
         println!("err@{boundary}: acquittés={sent} présents={present}");
+        assert!(!strict() || present >= sent, "strict : ACK perdu à la frontière {boundary} ({present} < {sent})");
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

@@ -30,11 +30,34 @@ split-done = ["solid-engine-core/split-done"]
 # Désactivées par défaut (validation et campagnes de mesure uniquement) ; elles activent la feature du même nom du stockage.
 snapshot-fault-injection = ["solid-engine-storage/snapshot-fault-injection"]
 wal-diagnostics = ["solid-engine-storage/wal-diagnostics"]
+diag-publish = ["solid-engine-storage/diag-publish"]
 
 [[test]]
 name = "snapshot_worker_faults"
 required-features = ["snapshot-fault-injection"]
 
 [[test]]
+name = "c1_durability"
+required-features = ["snapshot-fault-injection"]
+
+[[test]]
+name = "c1_failing_snapshots"
+required-features = ["snapshot-fault-injection"]
+
+[[test]]
 name = "kill_audit_load"
 required-features = ["snapshot-fault-injection", "wal-diagnostics"]
+
+[[test]]
+name = "c2_t3_wal_growth"
+required-features = ["snapshot-fault-injection"]
+
+[[test]]
+name = "c1_multishard_recovery"
+required-features = ["snapshot-fault-injection"]
+
+[[test]]
+name = "c1_capture_consistency"
+
+[dev-dependencies]
+crc32fast.workspace = true

@@ -156,6 +156,7 @@ name = "solid-engine-server"
 version = "1.1.1"
 dependencies = [
  "core_affinity",
+ "crc32fast",
  "solid-engine-core",
  "solid-engine-protocol",
  "solid-engine-storage",
