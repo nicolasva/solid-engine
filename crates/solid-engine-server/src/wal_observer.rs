@@ -192,14 +192,17 @@ pub struct Report {
 }
 
 /// Compare la comptabilité aux longueurs logiques réelles (`metadata.len`) des segments WAL présents.
-/// Valable tant qu'aucun snapshot ne supprime de segment depuis `rebase`.
+/// Les segments supprimés par un snapshot (observés dans `removed`) sont retranchés de l'attendu.
 pub fn reconcile(shard: u16, dir: &Path) -> Report {
     let (file_bytes, file_segments) = scan(dir);
     with(shard, |o| {
         let in_flight: u64 = o.queue.iter().map(|(_, b)| b).sum();
         let written = o.in_writer + o.physical.saturating_sub(o.base_bytes);
-        let headers = SEGMENT_HEADER * file_segments.saturating_sub(o.base_segments);
-        let expected_min = o.base_bytes + written + headers;
+        // Segments retirés par les snapshots : leurs octets sortent de l'attendu, mais ils ont bien reçu un en-tête à leur création.
+        let (rm_n, rm_bytes) = o.removed.iter().filter(|(n, _)| n.starts_with("wal-")).fold((0u64, 0u64), |(c, b), (_, v)| (c + 1, b + v));
+        let created = (file_segments + rm_n).saturating_sub(o.base_segments);
+        let headers = SEGMENT_HEADER * created;
+        let expected_min = (o.base_bytes + written + headers).saturating_sub(rm_bytes);
         let expected_max = expected_min + o.uncertain;
         let mut divergences = vec![];
         if o.sealed + o.dropped_unsealed != in_flight + o.in_writer + o.physical.saturating_sub(o.base_bytes) + o.frozen {
@@ -353,4 +356,50 @@ pub fn sealed_total(shard: u16) -> u64 {
 /// Fichiers actuels du shard (vide si le répertoire est inconnu) : photo « avant » d'un snapshot inline.
 pub fn dir_files(shard: u16) -> HashMap<String, u64> {
     dir_of(shard).map(|d| files(&d)).unwrap_or_default()
+}
+
+/// T20-B3 : photo des trois familles du §53 pour un shard.
+/// WAL = `wal` ; obligations = `claimed_exact`/`lease_heap` ; maintenance = snapshots publiés, `.tmp` et segments résiduels.
+/// `physical_total` (longueurs logiques de tous les fichiers) est distinct du plafond logique WAL (`wal_bytes`).
+#[derive(Debug, Clone)]
+pub struct Full {
+    pub wal: Report,
+    pub wal_bytes: u64,
+    pub snap_bytes: u64,
+    pub snap_files: u64,
+    pub tmp_bytes: u64,
+    pub tmp_files: u64,
+    pub physical_total: u64,
+    /// Entrées du tas d'échéances au dernier flush (majorant des leases vivantes).
+    pub lease_heap: u64,
+    pub claimed_exact: Option<u64>,
+    pub obligation_heap: u64,
+    pub obligation_exact: Option<u64>,
+    pub divergences: Vec<String>,
+}
+
+/// Réconciliation complète. `claimed_exact` = nombre de jobs Claimed vivants connu de l'appelant (état stable) :
+/// le cœur n'est pas modifié, donc l'exact n'est pas lu dans le shard.
+pub fn reconcile_full(shard: u16, dir: &Path, claimed_exact: Option<u64>) -> Full {
+    let wal = reconcile(shard, dir);
+    let f = files(dir);
+    let sum = |p: fn(&str) -> bool| -> (u64, u64) { f.iter().filter(|(n, _)| p(n)).fold((0, 0), |(b, c), (_, v)| (b + v, c + 1)) };
+    let (wal_bytes, _) = sum(|n| n.starts_with("wal-"));
+    let (snap_bytes, snap_files) = sum(|n| n.ends_with(".snap"));
+    let (tmp_bytes, tmp_files) = sum(|n| n.ends_with(".tmp"));
+    let physical_total: u64 = f.values().sum();
+    let m = maintenance(shard);
+    let mut divergences = vec![];
+    divergences.extend(wal.divergences.iter().cloned());
+    if wal_bytes + snap_bytes + tmp_bytes != physical_total {
+        divergences.push(format!("fichiers non classés : {} + {} + {} != {physical_total}", wal_bytes, snap_bytes, tmp_bytes));
+    }
+    let obligation_heap = m.lease_obligation_now;
+    let obligation_exact = claimed_exact.map(|n| n * LEASE_OBLIGATION);
+    if let Some(x) = obligation_exact {
+        if obligation_heap < x {
+            divergences.push(format!("sous-estimation des obligations : tas {obligation_heap} < exact {x}"));
+        }
+    }
+    Full { wal, wal_bytes, snap_bytes, snap_files, tmp_bytes, tmp_files, physical_total, lease_heap: m.leases_now, claimed_exact, obligation_heap, obligation_exact, divergences }
 }
