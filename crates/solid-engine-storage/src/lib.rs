@@ -452,6 +452,17 @@ pub struct Wal {
     hard_bytes: u64,
     /// E9-H3 C1 (expérimental) : nombre de générations de snapshots conservées, 1 (historique) ou 2.
     retain_generations: u8,
+    /// Rotations de segment réalisées par cette instance (lecture seule, aucun effet sur la rotation).
+    rotations: WalRotations,
+}
+
+/// Compteurs monotones de segments créés par rotation, par origine : `append` (rotation de sécurité dans `append`,
+/// en-tête imputable au lot) et `snapshot` (rotation de `snapshot_finish`, imputable à la maintenance).
+/// Incrémentés après le succès complet de `create_segment`. La création initiale (récupération) n'est pas comptée.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct WalRotations {
+    pub append: u64,
+    pub snapshot: u64,
 }
 
 /// `SOLID_ENGINE_SNAPSHOT_RETAIN_GENERATIONS` : absent = 1 ; seules les valeurs 1 et 2 sont acceptées.
@@ -900,6 +911,12 @@ impl Wal {
         self.retain_generations = n;
     }
 
+    /// Compteurs de rotations de cette instance. `append`, `snapshot_finish` et la création de segments s'exécutent
+    /// sur le même thread (writer) : la différence de `append` avant/après un appel est imputable à cet appel.
+    pub fn rotations(&self) -> WalRotations {
+        self.rotations
+    }
+
     /// Octets du segment actif (en-tête compris).
     pub fn active_segment_bytes(&self) -> u64 {
         self.segment_bytes
@@ -912,6 +929,7 @@ impl Wal {
         self.file = create_segment(&self.dir, first_seq)?;
         self.segment_first_seq = first_seq;
         self.segment_bytes = SEGMENT_MAGIC.len() as u64;
+        self.rotations.append += 1;
         Ok(())
     }
 
@@ -1041,6 +1059,7 @@ impl Wal {
             self.segment_first_seq = new_first;
             self.segment_bytes = SEGMENT_MAGIC.len() as u64;
             WAL_ROTATIONS_SNAPSHOT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            self.rotations.snapshot += 1;
             lap.lap(phase_trace::FIN_ROTATE);
             phase_trace::rot_end(self.shard_id, rot);
         }
@@ -1110,6 +1129,7 @@ impl Wal {
             self.segment_first_seq = new_first;
             self.segment_bytes = SEGMENT_MAGIC.len() as u64;
             WAL_ROTATIONS_SNAPSHOT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            self.rotations.snapshot += 1;
         }
         timer.lap(5);
         lap.lap(phase_trace::FIN_ROTATE);
@@ -1468,6 +1488,7 @@ pub(crate) fn recover_shard_with(
         rotate_bytes,
         hard_bytes,
         retain_generations,
+        rotations: WalRotations::default(),
     };
 
     // Invalidation durable des réservations de l'ancienne incarnation avant toute attribution.
