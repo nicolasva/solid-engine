@@ -8,7 +8,7 @@
 //! Le writer traite son canal dans l'ordre : les lots scellés par le shard sont appariés en FIFO.
 //! Aucune restitution sur erreur : tout lot incertain passe en `frozen` et n'en sort pas.
 use std::collections::{HashMap, VecDeque};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Mutex, OnceLock};
 
@@ -47,6 +47,19 @@ struct ShardObs {
     sealed_batches: u64,
     /// Octets jamais scellés (shard déjà en échec au flush) : gelés d'emblée, sans passer par le writer.
     dropped_unsealed: u64,
+    // T20-B2 : obligations de lease, snapshots, suppressions (observation seule).
+    dir: Option<PathBuf>,
+    leases_now: u64,
+    leases_max: u64,
+    snap_started: u64,
+    snap_state_max: u64,
+    snap_published: u64,
+    snap_file_max: u64,
+    peak_total: u64,
+    steady_total: u64,
+    before_finish: HashMap<String, u64>,
+    removed: Vec<(String, u64)>,
+    finish_ok: u64,
 }
 
 fn table() -> &'static Mutex<HashMap<u16, ShardObs>> {
@@ -81,7 +94,7 @@ fn scan(dir: &Path) -> (u64, u64) {
 pub fn rebase(shard: u16, dir: &Path) {
     let (bytes, n) = scan(dir);
     with(shard, |o| {
-        *o = ShardObs { next_batch: o.next_batch, base_bytes: bytes, base_segments: n, physical: bytes, ..Default::default() };
+        *o = ShardObs { next_batch: o.next_batch, base_bytes: bytes, base_segments: n, physical: bytes, dir: Some(dir.to_path_buf()), ..Default::default() };
     });
 }
 
@@ -224,4 +237,120 @@ pub fn reconcile(shard: u16, dir: &Path) -> Report {
             divergences,
         }
     })
+}
+
+/// Tous les fichiers de persistance d'un shard : segments, snapshots publiés et `.tmp` résiduels, avec leur longueur logique.
+pub fn files(dir: &Path) -> HashMap<String, u64> {
+    let mut m = HashMap::new();
+    if let Ok(rd) = std::fs::read_dir(dir) {
+        for e in rd.flatten() {
+            let n = e.file_name().to_string_lossy().into_owned();
+            if n.starts_with("wal-") || n.starts_with("snap-") {
+                m.insert(n, e.metadata().map(|x| x.len()).unwrap_or(0));
+            }
+        }
+    }
+    m
+}
+
+fn dir_of(shard: u16) -> Option<PathBuf> {
+    with(shard, |o| o.dir.clone())
+}
+
+/// Shard : nombre de leases actives après un flush (une obligation de 60 o chacune dans le contrat C2).
+pub fn leases(shard: u16, n: usize) {
+    with(shard, |o| {
+        o.leases_now = n as u64;
+        o.leases_max = o.leases_max.max(n as u64);
+    })
+}
+
+/// Writer : un snapshot de `state_len` octets d'état va être publié (le `.tmp` en fera `state_len + 30`).
+pub fn snapshot_start(shard: u16, state_len: usize) {
+    with(shard, |o| {
+        o.snap_started += 1;
+        o.snap_state_max = o.snap_state_max.max(state_len as u64);
+    })
+}
+
+/// Writer : snapshot publié (rename fait), anciens fichiers pas encore supprimés : pic de coexistence.
+pub fn snapshot_published(shard: u16) {
+    let Some(d) = dir_of(shard) else { return };
+    let f = files(&d);
+    let total: u64 = f.values().sum();
+    let newest = f.iter().filter(|(n, _)| n.ends_with(".snap")).map(|(_, b)| *b).max().unwrap_or(0);
+    with(shard, |o| {
+        o.snap_published += 1;
+        o.peak_total = o.peak_total.max(total);
+        o.snap_file_max = o.snap_file_max.max(newest);
+        o.before_finish = f;
+    })
+}
+
+/// Writer : `snapshot_finish` (ou snapshot inline) terminé avec succès. Les fichiers disparus sont ceux
+/// réellement supprimés : seuls leurs octets sont libérés, segment par segment.
+pub fn snapshot_finished(shard: u16, inline_before: Option<HashMap<String, u64>>) {
+    let Some(d) = dir_of(shard) else { return };
+    let after = files(&d);
+    let total: u64 = after.values().sum();
+    with(shard, |o| {
+        if let Some(b) = inline_before {
+            let created: u64 = after.iter().filter(|(n, _)| !b.contains_key(*n)).map(|(_, v)| *v).sum();
+            let before_total: u64 = b.values().sum();
+            o.peak_total = o.peak_total.max(before_total + created);
+            o.snap_file_max = o.snap_file_max.max(after.iter().filter(|(n, _)| n.ends_with(".snap")).map(|(_, v)| *v).max().unwrap_or(0));
+            o.before_finish = b;
+        }
+        let mut gone: Vec<(String, u64)> = o.before_finish.iter().filter(|(n, _)| !after.contains_key(*n)).map(|(n, b)| (n.clone(), *b)).collect();
+        gone.sort();
+        o.removed.extend(gone);
+        o.steady_total = total;
+        o.finish_ok += 1;
+        o.before_finish.clear();
+    })
+}
+
+#[derive(Debug, Clone, Default)]
+pub struct MaintReport {
+    pub leases_now: u64,
+    pub leases_max: u64,
+    pub lease_obligation_now: u64,
+    pub snap_started: u64,
+    pub snap_published: u64,
+    pub snap_state_max: u64,
+    pub snap_file_max: u64,
+    pub peak_total: u64,
+    pub steady_total: u64,
+    pub removed: Vec<(String, u64)>,
+    pub removed_bytes: u64,
+    pub finish_ok: u64,
+}
+
+pub const LEASE_OBLIGATION: u64 = 60;
+
+pub fn maintenance(shard: u16) -> MaintReport {
+    with(shard, |o| MaintReport {
+        leases_now: o.leases_now,
+        leases_max: o.leases_max,
+        lease_obligation_now: o.leases_now * LEASE_OBLIGATION,
+        snap_started: o.snap_started,
+        snap_published: o.snap_published,
+        snap_state_max: o.snap_state_max,
+        snap_file_max: o.snap_file_max,
+        peak_total: o.peak_total,
+        steady_total: o.steady_total,
+        removed: o.removed.clone(),
+        removed_bytes: o.removed.iter().map(|(_, b)| *b).sum(),
+        finish_ok: o.finish_ok,
+    })
+}
+
+/// Octets sealés cumulés d'un shard (pour mesurer le coût réel des écritures autonomes entre deux instants).
+pub fn sealed_total(shard: u16) -> u64 {
+    with(shard, |o| o.sealed)
+}
+
+/// Fichiers actuels du shard (vide si le répertoire est inconnu) : photo « avant » d'un snapshot inline.
+pub fn dir_files(shard: u16) -> HashMap<String, u64> {
+    dir_of(shard).map(|d| files(&d)).unwrap_or_default()
 }

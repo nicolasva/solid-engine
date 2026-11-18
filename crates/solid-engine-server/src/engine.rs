@@ -1670,6 +1670,9 @@ impl WalWriter {
                         let state: Vec<u8> = $state;
                         let upto: u64 = $upto;
                         let td = diag_on().then(Instant::now);
+                        if wal_observer::on() {
+                            wal_observer::snapshot_start(shard_id as u16, state.len());
+                        }
                         match wal.snapshot_begin(upto) {
                             Ok(None) => snapshot_release(shard_id, state, Some(&writer_flag)),
                             Ok(Some(job)) => {
@@ -1875,9 +1878,15 @@ impl WalWriter {
                         Ok(WalMsg::SnapDone(result, state)) => {
                             inflight = false;
                             let td = diag_on().then(Instant::now);
+                            if result.is_ok() && wal_observer::on() {
+                                wal_observer::snapshot_published(shard_id as u16);
+                            }
                             match result {
                                 Ok(()) if slot.lock().unwrap().is_none() => match wal.snapshot_finish(snap_seq_inflight) {
                                     Ok(()) => {
+                                        if wal_observer::on() {
+                                            wal_observer::snapshot_finished(shard_id as u16, None);
+                                        }
                                         snap_cnt(3);
                                         LAG_SNAP[shard_id].store(snap_seq_inflight, std::sync::atomic::Ordering::Relaxed)
                                     }
@@ -1917,7 +1926,14 @@ impl WalWriter {
                                     let c = SNAP_COPY_LIVE.fetch_add(copy, Relaxed) + copy;
                                     SNAP_TOTAL_LIVE_MAX.fetch_max(c + SNAP_LIVE_CAP.load(Relaxed), Relaxed);
                                 }
+                                if wal_observer::on() {
+                                    wal_observer::snapshot_start(shard_id as u16, state.len());
+                                }
+                                let inline_before = wal_observer::on().then(|| wal_observer::dir_files(shard_id as u16));
                                 let snap_result = wal.snapshot(&state);
+                                if let (Ok(()), Some(b)) = (&snap_result, inline_before) {
+                                    wal_observer::snapshot_finished(shard_id as u16, Some(b));
+                                }
                                 SNAP_COPY_LIVE.fetch_sub(copy, std::sync::atomic::Ordering::Relaxed);
                                 match snap_result {
                                     Ok(()) => {
@@ -2497,6 +2513,9 @@ fn shard_thread(
             }
         }
         flush(&mut shard, &mut durable, &mut failed, &mut pending, &cfg);
+        if wal_observer::on() && durable.is_some() {
+            wal_observer::leases(shard.id(), shard.sizes()[3]);
+        }
         if shard.take_ready_flag() {
             notifier.notify();
         }
@@ -2582,6 +2601,9 @@ fn shard_thread(
             shard_phase::count(handled as u64);
         }
         flush(&mut shard, &mut durable, &mut failed, &mut pending, &cfg);
+        if wal_observer::on() && durable.is_some() {
+            wal_observer::leases(shard.id(), shard.sizes()[3]);
+        }
         if let Some(f) = t_flush {
             shard_phase::add(shard_phase::FLUSH, f.elapsed());
         }
