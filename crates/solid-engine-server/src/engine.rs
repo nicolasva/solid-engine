@@ -1,6 +1,7 @@
 //! Runtime du moteur : un thread par shard (shared-nothing), mailboxes bornées,
 //! routage des commandes et réveil événementiel des workers en attente.
 
+use crate::wal_observer;
 use solid_engine_core::config::{Config, Durability};
 use solid_engine_core::shard::Shard;
 use solid_engine_core::*;
@@ -1760,6 +1761,9 @@ impl WalWriter {
                                 }
                                 match r {
                                     Ok(()) => {
+                                        if wal_observer::on() {
+                                            wal_observer::append_ok(shard_id as u16);
+                                        }
                                         BYTES_WRITTEN[shard_id].fetch_add(
                                             records.iter().map(|r| r.wire_len()).sum::<u64>(),
                                             std::sync::atomic::Ordering::Relaxed,
@@ -1767,8 +1771,15 @@ impl WalWriter {
                                         LAG_WRITTEN[shard_id].store(wal.last_seq(), std::sync::atomic::Ordering::Relaxed);
                                         due = due.or(Some(Instant::now() + sync_interval))
                                     }
-                                    Err(e) => fail("WAL write failed", e),
+                                    Err(e) => {
+                                        if wal_observer::on() {
+                                            wal_observer::append_err(shard_id as u16);
+                                        }
+                                        fail("WAL write failed", e)
+                                    }
                                 }
+                            } else if wal_observer::on() {
+                                wal_observer::skipped(shard_id as u16);
                             }
                         }
                         Ok(WalMsg::Commit(records, pending)) => {
@@ -1776,10 +1787,18 @@ impl WalWriter {
                             let mut write = |records: Vec<solid_engine_core::record::Record>| {
                                 if slot.lock().unwrap().is_none() && !records.is_empty() {
                                     if let Err(e) = wal.append(&records) {
+                                        if wal_observer::on() {
+                                            wal_observer::append_err(shard_id as u16);
+                                        }
                                         fail("WAL write failed", e);
                                     } else {
+                                        if wal_observer::on() {
+                                            wal_observer::append_ok(shard_id as u16);
+                                        }
                                         LAG_WRITTEN[shard_id].store(wal.last_seq(), std::sync::atomic::Ordering::Relaxed);
                                     }
+                                } else if !records.is_empty() && wal_observer::on() {
+                                    wal_observer::skipped(shard_id as u16);
                                 }
                             };
                             write(records);
@@ -1808,8 +1827,14 @@ impl WalWriter {
                                 let t0 = wal_trace::on().then(Instant::now);
                                 let td = diag_on().then(Instant::now);
                                 if let Err(e) = wal.sync() {
+                                    if wal_observer::on() {
+                                        wal_observer::sync_err(shard_id as u16);
+                                    }
                                     fail("WAL sync failed", e);
                                 } else {
+                                    if wal_observer::on() {
+                                        wal_observer::synced(shard_id as u16);
+                                    }
                                     LAG_SYNCED[shard_id].store(wal.last_seq(), std::sync::atomic::Ordering::Relaxed);
                                 }
                                 if let Some(td) = td {
@@ -1925,8 +1950,14 @@ impl WalWriter {
                             let t0 = wal_trace::on().then(Instant::now);
                             let td = diag_on().then(Instant::now);
                             if let Err(e) = wal.sync() {
+                                if wal_observer::on() {
+                                    wal_observer::sync_err(shard_id as u16);
+                                }
                                 fail("WAL sync failed", e);
                             } else {
+                                if wal_observer::on() {
+                                    wal_observer::synced(shard_id as u16);
+                                }
                                 LAG_SYNCED[shard_id].store(wal.last_seq(), std::sync::atomic::Ordering::Relaxed);
                             }
                             if let Some(td) = td {
@@ -2040,6 +2071,10 @@ fn open_shard(
     let started = Instant::now();
     let (shard, wal) =
         recover_shard(&dir, id as u16, cfg.clone()).map_err(|e| format!("shard {id}: {e}"))?;
+    wal_observer::init_from_env();
+    if wal_observer::on() {
+        wal_observer::rebase(id as u16, &dir);
+    }
     eprintln!(
         "shard {id} recovered in {:?} (last sequence {}, replayed {})",
         started.elapsed(),
@@ -2098,11 +2133,19 @@ pub(crate) fn flush(
 ) {
     let t_log = shard_phase::on().then(Instant::now);
     let records = shard.take_log();
+    let obs_bytes = if wal_observer::on() && durable.as_ref().is_some_and(|d| d.writer.is_some()) {
+        records.iter().map(|r| r.wire_len()).sum::<u64>()
+    } else {
+        0
+    };
     if let Some(d) = durable.as_mut() {
         if failed.is_none() {
             let count = records.len() as u64;
             if let Some(w) = &d.writer {
                 if let Some(e) = w.take_error() {
+                    if obs_bytes > 0 {
+                        wal_observer::dropped(shard.id(), obs_bytes, None);
+                    }
                     *failed = Some(io_failure("WAL failure", e));
                 } else if d.mode == Durability::Strict {
                     if count > 0 {
@@ -2113,9 +2156,13 @@ pub(crate) fn flush(
                             wal_trace::before_send();
                         }
                         LAG_SENT[w.shard_id].fetch_add(count, std::sync::atomic::Ordering::Relaxed);
+                        let sid = (obs_bytes > 0).then(|| wal_observer::seal(shard.id(), obs_bytes));
                         let sent =
                             w.tx.as_ref()
                                 .is_some_and(|tx| tx.send(WalMsg::Commit(records, batch)).is_ok());
+                        if !sent && obs_bytes > 0 {
+                            wal_observer::dropped(shard.id(), obs_bytes, sid);
+                        }
                         if let Some(t0) = t0 {
                             wal_trace::sent(t0.elapsed());
                         }
@@ -2135,9 +2182,13 @@ pub(crate) fn flush(
                     BYTES_PEND_MAX.fetch_max(sent_b.saturating_sub(BYTES_WRITTEN[w.shard_id].load(l)), l);
                     BYTES_BATCH_MAX.fetch_max(bytes, l);
                     LAG_SENT[w.shard_id].fetch_add(count, l);
+                    let sid = (obs_bytes > 0).then(|| wal_observer::seal(shard.id(), obs_bytes));
                     let sent =
                         w.tx.as_ref()
                             .is_some_and(|tx| tx.send(WalMsg::Append(records)).is_ok());
+                    if !sent && obs_bytes > 0 {
+                        wal_observer::dropped(shard.id(), obs_bytes, sid);
+                    }
                     if let Some(t0) = t0 {
                         wal_trace::sent(t0.elapsed());
                     }
@@ -2157,6 +2208,8 @@ pub(crate) fn flush(
                 }
             }
             d.since_snapshot += count;
+        } else if obs_bytes > 0 {
+            wal_observer::dropped(shard.id(), obs_bytes, None);
         }
         let every = std::env::var("SOLID_ENGINE_SNAPSHOT_EVERY")
             .ok()
