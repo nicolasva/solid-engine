@@ -186,3 +186,88 @@ fn b4_restart_rebuilds_counters_from_physical_files() {
         let _ = std::fs::remove_dir_all(&root);
     });
 }
+
+use solid_engine_storage::{DIR_SYNC_FAIL, GLOBAL_REMOVE_FAIL};
+use std::sync::atomic::Ordering;
+
+fn push_all(e: &Engine, from: u128, to: u128) -> usize {
+    (from..=to).filter(|i| e.push(req(*i)).is_ok()).count()
+}
+
+/// T20-C1b-V1 : unlink échoué dans le thread writer (fail-stop) : aucune restitution pour le segment concerné,
+/// aucune sous-comptabilisation (used >= P_WAL), aucun rejet du contrôleur.
+#[test]
+fn v1_failed_unlink_in_writer_releases_nothing_for_that_segment() {
+    with_env(true, || {
+        let root = dir("v1");
+        let e = start(&root, Durability::Strict, 1 << 30, 20);
+        GLOBAL_REMOVE_FAIL.store(1, Ordering::SeqCst);
+        let ok = push_all(&e, 1, 300);
+        GLOBAL_REMOVE_FAIL.store(0, Ordering::SeqCst);
+        settle(&e);
+        let (d, phys) = (diag(&e), p_wal(&root));
+        println!("unlink injecté : admis {ok}/300 used {} P_WAL {phys} released {} pending {} rejets {}/{}", d.used, d.released_bytes, d.pending_sync_bytes, d.release_rejected, d.double_release_rejected);
+        assert!(ok < 300, "l'échec injecté doit avoir été atteint (fail-stop)");
+        assert!(d.used >= phys, "jamais de sous-comptabilisation");
+        assert_eq!(d.release_rejected + d.double_release_rejected + d.illegal_transition, 0);
+        // Aucun crédit libéré au-delà de ce qui a été effectivement supprimé et prouvé.
+        assert!(d.released_bytes + phys <= d.initial + d.u_push + d.rotation_consumed);
+        e.shutdown();
+        let _ = std::fs::remove_dir_all(&root);
+    });
+}
+
+/// T20-C1b-V2 : sync_dir en échec : aucune preuve, donc aucun crédit supplémentaire restitué.
+#[test]
+fn v2_failed_sync_dir_never_releases() {
+    with_env(true, || {
+        let root = dir("v2");
+        let e = start(&root, Durability::Strict, 1 << 30, 20);
+        push_all(&e, 1, 100);
+        settle(&e);
+        let before = diag(&e);
+        DIR_SYNC_FAIL.store(true, Ordering::SeqCst);
+        push_all(&e, 101, 400);
+        DIR_SYNC_FAIL.store(false, Ordering::SeqCst);
+        settle(&e);
+        let (d, phys) = (diag(&e), p_wal(&root));
+        println!("sync_dir en échec : released {} -> {} pending {} -> {} preuves {} -> {}", before.released_bytes, d.released_bytes, before.pending_sync_bytes, d.pending_sync_bytes, before.sync_proof_count, d.sync_proof_count);
+        assert_eq!(d.released_bytes, before.released_bytes, "aucune restitution sans preuve");
+        assert_eq!(d.sync_proof_count, before.sync_proof_count);
+        assert!(d.used >= phys);
+        e.shutdown();
+        let _ = std::fs::remove_dir_all(&root);
+    });
+}
+
+/// T20-C1b-V3 (mesure) : crédits en attente sur campagne prolongée, selon la cadence de snapshot.
+/// `cargo test ... v3 -- --ignored --nocapture`
+#[test]
+#[ignore]
+fn v3_pending_sync_bytes_long_campaign() {
+    for snap in [2000u64, 10000, 40000] {
+        let _g = EnvGuard;
+        std::env::set_var("SOLID_ENGINE_WAL_ROTATE_BYTES", "65536");
+        std::env::set_var("SOLID_ENGINE_WAL_SEGMENT_HARD_BYTES", "65536");
+        std::env::set_var("SOLID_ENGINE_WAL_CAPACITY_RELEASE", "1");
+        {
+            let root = dir("v3");
+            let e = start(&root, Durability::Balanced, 1 << 40, snap);
+            let (mut max_pending, mut max_age) = (0u64, 0u64);
+            for chunk in 0..10u128 {
+                push_all(&e, chunk * 10_000 + 1, (chunk + 1) * 10_000);
+                let d = diag(&e);
+                max_pending = max_pending.max(d.pending_sync_bytes);
+                max_age = max_age.max(d.oldest_pending_sync_age_us);
+            }
+            settle(&e);
+            let (d, phys) = (diag(&e), p_wal(&root));
+            println!(
+                "snapshot/{snap}: 100k Push, P_WAL {phys} used {} released {} pending {} (max {max_pending}) âge max {} ms, preuves {}",
+                d.used, d.released_bytes, d.pending_sync_bytes, max_age / 1000, d.sync_proof_count
+            );
+            e.shutdown();
+            let _ = std::fs::remove_dir_all(&root);
+        }
+    }
+}
