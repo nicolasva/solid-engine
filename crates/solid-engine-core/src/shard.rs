@@ -159,6 +159,9 @@ pub struct Shard {
     became_ready: bool,
     logging: bool,
     log: Vec<Record>,
+    /// C1 expérimental : contrôleur de capacité Push-only (None = comportement inchangé) et Push admis du lot en cours.
+    capacity: Option<Arc<crate::capacity::CapacityController>>,
+    tickets: u64,
 }
 
 impl Shard {
@@ -190,6 +193,8 @@ impl Shard {
             became_ready: false,
             logging: false,
             log: Vec::new(),
+            capacity: None,
+            tickets: 0,
         }
     }
 
@@ -201,6 +206,16 @@ impl Shard {
     /// Enregistrements produits depuis le dernier appel, dans l'ordre d'application.
     pub fn take_log(&mut self) -> Vec<Record> {
         std::mem::take(&mut self.log)
+    }
+
+    pub fn set_capacity(&mut self, c: Option<Arc<crate::capacity::CapacityController>>) {
+        self.capacity = c;
+    }
+
+    /// Crédit des Push admis dans le lot retourné par `take_log` : à appeler juste après, sans mutation entre les deux.
+    pub fn take_credit(&mut self) -> Option<crate::capacity::Credit> {
+        let n = std::mem::take(&mut self.tickets);
+        self.capacity.as_ref().and_then(|c| crate::capacity::Credit::new(c.clone(), n))
     }
 
     /// Applique une mutation et la journalise : un seul chemin pour le live et le replay.
@@ -447,6 +462,15 @@ impl Shard {
         }
         if self.jobs.len() + self.done.len() >= self.cfg.limits.max_jobs_per_shard {
             return Err(EngineError::new(ErrorCode::Overloaded, "shard job limit reached"));
+        }
+        if self.logging {
+            if let Some(c) = &self.capacity {
+                // Réservation avant toute mutation ; `commit` est infaillible : pas d'annulation à prévoir.
+                if !c.try_reserve(req.payload.len()) {
+                    return Err(EngineError::new(ErrorCode::Overloaded, "wal_capacity_exhausted"));
+                }
+                self.tickets += 1;
+            }
         }
         let max_attempts =
             if req.max_attempts == 0 { self.cfg.jobs.default_max_attempts } else { req.max_attempts };

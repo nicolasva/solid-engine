@@ -3,6 +3,7 @@
 
 use crate::wal_observer;
 use solid_engine_core::config::{Config, Durability};
+use solid_engine_core::capacity::CapacityController;
 use solid_engine_core::shard::Shard;
 use solid_engine_core::*;
 use solid_engine_storage::{lock_data_dir, recover_shard, DataDirLock, Wal};
@@ -185,6 +186,8 @@ pub struct Engine {
     /// Prototype Zero-Dispatch : shard 0 (et son WAL) confié au réacteur.
     #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
     direct: Mutex<Vec<Option<(Shard, Option<Durable>, Arc<Mailbox>)>>>,
+    /// C1 expérimental (Push-only) : None par défaut.
+    capacity: Option<Arc<CapacityController>>,
 }
 
 pub(crate) fn direct_enabled() -> bool {
@@ -192,8 +195,17 @@ pub(crate) fn direct_enabled() -> bool {
 }
 
 impl Engine {
+    /// `SOLID_ENGINE_WAL_CAPACITY_BYTES=<limite>` active le contrôle expérimental de l'admission des Push (désactivé
+    /// sinon). Ce n'est PAS un plafond WAL global : les autres écritures ne sont pas financées.
     pub fn start(cfg: Config) -> std::result::Result<Arc<Self>, String> {
+        let cap = std::env::var("SOLID_ENGINE_WAL_CAPACITY_BYTES").ok().and_then(|v| v.parse::<u64>().ok());
+        Self::start_with_capacity(cfg, cap)
+    }
+
+    /// Comme `start`, avec la limite fournie par l'appelant. Sans effet en mode Memory (aucun WAL).
+    pub fn start_with_capacity(cfg: Config, capacity: Option<u64>) -> std::result::Result<Arc<Self>, String> {
         cfg.validate()?;
+        let capacity = capacity.filter(|_| cfg.storage.durability != Durability::Memory).map(CapacityController::new);
         let cfg = Arc::new(cfg);
         let lock = match (&cfg.storage.durability, &cfg.storage.data_dir) {
             (Durability::Memory, _) | (_, None) => None,
@@ -207,7 +219,7 @@ impl Engine {
         let mut direct = Vec::new();
         let spawned = if direct_enabled() {
             for id in 0..cfg.engine.shards {
-                let (shard, durable) = open_shard(id, &cfg)?;
+                let (shard, durable) = open_shard(id, &cfg, capacity.clone())?;
                 let mailbox = Arc::new(Mailbox::new(cfg.engine.mailbox_capacity));
                 senders.push(ShardTx::Mailbox(mailbox.clone()));
                 direct.push(Some((shard, durable, mailbox)));
@@ -218,10 +230,10 @@ impl Engine {
         };
         for id in 0..spawned {
             let (tx, rx) = sync_channel(cfg.engine.mailbox_capacity);
-            let (n, c, r) = (notifier.clone(), cfg.clone(), ready_tx.clone());
+            let (n, c, r, cap) = (notifier.clone(), cfg.clone(), ready_tx.clone(), capacity.clone());
             let t = std::thread::Builder::new()
                 .name(format!("shard-{id}"))
-                .spawn(move || shard_thread(id, c, rx, n, r))
+                .spawn(move || shard_thread(id, c, rx, n, r, cap))
                 .map_err(|e| e.to_string())?;
             senders.push(ShardTx::Channel(tx));
             threads.push(t);
@@ -245,7 +257,13 @@ impl Engine {
             shutting_down: AtomicBool::new(false),
             lock: Mutex::new(lock),
             direct: Mutex::new(direct),
+            capacity,
         }))
+    }
+
+    /// Diagnostic du contrôleur C1 (None si désactivé).
+    pub fn capacity_diag(&self) -> Option<solid_engine_core::capacity::Diag> {
+        self.capacity.as_ref().map(|c| c.diag())
     }
 
     #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
@@ -1285,9 +1303,9 @@ fn reply_read<T>(tx: Reply<T>, failed: &Option<EngineError>, result: impl FnOnce
 }
 
 enum WalMsg {
-    Append(Vec<solid_engine_core::record::Record>),
+    Append(Vec<solid_engine_core::record::Record>, Option<solid_engine_core::capacity::Credit>),
     /// `strict` : les réponses sont libérées par le writer une fois la fournée durable.
-    Commit(Vec<solid_engine_core::record::Record>, Pending),
+    Commit(Vec<solid_engine_core::record::Record>, Pending, Option<solid_engine_core::capacity::Credit>),
     /// État encodé par le shard après l'envoi de tous les enregistrements qui le précèdent : la file étant
     /// FIFO, le writer le rattache à la séquence exacte de l'état sans que le shard attende l'I/O.
     Snapshot(Vec<u8>),
@@ -1739,7 +1757,7 @@ impl WalWriter {
                         }
                     }
                     // Seuls Append et Commit passent par before_send : les autres messages ne doivent pas décrémenter.
-                    if let (true, Ok(WalMsg::Append(r) | WalMsg::Commit(r, _))) = (carry_none && wal_trace::on(), &msg) {
+                    if let (true, Ok(WalMsg::Append(r, _) | WalMsg::Commit(r, _, _))) = (carry_none && wal_trace::on(), &msg) {
                         wal_trace::received(r.len());
                     }
                     if msg.is_ok() {
@@ -1747,10 +1765,11 @@ impl WalWriter {
                         tally.tick();
                     }
                     match msg {
-                        Ok(WalMsg::Append(records)) => {
+                        Ok(WalMsg::Append(records, credit)) => {
                             if slot.lock().unwrap().is_none() {
                                 let t0 = wal_trace::on().then(Instant::now);
                                 let td = diag_on().then(Instant::now);
+                                let rot0 = wal.rotations().append;
                                 let r = wal.append(&records);
                                 if let Some(td) = td {
                                     diag_add(shard_id, 0, 1);
@@ -1766,6 +1785,10 @@ impl WalWriter {
                                     Ok(()) => {
                                         if wal_observer::on() {
                                             wal_observer::append_ok(shard_id as u16);
+                                        }
+                                        // Coût physique de cet append établi : seule frontière de restitution des marges.
+                                        if let Some(c) = credit {
+                                            c.confirm(wal.rotations().append > rot0);
                                         }
                                         BYTES_WRITTEN[shard_id].fetch_add(
                                             records.iter().map(|r| r.wire_len()).sum::<u64>(),
@@ -1785,10 +1808,14 @@ impl WalWriter {
                                 wal_observer::skipped(shard_id as u16);
                             }
                         }
-                        Ok(WalMsg::Commit(records, pending)) => {
+                        Ok(WalMsg::Commit(records, pending, credit)) => {
                             let mut batch = vec![pending];
-                            let mut write = |records: Vec<solid_engine_core::record::Record>| {
+                            // Crédits en attente du fsync : confirmés seulement si append et sync ont réussi.
+                            let mut staged: Vec<(solid_engine_core::capacity::Credit, bool)> = Vec::new();
+                            let mut write = |records: Vec<solid_engine_core::record::Record>,
+                                             credit: Option<solid_engine_core::capacity::Credit>| {
                                 if slot.lock().unwrap().is_none() && !records.is_empty() {
+                                    let rot0 = wal.rotations().append;
                                     if let Err(e) = wal.append(&records) {
                                         if wal_observer::on() {
                                             wal_observer::append_err(shard_id as u16);
@@ -1798,26 +1825,29 @@ impl WalWriter {
                                         if wal_observer::on() {
                                             wal_observer::append_ok(shard_id as u16);
                                         }
+                                        if let Some(c) = credit {
+                                            staged.push((c, wal.rotations().append > rot0));
+                                        }
                                         LAG_WRITTEN[shard_id].store(wal.last_seq(), std::sync::atomic::Ordering::Relaxed);
                                     }
                                 } else if !records.is_empty() && wal_observer::on() {
                                     wal_observer::skipped(shard_id as u16);
                                 }
                             };
-                            write(records);
+                            write(records, credit);
                             // Group commit : on absorbe tout ce qui est déjà en file avant le fsync.
                             while batch.len() < 1024 {
                                 match rx.try_recv() {
-                                    Ok(WalMsg::Commit(r, p)) => {
+                                    Ok(WalMsg::Commit(r, p, c)) => {
                                         if wal_trace::on() {
                                             wal_trace::received(r.len());
                                         }
-                                        write(r);
+                                        write(r, c);
                                         batch.push(p);
                                     }
                                     Ok(other) => {
                                         // Le message reporté est compté ici ; la boucle ne le recompte pas (carry_none).
-                                        if let (true, WalMsg::Append(r)) = (wal_trace::on(), &other) {
+                                        if let (true, WalMsg::Append(r, _)) = (wal_trace::on(), &other) {
                                             wal_trace::received(r.len());
                                         }
                                         carry = Some(other);
@@ -1856,6 +1886,13 @@ impl WalWriter {
                                 .unwrap()
                                 .clone()
                                 .map(|e| io_failure("WAL failure", e));
+                            // Sans échec : coût confirmé. Sinon les crédits sont abandonnés, donc gelés (aucune restitution).
+                            if failure.is_none() {
+                                for (c, rotated) in staged.drain(..) {
+                                    c.confirm(rotated);
+                                }
+                            }
+                            drop(staged);
                             for p in batch.into_iter().flatten() {
                                 p(failure.as_ref());
                             }
@@ -2078,6 +2115,7 @@ pub(crate) struct Durable {
 fn open_shard(
     id: usize,
     cfg: &Arc<Config>,
+    capacity: Option<Arc<CapacityController>>,
 ) -> std::result::Result<(Shard, Option<Durable>), String> {
     let storage = &cfg.storage;
     if storage.durability == Durability::Memory {
@@ -2085,8 +2123,14 @@ fn open_shard(
     }
     let dir = Path::new(storage.data_dir.as_deref().unwrap()).join(format!("shard-{id}"));
     let started = Instant::now();
-    let (shard, wal) =
+    let (mut shard, wal) =
         recover_shard(&dir, id as u16, cfg.clone()).map_err(|e| format!("shard {id}: {e}"))?;
+    if let Some(c) = capacity {
+        // Octets déjà présents après recovery, comptés avant toute admission ; jamais tronqués.
+        let present: u64 = wal_observer::files(&dir).iter().filter(|(n, _)| n.starts_with("wal-")).map(|(_, l)| *l).sum();
+        c.add_initial(present);
+        shard.set_capacity(Some(c));
+    }
     wal_observer::init_from_env();
     if wal_observer::on() {
         wal_observer::rebase(id as u16, &dir);
@@ -2149,6 +2193,7 @@ pub(crate) fn flush(
 ) {
     let t_log = shard_phase::on().then(Instant::now);
     let records = shard.take_log();
+    let credit = shard.take_credit();
     let obs_bytes = if wal_observer::on() && durable.as_ref().is_some_and(|d| d.writer.is_some()) {
         records.iter().map(|r| r.wire_len()).sum::<u64>()
     } else {
@@ -2175,7 +2220,7 @@ pub(crate) fn flush(
                         let sid = (obs_bytes > 0).then(|| wal_observer::seal(shard.id(), obs_bytes));
                         let sent =
                             w.tx.as_ref()
-                                .is_some_and(|tx| tx.send(WalMsg::Commit(records, batch)).is_ok());
+                                .is_some_and(|tx| tx.send(WalMsg::Commit(records, batch, credit)).is_ok());
                         if !sent && obs_bytes > 0 {
                             wal_observer::dropped(shard.id(), obs_bytes, sid);
                         }
@@ -2201,7 +2246,7 @@ pub(crate) fn flush(
                     let sid = (obs_bytes > 0).then(|| wal_observer::seal(shard.id(), obs_bytes));
                     let sent =
                         w.tx.as_ref()
-                            .is_some_and(|tx| tx.send(WalMsg::Append(records)).is_ok());
+                            .is_some_and(|tx| tx.send(WalMsg::Append(records, credit)).is_ok());
                     if !sent && obs_bytes > 0 {
                         wal_observer::dropped(shard.id(), obs_bytes, sid);
                     }
@@ -2214,12 +2259,19 @@ pub(crate) fn flush(
                 }
             } else if let Some(wal) = d.wal.as_mut() {
                 if count > 0 {
+                    let rot0 = wal.rotations().append;
                     let mut r = wal.append(&records);
+                    let rotated = wal.rotations().append > rot0;
                     if d.mode == Durability::Strict && r.is_ok() {
                         r = wal.sync();
                     }
-                    if let Err(e) = r {
-                        *failed = Some(io_failure("WAL write failed", e));
+                    match r {
+                        Ok(()) => {
+                            if let Some(c) = credit {
+                                c.confirm(rotated);
+                            }
+                        }
+                        Err(e) => *failed = Some(io_failure("WAL write failed", e)),
                     }
                 }
             }
@@ -2474,10 +2526,11 @@ fn shard_thread(
     rx: Receiver<Cmd>,
     notifier: Arc<Notifier>,
     ready: std::sync::mpsc::Sender<std::result::Result<(), String>>,
+    capacity: Option<Arc<CapacityController>>,
 ) {
     pin_shard_thread(id);
     let mut gate = SpinGate::default();
-    let (mut shard, mut durable) = match open_shard(id, &cfg) {
+    let (mut shard, mut durable) = match open_shard(id, &cfg, capacity) {
         Ok(v) => {
             let _ = ready.send(Ok(()));
             v
