@@ -209,6 +209,10 @@ fn sync_dir(dir: &Path) -> io::Result<()> {
 /// `sync_dir` qui prouve la couverture des unlinks déjà publiés : capture AVANT, publication APRÈS succès.
 fn sync_dir_stamped(dir: &Path, clock: &DirSyncClock) -> io::Result<()> {
     let captured = clock.capture();
+    #[cfg(feature = "snapshot-fault-injection")]
+    if DIR_SYNC_FAIL.load(std::sync::atomic::Ordering::SeqCst) {
+        return Err(io::Error::other("injected sync_dir failure"));
+    }
     sync_dir(dir)?;
     clock.confirm_synced(captured);
     Ok(())
@@ -358,8 +362,23 @@ pub fn set_remove_fail_nth(n: u32) {
     REMOVE_FAIL_NTH.with(|c| c.set(n));
 }
 
+/// Injection tous threads (writer inclus) : `GLOBAL_REMOVE_FAIL = n` fait échouer la n-ième suppression suivante.
+#[cfg(feature = "snapshot-fault-injection")]
+#[doc(hidden)]
+pub static GLOBAL_REMOVE_FAIL: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+/// Injection : tout `sync_dir` instrumenté (rotation, publish, snapshot) échoue tant que ce drapeau est levé.
+#[cfg(feature = "snapshot-fault-injection")]
+#[doc(hidden)]
+pub static DIR_SYNC_FAIL: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
 #[cfg(feature = "snapshot-fault-injection")]
 fn remove_file_inj(path: &Path) -> io::Result<()> {
+    let global = GLOBAL_REMOVE_FAIL
+        .fetch_update(std::sync::atomic::Ordering::SeqCst, std::sync::atomic::Ordering::SeqCst, |n| n.checked_sub(1))
+        .is_ok_and(|prev| prev == 1);
+    if global {
+        return Err(io::Error::other("injected remove failure (global)"));
+    }
     let hit = REMOVE_FAIL_NTH.with(|c| match c.get() {
         0 => false,
         1 => {
