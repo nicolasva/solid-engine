@@ -16,6 +16,15 @@ use std::sync::atomic::{AtomicU64, Ordering::SeqCst};
 use std::sync::{Arc, Mutex};
 use std::time::Instant;
 
+fn mono_epoch() -> Instant {
+    static E: std::sync::OnceLock<Instant> = std::sync::OnceLock::new();
+    *E.get_or_init(Instant::now)
+}
+
+fn mono_us() -> u64 {
+    mono_epoch().elapsed().as_micros() as u64
+}
+
 /// Octets d'en-tête d'un segment, financés par chaque réservation susceptible de provoquer une rotation.
 pub const ROTATION_MARGIN: u64 = 8;
 /// Octets fixes d'un record Push sur disque (36 d'en-tête et CRC + 27 de champs), hors payload.
@@ -47,7 +56,8 @@ pub struct CapacityController {
     /// Génération de registre enregistrée par shard ; un jeton d'une autre génération est rejeté.
     gens: Mutex<HashMap<u16, u64>>,
     /// Âge (µs) du plus ancien crédit en attente de synchronisation, par shard (dernière mesure du writer).
-    oldest_pending_us: Mutex<HashMap<u16, u64>>,
+    /// Par shard : (instant monotone de la plus ancienne entrée en attente, nombre d'entrées).
+    oldest_pending_us: Mutex<HashMap<u16, (u64, u64)>>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -59,7 +69,10 @@ pub struct Diag {
     pub double_release_rejected: u64,
     /// Crédits de segments supprimés, en attente d'un `sync_dir` postérieur.
     pub pending_sync_bytes: u64,
+    /// Âge, calculé à la lecture, de la plus ancienne entrée en attente (0 si aucune : voir `pending_segments`).
     pub oldest_pending_sync_age_us: u64,
+    /// Nombre de segments supprimés en attente de preuve (distingue « aucun » d'un âge nul).
+    pub pending_segments: u64,
     /// Crédits conservés faute de preuve suffisante (identité indisponible ou incohérente).
     pub quarantined_bytes: u64,
     pub sync_proof_count: u64,
@@ -87,6 +100,7 @@ impl Diag {
 
 impl CapacityController {
     pub fn new(limit: u64) -> Arc<Self> {
+        mono_epoch();
         Arc::new(Self {
             limit,
             used: AtomicU64::new(0),
@@ -156,6 +170,12 @@ impl CapacityController {
 
     pub fn diag(&self) -> Diag {
         let (used, initial) = (self.used.load(SeqCst), self.initial.load(SeqCst));
+        // Un seul verrou, pris et relâché avant la construction du `Diag`.
+        let (pend_age, pend_n) = {
+            let now = mono_us();
+            let m = self.oldest_pending_us.lock().unwrap();
+            (m.values().map(|(since, _)| now.saturating_sub(*since)).max().unwrap_or(0), m.values().map(|(_, n)| *n).sum::<u64>())
+        };
         Diag {
             limit: self.limit,
             used,
@@ -170,7 +190,8 @@ impl CapacityController {
             release_rejected: self.release_rejected.load(SeqCst),
             double_release_rejected: self.double_release_rejected.load(SeqCst),
             pending_sync_bytes: self.pending_sync.load(SeqCst),
-            oldest_pending_sync_age_us: self.oldest_pending_us.lock().unwrap().values().copied().max().unwrap_or(0),
+            oldest_pending_sync_age_us: pend_age,
+            pending_segments: pend_n,
             quarantined_bytes: self.quarantined.load(SeqCst),
             sync_proof_count: self.sync_proofs.load(SeqCst),
             stale_proof: self.stale_proofs.load(SeqCst),
@@ -378,6 +399,7 @@ impl Ledger {
             e.state = SegState::Quarantined;
             self.ctl.quarantined.fetch_add(e.credited, SeqCst);
         }
+        self.publish_oldest();
     }
 
     /// Jetons des segments supprimés dont le stamp est couvert par la preuve. Une preuve d'une autre génération
@@ -414,16 +436,17 @@ impl Ledger {
     }
 
     fn publish_oldest(&self) {
-        let age = self
-            .entries
-            .values()
-            .filter_map(|e| match e.state {
-                SegState::PendingSync { since, .. } => Some(since.elapsed().as_micros() as u64),
-                _ => None,
-            })
-            .max()
-            .unwrap_or(0);
-        self.ctl.oldest_pending_us.lock().unwrap().insert(self.shard, age);
+        let mut pending = self.entries.values().filter_map(|e| match e.state {
+            SegState::PendingSync { since, .. } => Some(since),
+            _ => None,
+        });
+        let first = pending.next();
+        let (oldest, n) = pending.fold((first, first.is_some() as u64), |(o, n), s| (o.map(|o| o.min(s)), n + 1));
+        let mut m = self.ctl.oldest_pending_us.lock().unwrap();
+        match oldest {
+            Some(since) => m.insert(self.shard, (since.saturating_duration_since(mono_epoch()).as_micros() as u64, n)),
+            None => m.remove(&self.shard),
+        };
     }
 
     /// Somme des `credited` de toutes les entrées du registre (invariants de test).
@@ -466,6 +489,23 @@ mod tests {
         assert_eq!(t.iter().map(|t| t.bytes()).sum::<u64>(), 293);
         l.apply(t);
         assert_eq!((c.diag().used, c.diag().released_bytes, c.diag().credited_live), (0, 293, 0));
+    }
+
+    #[test]
+    fn pending_age_is_computed_at_read_and_cleared_on_release() {
+        let (c, mut l) = ledger(10_000);
+        c.add_initial(100);
+        l.on_open_segment(1, Some((1, 1)), 100);
+        assert_eq!((c.diag().pending_segments, c.diag().oldest_pending_sync_age_us), (0, 0));
+        l.on_unlinked(1, 1, Some((1, 1)), Some(100));
+        let (a, n) = (c.diag().oldest_pending_sync_age_us, c.diag().pending_segments);
+        std::thread::sleep(std::time::Duration::from_millis(30));
+        let b = c.diag().oldest_pending_sync_age_us;
+        assert_eq!(n, 1);
+        assert!(b >= a + 25_000, "l'âge croît à la lecture sans événement du writer ({a} -> {b})");
+        let t = l.release_due(&SyncProof::new(7, 0, 1));
+        l.apply(t);
+        assert_eq!((c.diag().pending_segments, c.diag().oldest_pending_sync_age_us), (0, 0));
     }
 
     #[test]
