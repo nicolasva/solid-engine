@@ -1651,7 +1651,7 @@ impl Drop for WalWriter {
 }
 
 impl WalWriter {
-    fn spawn(shard_id: usize, mut wal: Wal, sync_interval: Duration) -> Self {
+    fn spawn(shard_id: usize, mut wal: Wal, sync_interval: Duration, mut ledger: Option<solid_engine_core::capacity::Ledger>) -> Self {
         // File bornée : si le disque prend du retard, le shard est ralenti plutôt que la mémoire saturée.
         let (tx, rx) = std::sync::mpsc::sync_channel::<WalMsg>(65_536);
         let error = Arc::new(std::sync::Mutex::new(None::<String>));
@@ -1787,8 +1787,13 @@ impl WalWriter {
                                             wal_observer::append_ok(shard_id as u16);
                                         }
                                         // Coût physique de cet append établi : seule frontière de restitution des marges.
+                                        ledger_step(&mut ledger, &mut wal);
                                         if let Some(c) = credit {
-                                            c.confirm(wal.rotations().append > rot0);
+                                            let rotated = wal.rotations().append > rot0;
+                                            let conf = c.confirm(rotated);
+                                            if let Some(l) = ledger.as_mut() {
+                                                l.on_confirmed(wal.active_segment_first_seq(), conf);
+                                            }
                                         }
                                         BYTES_WRITTEN[shard_id].fetch_add(
                                             records.iter().map(|r| r.wire_len()).sum::<u64>(),
@@ -1811,7 +1816,7 @@ impl WalWriter {
                         Ok(WalMsg::Commit(records, pending, credit)) => {
                             let mut batch = vec![pending];
                             // Crédits en attente du fsync : confirmés seulement si append et sync ont réussi.
-                            let mut staged: Vec<(solid_engine_core::capacity::Credit, bool)> = Vec::new();
+                            let mut staged: Vec<(solid_engine_core::capacity::Credit, bool, u64)> = Vec::new();
                             let mut write = |records: Vec<solid_engine_core::record::Record>,
                                              credit: Option<solid_engine_core::capacity::Credit>| {
                                 if slot.lock().unwrap().is_none() && !records.is_empty() {
@@ -1825,8 +1830,9 @@ impl WalWriter {
                                         if wal_observer::on() {
                                             wal_observer::append_ok(shard_id as u16);
                                         }
+                                        ledger_step(&mut ledger, &mut wal);
                                         if let Some(c) = credit {
-                                            staged.push((c, wal.rotations().append > rot0));
+                                            staged.push((c, wal.rotations().append > rot0, wal.active_segment_first_seq()));
                                         }
                                         LAG_WRITTEN[shard_id].store(wal.last_seq(), std::sync::atomic::Ordering::Relaxed);
                                     }
@@ -1888,8 +1894,11 @@ impl WalWriter {
                                 .map(|e| io_failure("WAL failure", e));
                             // Sans échec : coût confirmé. Sinon les crédits sont abandonnés, donc gelés (aucune restitution).
                             if failure.is_none() {
-                                for (c, rotated) in staged.drain(..) {
-                                    c.confirm(rotated);
+                                for (c, rotated, active) in staged.drain(..) {
+                                    let conf = c.confirm(rotated);
+                                    if let Some(l) = ledger.as_mut() {
+                                        l.on_confirmed(active, conf);
+                                    }
                                 }
                             }
                             drop(staged);
@@ -1919,8 +1928,12 @@ impl WalWriter {
                                 wal_observer::snapshot_published(shard_id as u16);
                             }
                             match result {
-                                Ok(()) if slot.lock().unwrap().is_none() => match wal.snapshot_finish(snap_seq_inflight) {
+                                Ok(()) if slot.lock().unwrap().is_none() => {
+                                    // Une preuve obtenue par ce `publish` (ou une rotation) peut couvrir les unlinks précédents.
+                                    ledger_step(&mut ledger, &mut wal);
+                                    match wal.snapshot_finish(snap_seq_inflight) {
                                     Ok(()) => {
+                                        ledger_step(&mut ledger, &mut wal);
                                         if wal_observer::on() {
                                             wal_observer::snapshot_finished(shard_id as u16, None);
                                         }
@@ -1931,7 +1944,8 @@ impl WalWriter {
                                         snap_cnt(4);
                                         fail("WAL snapshot failed", e)
                                     }
-                                },
+                                    }
+                                }
                                 Ok(()) => {}
                                 Err(e) => {
                                     snap_cnt(4);
@@ -1974,6 +1988,7 @@ impl WalWriter {
                                 SNAP_COPY_LIVE.fetch_sub(copy, std::sync::atomic::Ordering::Relaxed);
                                 match snap_result {
                                     Ok(()) => {
+                                        ledger_step(&mut ledger, &mut wal);
                                         snap_cnt(3);
                                         due = None;
                                         LAG_SNAP[shard_id].store(wal.last_seq(), std::sync::atomic::Ordering::Relaxed);
@@ -2123,12 +2138,21 @@ fn open_shard(
     }
     let dir = Path::new(storage.data_dir.as_deref().unwrap()).join(format!("shard-{id}"));
     let started = Instant::now();
-    let (mut shard, wal) =
+    let (mut shard, mut wal) =
         recover_shard(&dir, id as u16, cfg.clone()).map_err(|e| format!("shard {id}: {e}"))?;
+    let mut ledger = None;
     if let Some(c) = capacity {
-        // Octets déjà présents après recovery, comptés avant toute admission ; jamais tronqués.
-        let present: u64 = wal_observer::files(&dir).iter().filter(|(n, _)| n.starts_with("wal-")).map(|(_, l)| *l).sum();
+        // Octets déjà présents après recovery, comptés avant toute admission ; jamais tronqués. Le registre part des
+        // mêmes mesures : chaque segment initial est crédité de sa longueur (déjà dans `used`).
+        let facts = wal.segment_facts().map_err(|e| format!("shard {id}: {e}"))?;
+        let present: u64 = facts.iter().map(|f| f.len).sum();
         c.add_initial(present);
+        let mut l = solid_engine_core::capacity::Ledger::new(c.clone(), id as u16, wal.gen());
+        for f in &facts {
+            l.on_open_segment(f.first_seq, f.ident, f.len);
+        }
+        wal.enable_segment_events();
+        ledger = Some(l);
         shard.set_capacity(Some(c));
     }
     wal_observer::init_from_env();
@@ -2150,6 +2174,7 @@ fn open_shard(
                 id,
                 wal,
                 Duration::from_millis(storage.sync_interval_ms),
+                ledger,
             )),
         )
     } else {
@@ -2166,6 +2191,29 @@ fn open_shard(
                 .map_or(storage.snapshot_single_flight, |v| v == "1"),
         }),
     ))
+}
+
+/// C1b-A : la restitution est expérimentale et désactivée par défaut (`SOLID_ENGINE_WAL_CAPACITY_RELEASE=1`, en plus de
+/// `SOLID_ENGINE_WAL_CAPACITY_BYTES`). Sans elle, le registre se tient à jour mais ne restitue jamais rien.
+fn capacity_release_enabled() -> bool {
+    std::env::var("SOLID_ENGINE_WAL_CAPACITY_RELEASE").is_ok_and(|v| v == "1")
+}
+
+/// Thread writer uniquement : applique au registre les événements de segment du WAL, puis restitue les crédits des
+/// segments dont l'unlink est couvert par une preuve de `sync_dir` postérieure. Jamais appelé après un échec.
+fn ledger_step(ledger: &mut Option<solid_engine_core::capacity::Ledger>, wal: &mut Wal) {
+    use solid_engine_storage::SegEvent;
+    let Some(l) = ledger.as_mut() else { return };
+    for ev in wal.drain_segment_events() {
+        match ev {
+            SegEvent::Created { first_seq, ident } => l.on_created(first_seq, ident),
+            SegEvent::Unlinked { first_seq, stamp, ident, len } => l.on_unlinked(first_seq, stamp, ident, len),
+        }
+    }
+    if l.has_pending() && capacity_release_enabled() {
+        let tokens = l.release_due(&wal.sync_proof());
+        l.apply(tokens);
+    }
 }
 
 #[cfg_attr(not(target_os = "linux"), allow(dead_code))]

@@ -162,6 +162,7 @@ pub struct Shard {
     /// C1 expérimental : contrôleur de capacité Push-only (None = comportement inchangé) et Push admis du lot en cours.
     capacity: Option<Arc<crate::capacity::CapacityController>>,
     tickets: u64,
+    ticket_bytes: u64,
 }
 
 impl Shard {
@@ -195,6 +196,7 @@ impl Shard {
             log: Vec::new(),
             capacity: None,
             tickets: 0,
+            ticket_bytes: 0,
         }
     }
 
@@ -215,7 +217,8 @@ impl Shard {
     /// Crédit des Push admis dans le lot retourné par `take_log` : à appeler juste après, sans mutation entre les deux.
     pub fn take_credit(&mut self) -> Option<crate::capacity::Credit> {
         let n = std::mem::take(&mut self.tickets);
-        self.capacity.as_ref().and_then(|c| crate::capacity::Credit::new(c.clone(), n))
+        let bytes = std::mem::take(&mut self.ticket_bytes);
+        self.capacity.as_ref().and_then(|c| crate::capacity::Credit::new(c.clone(), n, bytes))
     }
 
     /// Applique une mutation et la journalise : un seul chemin pour le live et le replay.
@@ -470,6 +473,7 @@ impl Shard {
                     return Err(EngineError::new(ErrorCode::Overloaded, "wal_capacity_exhausted"));
                 }
                 self.tickets += 1;
+                self.ticket_bytes += crate::capacity::PUSH_FIXED + req.payload.len() as u64;
             }
         }
         let max_attempts =

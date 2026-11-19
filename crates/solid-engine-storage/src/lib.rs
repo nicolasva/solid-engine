@@ -24,6 +24,38 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Instant;
 
+pub mod dirsync;
+use dirsync::DirSyncClock;
+use solid_engine_core::capacity::SyncProof;
+
+/// Incarnation de `Wal` : compteur du processus (jamais persisté), lié aux preuves de synchronisation.
+static WAL_GEN: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+
+/// Événement de segment consigné pour le registre de capacité (C1b-A), seulement si `enable_segment_events`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum SegEvent {
+    Created { first_seq: u64, ident: Option<(u64, u64)> },
+    /// `ident` et `len` viennent d'un `stat` pris juste avant l'unlink ; `stamp` = rang de l'unlink (DirSyncClock).
+    Unlinked { first_seq: u64, stamp: u64, ident: Option<(u64, u64)>, len: Option<u64> },
+}
+
+/// Segment WAL présent sur disque (ouverture du registre).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SegmentFact {
+    pub first_seq: u64,
+    pub len: u64,
+    pub ident: Option<(u64, u64)>,
+}
+
+#[cfg(unix)]
+fn ident_of(m: &fs::Metadata) -> Option<(u64, u64)> {
+    use std::os::unix::fs::MetadataExt;
+    Some((m.dev(), m.ino()))
+}
+#[cfg(not(unix))]
+fn ident_of(_: &fs::Metadata) -> Option<(u64, u64)> {
+    None
+}
 const SEGMENT_MAGIC: &[u8; 8] = b"SEWAL\0\0\x01";
 const SNAPSHOT_MAGIC: &[u8; 8] = b"SESNAP\0\x02";
 const RECORD_HEADER_LEN: usize = 32;
@@ -172,6 +204,14 @@ pub fn lock_data_dir(dir: &Path, shard_count: usize) -> Result<DataDirLock, Stor
 
 fn sync_dir(dir: &Path) -> io::Result<()> {
     File::open(dir)?.sync_all()
+}
+
+/// `sync_dir` qui prouve la couverture des unlinks déjà publiés : capture AVANT, publication APRÈS succès.
+fn sync_dir_stamped(dir: &Path, clock: &DirSyncClock) -> io::Result<()> {
+    let captured = clock.capture();
+    sync_dir(dir)?;
+    clock.confirm_synced(captured);
+    Ok(())
 }
 
 fn segment_name(first_seq: u64) -> String {
@@ -376,6 +416,8 @@ pub struct SnapshotJob {
     dir: PathBuf,
     shard_id: u16,
     pub seq: u64,
+    /// Horloge de preuve du `Wal` d'origine (même répertoire) : le `sync_dir` du worker peut servir de preuve.
+    clock: Arc<DirSyncClock>,
 }
 
 impl SnapshotJob {
@@ -426,7 +468,7 @@ impl SnapshotJob {
         boundary(9)?;
         let sev = phase_trace::sev_start();
         if diag != DIAG_SKIP_SYNC {
-            sync_dir(&self.dir)?;
+            sync_dir_stamped(&self.dir, &self.clock)?;
         }
         phase_trace::sev_end(1, self.shard_id, sev);
         lap.lap(phase_trace::PUB_DIRSYNC);
@@ -454,6 +496,12 @@ pub struct Wal {
     retain_generations: u8,
     /// Rotations de segment réalisées par cette instance (lecture seule, aucun effet sur la rotation).
     rotations: WalRotations,
+    /// C1b-A : incarnation, horloge de preuve, rang des unlinks de segments et événements consignés.
+    gen: u64,
+    clock: Arc<DirSyncClock>,
+    unlinks_done: u64,
+    track_events: bool,
+    events: Vec<SegEvent>,
 }
 
 /// Compteurs monotones de segments créés par rotation, par origine : `append` (rotation de sécurité dans `append`,
@@ -917,6 +965,66 @@ impl Wal {
         self.rotations
     }
 
+    /// C1b-A : active la consignation des événements de segment (désactivée par défaut, sans effet sur le WAL).
+    pub fn enable_segment_events(&mut self) {
+        self.track_events = true;
+    }
+
+    /// Événements de segment consignés depuis le dernier appel (créations et unlinks réussis, dans l'ordre).
+    pub fn drain_segment_events(&mut self) -> Vec<SegEvent> {
+        std::mem::take(&mut self.events)
+    }
+
+    /// Incarnation de cette instance (lie les preuves et les jetons ; compteur du processus, jamais persisté).
+    pub fn gen(&self) -> u64 {
+        self.gen
+    }
+
+    /// `first_seq` du segment actif.
+    pub fn active_segment_first_seq(&self) -> u64 {
+        self.segment_first_seq
+    }
+
+    /// Preuve courante : tous les unlinks de stamp <= `stamp` précèdent le début d'un `sync_dir` réussi.
+    pub fn sync_proof(&self) -> SyncProof {
+        SyncProof::new(self.gen, self.shard_id, self.clock.synced())
+    }
+
+    /// Segments WAL présents (longueur, identité physique), pour initialiser le registre après la récupération.
+    pub fn segment_facts(&self) -> io::Result<Vec<SegmentFact>> {
+        let mut out = Vec::new();
+        for (first_seq, path) in list(&self.dir, "wal-", ".log")? {
+            let m = fs::metadata(&path)?;
+            out.push(SegmentFact { first_seq, len: m.len(), ident: ident_of(&m) });
+        }
+        Ok(out)
+    }
+
+    fn note_created(&mut self, first_seq: u64) {
+        if self.track_events {
+            let ident = fs::metadata(self.dir.join(segment_name(first_seq))).ok().as_ref().and_then(ident_of);
+            self.events.push(SegEvent::Created { first_seq, ident });
+        }
+    }
+
+    /// Unlink d'un segment WAL. Le stamp n'est attribué et publié qu'APRÈS le succès de l'unlink, par ce seul
+    /// propriétaire de `&mut Wal` : l'ordre numérique des stamps est l'ordre effectif des suppressions.
+    fn remove_segment(&mut self, first_seq: u64, path: &Path) -> io::Result<()> {
+        let md = if self.track_events { fs::metadata(path).ok() } else { None };
+        remove_file_inj(path)?;
+        self.unlinks_done += 1;
+        self.clock.publish(self.unlinks_done);
+        if self.track_events {
+            self.events.push(SegEvent::Unlinked {
+                first_seq,
+                stamp: self.unlinks_done,
+                ident: md.as_ref().and_then(ident_of),
+                len: md.as_ref().map(|m| m.len()),
+            });
+        }
+        Ok(())
+    }
+
     /// Octets du segment actif (en-tête compris).
     pub fn active_segment_bytes(&self) -> u64 {
         self.segment_bytes
@@ -926,10 +1034,11 @@ impl Wal {
     /// `segment_first_seq` et `segment_bytes` ne changent qu'après le succès complet de `create_segment`.
     fn rotate_segment(&mut self, first_seq: u64) -> io::Result<()> {
         self.sync()?;
-        self.file = create_segment(&self.dir, first_seq)?;
+        self.file = create_segment(&self.dir, first_seq, Some(&self.clock))?;
         self.segment_first_seq = first_seq;
         self.segment_bytes = SEGMENT_MAGIC.len() as u64;
         self.rotations.append += 1;
+        self.note_created(first_seq);
         Ok(())
     }
 
@@ -963,7 +1072,7 @@ impl Wal {
         if diag_mode() == 0 {
             for pair in segments.windows(2) {
                 if pair[1].0 <= seq + 1 {
-                    remove_file_inj(&pair[0].1)?;
+                    self.remove_segment(pair[0].0, &pair[0].1)?;
                 }
             }
         } else {
@@ -1000,7 +1109,7 @@ impl Wal {
         let segments = list(&self.dir, "wal-", ".log")?;
         for pair in segments.windows(2) {
             if pair[1].0 <= boundary + 1 {
-                remove_file_inj(&pair[0].1)?;
+                self.remove_segment(pair[0].0, &pair[0].1)?;
             }
         }
         Ok(())
@@ -1038,7 +1147,7 @@ impl Wal {
             return Ok(None);
         }
         span.finish();
-        Ok(Some(SnapshotJob { dir: self.dir.clone(), shard_id: self.shard_id, seq }))
+        Ok(Some(SnapshotJob { dir: self.dir.clone(), shard_id: self.shard_id, seq, clock: self.clock.clone() }))
     }
 
     /// Fin d'un snapshot dont `publish` a réussi : rotation du segment actif puis suppression des segments
@@ -1055,11 +1164,12 @@ impl Wal {
             self.sync()?;
             lap.lap(phase_trace::FIN_SYNC);
             let rot = phase_trace::rot_start();
-            self.file = create_segment(&self.dir, new_first)?;
+            self.file = create_segment(&self.dir, new_first, Some(&self.clock))?;
             self.segment_first_seq = new_first;
             self.segment_bytes = SEGMENT_MAGIC.len() as u64;
             WAL_ROTATIONS_SNAPSHOT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
             self.rotations.snapshot += 1;
+            self.note_created(new_first);
             lap.lap(phase_trace::FIN_ROTATE);
             phase_trace::rot_end(self.shard_id, rot);
         }
@@ -1119,17 +1229,18 @@ impl Wal {
         timer.lap(3);
         lap.lap(phase_trace::PUB_RENAME);
         boundary(9)?;
-        sync_dir(&self.dir)?;
+        sync_dir_stamped(&self.dir, &self.clock)?;
         timer.lap(4);
         lap.lap(phase_trace::PUB_DIRSYNC);
 
         let new_first = seq + 1;
         if new_first != self.segment_first_seq && self.rotation_due() {
-            self.file = create_segment(&self.dir, new_first)?;
+            self.file = create_segment(&self.dir, new_first, Some(&self.clock))?;
             self.segment_first_seq = new_first;
             self.segment_bytes = SEGMENT_MAGIC.len() as u64;
             WAL_ROTATIONS_SNAPSHOT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
             self.rotations.snapshot += 1;
+            self.note_created(new_first);
         }
         timer.lap(5);
         lap.lap(phase_trace::FIN_ROTATE);
@@ -1144,7 +1255,7 @@ impl Wal {
     }
 }
 
-fn create_segment(dir: &Path, first_seq: u64) -> io::Result<File> {
+fn create_segment(dir: &Path, first_seq: u64, clock: Option<&DirSyncClock>) -> io::Result<File> {
     let mut lap = phase_trace::Lap::start();
     let path = dir.join(segment_name(first_seq));
     let mut f = OpenOptions::new().create(true).write(true).truncate(true).open(&path)?;
@@ -1154,7 +1265,10 @@ fn create_segment(dir: &Path, first_seq: u64) -> io::Result<File> {
     f.sync_all()?;
     lap.lap(phase_trace::SEG_SYNC);
     rot_boundary(8)?;
-    sync_dir(dir)?;
+    match clock {
+        Some(c) => sync_dir_stamped(dir, c)?,
+        None => sync_dir(dir)?,
+    }
     lap.lap(phase_trace::SEG_DIRSYNC);
     drop(f);
     let f = OpenOptions::new().append(true).open(path)?;
@@ -1471,7 +1585,7 @@ pub(crate) fn recover_shard_with(
             let bytes = valid_len.max(SEGMENT_MAGIC.len()) as u64;
             (OpenOptions::new().append(true).open(path)?, first, bytes)
         }
-        None => (create_segment(dir, expected)?, expected, SEGMENT_MAGIC.len() as u64),
+        None => (create_segment(dir, expected, None)?, expected, SEGMENT_MAGIC.len() as u64),
     };
     let (rotate_bytes, hard_bytes) = rotation_from_env();
     let retain_generations = retain_generations_from_env()?;
@@ -1489,6 +1603,11 @@ pub(crate) fn recover_shard_with(
         hard_bytes,
         retain_generations,
         rotations: WalRotations::default(),
+        gen: WAL_GEN.fetch_add(1, std::sync::atomic::Ordering::Relaxed),
+        clock: Arc::new(DirSyncClock::new()),
+        unlinks_done: 0,
+        track_events: false,
+        events: Vec::new(),
     };
 
     // Invalidation durable des réservations de l'ancienne incarnation avant toute attribution.
