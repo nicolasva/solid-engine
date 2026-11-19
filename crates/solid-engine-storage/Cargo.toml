@@ -20,3 +20,9 @@ snapshot-fault-injection = []
 wal-diagnostics = []
 # Variantes diagnostiques de publication des snapshots (E9-H2) : durabilité NON garantie, jamais en production.
 diag-publish = []
+
+[target.'cfg(loom)'.dependencies]
+loom = "0.7"
+
+[lints.rust]
+unexpected_cfgs = { level = "warn", check-cfg = ['cfg(loom)'] }
