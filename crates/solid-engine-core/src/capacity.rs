@@ -327,6 +327,10 @@ pub struct CapacityController {
     release_rejected: AtomicU64,
     double_release_rejected: AtomicU64,
     pending_sync: AtomicU64,
+    /// C1b-V3-A : `pending_sync` ventilé par shard (écrit seulement par le ledger propriétaire ; lu uniquement au refus).
+    pending_by_shard: Mutex<HashMap<u16, Arc<AtomicU64>>>,
+    /// Demandes de sync adressées à un shard autre que celui qui a subi le refus.
+    sync_requests_foreign: AtomicU64,
     quarantined: AtomicU64,
     sync_proofs: AtomicU64,
     stale_proofs: AtomicU64,
@@ -401,6 +405,7 @@ pub struct Diag {
     pub explicit_sync_failures: u64,
     pub sync_skipped: u64,
     pub explicit_send_failures: u64,
+    pub sync_requests_foreign: u64,
     /// Attribution des refus : avec crédits en attente ; récupérables (pending ≥ déficit) ; encore épuisés après un barrier.
     pub refused_with_pending: u64,
     pub refused_recoverable_by_sync: u64,
@@ -463,6 +468,8 @@ impl CapacityController {
             release_rejected: AtomicU64::new(0),
             double_release_rejected: AtomicU64::new(0),
             pending_sync: AtomicU64::new(0),
+            pending_by_shard: Mutex::new(HashMap::new()),
+            sync_requests_foreign: AtomicU64::new(0),
             quarantined: AtomicU64::new(0),
             sync_proofs: AtomicU64::new(0),
             stale_proofs: AtomicU64::new(0),
@@ -568,7 +575,7 @@ impl CapacityController {
             self.refused_after_sync.fetch_add(1, SeqCst);
         }
         if recoverable && self.explicit.load(SeqCst) {
-            self.request_sync(shard);
+            self.request_sync_donors(shard);
         } else if !recoverable && self.pressure.load(SeqCst) && self.explicit.load(SeqCst) {
             self.consider_pressure(shard, pending, deficit);
         }
@@ -611,6 +618,39 @@ impl CapacityController {
     /// État de pression d'un shard (créé à la demande).
     pub fn pressure_handle(&self, shard: u16) -> Arc<ShardPressure> {
         self.pressure_shards.lock().unwrap().entry(shard).or_insert_with(|| Arc::new(ShardPressure::new())).clone()
+    }
+
+    /// C1b-V3-A : la capacité est globale, le pending est détenu par shard et seul le writer propriétaire peut le
+    /// restituer. Sollicite tous les shards ayant du pending (décroissant), un par un, sans arrêt anticipé : une demande
+    /// peut échouer ou ne produire aucune preuve valide. Chemin de refus uniquement ; single-flight et backoff par shard.
+    fn request_sync_donors(self: &Arc<Self>, refused: u16) {
+        let mut donors: Vec<(u16, u64)> = self
+            .pending_by_shard
+            .lock()
+            .unwrap()
+            .iter()
+            .map(|(s, b)| (*s, b.load(SeqCst)))
+            .filter(|(_, b)| *b > 0)
+            .collect();
+        donors.sort_by(|a, b| b.1.cmp(&a.1).then(a.0.cmp(&b.0)));
+        if donors.is_empty() {
+            // Compteur par shard en retard sur le global : comportement antérieur.
+            self.request_sync(refused);
+            return;
+        }
+        for (s, _) in donors {
+            if s != refused {
+                self.sync_requests_foreign.fetch_add(1, SeqCst);
+            }
+            self.request_sync(s);
+        }
+    }
+
+    /// Pending observé par shard (diagnostic et tests).
+    pub fn pending_by_shard(&self) -> Vec<(u16, u64)> {
+        let mut v: Vec<_> = self.pending_by_shard.lock().unwrap().iter().map(|(s, b)| (*s, b.load(SeqCst))).collect();
+        v.sort();
+        v
     }
 
     fn request_sync(self: &Arc<Self>, shard: u16) {
@@ -678,6 +718,7 @@ impl CapacityController {
             explicit_sync_failures: self.explicit_sync_failures.load(SeqCst),
             sync_skipped: self.sync_skipped.load(SeqCst),
             explicit_send_failures: self.explicit_send_failures.load(SeqCst),
+            sync_requests_foreign: self.sync_requests_foreign.load(SeqCst),
             refused_with_pending: self.refused_with_pending.load(SeqCst),
             refused_recoverable_by_sync: self.refused_recoverable.load(SeqCst),
             refused_still_exhausted_after_sync: self.refused_after_sync.load(SeqCst),
@@ -852,6 +893,7 @@ pub struct Ledger {
     /// Vrai pendant l'enregistrement des unlinks d'un snapshot sous pression (attribution des restitutions).
     attribute_pressure: bool,
     pressure: Arc<ShardPressure>,
+    pending: Arc<AtomicU64>,
     published_snap_seq: Option<u64>,
 }
 
@@ -859,6 +901,7 @@ impl Ledger {
     pub fn new(ctl: Arc<CapacityController>, shard: u16, gen: u64) -> Self {
         ctl.gens.lock().unwrap().insert(shard, gen);
         let pressure = ctl.pressure_handle(shard);
+        let pending = ctl.pending_by_shard.lock().unwrap().entry(shard).or_default().clone();
         Self {
             ctl,
             shard,
@@ -869,6 +912,7 @@ impl Ledger {
             last_stamp_seen: 0,
             attribute_pressure: false,
             pressure,
+            pending,
             published_snap_seq: None,
         }
     }
@@ -935,6 +979,7 @@ impl Ledger {
         if verified {
             e.state = SegState::PendingSync { stamp, since: Instant::now() };
             self.ctl.pending_sync.fetch_add(e.credited, SeqCst);
+            self.pending.fetch_add(e.credited, SeqCst);
             if self.attribute_pressure {
                 e.by_pressure = true;
                 self.ctl.p_unlinked.fetch_add(e.credited, SeqCst);
@@ -967,6 +1012,7 @@ impl Ledger {
         for i in due {
             let e = self.entries.remove(&i).unwrap();
             self.ctl.pending_sync.fetch_sub(e.credited, SeqCst);
+            self.pending.fetch_sub(e.credited, SeqCst);
             if e.credited > 0 {
                 out.push(ReleaseToken { shard: self.shard, gen: self.gen, bytes: e.credited, pressure: e.by_pressure });
             }
