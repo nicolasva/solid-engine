@@ -1170,6 +1170,15 @@ impl Wal {
         Some(self.last_seq())
     }
 
+    /// R_2 : borne après deux snapshots supplémentaires (S2 puis S3). Avec deux générations et un snapshot existant,
+    /// S3 aurait pour borne S2, dont la séquence est au moins `last_seq` actuel ; sinon identique à `reclaim_bound`.
+    pub fn reclaim_bound_two_steps(&self) -> Option<u64> {
+        if diag_mode() != 0 {
+            return None;
+        }
+        Some(self.last_seq())
+    }
+
     /// Séquence du dernier snapshot dont la publication a été confirmée (`snapshot_finish`).
     pub fn durable_snapshot_seq(&self) -> u64 {
         self.snapshot_seq
