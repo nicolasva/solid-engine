@@ -35,6 +35,69 @@ pub fn push_cost(payload_len: usize) -> u64 {
     PUSH_FIXED + payload_len as u64 + ROTATION_MARGIN
 }
 
+/// Émetteur non bloquant d'une demande `DirSync` vers le writer ; renvoie faux si le message n'a pas pu être posté.
+pub type SyncSender = Box<dyn Fn(SyncGuard) -> bool + Send + Sync>;
+
+/// État de la demande de synchronisation d'un shard : au plus une en vol, identifiée par `request_id`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SyncState {
+    Idle,
+    Requested { request_id: u64 },
+}
+
+struct Gate {
+    state: SyncState,
+    next_id: u64,
+    /// Instant monotone (µs depuis l'époque du processus) avant lequel aucune nouvelle demande n'est postée.
+    next_allowed_us: u64,
+}
+
+/// Back-off expérimental après un `sync_dir` explicite échoué.
+const SYNC_BACKOFF_US: u64 = 50_000;
+
+/// Garde de la demande en vol : possédée par le message `DirSync`, donc par le chemin qui le traite. `finish` ou `Drop`
+/// (message abandonné, envoi échoué, writer arrêté) remettent l'état à Idle, mais seulement si `request_id` est encore la
+/// demande courante : une ancienne garde n'efface jamais une demande plus récente.
+#[must_use]
+pub struct SyncGuard {
+    ctl: Arc<CapacityController>,
+    shard: u16,
+    request_id: u64,
+    finished: bool,
+}
+
+impl SyncGuard {
+    pub fn request_id(&self) -> u64 {
+        self.request_id
+    }
+
+    /// Fin de traitement : `backoff` après un échec de `sync_dir`.
+    pub fn finish(mut self, backoff: bool) {
+        self.release(backoff);
+        self.finished = true;
+    }
+
+    fn release(&self, backoff: bool) {
+        let mut gates = self.ctl.gates.lock().unwrap();
+        if let Some(g) = gates.get_mut(&self.shard) {
+            if g.state == (SyncState::Requested { request_id: self.request_id }) {
+                g.state = SyncState::Idle;
+                if backoff {
+                    g.next_allowed_us = mono_us() + SYNC_BACKOFF_US;
+                }
+            }
+        }
+    }
+}
+
+impl Drop for SyncGuard {
+    fn drop(&mut self) {
+        if !self.finished {
+            self.release(false);
+        }
+    }
+}
+
 pub struct CapacityController {
     limit: u64,
     used: AtomicU64,
@@ -58,6 +121,22 @@ pub struct CapacityController {
     /// Âge (µs) du plus ancien crédit en attente de synchronisation, par shard (dernière mesure du writer).
     /// Par shard : (instant monotone de la plus ancienne entrée en attente, nombre d'entrées).
     oldest_pending_us: Mutex<HashMap<u16, (u64, u64)>>,
+    /// C1b-B (désactivé par défaut) : `sync_dir` explicite sous pression de capacité, jamais hors flag.
+    explicit: std::sync::atomic::AtomicBool,
+    gates: Mutex<HashMap<u16, Gate>>,
+    senders: Mutex<HashMap<u16, Arc<SyncSender>>>,
+    sync_requests: AtomicU64,
+    sync_coalesced: AtomicU64,
+    sync_backoff_skips: AtomicU64,
+    explicit_syncs: AtomicU64,
+    explicit_sync_failures: AtomicU64,
+    sync_skipped: AtomicU64,
+    explicit_send_failures: AtomicU64,
+    refused_with_pending: AtomicU64,
+    refused_recoverable: AtomicU64,
+    refused_after_sync: AtomicU64,
+    barrier_epoch: AtomicU64,
+    last_refusal_epoch: AtomicU64,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -78,6 +157,19 @@ pub struct Diag {
     pub sync_proof_count: u64,
     pub stale_proof: u64,
     pub illegal_transition: u64,
+    /// C1b-B : demandes de `sync_dir` explicite acceptées (single-flight), refusées car déjà en vol, ou retenues par le back-off.
+    pub explicit_sync_requests: u64,
+    pub sync_coalesced: u64,
+    pub sync_backoff_skips: u64,
+    /// `sync_dir` explicites réellement exécutés / échoués / évités (rien à synchroniser) / envois impossibles.
+    pub explicit_syncs: u64,
+    pub explicit_sync_failures: u64,
+    pub sync_skipped: u64,
+    pub explicit_send_failures: u64,
+    /// Attribution des refus : avec crédits en attente ; récupérables (pending ≥ déficit) ; encore épuisés après un barrier.
+    pub refused_with_pending: u64,
+    pub refused_recoverable_by_sync: u64,
+    pub refused_still_exhausted_after_sync: u64,
     pub limit: u64,
     pub used: u64,
     /// Octets WAL présents à l'ouverture, hors Push contrôlés.
@@ -120,6 +212,21 @@ impl CapacityController {
             illegal_transitions: AtomicU64::new(0),
             gens: Mutex::new(HashMap::new()),
             oldest_pending_us: Mutex::new(HashMap::new()),
+            explicit: std::sync::atomic::AtomicBool::new(std::env::var("SOLID_ENGINE_WAL_CAPACITY_EXPLICIT_SYNC").is_ok_and(|v| v == "1")),
+            gates: Mutex::new(HashMap::new()),
+            senders: Mutex::new(HashMap::new()),
+            sync_requests: AtomicU64::new(0),
+            sync_coalesced: AtomicU64::new(0),
+            sync_backoff_skips: AtomicU64::new(0),
+            explicit_syncs: AtomicU64::new(0),
+            explicit_sync_failures: AtomicU64::new(0),
+            sync_skipped: AtomicU64::new(0),
+            explicit_send_failures: AtomicU64::new(0),
+            refused_with_pending: AtomicU64::new(0),
+            refused_recoverable: AtomicU64::new(0),
+            refused_after_sync: AtomicU64::new(0),
+            barrier_epoch: AtomicU64::new(0),
+            last_refusal_epoch: AtomicU64::new(0),
         })
     }
 
@@ -168,6 +275,76 @@ impl CapacityController {
         }
     }
 
+    /// Appelé par le shard au refus de capacité (déjà décidé, avant toute mutation) : attribue le refus, puis, seulement si
+    /// les crédits en attente couvrent le déficit, demande au writer un `sync_dir` explicite. Aucune I/O, aucune attente.
+    pub fn on_refusal(self: &Arc<Self>, shard: u16, payload_len: usize) {
+        let pending = self.pending_sync.load(SeqCst);
+        let deficit = (self.used.load(SeqCst) + push_cost(payload_len)).saturating_sub(self.limit);
+        let recoverable = pending > 0 && pending >= deficit;
+        if pending > 0 {
+            self.refused_with_pending.fetch_add(1, SeqCst);
+        }
+        if recoverable {
+            self.refused_recoverable.fetch_add(1, SeqCst);
+        }
+        let epoch = self.barrier_epoch.load(SeqCst);
+        if self.last_refusal_epoch.swap(epoch, SeqCst) != epoch && !recoverable {
+            self.refused_after_sync.fetch_add(1, SeqCst);
+        }
+        if recoverable && self.explicit.load(SeqCst) {
+            self.request_sync(shard);
+        }
+    }
+
+    fn request_sync(self: &Arc<Self>, shard: u16) {
+        let Some(sender) = self.senders.lock().unwrap().get(&shard).cloned() else { return };
+        let guard = {
+            let mut gates = self.gates.lock().unwrap();
+            let gate = gates.entry(shard).or_insert(Gate { state: SyncState::Idle, next_id: 0, next_allowed_us: 0 });
+            if matches!(gate.state, SyncState::Requested { .. }) {
+                self.sync_coalesced.fetch_add(1, SeqCst);
+                return;
+            }
+            if mono_us() < gate.next_allowed_us {
+                self.sync_backoff_skips.fetch_add(1, SeqCst);
+                return;
+            }
+            gate.next_id += 1;
+            gate.state = SyncState::Requested { request_id: gate.next_id };
+            SyncGuard { ctl: self.clone(), shard, request_id: gate.next_id, finished: false }
+        };
+        self.sync_requests.fetch_add(1, SeqCst);
+        // Si l'envoi échoue, le message (donc la garde) est abandonné : retour à Idle par `Drop`, sans back-off.
+        if !sender(guard) {
+            self.explicit_send_failures.fetch_add(1, SeqCst);
+        }
+    }
+
+    /// Enregistre l'émetteur non bloquant du writer du shard (`try_send`). À vider à l'arrêt côté appelant.
+    pub fn register_sync_sender(&self, shard: u16, f: SyncSender) {
+        self.senders.lock().unwrap().insert(shard, Arc::new(f));
+    }
+
+    pub fn explicit_sync_enabled(&self) -> bool {
+        self.explicit.load(SeqCst)
+    }
+
+    #[doc(hidden)]
+    pub fn set_explicit_sync(&self, on: bool) {
+        self.explicit.store(on, SeqCst);
+    }
+
+    pub fn sync_state(&self, shard: u16) -> SyncState {
+        self.gates.lock().unwrap().get(&shard).map_or(SyncState::Idle, |g| g.state)
+    }
+
+    #[doc(hidden)]
+    pub fn force_idle_for_test(&self, shard: u16) {
+        if let Some(g) = self.gates.lock().unwrap().get_mut(&shard) {
+            g.state = SyncState::Idle;
+        }
+    }
+
     pub fn diag(&self) -> Diag {
         let (used, initial) = (self.used.load(SeqCst), self.initial.load(SeqCst));
         // Un seul verrou, pris et relâché avant la construction du `Diag`.
@@ -177,6 +354,16 @@ impl CapacityController {
             (m.values().map(|(since, _)| now.saturating_sub(*since)).max().unwrap_or(0), m.values().map(|(_, n)| *n).sum::<u64>())
         };
         Diag {
+            explicit_sync_requests: self.sync_requests.load(SeqCst),
+            sync_coalesced: self.sync_coalesced.load(SeqCst),
+            sync_backoff_skips: self.sync_backoff_skips.load(SeqCst),
+            explicit_syncs: self.explicit_syncs.load(SeqCst),
+            explicit_sync_failures: self.explicit_sync_failures.load(SeqCst),
+            sync_skipped: self.sync_skipped.load(SeqCst),
+            explicit_send_failures: self.explicit_send_failures.load(SeqCst),
+            refused_with_pending: self.refused_with_pending.load(SeqCst),
+            refused_recoverable_by_sync: self.refused_recoverable.load(SeqCst),
+            refused_still_exhausted_after_sync: self.refused_after_sync.load(SeqCst),
             limit: self.limit,
             used,
             initial,
@@ -431,6 +618,29 @@ impl Ledger {
         out
     }
 
+    /// Résultat d'un `DirSync` traité par le writer : `did_io` faux = rien à synchroniser (preuve déjà acquise).
+    pub fn note_explicit_done(&self, did_io: bool) {
+        use std::sync::atomic::Ordering::SeqCst;
+        if did_io {
+            self.ctl.explicit_syncs.fetch_add(1, SeqCst);
+            self.ctl.barrier_epoch.fetch_add(1, SeqCst);
+        } else {
+            self.ctl.sync_skipped.fetch_add(1, SeqCst);
+        }
+    }
+
+    pub fn note_explicit_failed(&self) {
+        self.ctl.explicit_sync_failures.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+    }
+
+    pub fn note_explicit_skipped(&self) {
+        self.ctl.sync_skipped.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+    }
+
+    pub fn controller(&self) -> &Arc<CapacityController> {
+        &self.ctl
+    }
+
     pub fn has_pending(&self) -> bool {
         self.entries.values().any(|e| matches!(e.state, SegState::PendingSync { .. }))
     }
@@ -506,6 +716,149 @@ mod tests {
         let t = l.release_due(&SyncProof::new(7, 0, 1));
         l.apply(t);
         assert_eq!((c.diag().pending_segments, c.diag().oldest_pending_sync_age_us), (0, 0));
+    }
+
+    fn pending_ledger() -> (Arc<CapacityController>, Ledger, Arc<Mutex<Vec<SyncGuard>>>) {
+        let (c, mut l) = ledger(10_000);
+        c.set_explicit_sync(true);
+        c.add_initial(100);
+        l.on_open_segment(1, Some((1, 1)), 100);
+        l.on_unlinked(1, 1, Some((1, 1)), Some(100));
+        let stash = Arc::new(Mutex::new(Vec::new()));
+        let s2 = stash.clone();
+        c.register_sync_sender(0, Box::new(move |g| {
+            s2.lock().unwrap().push(g);
+            true
+        }));
+        (c, l, stash)
+    }
+
+    #[test]
+    fn single_flight_coalesces_a_storm_of_refusals() {
+        let (c, _l, stash) = pending_ledger();
+        for _ in 0..1000 {
+            c.on_refusal(0, 32);
+        }
+        let d = c.diag();
+        assert_eq!((stash.lock().unwrap().len(), d.explicit_sync_requests, d.sync_coalesced), (1, 1, 999));
+        assert_eq!(d.refused_recoverable_by_sync, 1000);
+    }
+
+    #[test]
+    fn no_request_without_recoverable_pending_or_without_flag() {
+        let (c, _l, stash) = pending_ledger();
+        c.set_explicit_sync(false);
+        c.on_refusal(0, 32);
+        assert!(stash.lock().unwrap().is_empty());
+        let (c2, _l2) = ledger(10_000); // aucun pending
+        c2.set_explicit_sync(true);
+        c2.on_refusal(0, 32);
+        assert_eq!(c2.diag().explicit_sync_requests, 0);
+        // pending insuffisant pour couvrir le déficit : pas d'I/O inutile.
+        let (c3, _l3, stash3) = pending_ledger();
+        c3.add_initial(20_000); // used >> limit : déficit > pending
+        c3.on_refusal(0, 32);
+        assert!(stash3.lock().unwrap().is_empty());
+        assert_eq!(c3.diag().refused_with_pending, 1);
+        assert_eq!(c3.diag().refused_recoverable_by_sync, 0);
+    }
+
+    #[test]
+    fn send_failure_and_abandoned_message_return_to_idle_without_backoff() {
+        let (c, _l, _stash) = pending_ledger();
+        c.register_sync_sender(0, Box::new(|_g| false)); // message (donc garde) abandonné
+        c.on_refusal(0, 32);
+        assert_eq!((c.sync_state(0), c.diag().explicit_send_failures), (SyncState::Idle, 1));
+        c.on_refusal(0, 32); // nouvelle demande immédiate : aucun back-off après un simple échec d'envoi
+        assert_eq!((c.diag().explicit_sync_requests, c.diag().sync_backoff_skips), (2, 0));
+    }
+
+    #[test]
+    fn failed_sync_backs_off_then_allows_a_new_request() {
+        let (c, _l, stash) = pending_ledger();
+        c.on_refusal(0, 32);
+        let g = stash.lock().unwrap().pop().unwrap();
+        g.finish(true);
+        assert_eq!(c.sync_state(0), SyncState::Idle);
+        c.on_refusal(0, 32);
+        assert_eq!((stash.lock().unwrap().len(), c.diag().sync_backoff_skips), (0, 1));
+        std::thread::sleep(std::time::Duration::from_millis(60));
+        c.on_refusal(0, 32);
+        assert_eq!(stash.lock().unwrap().len(), 1);
+    }
+
+    #[test]
+    fn stale_guard_never_clears_a_newer_request() {
+        let (c, _l, stash) = pending_ledger();
+        c.on_refusal(0, 32);
+        let old = stash.lock().unwrap().pop().unwrap();
+        assert_eq!(c.sync_state(0), SyncState::Requested { request_id: old.request_id() });
+        c.force_idle_for_test(0);
+        c.on_refusal(0, 32);
+        let newer = stash.lock().unwrap().pop().unwrap();
+        assert!(newer.request_id() > old.request_id());
+        drop(old); // ancienne garde : ne doit rien effacer
+        assert_eq!(c.sync_state(0), SyncState::Requested { request_id: newer.request_id() });
+        newer.finish(false);
+        assert_eq!(c.sync_state(0), SyncState::Idle);
+    }
+
+    #[test]
+    fn diag_age_and_count_are_one_snapshot() {
+        let (c, mut l) = ledger(1 << 30);
+        let c2 = c.clone();
+        let stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let s2 = stop.clone();
+        let reader = std::thread::spawn(move || {
+            while !s2.load(std::sync::atomic::Ordering::Relaxed) {
+                let d = c2.diag();
+                assert!(!(d.oldest_pending_sync_age_us > 0 && d.pending_segments == 0), "âge sans segment");
+            }
+        });
+        for i in 1..=2000u64 {
+            c.add_initial(10);
+            l.on_open_segment(i, Some((1, i)), 10);
+            l.on_unlinked(i, i, Some((1, i)), Some(10));
+            let t = l.release_due(&SyncProof::new(7, 0, i));
+            l.apply(t);
+        }
+        stop.store(true, std::sync::atomic::Ordering::Relaxed);
+        reader.join().unwrap();
+        assert_eq!(c.diag().pending_segments, 0);
+    }
+
+    /// Message `DirSync` encore en file quand le writer s'arrête : la destruction de la file libère le single-flight.
+    #[test]
+    fn queued_message_destroyed_at_writer_shutdown_returns_to_idle() {
+        let (c, _l, _stash) = pending_ledger();
+        let (tx, rx) = std::sync::mpsc::sync_channel::<SyncGuard>(8);
+        c.register_sync_sender(0, Box::new(move |g| tx.try_send(g).is_ok()));
+        let before = c.diag();
+        c.on_refusal(0, 32); // A est postée, jamais traitée
+        let a_id = match c.sync_state(0) {
+            SyncState::Requested { request_id } => request_id,
+            s => panic!("attendu Requested, obtenu {s:?}"),
+        };
+        c.on_refusal(0, 32); // coalescée tant que A est en file
+        assert_eq!(c.diag().explicit_sync_requests - before.explicit_sync_requests, 1);
+        drop(rx); // le writer s'arrête : la file et le message A sont détruits
+        assert_eq!(c.sync_state(0), SyncState::Idle);
+        let d = c.diag();
+        assert_eq!((d.explicit_syncs, d.explicit_sync_failures, d.released_bytes), (0, 0, before.released_bytes));
+        assert_eq!(d.pending_sync_bytes, before.pending_sync_bytes, "aucun crédit restitué");
+        assert_eq!(c.diag().sync_backoff_skips, 0, "destruction sans back-off");
+        // Nouvelle demande B (sender de remplacement), puis destruction tardive d'une ancienne garde A' : B intacte.
+        let stash = Arc::new(Mutex::new(Vec::new()));
+        let s2 = stash.clone();
+        c.register_sync_sender(0, Box::new(move |g| { s2.lock().unwrap().push(g); true }));
+        c.on_refusal(0, 32);
+        let b = stash.lock().unwrap().pop().unwrap();
+        assert!(b.request_id() > a_id);
+        let old = SyncGuard { ctl: c.clone(), shard: 0, request_id: a_id, finished: false };
+        drop(old);
+        assert_eq!(c.sync_state(0), SyncState::Requested { request_id: b.request_id() });
+        drop(b);
+        assert_eq!(c.sync_state(0), SyncState::Idle);
     }
 
     #[test]
