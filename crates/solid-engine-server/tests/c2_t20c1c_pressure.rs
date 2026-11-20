@@ -857,3 +857,54 @@ fn r2_flag_off_changes_nothing() {
         let _ = std::fs::remove_dir_all(&root);
     });
 }
+
+/// V3-T2 : S3 réussit réellement et restitue un montant POSITIF mais inférieur au déficit d'un gros Push. Caractérise
+/// la classification réelle (`finish` : `released > 0` => plan terminé, pas bloqué) et l'absence de boucle ensuite.
+#[test]
+fn r2_s3_succeeds_but_recovery_insufficient_for_big_push() {
+    r2_env(|| {
+        let init = init_bytes("r2i");
+        let root = dir("r2i");
+        let e = start(&root, Durability::Strict, init + 95 * 260, 0);
+        let big = |id: u128| PushRequest { payload: vec![7; 30_000], ..req(id) };
+        let mut next = 1u128;
+        e.push(req(next)).unwrap();
+        next += 1;
+        let held = e.claim(1, 600_000, 0).unwrap().expect("job réservé");
+        let res = Reservation { job_id: held.job_id, reservation_id: held.reservation_id, fencing_token: held.fencing_token };
+        drive_to_waiting(&e, &mut next);
+        assert!(e.push(big(5_000_000)).is_err(), "le gros Push est refusé pendant l'attente");
+        let before = diag(&e);
+        let deficit = before.used + solid_engine_core::capacity::push_cost(30_000) - before.limit;
+        assert_eq!((before.pressure_plans_started, before.pressure_s3_started, before.capacity_snapshots_completed), (1, 0, 2));
+        e.ack(res).unwrap(); // record réel (non financé) : débloque S3
+        let d = wait_for(&e, "plan non terminé", |d| d.pressure_plans_completed + d.pressure_plans_blocked >= 1);
+        let got = d.released_bytes - before.released_bytes;
+        println!("V3-T2 déficit {deficit}, restitué {got}, {d:?}");
+        assert_eq!((d.pressure_s3_started, d.capacity_snapshots_completed, d.pressure_failed), (1, 3, 0), "S3 a réellement réussi");
+        assert!(got > 0 && got < deficit, "restitution positive mais insuffisante : {got} < {deficit}");
+        assert_eq!(d.pending_sync_bytes, 0);
+        println!("V3-T2 classification : completed={} blocked={}", d.pressure_plans_completed, d.pressure_plans_blocked);
+        assert!(e.push(big(5_000_001)).is_err(), "le gros Push reste refusé");
+        let refused = (0..100u128).filter(|i| e.push(big(6_000_000 + i)).is_err()).count();
+        std::thread::sleep(Duration::from_millis(500));
+        settle(&e);
+        let d2 = diag(&e);
+        println!("V3-T2 après 100 refus : refus {refused} {d2:?}");
+        assert_eq!(refused, 100);
+        assert_eq!(d2.pressure_plans_started, d.pressure_plans_started, "aucun nouveau plan R2");
+        assert_eq!((d2.pressure_s3_started, d2.capacity_snapshots_completed, d2.released_bytes), (d.pressure_s3_started, d.capacity_snapshots_completed, d.released_bytes));
+        // les workers progressent : un Claim sur un job prêt écrit un record, puis de nouveaux refus ne relancent rien
+        assert!(e.claim(1, 600_000, 0).unwrap().is_some(), "le worker progresse et écrit un record réel");
+        let refused = (0..100u128).filter(|i| e.push(big(7_000_000 + i)).is_err()).count();
+        std::thread::sleep(Duration::from_millis(300));
+        settle(&e);
+        let d3 = diag(&e);
+        println!("V3-T2 après record + 100 refus : refus {refused} {d3:?}");
+        assert_eq!((d3.capacity_snapshots_completed, d3.released_bytes), (d.capacity_snapshots_completed, d.released_bytes));
+        assert!((8_000_000..8_000_050u128).filter(|i| e.push(req(*i)).is_ok()).count() > 0, "les petits Push sont de nouveau admis");
+        no_accounting_anomaly(&diag(&e));
+        e.shutdown();
+        let _ = std::fs::remove_dir_all(&root);
+    });
+}
