@@ -371,6 +371,11 @@ pub static GLOBAL_REMOVE_FAIL: std::sync::atomic::AtomicU32 = std::sync::atomic:
 #[doc(hidden)]
 pub static DIR_SYNC_FAIL: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
+/// Injection ciblée : `n` > 0 fait échouer les `n` prochains `sync_dir_barrier` explicites qui devraient faire une I/O.
+#[cfg(feature = "snapshot-fault-injection")]
+#[doc(hidden)]
+pub static EXPLICIT_BARRIER_FAIL: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+
 #[cfg(feature = "snapshot-fault-injection")]
 fn remove_file_inj(path: &Path) -> io::Result<()> {
     let global = GLOBAL_REMOVE_FAIL
@@ -1015,6 +1020,13 @@ impl Wal {
         if self.clock.published() <= self.clock.synced() {
             return Ok(false);
         }
+        #[cfg(feature = "snapshot-fault-injection")]
+        if EXPLICIT_BARRIER_FAIL
+            .fetch_update(std::sync::atomic::Ordering::SeqCst, std::sync::atomic::Ordering::SeqCst, |n| n.checked_sub(1))
+            .is_ok()
+        {
+            return Err(io::Error::other("injected explicit barrier failure"));
+        }
         sync_dir_stamped(&self.dir, &self.clock)?;
         Ok(true)
     }
@@ -1142,6 +1154,20 @@ impl Wal {
             }
         }
         Ok(())
+    }
+
+    /// C1c : borne de séquence qu'utiliserait `remove_covered` après un nouveau snapshot, estimée de façon conservatrice
+    /// (une borne trop basse ne fait que sous-estimer les segments supprimables). `None` : aucune suppression
+    /// (mode diagnostic). Une génération : la séquence du nouveau snapshot, au moins `last_seq` ; deux générations :
+    /// le snapshot précédent, ou le nouveau s'il n'y en a pas.
+    pub fn reclaim_bound(&self) -> Option<u64> {
+        if diag_mode() != 0 {
+            return None;
+        }
+        if self.retain_generations >= 2 && self.snapshot_seq > 0 {
+            return Some(self.snapshot_seq);
+        }
+        Some(self.last_seq())
     }
 
     /// Séquence du dernier snapshot dont la publication a été confirmée (`snapshot_finish`).

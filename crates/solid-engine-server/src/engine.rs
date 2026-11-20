@@ -206,6 +206,21 @@ impl Engine {
     pub fn start_with_capacity(cfg: Config, capacity: Option<u64>) -> std::result::Result<Arc<Self>, String> {
         cfg.validate()?;
         let capacity = capacity.filter(|_| cfg.storage.durability != Durability::Memory).map(CapacityController::new);
+        if let Some(c) = capacity.as_ref().filter(|c| c.pressure_enabled()) {
+            // Le contrôleur est global : une demande locale à un shard ne peut pas prouver qu'elle libère de la capacité
+            // pour un autre. Le snapshot sous pression est donc inactif au-delà d'un shard, et sans ses prérequis.
+            let reason = if cfg.engine.shards != 1 {
+                Some("plus d'un shard")
+            } else if !(c.explicit_sync_enabled() && capacity_release_enabled()) {
+                Some("SOLID_ENGINE_WAL_CAPACITY_RELEASE=1 et SOLID_ENGINE_WAL_CAPACITY_EXPLICIT_SYNC=1 requis")
+            } else {
+                None
+            };
+            if let Some(r) = reason {
+                eprintln!("snapshot sous pression de capacité désactivé : {r}");
+                c.set_pressure(false);
+            }
+        }
         let cfg = Arc::new(cfg);
         let lock = match (&cfg.storage.durability, &cfg.storage.data_dir) {
             (Durability::Memory, _) | (_, None) => None,
@@ -259,6 +274,11 @@ impl Engine {
             direct: Mutex::new(direct),
             capacity,
         }))
+    }
+
+    /// C1c : le snapshot sous pression de capacité est-il réellement actif (flag, un seul shard, prérequis) ?
+    pub fn capacity_pressure_active(&self) -> bool {
+        self.capacity.as_ref().is_some_and(|c| c.pressure_enabled())
     }
 
     /// Diagnostic du contrôleur C1 (None si désactivé).
@@ -1694,6 +1714,49 @@ impl WalWriter {
                 let mut inflight = false;
                 let mut snap_seq_inflight = 0u64;
                 let mut pending_snap: Option<(Vec<u8>, u64)> = None;
+                // C1c : cycle de snapshot sous pression pris en charge par ce writer (identifiant du cycle).
+                let mut pressure_ticket: Option<u64> = None;
+                macro_rules! pressure_take {
+                    () => {
+                        if pressure_ticket.is_none() {
+                            pressure_ticket = ledger.as_ref().and_then(|l| l.pressure().inflight_cycle());
+                        }
+                    };
+                }
+                macro_rules! pressure_done {
+                    ($ok:expr) => {
+                        if let (Some(id), Some(l)) = (pressure_ticket.take(), ledger.as_ref()) {
+                            l.pressure().finish(l.controller(), id, $ok);
+                        }
+                    };
+                }
+                // Après la suppression des segments par le snapshot : preuve `sync_dir` explicite, puis fin du cycle.
+                // Aucun crédit n'est rendu ailleurs que par `ledger_step` (preuve postérieure à l'unlink).
+                macro_rules! pressure_complete {
+                    () => {
+                        if pressure_ticket.is_some() {
+                            if let Some(l) = ledger.as_mut() {
+                                l.set_pressure_attribution(false);
+                            }
+                            if capacity_release_enabled() && ledger.as_ref().is_some_and(|l| l.has_pending()) {
+                                match wal.sync_dir_barrier() {
+                                    Ok(did_io) => {
+                                        if let Some(l) = ledger.as_ref() {
+                                            l.note_explicit_done(did_io);
+                                        }
+                                        ledger_step(&mut ledger, &mut wal);
+                                    }
+                                    Err(_) => {
+                                        if let Some(l) = ledger.as_ref() {
+                                            l.note_explicit_failed();
+                                        }
+                                    }
+                                }
+                            }
+                            pressure_done!(true);
+                        }
+                    };
+                }
                 macro_rules! start_snapshot {
                     ($state:expr, $upto:expr) => {{
                         let state: Vec<u8> = $state;
@@ -1703,7 +1766,10 @@ impl WalWriter {
                             wal_observer::snapshot_start(shard_id as u16, state.len());
                         }
                         match wal.snapshot_begin(upto) {
-                            Ok(None) => snapshot_release(shard_id, state, Some(&writer_flag)),
+                            Ok(None) => {
+                                pressure_done!(false);
+                                snapshot_release(shard_id, state, Some(&writer_flag))
+                            }
                             Ok(Some(job)) => {
                                 snap_cnt(2);
                                 due = None;
@@ -1919,6 +1985,7 @@ impl WalWriter {
                         }
                         Ok(WalMsg::Snapshot(state)) if worker => {
                             snap_cnt(0);
+                            pressure_take!();
                             // Frontière de l'état reçu : voir « INVARIANT DE CAPTURE » à l'encodage (writer = ordre du canal).
                             let upto = wal.last_seq();
                             if slot.lock().unwrap().is_some() {
@@ -1942,9 +2009,15 @@ impl WalWriter {
                                 Ok(()) if slot.lock().unwrap().is_none() => {
                                     // Une preuve obtenue par ce `publish` (ou une rotation) peut couvrir les unlinks précédents.
                                     ledger_step(&mut ledger, &mut wal);
+                                    if pressure_ticket.is_some() {
+                                        if let Some(l) = ledger.as_mut() {
+                                            l.set_pressure_attribution(true);
+                                        }
+                                    }
                                     match wal.snapshot_finish(snap_seq_inflight) {
                                     Ok(()) => {
                                         ledger_step(&mut ledger, &mut wal);
+                                        pressure_complete!();
                                         if wal_observer::on() {
                                             wal_observer::snapshot_finished(shard_id as u16, None);
                                         }
@@ -1953,13 +2026,18 @@ impl WalWriter {
                                     }
                                     Err(e) => {
                                         snap_cnt(4);
+                                        if let Some(l) = ledger.as_mut() {
+                                            l.set_pressure_attribution(false);
+                                        }
+                                        pressure_done!(false);
                                         fail("WAL snapshot failed", e)
                                     }
                                     }
                                 }
-                                Ok(()) => {}
+                                Ok(()) => pressure_done!(false),
                                 Err(e) => {
                                     snap_cnt(4);
+                                    pressure_done!(false);
                                     fail("WAL snapshot failed", e)
                                 }
                             }
@@ -2005,6 +2083,7 @@ impl WalWriter {
                         }
                         Ok(WalMsg::Snapshot(state)) => {
                             snap_cnt(0);
+                            pressure_take!();
                             if slot.lock().unwrap().is_none() {
                                 snap_cnt(2);
                                 let t0 = wal_trace::on().then(Instant::now);
@@ -2020,6 +2099,11 @@ impl WalWriter {
                                     wal_observer::snapshot_start(shard_id as u16, state.len());
                                 }
                                 let inline_before = wal_observer::on().then(|| wal_observer::dir_files(shard_id as u16));
+                                if pressure_ticket.is_some() {
+                                    if let Some(l) = ledger.as_mut() {
+                                        l.set_pressure_attribution(true);
+                                    }
+                                }
                                 let snap_result = wal.snapshot(&state);
                                 if let (Ok(()), Some(b)) = (&snap_result, inline_before) {
                                     wal_observer::snapshot_finished(shard_id as u16, Some(b));
@@ -2028,12 +2112,17 @@ impl WalWriter {
                                 match snap_result {
                                     Ok(()) => {
                                         ledger_step(&mut ledger, &mut wal);
+                                        pressure_complete!();
                                         snap_cnt(3);
                                         due = None;
                                         LAG_SNAP[shard_id].store(wal.last_seq(), std::sync::atomic::Ordering::Relaxed);
                                     }
                                     Err(e) => {
                                         snap_cnt(4);
+                                        if let Some(l) = ledger.as_mut() {
+                                            l.set_pressure_attribution(false);
+                                        }
+                                        pressure_done!(false);
                                         fail("WAL snapshot failed", e)
                                     }
                                 }
@@ -2243,7 +2332,9 @@ fn capacity_release_enabled() -> bool {
 fn ledger_step(ledger: &mut Option<solid_engine_core::capacity::Ledger>, wal: &mut Wal) {
     use solid_engine_storage::SegEvent;
     let Some(l) = ledger.as_mut() else { return };
+    let mut changed = false;
     for ev in wal.drain_segment_events() {
+        changed = true;
         match ev {
             SegEvent::Created { first_seq, ident } => l.on_created(first_seq, ident),
             SegEvent::Unlinked { first_seq, stamp, ident, len } => l.on_unlinked(first_seq, stamp, ident, len),
@@ -2252,6 +2343,10 @@ fn ledger_step(ledger: &mut Option<solid_engine_core::capacity::Ledger>, wal: &m
     if l.has_pending() && capacity_release_enabled() {
         let tokens = l.release_due(&wal.sync_proof());
         l.apply(tokens);
+        changed = true;
+    }
+    if l.controller().pressure_enabled() {
+        l.publish_pressure(wal.last_seq(), wal.durable_snapshot_seq(), wal.reclaim_bound(), changed);
     }
 }
 
@@ -2374,7 +2469,12 @@ pub(crate) fn flush(
         // suit sa fin, puis le compteur repart de zéro.
         let busy = d.single_flight
             && d.writer.as_ref().is_some_and(|w| w.snapshot_in_flight.load(std::sync::atomic::Ordering::Acquire));
-        let due_now = failed.is_none() && every > 0 && d.since_snapshot >= every && !busy;
+        // C1c : un refus de capacité a demandé un snapshot ; exécuté ici même sans nouveau record, et seulement si aucun
+        // snapshot n'est en vol (le cycle suit alors exactement celui-ci).
+        let pressure_due = failed.is_none()
+            && shard.pressure().is_some_and(|(_, p)| p.wanted())
+            && d.writer.as_ref().is_some_and(|w| !w.snapshot_in_flight.load(std::sync::atomic::Ordering::Acquire));
+        let due_now = (failed.is_none() && every > 0 && d.since_snapshot >= every && !busy) || pressure_due;
         SNAP_BACKLOG_NOW[shard.id() as usize].store(d.since_snapshot, std::sync::atomic::Ordering::Relaxed);
         if due_now {
             SNAP_BACKLOG_MAX.fetch_max(d.since_snapshot, std::sync::atomic::Ordering::Relaxed);
@@ -2386,6 +2486,7 @@ pub(crate) fn flush(
             SNAP_DEFERRED_BY_SHARD[shard.id() as usize].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         }
         if due_now && admitted {
+            let pressure_cycle = if pressure_due { shard.pressure().and_then(|(c, p)| p.begin(c)) } else { None };
             let t_snap = Instant::now();
             let enc = SNAP_ENCODING.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1;
             SNAP_ENCODING_MAX.fetch_max(enc, std::sync::atomic::Ordering::Relaxed);
@@ -2441,7 +2542,12 @@ pub(crate) fn flush(
             wal_trace::snapshot(t_snap.elapsed());
             match result {
                 Ok(()) => d.since_snapshot = 0,
-                Err(e) => *failed = Some(io_failure("snapshot failed", e)),
+                Err(e) => {
+                    if let (Some(id), Some((c, p))) = (pressure_cycle, shard.pressure()) {
+                        p.finish(c, id, false);
+                    }
+                    *failed = Some(io_failure("snapshot failed", e));
+                }
             }
         }
         if failed.is_none() {
