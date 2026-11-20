@@ -12,7 +12,7 @@
 //! preuve ou registre ne survit à un redémarrage, tout est reconstruit depuis les fichiers.
 
 use std::collections::{BTreeMap, HashMap};
-use std::sync::atomic::{AtomicU64, AtomicU8, Ordering::SeqCst};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicU8, Ordering::SeqCst};
 use std::sync::{Arc, Mutex};
 use std::time::Instant;
 
@@ -102,6 +102,11 @@ const P_IDLE: u8 = 0;
 const P_WANTED: u8 = 1;
 const P_INFLIGHT: u8 = 2;
 const P_COOLDOWN: u8 = 3;
+/// R_2 : S2 terminé sans restitution, en attente d'un record neuf (non bloquant : simples lectures atomiques).
+const P_WAITING: u8 = 4;
+const PLAN_NONE: u8 = 0;
+const PLAN_S2: u8 = 1;
+const PLAN_S3: u8 = 2;
 /// Back-off d'un cycle sans progrès : 50 ms doublés à chaque échec consécutif, plafonné à 2 s.
 const PRESSURE_BACKOFF_BASE_US: u64 = 50_000;
 const PRESSURE_BACKOFF_MAX_US: u64 = 2_000_000;
@@ -121,6 +126,14 @@ pub struct ShardPressure {
     reclaimable: AtomicU64,
     last_seq: AtomicU64,
     snap_seq: AtomicU64,
+    /// R_2 : crédits supprimables après deux snapshots supplémentaires (S2 puis S3), segment actif exclu.
+    reclaimable2: AtomicU64,
+    plan: AtomicU8,
+    /// Un refus a eu lieu pendant l'attente : le déficit persiste, S3 est utile.
+    waiting_refused: AtomicBool,
+    /// Plan terminé sans récupération : aucun nouveau plan tant que `last_seq` n'a pas dépassé `block_seq`.
+    has_block: AtomicBool,
+    block_seq: AtomicU64,
 }
 
 impl ShardPressure {
@@ -135,6 +148,68 @@ impl ShardPressure {
             reclaimable: AtomicU64::new(0),
             last_seq: AtomicU64::new(0),
             snap_seq: AtomicU64::new(0),
+            reclaimable2: AtomicU64::new(0),
+            plan: AtomicU8::new(PLAN_NONE),
+            waiting_refused: AtomicBool::new(false),
+            has_block: AtomicBool::new(false),
+            block_seq: AtomicU64::new(0),
+        }
+    }
+
+    /// Thread du shard : S3 est prêt (S2 terminé, refus observé depuis, record neuf publié par le writer).
+    pub fn s3_ready(&self) -> bool {
+        use std::sync::atomic::Ordering::Relaxed;
+        self.state.load(SeqCst) == P_WAITING
+            && self.waiting_refused.load(SeqCst)
+            && self.last_seq.load(Relaxed) > self.snap_seq.load(Relaxed)
+    }
+
+    /// Thread du shard : `Waiting -> InFlight` pour S3.
+    pub fn begin_s3(&self, ctl: &CapacityController) -> Option<u64> {
+        self.state.compare_exchange(P_WAITING, P_INFLIGHT, SeqCst, SeqCst).ok()?;
+        self.released_at_begin.store(ctl.p_released.load(SeqCst), SeqCst);
+        ctl.p_s3_started.fetch_add(1, SeqCst);
+        Some(self.cycle.fetch_add(1, SeqCst) + 1)
+    }
+
+    /// Plan R_2 en attente d'un record neuf : le shard doit se réveiller périodiquement (sans autre commande).
+    pub fn waiting(&self) -> bool {
+        self.state.load(SeqCst) == P_WAITING
+    }
+
+    pub fn publish_reclaimable2(&self, bytes: u64) {
+        self.reclaimable2.store(bytes, SeqCst);
+    }
+
+    /// Plan R_2 : démarre S2 (état `Wanted`) sauf si un plan précédent s'est terminé sans récupération et qu'aucun
+    /// record neuf n'est apparu depuis.
+    fn request_plan(&self, ctl: &CapacityController) {
+        use std::sync::atomic::Ordering::Relaxed;
+        if self.has_block.load(SeqCst) && self.last_seq.load(Relaxed) <= self.block_seq.load(SeqCst) {
+            ctl.p_plan_block_skips.fetch_add(1, SeqCst);
+            return;
+        }
+        if self.state.load(SeqCst) == P_COOLDOWN && mono_us() >= self.cooldown_until_us.load(SeqCst) {
+            let _ = self.state.compare_exchange(P_COOLDOWN, P_IDLE, SeqCst, SeqCst);
+        }
+        match self.state.load(SeqCst) {
+            P_IDLE => {
+                self.plan.store(PLAN_S2, SeqCst);
+                self.wanted_since_us.store(mono_us(), SeqCst);
+                if self.state.compare_exchange(P_IDLE, P_WANTED, SeqCst, SeqCst).is_ok() {
+                    self.has_block.store(false, SeqCst);
+                    ctl.p_requests.fetch_add(1, SeqCst);
+                    ctl.p_plans_started.fetch_add(1, SeqCst);
+                } else {
+                    ctl.p_coalesced.fetch_add(1, SeqCst);
+                }
+            }
+            P_COOLDOWN => {
+                ctl.p_cooldown_skips.fetch_add(1, SeqCst);
+            }
+            _ => {
+                ctl.p_coalesced.fetch_add(1, SeqCst);
+            }
         }
     }
 
@@ -172,11 +247,31 @@ impl ShardPressure {
             ctl.p_cycle_us_total.fetch_add(us, SeqCst);
             ctl.p_cycle_us_last.store(us, SeqCst);
             self.streak.store(0, SeqCst);
+            if self.plan.swap(PLAN_NONE, SeqCst) != PLAN_NONE {
+                ctl.p_plans_completed.fetch_add(1, SeqCst);
+            }
             self.state.store(P_IDLE, SeqCst);
             return;
         }
         if ok {
             ctl.p_no_progress.fetch_add(1, SeqCst);
+        }
+        match self.plan.load(SeqCst) {
+            PLAN_S2 if ok => {
+                // S2 n'a rien rendu (borne = snapshot précédent) : attente d'un record neuf, sans back-off.
+                self.plan.store(PLAN_S3, SeqCst);
+                self.waiting_refused.store(false, SeqCst);
+                self.state.store(P_WAITING, SeqCst);
+                return;
+            }
+            PLAN_NONE => {}
+            _ => {
+                // S3 sans récupération, ou échec d'une étape : blocage structurel pour ce déficit.
+                self.plan.store(PLAN_NONE, SeqCst);
+                self.block_seq.store(self.last_seq.load(std::sync::atomic::Ordering::Relaxed), SeqCst);
+                self.has_block.store(true, SeqCst);
+                ctl.p_plans_blocked.fetch_add(1, SeqCst);
+            }
         }
         let n = self.streak.fetch_add(1, SeqCst).min(6);
         let delay = (PRESSURE_BACKOFF_BASE_US << n).min(PRESSURE_BACKOFF_MAX_US);
@@ -268,6 +363,11 @@ pub struct CapacityController {
     p_completed: AtomicU64,
     p_failed: AtomicU64,
     p_no_progress: AtomicU64,
+    p_plans_started: AtomicU64,
+    p_s3_started: AtomicU64,
+    p_plans_completed: AtomicU64,
+    p_plans_blocked: AtomicU64,
+    p_plan_block_skips: AtomicU64,
     p_unlinked: AtomicU64,
     p_released: AtomicU64,
     p_cycle_us_total: AtomicU64,
@@ -316,6 +416,11 @@ pub struct Diag {
     pub capacity_snapshots_completed: u64,
     pub pressure_failed: u64,
     pub pressure_no_progress: u64,
+    pub pressure_plans_started: u64,
+    pub pressure_s3_started: u64,
+    pub pressure_plans_completed: u64,
+    pub pressure_plans_blocked: u64,
+    pub pressure_plan_block_skips: u64,
     /// Crédits des segments supprimés par ces snapshots (en attente de preuve) puis octets effectivement restitués.
     pub pressure_unlinked_bytes: u64,
     pub capacity_snapshot_released_bytes: u64,
@@ -389,6 +494,11 @@ impl CapacityController {
             p_completed: AtomicU64::new(0),
             p_failed: AtomicU64::new(0),
             p_no_progress: AtomicU64::new(0),
+            p_plans_started: AtomicU64::new(0),
+            p_s3_started: AtomicU64::new(0),
+            p_plans_completed: AtomicU64::new(0),
+            p_plans_blocked: AtomicU64::new(0),
+            p_plan_block_skips: AtomicU64::new(0),
             p_unlinked: AtomicU64::new(0),
             p_released: AtomicU64::new(0),
             p_cycle_us_total: AtomicU64::new(0),
@@ -470,15 +580,23 @@ impl CapacityController {
     fn consider_pressure(&self, shard: u16, pending: u64, deficit: u64) {
         let Some(p) = self.pressure_shards.lock().unwrap().get(&shard).cloned() else { return };
         use std::sync::atomic::Ordering::Relaxed;
+        if p.waiting() {
+            p.waiting_refused.store(true, SeqCst);
+            self.p_coalesced.fetch_add(1, SeqCst);
+            return;
+        }
         if p.last_seq.load(Relaxed) <= p.snap_seq.load(Relaxed) {
             self.p_no_new_records.fetch_add(1, SeqCst);
             return;
         }
-        if p.reclaimable.load(SeqCst) < deficit.saturating_sub(pending) {
+        let need = deficit.saturating_sub(pending);
+        if p.reclaimable.load(SeqCst) >= need {
+            p.request(self);
+        } else if p.reclaimable2.load(SeqCst) >= need {
+            p.request_plan(self);
+        } else {
             self.p_insufficient.fetch_add(1, SeqCst);
-            return;
         }
-        p.request(self);
     }
 
     pub fn pressure_enabled(&self) -> bool {
@@ -571,6 +689,11 @@ impl CapacityController {
             capacity_snapshots_completed: self.p_completed.load(SeqCst),
             pressure_failed: self.p_failed.load(SeqCst),
             pressure_no_progress: self.p_no_progress.load(SeqCst),
+            pressure_plans_started: self.p_plans_started.load(SeqCst),
+            pressure_s3_started: self.p_s3_started.load(SeqCst),
+            pressure_plans_completed: self.p_plans_completed.load(SeqCst),
+            pressure_plans_blocked: self.p_plans_blocked.load(SeqCst),
+            pressure_plan_block_skips: self.p_plan_block_skips.load(SeqCst),
             pressure_unlinked_bytes: self.p_unlinked.load(SeqCst),
             capacity_snapshot_released_bytes: self.p_released.load(SeqCst),
             pressure_cycle_last_us: self.p_cycle_us_last.load(SeqCst),
@@ -892,7 +1015,7 @@ impl Ledger {
 
     /// Writer, après un lot ou un événement : publie les séquences (toujours) et R_unlink (seulement si le registre a
     /// changé ou si la borne de snapshot a bougé). `bound` : voir `Wal::reclaim_bound` ; `None` = rien de supprimable.
-    pub fn publish_pressure(&mut self, last_seq: u64, snap_seq: u64, bound: Option<u64>, registry_changed: bool) {
+    pub fn publish_pressure(&mut self, last_seq: u64, snap_seq: u64, bound: Option<u64>, bound2: Option<u64>, registry_changed: bool) {
         if !self.ctl.pressure_enabled() {
             return;
         }
@@ -900,6 +1023,7 @@ impl Ledger {
         if registry_changed || self.published_snap_seq != Some(snap_seq) {
             self.published_snap_seq = Some(snap_seq);
             self.pressure.publish_reclaimable(bound.map_or(0, |b| self.reclaimable_bytes(b)));
+            self.pressure.publish_reclaimable2(bound2.map_or(0, |b| self.reclaimable_bytes(b)));
         }
     }
 
@@ -1268,11 +1392,11 @@ mod tests {
     fn pressure_request_needs_new_records_and_enough_reclaimable() {
         let (c, mut l) = pressure_ledger();
         // Déficit 53 ; aucun record depuis le dernier snapshot : rien à gagner.
-        l.publish_pressure(30, 30, Some(30), true);
+        l.publish_pressure(30, 30, Some(30), Some(30), true);
         c.on_refusal(0, 32);
         assert_eq!((c.diag().pressure_no_new_records, c.diag().capacity_snapshot_requests), (1, 0));
         // Le segment actif (21) n'est jamais compté : 400 + 400 récupérables, bien au-delà de 53.
-        l.publish_pressure(40, 30, Some(40), true);
+        l.publish_pressure(40, 30, Some(40), Some(40), true);
         c.on_refusal(0, 32);
         c.on_refusal(0, 32);
         let d = c.diag();
@@ -1280,7 +1404,7 @@ mod tests {
         assert!(l.pressure().wanted());
         // Borne basse (rétention de deux générations) : seul le premier segment est couvert ; 400 >= 53 reste suffisant,
         // mais un déficit plus grand que le récupérable est refusé.
-        l.publish_pressure(40, 30, Some(10), true);
+        l.publish_pressure(40, 30, Some(10), Some(10), true);
         assert_eq!(l.pressure().begin(&c), Some(1));
         l.pressure().finish(&c, 1, true);
         std::thread::sleep(std::time::Duration::from_millis(60));
@@ -1292,7 +1416,7 @@ mod tests {
     #[test]
     fn pressure_cycle_backs_off_without_progress_and_ignores_stale_finish() {
         let (c, mut l) = pressure_ledger();
-        l.publish_pressure(40, 30, Some(40), true);
+        l.publish_pressure(40, 30, Some(40), Some(40), true);
         c.on_refusal(0, 32);
         let p = l.pressure().clone();
         assert_eq!(p.begin(&c), Some(1));
@@ -1313,7 +1437,7 @@ mod tests {
     #[test]
     fn pressure_release_is_attributed_only_after_proof() {
         let (c, mut l) = pressure_ledger();
-        l.publish_pressure(40, 30, Some(40), true);
+        l.publish_pressure(40, 30, Some(40), Some(40), true);
         c.on_refusal(0, 32);
         let p = l.pressure().clone();
         let id = p.begin(&c).unwrap();
@@ -1329,5 +1453,79 @@ mod tests {
         // Retour immédiat à Idle après une récupération.
         c.on_refusal(0, 32);
         assert_eq!(c.diag().pressure_cooldown_skips, 0);
+    }
+
+    fn plan_started() -> (Arc<CapacityController>, Ledger, Arc<ShardPressure>, u64) {
+        let (c, mut l) = pressure_ledger();
+        // R_1 = 400 (borne basse), R_2 = 800 : un déficit de 453 n'est couvert que par le plan.
+        l.publish_pressure(40, 30, Some(10), Some(40), true);
+        c.on_refusal(0, 400);
+        let p = l.pressure().clone();
+        assert_eq!((c.diag().pressure_plans_started, c.diag().capacity_snapshot_requests), (1, 1));
+        let id = p.begin(&c).unwrap();
+        (c, l, p, id)
+    }
+
+    #[test]
+    fn r2_plan_waits_for_new_record_then_runs_s3_once() {
+        let (c, mut l, p, id) = plan_started();
+        p.finish(&c, id, true); // S2 : rien restitué -> attente (ni cooldown ni nouveau plan)
+        l.publish_pressure(40, 40, Some(40), Some(40), true); // le writer publie le seq de S2
+        assert!(!p.s3_ready(), "aucun refus observé depuis S2");
+        for _ in 0..1000 {
+            c.on_refusal(0, 400);
+        }
+        let d = c.diag();
+        assert_eq!((d.pressure_plans_started, d.capacity_snapshot_requests, d.pressure_cooldown_skips), (1, 1, 0), "un seul plan actif");
+        assert!(!p.s3_ready(), "aucun record neuf : last_seq == snapshot_seq");
+        l.publish_pressure(41, 40, Some(40), Some(40), false);
+        assert!(p.s3_ready());
+        let id3 = p.begin_s3(&c).unwrap();
+        assert!(p.begin_s3(&c).is_none() && !p.s3_ready());
+        l.set_pressure_attribution(true);
+        l.on_unlinked(1, 1, Some((1, 1)), Some(400));
+        l.set_pressure_attribution(false);
+        assert_eq!(c.diag().capacity_snapshot_released_bytes, 0, "aucune restitution avant la preuve");
+        let t = l.release_due(&SyncProof::new(7, 0, 1));
+        l.apply(t);
+        p.finish(&c, id3, true);
+        let d = c.diag();
+        assert_eq!((d.pressure_s3_started, d.pressure_plans_completed, d.pressure_plans_blocked, d.capacity_snapshot_released_bytes), (1, 1, 0, 400));
+        c.on_refusal(0, 400);
+        assert_eq!(c.diag().pressure_cooldown_skips, 0, "retour immédiat à Idle après récupération");
+    }
+
+    #[test]
+    fn r2_failed_s2_never_starts_s3_and_blocks_same_deficit() {
+        let (c, mut l, p, id) = plan_started();
+        p.finish(&c, id, false);
+        let d = c.diag();
+        assert_eq!((d.pressure_failed, d.pressure_plans_blocked, d.pressure_s3_started), (1, 1, 0));
+        l.publish_pressure(41, 30, Some(10), Some(40), false);
+        assert!(!p.s3_ready());
+        std::thread::sleep(std::time::Duration::from_millis(60));
+        c.on_refusal(0, 400);
+        let d = c.diag();
+        assert_eq!((d.pressure_plans_started, d.pressure_plan_block_skips), (2, 0), "last_seq a changé : nouveau plan permis");
+    }
+
+    #[test]
+    fn r2_s3_without_recovery_is_structural_block_until_new_record() {
+        let (c, mut l, p, id) = plan_started();
+        p.finish(&c, id, true);
+        c.on_refusal(0, 400);
+        l.publish_pressure(41, 40, Some(40), Some(40), true);
+        let id3 = p.begin_s3(&c).unwrap();
+        p.finish(&c, id3, true); // S3 réussi mais aucun crédit restitué
+        let d = c.diag();
+        assert_eq!((d.pressure_plans_blocked, d.pressure_plans_completed, d.pressure_no_progress), (1, 0, 2));
+        std::thread::sleep(std::time::Duration::from_millis(120));
+        l.publish_pressure(41, 41, Some(10), Some(41), true);
+        c.on_refusal(0, 400);
+        let d = c.diag();
+        assert_eq!((d.pressure_plans_started, d.pressure_plan_block_skips), (1, 0), "R_1/R_2 inchangés sans record neuf");
+        l.publish_pressure(42, 41, Some(10), Some(42), true);
+        c.on_refusal(0, 400);
+        assert_eq!(c.diag().pressure_plans_started, 2, "un record neuf autorise un nouveau plan");
     }
 }

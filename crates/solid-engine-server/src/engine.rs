@@ -1753,6 +1753,8 @@ impl WalWriter {
                                     }
                                 }
                             }
+                            // Publie `snapshot_seq` à jour avant la fin du cycle (décision de S3 sur des valeurs fraîches).
+                            ledger_step(&mut ledger, &mut wal);
                             pressure_done!(true);
                         }
                     };
@@ -2346,7 +2348,7 @@ fn ledger_step(ledger: &mut Option<solid_engine_core::capacity::Ledger>, wal: &m
         changed = true;
     }
     if l.controller().pressure_enabled() {
-        l.publish_pressure(wal.last_seq(), wal.durable_snapshot_seq(), wal.reclaim_bound(), changed);
+        l.publish_pressure(wal.last_seq(), wal.durable_snapshot_seq(), wal.reclaim_bound(), wal.reclaim_bound_two_steps(), changed);
     }
 }
 
@@ -2363,6 +2365,9 @@ pub(crate) fn close_durable(d: Durable) {
 fn io_failure(what: &str, e: impl std::fmt::Display) -> EngineError {
     EngineError::new(ErrorCode::Internal, format!("{what}: {e}"))
 }
+
+/// Période de réveil du shard pendant l'attente d'un record neuf d'un plan R_2.
+const PRESSURE_WAIT_POLL: Duration = Duration::from_millis(20);
 
 /// Écrit les enregistrements de la fournée, synchronise selon le mode, puis libère les réponses.
 /// Une erreur d'I/O place le shard en échec : plus aucun succès n'est confirmé.
@@ -2472,7 +2477,7 @@ pub(crate) fn flush(
         // C1c : un refus de capacité a demandé un snapshot ; exécuté ici même sans nouveau record, et seulement si aucun
         // snapshot n'est en vol (le cycle suit alors exactement celui-ci).
         let pressure_due = failed.is_none()
-            && shard.pressure().is_some_and(|(_, p)| p.wanted())
+            && shard.pressure().is_some_and(|(_, p)| p.wanted() || p.s3_ready())
             && d.writer.as_ref().is_some_and(|w| !w.snapshot_in_flight.load(std::sync::atomic::Ordering::Acquire));
         let due_now = (failed.is_none() && every > 0 && d.since_snapshot >= every && !busy) || pressure_due;
         SNAP_BACKLOG_NOW[shard.id() as usize].store(d.since_snapshot, std::sync::atomic::Ordering::Relaxed);
@@ -2486,7 +2491,11 @@ pub(crate) fn flush(
             SNAP_DEFERRED_BY_SHARD[shard.id() as usize].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         }
         if due_now && admitted {
-            let pressure_cycle = if pressure_due { shard.pressure().and_then(|(c, p)| p.begin(c)) } else { None };
+            let pressure_cycle = if pressure_due {
+                shard.pressure().and_then(|(c, p)| if p.wanted() { p.begin(c) } else { p.begin_s3(c) })
+            } else {
+                None
+            };
             let t_snap = Instant::now();
             let enc = SNAP_ENCODING.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1;
             SNAP_ENCODING_MAX.fetch_max(enc, std::sync::atomic::Ordering::Relaxed);
@@ -2771,6 +2780,12 @@ fn shard_thread(
             .next_deadline()
             .filter(|_| failed.is_none())
             .map(|t| Duration::from_millis(t.saturating_sub(now)));
+        // R_2 : en attente d'un record neuf, réveil borné pour observer la séquence publiée par le writer (aucun thread ajouté).
+        let wait = if failed.is_none() && shard.pressure().is_some_and(|(_, p)| p.waiting()) {
+            Some(wait.map_or(PRESSURE_WAIT_POLL, |w| w.min(PRESSURE_WAIT_POLL)))
+        } else {
+            wait
+        };
         let wait = if mem_stats {
             Some(wait.map_or(Duration::from_secs(5), |w| w.min(Duration::from_secs(5))))
         } else {

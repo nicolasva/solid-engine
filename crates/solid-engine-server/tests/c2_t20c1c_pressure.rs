@@ -4,6 +4,7 @@
 use solid_engine_core::capacity::Diag;
 use solid_engine_core::config::{Config, Durability};
 use solid_engine_core::*;
+use solid_engine_core::NackKind;
 use solid_engine_server::wal_observer::files;
 use solid_engine_server::Engine;
 use solid_engine_storage::{DIR_SYNC_FAIL, EXPLICIT_BARRIER_FAIL, GLOBAL_REMOVE_FAIL, SNAPSHOT_FAIL_AT};
@@ -388,7 +389,7 @@ fn i8_concurrent_refusals_run_one_snapshot() {
         println!("I8 : {d:?}");
         assert!(d.capacity_snapshot_requests >= 1);
         assert!(d.capacity_snapshots_completed <= d.capacity_snapshot_requests);
-        assert!(d.capacity_snapshots_completed <= 3, "single-flight : très peu de cycles pour 1000 refus");
+        assert!(d.capacity_snapshots_completed <= 6 && d.capacity_snapshots_completed * 50 < d.refused, "single-flight : très peu de cycles pour des centaines de refus");
         assert!(d.pressure_coalesced + d.pressure_cooldown_skips + d.pressure_no_new_records > 0);
         no_accounting_anomaly(&d);
         e.shutdown();
@@ -475,6 +476,383 @@ fn i12_inactive_beyond_one_shard_or_without_prerequisites() {
         let root = dir("i12b");
         let e = start(&root, Durability::Strict, u64::MAX / 2, 200);
         assert!(!e.capacity_pressure_active(), "sans sync explicite : inactif");
+        e.shutdown();
+        let _ = std::fs::remove_dir_all(&root);
+    });
+}
+
+/// V2 : rétention de `gens` générations, cycles successifs sous pression : caractérise snapshots, unlinks, crédits
+/// restitués et admissions par cycle. Conservation : jamais plus rendu que compté ; pas de boucle de snapshots.
+fn v2_run(gens: &str, n: u64, cycles: usize) -> Vec<(usize, Diag)> {
+    with_env_ret(true, || {
+        std::env::set_var("SOLID_ENGINE_SNAPSHOT_RETAIN_GENERATIONS", gens);
+        let tag = format!("v2-{gens}-{n}");
+        let init = init_bytes(&tag);
+        let root = dir(&tag);
+        let cap = init + 95 * n;
+        let e = start(&root, Durability::Strict, cap, 0);
+        let (mut next, mut total, mut out) = (1u128, 0u64, vec![]);
+        let mut prev = diag(&e);
+        for c in 0..cycles {
+            let (mut adm, mut refused) = (0usize, 0);
+            let t = Instant::now();
+            while refused < 40 && adm < 600 && t.elapsed().as_secs() < 30 {
+                if e.push(req(next)).is_ok() {
+                    adm += 1;
+                } else {
+                    refused += 1;
+                    std::thread::sleep(Duration::from_millis(60));
+                }
+                next += 1;
+            }
+            settle(&e);
+            let d = diag(&e);
+            total += adm as u64;
+            println!(
+                "V2 gens={gens} cap={n} cycle {c}: admis {adm} refus {refused} | snaps {} (+{}) req {} lib {} (+{}) unlink {} pending {} insuff {} nonew {} cooldown {} no_progress {} wal {}",
+                d.capacity_snapshots_completed, d.capacity_snapshots_completed - prev.capacity_snapshots_completed,
+                d.capacity_snapshot_requests, d.released_bytes, d.released_bytes - prev.released_bytes,
+                d.pressure_unlinked_bytes, d.pending_sync_bytes, d.pressure_insufficient, d.pressure_no_new_records,
+                d.pressure_cooldown_skips, d.pressure_no_progress, p_wal(&root)
+            );
+            assert!(d.used <= cap);
+            assert!(d.released_bytes <= total * 103 + d.initial, "jamais plus rendu que compté");
+            assert!(d.capacity_snapshot_released_bytes <= d.released_bytes);
+            no_accounting_anomaly(&d);
+            out.push((adm, d));
+            prev = d;
+        }
+        let d = diag(&e);
+        assert!(d.capacity_snapshots_completed <= d.capacity_snapshot_requests, "un snapshot par demande au plus");
+        e.shutdown();
+        let _ = std::fs::remove_dir_all(&root);
+        out
+    })
+}
+
+#[test]
+fn v2_retention_generations_characterisation() {
+    for (gens, n) in [("1", 260u64), ("2", 260), ("1", 210), ("2", 210)] {
+        let r = v2_run(gens, n, 6);
+        let admitted: usize = r.iter().map(|(a, _)| a).sum();
+        let last = r.last().unwrap().1;
+        if gens == "1" {
+            assert_eq!(last.pressure_plans_started, 0, "1 génération : chemin C1c existant, aucun plan R_2");
+            assert!(r.iter().all(|(a, _)| *a > 0) && last.released_bytes > r[0].1.released_bytes, "1 génération : progression continue");
+        } else {
+            // 2 générations sans snapshot ordinaire : le 2e snapshot ne rendrait rien de nouveau (borne = snapshot 1),
+            // donc il est refusé (insuffisant) : blocage caractérisé, sans boucle ni restitution supplémentaire.
+            // R_2 : S2 est exécuté (plan), puis attente d'un record neuf (aucun Claim/Ack ici) : pas de S3.
+            assert_eq!((last.capacity_snapshots_completed, last.pressure_plans_started, last.pressure_s3_started), (2, 1, 0));
+            assert_eq!(last.released_bytes, r[0].1.released_bytes, "aucune restitution après le premier cycle");
+            assert!(r[1..].iter().all(|(a, _)| *a == 0) && last.pressure_coalesced > 0, "refus coalescés pendant l'attente du record neuf");
+        }
+        println!("V2 RÉSUMÉ gens={gens} cap={n}: admis {admitted} snaps {} libérés {} attribués {}", last.capacity_snapshots_completed, last.released_bytes, last.capacity_snapshot_released_bytes);
+    }
+}
+
+// ---------------------------------------------------------------------------------------------------------------
+// R2 : plan borné S2 -> (record neuf) -> S3 pour retain_generations=2.
+
+/// Pousse jusqu'à ce que le plan R_2 ait exécuté S2 (2 snapshots, 0 restitution supplémentaire), puis quelques refus
+/// supplémentaires : le déficit persiste, S3 attend un record neuf.
+fn drive_to_waiting(e: &Engine, next: &mut u128) {
+    let t = Instant::now();
+    loop {
+        let d = diag(e);
+        if d.pressure_plans_started >= 1 && d.capacity_snapshots_completed >= 2 {
+            break;
+        }
+        if e.push(req(*next)).is_err() {
+            std::thread::sleep(Duration::from_millis(2));
+        }
+        *next += 1;
+        assert!(t.elapsed().as_secs() < 30, "plan jamais lancé : {:?}", diag(e));
+    }
+    settle(e);
+    for _ in 0..20 {
+        let _ = e.push(req(*next));
+        *next += 1;
+        std::thread::sleep(Duration::from_millis(2));
+    }
+    settle(e);
+}
+
+fn wait_for(e: &Engine, what: &str, f: impl Fn(&Diag) -> bool) -> Diag {
+    let t = Instant::now();
+    while !f(&diag(e)) {
+        assert!(t.elapsed().as_secs() < 15, "{what} : {:?}", diag(e));
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    settle(e);
+    diag(e)
+}
+
+fn r2_env<T>(f: impl FnOnce() -> T) -> T {
+    with_env_ret(true, || {
+        std::env::set_var("SOLID_ENGINE_SNAPSHOT_RETAIN_GENERATIONS", "2");
+        f()
+    })
+}
+
+/// R2-1 / R2-2 : un record réel (Claim, Ack ou Fail) permet S3 ; la restitution n'a lieu qu'après preuve ; les
+/// octets WAL non financés ne sont pas comptés comme crédits récupérés.
+#[test]
+fn r2_real_record_enables_s3() {
+    for kind in ["claim", "ack", "fail"] {
+        r2_env(|| {
+            let init = init_bytes("r2a");
+            let root = dir("r2a");
+            let cap = init + 95 * 260;
+            let e = start(&root, Durability::Strict, cap, 0);
+            let mut next = 1u128;
+            e.push(req(next)).unwrap();
+            next += 1;
+            let held = e.claim(1, 600_000, 0).unwrap().expect("job réservé");
+            let res = Reservation { job_id: held.job_id, reservation_id: held.reservation_id, fencing_token: held.fencing_token };
+            drive_to_waiting(&e, &mut next);
+            let before = diag(&e);
+            println!("R2 {kind} en attente : {before:?}");
+            assert_eq!((before.pressure_plans_started, before.pressure_s3_started, before.capacity_snapshots_completed), (1, 0, 2));
+            let wal_before = p_wal(&root);
+            match kind {
+                "claim" => assert!(e.claim(1, 600_000, 0).unwrap().is_some()),
+                "ack" => e.ack(res).unwrap(),
+                _ => e.nack(res, NackKind::Fail).unwrap(),
+            }
+            let d = wait_for(&e, "S3 non terminé", |d| d.pressure_plans_completed >= 1);
+            println!("R2 {kind} après S3 : {d:?}");
+            assert_eq!((d.pressure_s3_started, d.capacity_snapshots_completed, d.pressure_plans_blocked), (1, 3, 0));
+            assert!(d.released_bytes > before.released_bytes && d.capacity_snapshot_released_bytes > 0);
+            assert!(d.capacity_snapshot_released_bytes <= d.released_bytes && d.pending_sync_bytes == 0);
+            // les octets du record non financé (quelques dizaines d'octets) ne figurent pas dans les crédits rendus
+            assert!(d.released_bytes - before.released_bytes <= before.credited_live, "jamais plus rendu que crédité");
+            let wal_after = p_wal(&root);
+            assert!(wal_after < wal_before, "gain net positif : {wal_before} -> {wal_after}");
+            let after = (900_000..900_100u128).filter(|i| e.push(req(*i)).is_ok()).count();
+            assert!(after > 0, "les admissions reprennent");
+            no_accounting_anomaly(&diag(&e));
+            e.shutdown();
+            let _ = std::fs::remove_dir_all(&root);
+        });
+    }
+}
+
+/// R2-12 : Claim, Ack et Fail produisent des records WAL (octets physiques) mais aucun crédit ; la restitution de S3
+/// correspond exclusivement aux crédits des segments Push supprimés (conservation du ledger, pas de `used` = taille WAL).
+#[test]
+fn r2_12_unfunded_records_create_no_credit_and_refund_only_funded_bytes() {
+    r2_env(|| {
+        let init = init_bytes("r2f");
+        let root = dir("r2f");
+        let e = start(&root, Durability::Strict, init + 95 * 260, 0);
+        let mut next = 1u128;
+        let mut held = Vec::new();
+        for _ in 0..4 {
+            e.push(req(next)).unwrap();
+            next += 1;
+            let c = e.claim(1, 600_000, 0).unwrap().expect("job réservé");
+            held.push(Reservation { job_id: c.job_id, reservation_id: c.reservation_id, fencing_token: c.fencing_token });
+        }
+        drive_to_waiting(&e, &mut next);
+        let before = diag(&e);
+        let wal_before = p_wal(&root);
+        assert_eq!((before.pressure_plans_started, before.pressure_s3_started), (1, 0));
+        // Records non financés : le premier lance S3, les suivants arrivent pendant ou après.
+        e.ack(held[0]).unwrap();
+        e.nack(held[1], NackKind::Fail).unwrap();
+        e.ack(held[2]).unwrap();
+        let d = wait_for(&e, "S3 non terminé", |d| d.pressure_plans_completed >= 1);
+        e.ack(held[3]).unwrap();
+        settle(&e);
+        let d2 = diag(&e);
+        println!("R2-12 avant {before:?}\nR2-12 après {d2:?}");
+        let refunded = d2.released_bytes - before.released_bytes;
+        assert!(refunded > 0 && d.capacity_snapshot_released_bytes > 0);
+        // aucun crédit créé par les opérations non-Push, la restitution est exactement ce qui sort du ledger
+        assert_eq!(before.credited_live - d2.credited_live, refunded, "crédits sortis = crédits rendus");
+        assert!(d2.credited_live <= before.credited_live);
+        assert!(refunded <= before.credited_live, "jamais plus rendu que crédité");
+        assert_eq!(d2.capacity_snapshot_released_bytes - before.capacity_snapshot_released_bytes, refunded, "restitution due au plan uniquement");
+        assert_eq!(d2.double_release_rejected + d2.release_rejected, 0);
+        // l'occupation physique inclut des octets non financés : elle ne se confond pas avec les crédits
+        let wal_after = p_wal(&root);
+        assert!(wal_after < wal_before);
+        let again = diag(&e);
+        assert_eq!(again.released_bytes, d2.released_bytes, "aucune restitution tardive en double");
+        no_accounting_anomaly(&again);
+        e.shutdown();
+        let _ = std::fs::remove_dir_all(&root);
+    });
+}
+
+/// R2 blocage structurel : S3 sans récupération -> plan bloqué ; 100 nouveaux refus ne relancent aucun plan ;
+/// seul un record réel neuf (changement de progression du ledger) rouvre un cycle.
+#[test]
+fn r2_structural_block_stops_new_plans_for_same_deficit() {
+    r2_env(|| {
+        let init = init_bytes("r2g");
+        let root = dir("r2g");
+        let e = start(&root, Durability::Strict, init + 95 * 260, 0);
+        let mut next = 1u128;
+        e.push(req(next)).unwrap();
+        next += 1;
+        drive_to_waiting(&e, &mut next);
+        GLOBAL_REMOVE_FAIL.store(1, Ordering::SeqCst);
+        assert!(e.claim(1, 600_000, 0).unwrap().is_some());
+        let d = wait_for(&e, "plan non bloqué", |d| d.pressure_plans_blocked >= 1);
+        GLOBAL_REMOVE_FAIL.store(0, Ordering::SeqCst);
+        println!("R2 bloqué : {d:?}");
+        assert_eq!((d.pressure_plans_started, d.pressure_plans_completed, d.pressure_s3_started), (1, 0, 1));
+        let admitted = (0..100u128).filter(|i| e.push(req(2_000_000 + i)).is_ok()).count();
+        std::thread::sleep(Duration::from_millis(500));
+        settle(&e);
+        let d2 = diag(&e);
+        println!("R2 après 100 refus : admis {admitted} {d2:?}");
+        assert_eq!(admitted, 0);
+        assert_eq!(d2.pressure_plans_started, d.pressure_plans_started, "aucun nouveau plan R2");
+        assert_eq!((d2.pressure_s3_started, d2.capacity_snapshots_completed), (d.pressure_s3_started, d.capacity_snapshots_completed));
+        assert_eq!(d2.released_bytes, d.released_bytes);
+        no_accounting_anomaly(&d2);
+        e.shutdown();
+        let _ = std::fs::remove_dir_all(&root);
+    });
+}
+
+/// R2-3 / R2-8 : sans record neuf (y compris un Claim sans job), attente non bloquante, un seul plan malgré des
+/// refus concurrents, aucun snapshot supplémentaire.
+#[test]
+fn r2_no_new_record_waits_without_blocking_or_looping() {
+    r2_env(|| {
+        let init = init_bytes("r2b");
+        let root = dir("r2b");
+        let e = start(&root, Durability::Strict, init + 95 * 260, 0);
+        let mut next = 1u128;
+        drive_to_waiting(&e, &mut next);
+        let before = diag(&e);
+        let t = Instant::now();
+        let hs: Vec<_> = (0..4u128)
+            .map(|k| {
+                let e = e.clone();
+                std::thread::spawn(move || (0..200u128).filter(|i| e.push(req(1_000_000 * (k + 1) + i)).is_ok()).count())
+            })
+            .collect();
+        let admitted: usize = hs.into_iter().map(|h| h.join().unwrap()).sum();
+        assert!(e.claim(7, 1000, 0).unwrap().is_none(), "Claim sans job : aucun record");
+        assert!(t.elapsed().as_secs() < 10, "refus et Claim non bloqués");
+        std::thread::sleep(Duration::from_millis(700));
+        settle(&e);
+        let d = diag(&e);
+        println!("R2-3 : admis {admitted} {d:?}");
+        assert_eq!(admitted, 0);
+        assert_eq!((d.pressure_plans_started, d.pressure_s3_started, d.capacity_snapshots_completed), (1, 0, 2));
+        assert_eq!((d.released_bytes, d.pressure_plans_blocked), (before.released_bytes, 0));
+        e.shutdown();
+        let _ = std::fs::remove_dir_all(&root);
+    });
+}
+
+/// R2-7 : le barrier explicite de S3 échoue : aucune restitution immédiate ; une preuve ultérieure restitue une fois.
+#[test]
+fn r2_barrier_failure_on_s3_never_refunds_early() {
+    r2_env(|| {
+        let init = init_bytes("r2c");
+        let root = dir("r2c");
+        let e = start(&root, Durability::Strict, init + 95 * 260, 0);
+        let mut next = 1u128;
+        drive_to_waiting(&e, &mut next);
+        let before = diag(&e);
+        EXPLICIT_BARRIER_FAIL.store(1, Ordering::SeqCst);
+        assert!(e.claim(1, 600_000, 0).unwrap().is_some());
+        let d = wait_for(&e, "S3 non terminé", |d| d.pressure_s3_started >= 1 && d.capacity_snapshots_completed >= 3);
+        println!("R2-7 après échec : {d:?}");
+        assert_eq!(d.released_bytes, before.released_bytes, "aucune restitution sans preuve");
+        assert!(d.pending_sync_bytes > 0 && d.explicit_sync_failures >= 1);
+        let pend = d.pending_sync_bytes;
+        let t = Instant::now();
+        while diag(&e).released_bytes == before.released_bytes && t.elapsed().as_secs() < 20 {
+            let _ = e.push(req(next));
+            next += 1;
+            std::thread::sleep(Duration::from_millis(3));
+        }
+        settle(&e);
+        let d2 = diag(&e);
+        assert_eq!(d2.released_bytes - before.released_bytes, pend, "restitué exactement une fois");
+        assert_eq!(d2.pending_sync_bytes, 0);
+        no_accounting_anomaly(&d2);
+        e.shutdown();
+        let _ = std::fs::remove_dir_all(&root);
+    });
+}
+
+/// R2-9 : image disque (équivalent d'un SIGKILL) entre S2 et S3 : la reprise est cohérente et le plan peut repartir.
+#[test]
+fn r2_crash_image_between_s2_and_s3_recovers() {
+    r2_env(|| {
+        let init = init_bytes("r2d");
+        let root = dir("r2d");
+        let cap = init + 95 * 260;
+        let e = start(&root, Durability::Strict, cap, 0);
+        let mut next = 1u128;
+        drive_to_waiting(&e, &mut next);
+        let ready = e.stats(Some(1)).unwrap().ready;
+        let image = dir("r2d-image");
+        std::fs::create_dir_all(&image).unwrap();
+        fn copy(src: &Path, dst: &Path) {
+            std::fs::create_dir_all(dst).unwrap();
+            for ent in std::fs::read_dir(src).unwrap().flatten() {
+                let to = dst.join(ent.file_name());
+                if ent.path().is_dir() {
+                    copy(&ent.path(), &to);
+                } else {
+                    std::fs::copy(ent.path(), to).unwrap();
+                }
+            }
+        }
+        copy(&root, &image);
+        e.shutdown();
+        let e2 = start(&image, Durability::Strict, cap, 0);
+        let d = diag(&e2);
+        println!("R2-9 reprise : {d:?}");
+        assert_eq!(e2.stats(Some(1)).unwrap().ready, ready, "aucun job perdu ni dupliqué");
+        assert!(d.used <= cap);
+        no_accounting_anomaly(&d);
+        // Limite documentée : après reprise, tout le WAL est du « initial » (aucun crédit récupérable par le plan).
+        // Le moteur refuse proprement, sans snapshot ni boucle, et reste cohérent.
+        assert_eq!(d.credited_live, d.used);
+        let mut refused = 0;
+        for i in 0..200u128 {
+            if e2.push(req(7_000_000 + i)).is_err() {
+                refused += 1;
+            }
+        }
+        settle(&e2);
+        let d = diag(&e2);
+        println!("R2-9 après refus : refusés={refused} {d:?}");
+        assert!(refused > 0);
+        assert_eq!((d.pressure_plans_started, d.pressure_s3_started, d.capacity_snapshots_completed), (0, 0, 0));
+        assert_eq!(d.released_bytes, 0, "aucune restitution sans preuve");
+        no_accounting_anomaly(&d);
+        e2.shutdown();
+        let _ = std::fs::remove_dir_all(&root);
+        let _ = std::fs::remove_dir_all(&image);
+    });
+}
+
+/// R2-10 : fonctionnalité désactivée avec 2 générations : aucun snapshot de pression ni plan.
+#[test]
+fn r2_flag_off_changes_nothing() {
+    with_env(false, || {
+        std::env::set_var("SOLID_ENGINE_SNAPSHOT_RETAIN_GENERATIONS", "2");
+        let init = init_bytes("r2e");
+        let root = dir("r2e");
+        let e = start(&root, Durability::Strict, init + 95 * 120, 0);
+        for i in 1..=400u128 {
+            let _ = e.push(req(i));
+        }
+        settle(&e);
+        let d = diag(&e);
+        assert_eq!((d.capacity_snapshot_requests, d.pressure_plans_started, d.pressure_s3_started, d.capacity_snapshots_completed), (0, 0, 0, 0));
         e.shutdown();
         let _ = std::fs::remove_dir_all(&root);
     });
