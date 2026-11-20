@@ -286,6 +286,11 @@ impl Engine {
         self.capacity.as_ref().map(|c| c.diag())
     }
 
+    /// Crédits en attente de sync par shard (diagnostic).
+    pub fn capacity_pending_by_shard(&self) -> Vec<(u16, u64)> {
+        self.capacity.as_ref().map(|c| c.pending_by_shard()).unwrap_or_default()
+    }
+
     #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
     pub(crate) fn take_direct(&self, id: usize) -> Option<(Shard, Option<Durable>, Arc<Mailbox>)> {
         self.direct.lock().unwrap().get_mut(id)?.take()

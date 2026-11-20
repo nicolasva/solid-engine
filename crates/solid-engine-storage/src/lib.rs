@@ -371,6 +371,26 @@ pub static GLOBAL_REMOVE_FAIL: std::sync::atomic::AtomicU32 = std::sync::atomic:
 #[doc(hidden)]
 pub static DIR_SYNC_FAIL: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
+/// Injection (tests SIGKILL) : `EXPLICIT_BARRIER_HOLD = 1` bloque le writer avant le `sync_dir` d'un barrier explicite,
+/// `= 2` juste après son succès (avant tout traitement de la preuve) ; `EXPLICIT_BARRIER_HELD` signale l'arrêt atteint.
+#[cfg(feature = "snapshot-fault-injection")]
+#[doc(hidden)]
+pub static EXPLICIT_BARRIER_HOLD: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(0);
+#[cfg(feature = "snapshot-fault-injection")]
+#[doc(hidden)]
+pub static EXPLICIT_BARRIER_HELD: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+#[cfg(feature = "snapshot-fault-injection")]
+fn hold_barrier(at: u8) {
+    use std::sync::atomic::Ordering::SeqCst;
+    if EXPLICIT_BARRIER_HOLD.load(SeqCst) == at {
+        EXPLICIT_BARRIER_HELD.store(true, SeqCst);
+        while EXPLICIT_BARRIER_HOLD.load(SeqCst) == at {
+            std::thread::sleep(std::time::Duration::from_millis(1));
+        }
+    }
+}
+
 /// Injection ciblée : `n` > 0 fait échouer les `n` prochains `sync_dir_barrier` explicites qui devraient faire une I/O.
 #[cfg(feature = "snapshot-fault-injection")]
 #[doc(hidden)]
@@ -1027,7 +1047,11 @@ impl Wal {
         {
             return Err(io::Error::other("injected explicit barrier failure"));
         }
+        #[cfg(feature = "snapshot-fault-injection")]
+        hold_barrier(1);
         sync_dir_stamped(&self.dir, &self.clock)?;
+        #[cfg(feature = "snapshot-fault-injection")]
+        hold_barrier(2);
         Ok(true)
     }
 

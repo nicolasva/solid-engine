@@ -1,8 +1,5 @@
-//! C1b multi-shards : routage de `request_sync` quand le `pending_sync` appartient à un autre shard.
-//! Ces tests CARACTÉRISENT LE COMPORTEMENT ACTUEL, qui est un défaut de progression connu : la demande de synchronisation
-//! part vers le shard refusé, jamais vers le shard qui détient le pending. Les assertions marquées « ACTUEL » devront être
-//! inversées par le correctif (voir la proposition C1b-V3-A) ; le contrôle « sync de B » reste valable après correction.
-//! Seule l'API publique du contrôleur et du ledger est utilisée.
+//! C1b-V3-A multi-shards : une demande de sync sous refus de capacité est routée vers les shards qui détiennent du
+//! `pending_sync` (la capacité est globale, seul le writer propriétaire peut restituer). Seule l'API publique est utilisée.
 use solid_engine_core::capacity::{CapacityController, Ledger, SyncGuard, SyncProof, SyncState};
 use std::sync::{Arc, Mutex};
 
@@ -44,61 +41,167 @@ fn serve(c: &CapacityController, stash: &Stash, shard: u16, ledgers: &mut [&mut 
     released
 }
 
+fn lens(a: &Stash, b: &Stash) -> (usize, usize) {
+    (a.lock().unwrap().len(), b.lock().unwrap().len())
+}
+
+fn consistent(c: &CapacityController) {
+    let sum: u64 = c.pending_by_shard().iter().map(|(_, b)| b).sum();
+    assert_eq!(sum, c.diag().pending_sync_bytes, "pending global = somme des pending par shard");
+}
+
 #[test]
-fn v3_pending_only_on_b_refusal_on_a() {
-    // used = limit (saturé) ; 6 000 o en attente de sync, tous dans le shard B (1) ; rien dans A (0).
+fn a1_pending_only_on_b_request_goes_to_b() {
     let (c, mut a, mut b, sa, sb) = setup(10_000);
-    c.add_initial(4_000); // octets non récupérables
+    c.add_initial(4_000);
     make_pending(&c, &mut b, 1, 1, 6_000);
-    let d0 = c.diag();
-    assert_eq!((d0.used, d0.pending_sync_bytes), (10_000, 6_000));
+    assert_eq!(c.pending_by_shard(), vec![(0, 0), (1, 6_000)]);
     assert!(!c.try_reserve(32));
 
     c.on_refusal(0, 32); // le Push refusé est sur A
     let d1 = c.diag();
-    println!("après refus sur A : requêtes={} sa={} sb={} état A={:?} état B={:?}", d1.explicit_sync_requests, sa.lock().unwrap().len(), sb.lock().unwrap().len(), c.sync_state(0), c.sync_state(1));
-    assert_eq!(d1.refused_recoverable_by_sync, 1, "le refus est jugé récupérable sur le pending GLOBAL");
-    assert_eq!((sa.lock().unwrap().len(), sb.lock().unwrap().len()), (1, 0), "ACTUEL (défaut) : la demande part vers A, pas vers B");
-    assert_eq!((c.sync_state(0), c.sync_state(1)), (SyncState::Requested { request_id: 1 }, SyncState::Idle));
+    assert_eq!(d1.refused_recoverable_by_sync, 1);
+    assert_eq!(lens(&sa, &sb), (0, 1), "A n'a pas de pending : seul B est sollicité");
+    assert_eq!(d1.sync_requests_foreign, 1);
 
-    // Le writer de A sert la demande : sa preuve (shard 0) ne peut pas libérer les crédits de B.
-    let freed = serve(&c, &sa, 0, &mut [&mut a, &mut b]);
-    let d2 = c.diag();
-    println!("après sync de A : libéré={freed} used={} pending={} stale_proof={}", d2.used, d2.pending_sync_bytes, d2.stale_proof);
-    assert_eq!((freed, d2.used, d2.pending_sync_bytes), (0, 10_000, 6_000), "ACTUEL (défaut) : rien n'est restitué");
-    assert!(!c.try_reserve(32), "ACTUEL (défaut) : toujours refusé");
-    assert_eq!(d2.double_release_rejected, 0);
+    // A6 : la preuve d'un autre shard ne restitue rien (stale_proof), même présentée au ledger de B.
+    let toks = b.release_due(&SyncProof::new(7, 0, 1));
+    assert!(toks.is_empty());
+    assert_eq!(c.diag().stale_proof, 1);
 
-    // Contrôle : une demande vers B restitue bien (pas un défaut de durabilité, uniquement de routage).
-    c.on_refusal(1, 32);
-    assert_eq!((sa.lock().unwrap().len(), sb.lock().unwrap().len()), (0, 1));
     let freed = serve(&c, &sb, 1, &mut [&mut a, &mut b]);
-    let d3 = c.diag();
-    println!("après sync de B : libéré={freed} used={} pending={}", d3.used, d3.pending_sync_bytes);
-    assert_eq!((freed, d3.used, d3.pending_sync_bytes), (6_000, 4_000, 0));
+    let d2 = c.diag();
+    assert_eq!((freed, d2.used, d2.pending_sync_bytes), (6_000, 4_000, 0));
     assert!(c.try_reserve(32), "admis après la synchronisation de B");
+    assert_eq!(d2.double_release_rejected, 0);
+    consistent(&c);
 }
 
 #[test]
-fn v3_pending_split_between_shards_never_covered_by_one_sync() {
-    // Déficit 3 000 ; pending A = 2 000, pending B = 2 000 : la somme (4 000) couvre, chacun seul non.
+fn a2_pending_split_all_donors_requested_deficit_covered() {
     let (c, mut a, mut b, sa, sb) = setup(10_000);
     c.add_initial(6_000);
     make_pending(&c, &mut a, 1, 1, 2_000);
     make_pending(&c, &mut b, 1, 2, 2_000);
-    // deficit = used + cost - limit : on fait monter used pour que le déficit dépasse 2 000 mais pas 4 000.
-    c.add_initial(3_000 - 100);
-    let d = c.diag();
-    println!("used={} pending={}", d.used, d.pending_sync_bytes);
-
+    c.add_initial(3_000 - 100); // déficit > 2 000 (un seul donneur ne suffit pas), < 4 000
     c.on_refusal(0, 32);
-    let d1 = c.diag();
-    assert_eq!(d1.refused_recoverable_by_sync, 1, "jugé récupérable sur la somme des shards");
-    assert_eq!((sa.lock().unwrap().len(), sb.lock().unwrap().len()), (1, 0));
-    let freed = serve(&c, &sa, 0, &mut [&mut a, &mut b]);
-    let d2 = c.diag();
-    println!("après sync de A seul : libéré={freed} used={} pending={}", d2.used, d2.pending_sync_bytes);
-    assert_eq!(freed, 2_000, "ACTUEL : A ne restitue que ses propres crédits");
-    assert!(!c.try_reserve(32), "ACTUEL (défaut) : le déficit n'est pas couvert, B jamais sollicité");
-    assert_eq!(d2.pending_sync_bytes, 2_000);
+    assert_eq!(lens(&sa, &sb), (1, 1), "les deux donneurs sont sollicités");
+    let fa = serve(&c, &sa, 0, &mut [&mut a, &mut b]);
+    let fb = serve(&c, &sb, 1, &mut [&mut a, &mut b]);
+    assert_eq!((fa, fb), (2_000, 2_000));
+    assert!(c.try_reserve(32));
+    assert_eq!(c.diag().double_release_rejected, 0);
+    consistent(&c);
+}
+
+#[test]
+fn a3_try_send_failure_does_not_block_other_donors_nor_the_gate() {
+    let c = CapacityController::new(10_000);
+    c.set_explicit_sync(true);
+    let (mut a, mut b) = (Ledger::new(c.clone(), 0, 7), Ledger::new(c.clone(), 1, 7));
+    let sb: Stash = Arc::new(Mutex::new(Vec::new()));
+    c.register_sync_sender(0, Box::new(|_g| false)); // file de A pleine : la garde est abandonnée
+    let sb2 = sb.clone();
+    c.register_sync_sender(1, Box::new(move |g| {
+        sb2.lock().unwrap().push(g);
+        true
+    }));
+    c.add_initial(4_000);
+    make_pending(&c, &mut a, 1, 1, 3_000);
+    make_pending(&c, &mut b, 1, 2, 3_000);
+    c.on_refusal(0, 32);
+    let d = c.diag();
+    assert_eq!(d.explicit_send_failures, 1);
+    assert_eq!(sb.lock().unwrap().len(), 1, "B reste sollicité malgré l'échec de A");
+    assert_eq!(c.sync_state(0), SyncState::Idle, "single-flight de A libéré sans backoff");
+    // Nouveau refus : A est de nouveau tenté (pas de blocage), B est coalescé (déjà en vol).
+    c.on_refusal(0, 32);
+    let d = c.diag();
+    assert_eq!((d.explicit_send_failures, d.sync_coalesced, d.sync_backoff_skips), (2, 1, 0));
+    assert_eq!(sb.lock().unwrap().len(), 1);
+}
+
+#[test]
+fn a4_backoff_is_per_shard_and_expires() {
+    let (c, mut a, mut b, sa, sb) = setup(10_000);
+    c.add_initial(4_000);
+    make_pending(&c, &mut a, 1, 1, 3_000);
+    make_pending(&c, &mut b, 1, 2, 3_000);
+    c.on_refusal(0, 32);
+    assert_eq!(lens(&sa, &sb), (1, 1));
+    // Le writer de B échoue (backoff) ; celui de A réussit.
+    let gb: Vec<_> = sb.lock().unwrap().drain(..).collect();
+    gb.into_iter().for_each(|g| g.finish(true));
+    sa.lock().unwrap().drain(..).for_each(|g| g.finish(false));
+    c.on_refusal(0, 32);
+    assert_eq!(lens(&sa, &sb), (1, 0), "A relancé, B différé par son backoff");
+    assert_eq!(c.diag().sync_backoff_skips, 1);
+    sa.lock().unwrap().drain(..).for_each(|g| g.finish(false));
+    std::thread::sleep(std::time::Duration::from_millis(60));
+    c.on_refusal(0, 32);
+    assert_eq!(lens(&sa, &sb), (1, 1), "après 50 ms, B est de nouveau sollicité");
+}
+
+#[test]
+fn a5_single_shard_unchanged() {
+    let c = CapacityController::new(10_000);
+    c.set_explicit_sync(true);
+    let mut a = Ledger::new(c.clone(), 0, 7);
+    let sa: Stash = Arc::new(Mutex::new(Vec::new()));
+    let s = sa.clone();
+    c.register_sync_sender(0, Box::new(move |g| {
+        s.lock().unwrap().push(g);
+        true
+    }));
+    c.add_initial(4_000);
+    make_pending(&c, &mut a, 1, 1, 6_000);
+    c.on_refusal(0, 32);
+    let d = c.diag();
+    assert_eq!((sa.lock().unwrap().len(), d.explicit_sync_requests, d.sync_requests_foreign), (1, 1, 0));
+}
+
+#[test]
+fn a6_concurrent_refusals_never_double_release() {
+    let (c, mut a, mut b, sa, sb) = setup(10_000);
+    c.add_initial(4_000);
+    make_pending(&c, &mut b, 1, 1, 6_000);
+    let hs: Vec<_> = (0..8)
+        .map(|i| {
+            let c = c.clone();
+            std::thread::spawn(move || {
+                for _ in 0..200 {
+                    c.on_refusal((i % 2) as u16, 32);
+                }
+            })
+        })
+        .collect();
+    hs.into_iter().for_each(|h| h.join().unwrap());
+    assert_eq!(lens(&sa, &sb), (0, 1), "single-flight : une seule demande en vol vers B");
+    let freed = serve(&c, &sb, 1, &mut [&mut a, &mut b]);
+    let again = serve(&c, &sb, 1, &mut [&mut a, &mut b]);
+    let d = c.diag();
+    assert_eq!((freed, again, d.used), (6_000, 0, 4_000));
+    assert_eq!(d.double_release_rejected, 0);
+    consistent(&c);
+}
+
+#[test]
+fn a7_global_pending_equals_sum_over_cycles() {
+    let (c, mut a, mut b, _sa, _sb) = setup(1_000_000);
+    for cycle in 0..50u64 {
+        make_pending(&c, &mut a, cycle * 2 + 1, cycle * 2 + 1, 100 + cycle);
+        make_pending(&c, &mut b, cycle * 2 + 1, 1000 + cycle, 50 + cycle);
+        consistent(&c);
+        if cycle % 3 == 0 {
+            let toks = a.release_due(&SyncProof::new(7, 0, 1));
+            a.apply(toks);
+            consistent(&c);
+        }
+    }
+    let toks = b.release_due(&SyncProof::new(7, 1, 1));
+    b.apply(toks);
+    let toks = a.release_due(&SyncProof::new(7, 0, 1));
+    a.apply(toks);
+    consistent(&c);
+    assert_eq!(c.diag().pending_sync_bytes, 0);
 }
