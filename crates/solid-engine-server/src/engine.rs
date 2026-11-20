@@ -1311,6 +1311,8 @@ enum WalMsg {
     Snapshot(Vec<u8>),
     /// camp35-E : fin de publication d'un snapshot par le worker (résultat, état rendu au writer).
     SnapDone(std::io::Result<()>, Vec<u8>),
+    /// C1b-B : `sync_dir` explicite demandé sous pression de capacité ; la garde appartient à ce message.
+    DirSync(solid_engine_core::capacity::SyncGuard),
 }
 
 /// camp35-E EXPERIMENTAL (SOLID_ENGINE_SNAPSHOT_WORKER=1, désactivé par défaut) : la publication du snapshot
@@ -1658,7 +1660,16 @@ impl WalWriter {
         let slot = error.clone();
         let in_flight = Arc::new(std::sync::atomic::AtomicBool::new(false));
         let writer_flag = in_flight.clone();
-        let done_slot = Arc::new(std::sync::Mutex::new(snapshot_worker_enabled().then(|| tx.clone())));
+        let explicit_sync = ledger.as_ref().is_some_and(|l| l.controller().explicit_sync_enabled());
+        let done_slot = Arc::new(std::sync::Mutex::new((snapshot_worker_enabled() || explicit_sync).then(|| tx.clone())));
+        if let (true, Some(l)) = (explicit_sync, ledger.as_ref()) {
+            // Émetteur non bloquant ; vidé à l'arrêt avec `done_slot` pour que la file puisse se déconnecter.
+            let slot = done_slot.clone();
+            l.controller().register_sync_sender(
+                shard_id as u16,
+                Box::new(move |g| slot.lock().unwrap().as_ref().is_some_and(|tx| tx.try_send(WalMsg::DirSync(g)).is_ok())),
+            );
+        }
         let done_slot_thread = done_slot.clone();
         {
             let l = std::sync::atomic::Ordering::Relaxed;
@@ -1961,6 +1972,34 @@ impl WalWriter {
                                     start_snapshot!(next, next_upto);
                                 } else {
                                     snapshot_release(shard_id, next, Some(&writer_flag));
+                                }
+                            }
+                        }
+                        Ok(WalMsg::DirSync(g)) => {
+                            // Abandon sans I/O si le writer est en échec : la garde retombe à Idle, aucun crédit rendu.
+                            if slot.lock().unwrap().is_some() {
+                                drop(g);
+                            } else if !capacity_release_enabled() || !ledger.as_ref().is_some_and(|l| l.has_pending()) {
+                                if let Some(l) = ledger.as_ref() {
+                                    l.note_explicit_skipped();
+                                }
+                                g.finish(false);
+                            } else {
+                                match wal.sync_dir_barrier() {
+                                    Ok(did_io) => {
+                                        if let Some(l) = ledger.as_ref() {
+                                            l.note_explicit_done(did_io);
+                                        }
+                                        ledger_step(&mut ledger, &mut wal);
+                                        g.finish(false);
+                                    }
+                                    Err(_) => {
+                                        // Aucune preuve, aucune restitution ; abstention (pas de fail-stop) et back-off.
+                                        if let Some(l) = ledger.as_ref() {
+                                            l.note_explicit_failed();
+                                        }
+                                        g.finish(true);
+                                    }
                                 }
                             }
                         }

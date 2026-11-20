@@ -1009,6 +1009,16 @@ impl Wal {
         SyncProof::new(self.gen, self.shard_id, self.clock.synced())
     }
 
+    /// C1b-B : `sync_dir` explicite sur le répertoire des segments, uniquement s'il reste des unlinks non couverts par
+    /// une preuve (`published > synced`). Capture AVANT, publication du stamp capturé APRÈS succès. `Ok(false)` : aucune I/O.
+    pub fn sync_dir_barrier(&self) -> io::Result<bool> {
+        if self.clock.published() <= self.clock.synced() {
+            return Ok(false);
+        }
+        sync_dir_stamped(&self.dir, &self.clock)?;
+        Ok(true)
+    }
+
     /// Segments WAL présents (longueur, identité physique), pour initialiser le registre après la récupération.
     pub fn segment_facts(&self) -> io::Result<Vec<SegmentFact>> {
         let mut out = Vec::new();

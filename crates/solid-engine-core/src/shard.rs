@@ -470,6 +470,7 @@ impl Shard {
             if let Some(c) = &self.capacity {
                 // Réservation avant toute mutation ; `commit` est infaillible : pas d'annulation à prévoir.
                 if !c.try_reserve(req.payload.len()) {
+                    c.on_refusal(self.id, req.payload.len());
                     return Err(EngineError::new(ErrorCode::Overloaded, "wal_capacity_exhausted"));
                 }
                 self.tickets += 1;
