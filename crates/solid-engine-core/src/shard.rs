@@ -161,6 +161,7 @@ pub struct Shard {
     log: Vec<Record>,
     /// C1 expérimental : contrôleur de capacité Push-only (None = comportement inchangé) et Push admis du lot en cours.
     capacity: Option<Arc<crate::capacity::CapacityController>>,
+    pressure: Option<Arc<crate::capacity::ShardPressure>>,
     tickets: u64,
     ticket_bytes: u64,
 }
@@ -195,6 +196,7 @@ impl Shard {
             logging: false,
             log: Vec::new(),
             capacity: None,
+            pressure: None,
             tickets: 0,
             ticket_bytes: 0,
         }
@@ -211,7 +213,13 @@ impl Shard {
     }
 
     pub fn set_capacity(&mut self, c: Option<Arc<crate::capacity::CapacityController>>) {
+        self.pressure = c.as_ref().filter(|c| c.pressure_enabled()).map(|c| c.pressure_handle(self.id));
         self.capacity = c;
+    }
+
+    /// C1c : contrôleur et état de pression du shard, seulement si le snapshot sous pression est actif.
+    pub fn pressure(&self) -> Option<(&Arc<crate::capacity::CapacityController>, &Arc<crate::capacity::ShardPressure>)> {
+        self.capacity.as_ref().zip(self.pressure.as_ref())
     }
 
     /// Crédit des Push admis dans le lot retourné par `take_log` : à appeler juste après, sans mutation entre les deux.

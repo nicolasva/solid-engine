@@ -12,7 +12,7 @@
 //! preuve ou registre ne survit à un redémarrage, tout est reconstruit depuis les fichiers.
 
 use std::collections::{BTreeMap, HashMap};
-use std::sync::atomic::{AtomicU64, Ordering::SeqCst};
+use std::sync::atomic::{AtomicU64, AtomicU8, Ordering::SeqCst};
 use std::sync::{Arc, Mutex};
 use std::time::Instant;
 
@@ -98,6 +98,126 @@ impl Drop for SyncGuard {
     }
 }
 
+const P_IDLE: u8 = 0;
+const P_WANTED: u8 = 1;
+const P_INFLIGHT: u8 = 2;
+const P_COOLDOWN: u8 = 3;
+/// Back-off d'un cycle sans progrès : 50 ms doublés à chaque échec consécutif, plafonné à 2 s.
+const PRESSURE_BACKOFF_BASE_US: u64 = 50_000;
+const PRESSURE_BACKOFF_MAX_US: u64 = 2_000_000;
+
+/// État d'un shard pour le snapshot sous pression de capacité (C1c, désactivé par défaut) : `Idle -> Wanted ->
+/// InFlight -> (Idle | Cooldown) -> Idle`. Lectures sans verrou sur le thread du shard ; les transitions sont des
+/// compare-and-swap, donc au plus un cycle par shard. Les valeurs publiées par le writer servent uniquement à
+/// décider d'une demande : elles ne décrémentent jamais `used`.
+pub struct ShardPressure {
+    state: AtomicU8,
+    cycle: AtomicU64,
+    streak: AtomicU64,
+    cooldown_until_us: AtomicU64,
+    wanted_since_us: AtomicU64,
+    released_at_begin: AtomicU64,
+    /// Crédits des segments qu'un snapshot rendrait supprimables (estimation conservatrice du writer).
+    reclaimable: AtomicU64,
+    last_seq: AtomicU64,
+    snap_seq: AtomicU64,
+}
+
+impl ShardPressure {
+    fn new() -> Self {
+        Self {
+            state: AtomicU8::new(P_IDLE),
+            cycle: AtomicU64::new(0),
+            streak: AtomicU64::new(0),
+            cooldown_until_us: AtomicU64::new(0),
+            wanted_since_us: AtomicU64::new(0),
+            released_at_begin: AtomicU64::new(0),
+            reclaimable: AtomicU64::new(0),
+            last_seq: AtomicU64::new(0),
+            snap_seq: AtomicU64::new(0),
+        }
+    }
+
+    /// Thread du shard : un snapshot est demandé et pas encore pris en charge.
+    pub fn wanted(&self) -> bool {
+        self.state.load(std::sync::atomic::Ordering::Acquire) == P_WANTED
+    }
+
+    /// Thread du shard, juste avant d'envoyer le snapshot : `Wanted -> InFlight`. Renvoie l'identifiant du cycle.
+    pub fn begin(&self, ctl: &CapacityController) -> Option<u64> {
+        self.state.compare_exchange(P_WANTED, P_INFLIGHT, SeqCst, SeqCst).ok()?;
+        self.released_at_begin.store(ctl.p_released.load(SeqCst), SeqCst);
+        Some(self.cycle.fetch_add(1, SeqCst) + 1)
+    }
+
+    /// Thread writer : cycle en vol à l'arrivée d'un message de snapshot.
+    pub fn inflight_cycle(&self) -> Option<u64> {
+        (self.state.load(SeqCst) == P_INFLIGHT).then(|| self.cycle.load(SeqCst))
+    }
+
+    /// Fin du cycle `id` (idempotente : un identifiant périmé ou déjà terminé est sans effet). `ok` faux = snapshot
+    /// échoué ou sans effet. Sans octets restitués au cycle, back-off exponentiel ; sinon retour immédiat à Idle.
+    pub fn finish(&self, ctl: &CapacityController, id: u64, ok: bool) {
+        if self.cycle.load(SeqCst) != id || self.state.compare_exchange(P_INFLIGHT, P_COOLDOWN, SeqCst, SeqCst).is_err() {
+            return;
+        }
+        let released = ctl.p_released.load(SeqCst).saturating_sub(self.released_at_begin.load(SeqCst));
+        if ok {
+            ctl.p_completed.fetch_add(1, SeqCst);
+        } else {
+            ctl.p_failed.fetch_add(1, SeqCst);
+        }
+        if ok && released > 0 {
+            let us = mono_us().saturating_sub(self.wanted_since_us.load(SeqCst));
+            ctl.p_cycle_us_total.fetch_add(us, SeqCst);
+            ctl.p_cycle_us_last.store(us, SeqCst);
+            self.streak.store(0, SeqCst);
+            self.state.store(P_IDLE, SeqCst);
+            return;
+        }
+        if ok {
+            ctl.p_no_progress.fetch_add(1, SeqCst);
+        }
+        let n = self.streak.fetch_add(1, SeqCst).min(6);
+        let delay = (PRESSURE_BACKOFF_BASE_US << n).min(PRESSURE_BACKOFF_MAX_US);
+        self.cooldown_until_us.store(mono_us() + delay, SeqCst);
+        self.state.store(P_COOLDOWN, SeqCst);
+    }
+
+    /// Thread writer : valeurs publiées pour décider d'une demande.
+    pub fn publish_seqs(&self, last_seq: u64, snap_seq: u64) {
+        use std::sync::atomic::Ordering::Relaxed;
+        self.last_seq.store(last_seq, Relaxed);
+        self.snap_seq.store(snap_seq, Relaxed);
+    }
+
+    pub fn publish_reclaimable(&self, bytes: u64) {
+        self.reclaimable.store(bytes, SeqCst);
+    }
+
+    fn request(&self, ctl: &CapacityController) {
+        if self.state.load(SeqCst) == P_COOLDOWN && mono_us() >= self.cooldown_until_us.load(SeqCst) {
+            let _ = self.state.compare_exchange(P_COOLDOWN, P_IDLE, SeqCst, SeqCst);
+        }
+        match self.state.load(SeqCst) {
+            P_IDLE => {
+                self.wanted_since_us.store(mono_us(), SeqCst);
+                if self.state.compare_exchange(P_IDLE, P_WANTED, SeqCst, SeqCst).is_ok() {
+                    ctl.p_requests.fetch_add(1, SeqCst);
+                } else {
+                    ctl.p_coalesced.fetch_add(1, SeqCst);
+                }
+            }
+            P_COOLDOWN => {
+                ctl.p_cooldown_skips.fetch_add(1, SeqCst);
+            }
+            _ => {
+                ctl.p_coalesced.fetch_add(1, SeqCst);
+            }
+        }
+    }
+}
+
 pub struct CapacityController {
     limit: u64,
     used: AtomicU64,
@@ -137,6 +257,21 @@ pub struct CapacityController {
     refused_after_sync: AtomicU64,
     barrier_epoch: AtomicU64,
     last_refusal_epoch: AtomicU64,
+    /// C1c (désactivé par défaut) : snapshot sous pression ; exige la restitution et le `sync_dir` explicite.
+    pressure: std::sync::atomic::AtomicBool,
+    pressure_shards: Mutex<HashMap<u16, Arc<ShardPressure>>>,
+    p_requests: AtomicU64,
+    p_coalesced: AtomicU64,
+    p_cooldown_skips: AtomicU64,
+    p_no_new_records: AtomicU64,
+    p_insufficient: AtomicU64,
+    p_completed: AtomicU64,
+    p_failed: AtomicU64,
+    p_no_progress: AtomicU64,
+    p_unlinked: AtomicU64,
+    p_released: AtomicU64,
+    p_cycle_us_total: AtomicU64,
+    p_cycle_us_last: AtomicU64,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -170,6 +305,23 @@ pub struct Diag {
     pub refused_with_pending: u64,
     pub refused_recoverable_by_sync: u64,
     pub refused_still_exhausted_after_sync: u64,
+    /// C1c : refus ayant demandé un snapshot, refus coalescés (cycle déjà demandé ou en vol), ignorés par le back-off,
+    /// refus inéligibles (aucun record depuis le dernier snapshot / récupérable insuffisant).
+    pub capacity_snapshot_requests: u64,
+    pub pressure_coalesced: u64,
+    pub pressure_cooldown_skips: u64,
+    pub pressure_no_new_records: u64,
+    pub pressure_insufficient: u64,
+    /// Snapshots déclenchés par la pression et terminés ; échoués ou sans effet ; terminés sans octet restitué.
+    pub capacity_snapshots_completed: u64,
+    pub pressure_failed: u64,
+    pub pressure_no_progress: u64,
+    /// Crédits des segments supprimés par ces snapshots (en attente de preuve) puis octets effectivement restitués.
+    pub pressure_unlinked_bytes: u64,
+    pub capacity_snapshot_released_bytes: u64,
+    /// Durée refus -> restitution du dernier cycle productif, et somme sur tous les cycles productifs (µs).
+    pub pressure_cycle_last_us: u64,
+    pub pressure_cycle_total_us: u64,
     pub limit: u64,
     pub used: u64,
     /// Octets WAL présents à l'ouverture, hors Push contrôlés.
@@ -227,6 +379,20 @@ impl CapacityController {
             refused_after_sync: AtomicU64::new(0),
             barrier_epoch: AtomicU64::new(0),
             last_refusal_epoch: AtomicU64::new(0),
+            pressure: std::sync::atomic::AtomicBool::new(std::env::var("SOLID_ENGINE_WAL_CAPACITY_PRESSURE_SNAPSHOT").is_ok_and(|v| v == "1")),
+            pressure_shards: Mutex::new(HashMap::new()),
+            p_requests: AtomicU64::new(0),
+            p_coalesced: AtomicU64::new(0),
+            p_cooldown_skips: AtomicU64::new(0),
+            p_no_new_records: AtomicU64::new(0),
+            p_insufficient: AtomicU64::new(0),
+            p_completed: AtomicU64::new(0),
+            p_failed: AtomicU64::new(0),
+            p_no_progress: AtomicU64::new(0),
+            p_unlinked: AtomicU64::new(0),
+            p_released: AtomicU64::new(0),
+            p_cycle_us_total: AtomicU64::new(0),
+            p_cycle_us_last: AtomicU64::new(0),
         })
     }
 
@@ -293,7 +459,40 @@ impl CapacityController {
         }
         if recoverable && self.explicit.load(SeqCst) {
             self.request_sync(shard);
+        } else if !recoverable && self.pressure.load(SeqCst) && self.explicit.load(SeqCst) {
+            self.consider_pressure(shard, pending, deficit);
         }
+    }
+
+    /// C1c : le refus n'est pas récupérable par les seuls crédits en attente. Demande un snapshot seulement si l'état
+    /// publié par le writer le justifie : des records ont été écrits depuis le dernier snapshot, et les segments qu'il
+    /// rendrait supprimables (R_unlink), ajoutés au pending, couvrent le déficit. Aucune I/O, aucune attente.
+    fn consider_pressure(&self, shard: u16, pending: u64, deficit: u64) {
+        let Some(p) = self.pressure_shards.lock().unwrap().get(&shard).cloned() else { return };
+        use std::sync::atomic::Ordering::Relaxed;
+        if p.last_seq.load(Relaxed) <= p.snap_seq.load(Relaxed) {
+            self.p_no_new_records.fetch_add(1, SeqCst);
+            return;
+        }
+        if p.reclaimable.load(SeqCst) < deficit.saturating_sub(pending) {
+            self.p_insufficient.fetch_add(1, SeqCst);
+            return;
+        }
+        p.request(self);
+    }
+
+    pub fn pressure_enabled(&self) -> bool {
+        self.pressure.load(SeqCst)
+    }
+
+    #[doc(hidden)]
+    pub fn set_pressure(&self, on: bool) {
+        self.pressure.store(on, SeqCst);
+    }
+
+    /// État de pression d'un shard (créé à la demande).
+    pub fn pressure_handle(&self, shard: u16) -> Arc<ShardPressure> {
+        self.pressure_shards.lock().unwrap().entry(shard).or_insert_with(|| Arc::new(ShardPressure::new())).clone()
     }
 
     fn request_sync(self: &Arc<Self>, shard: u16) {
@@ -364,6 +563,18 @@ impl CapacityController {
             refused_with_pending: self.refused_with_pending.load(SeqCst),
             refused_recoverable_by_sync: self.refused_recoverable.load(SeqCst),
             refused_still_exhausted_after_sync: self.refused_after_sync.load(SeqCst),
+            capacity_snapshot_requests: self.p_requests.load(SeqCst),
+            pressure_coalesced: self.p_coalesced.load(SeqCst),
+            pressure_cooldown_skips: self.p_cooldown_skips.load(SeqCst),
+            pressure_no_new_records: self.p_no_new_records.load(SeqCst),
+            pressure_insufficient: self.p_insufficient.load(SeqCst),
+            capacity_snapshots_completed: self.p_completed.load(SeqCst),
+            pressure_failed: self.p_failed.load(SeqCst),
+            pressure_no_progress: self.p_no_progress.load(SeqCst),
+            pressure_unlinked_bytes: self.p_unlinked.load(SeqCst),
+            capacity_snapshot_released_bytes: self.p_released.load(SeqCst),
+            pressure_cycle_last_us: self.p_cycle_us_last.load(SeqCst),
+            pressure_cycle_total_us: self.p_cycle_us_total.load(SeqCst),
             limit: self.limit,
             used,
             initial,
@@ -470,6 +681,8 @@ pub struct ReleaseToken {
     shard: u16,
     gen: u64,
     bytes: u64,
+    /// Segment supprimé par un snapshot sous pression : la restitution est attribuée au cycle (C1c).
+    pressure: bool,
 }
 
 impl ReleaseToken {
@@ -480,7 +693,7 @@ impl ReleaseToken {
     /// Jeton forgé pour les tests négatifs (double remboursement volontaire).
     #[doc(hidden)]
     pub fn forged_for_test(shard: u16, gen: u64, bytes: u64) -> Self {
-        Self { shard, gen, bytes }
+        Self { shard, gen, bytes, pressure: false }
     }
 }
 
@@ -500,6 +713,7 @@ struct Entry {
     /// Octets de ce segment effectivement comptés dans `used` (jamais `metadata.len()`).
     credited: u64,
     state: SegState,
+    by_pressure: bool,
 }
 
 /// Registre par segment, possédé exclusivement par le thread writer. Clé = incarnation (compteur jamais réutilisé) ;
@@ -512,12 +726,28 @@ pub struct Ledger {
     by_first: BTreeMap<u64, u64>,
     next_inc: u64,
     last_stamp_seen: u64,
+    /// Vrai pendant l'enregistrement des unlinks d'un snapshot sous pression (attribution des restitutions).
+    attribute_pressure: bool,
+    pressure: Arc<ShardPressure>,
+    published_snap_seq: Option<u64>,
 }
 
 impl Ledger {
     pub fn new(ctl: Arc<CapacityController>, shard: u16, gen: u64) -> Self {
         ctl.gens.lock().unwrap().insert(shard, gen);
-        Self { ctl, shard, gen, entries: BTreeMap::new(), by_first: BTreeMap::new(), next_inc: 0, last_stamp_seen: 0 }
+        let pressure = ctl.pressure_handle(shard);
+        Self {
+            ctl,
+            shard,
+            gen,
+            entries: BTreeMap::new(),
+            by_first: BTreeMap::new(),
+            next_inc: 0,
+            last_stamp_seen: 0,
+            attribute_pressure: false,
+            pressure,
+            published_snap_seq: None,
+        }
     }
 
     fn insert(&mut self, first_seq: u64, ident: Ident, credited: u64) {
@@ -532,7 +762,7 @@ impl Ledger {
         }
         let inc = self.next_inc;
         self.next_inc += 1;
-        self.entries.insert(inc, Entry { ident, credited, state: SegState::Live });
+        self.entries.insert(inc, Entry { ident, credited, state: SegState::Live, by_pressure: false });
         self.by_first.insert(first_seq, inc);
         if credited > 0 {
             self.ctl.credited_live.fetch_add(credited, SeqCst);
@@ -582,6 +812,10 @@ impl Ledger {
         if verified {
             e.state = SegState::PendingSync { stamp, since: Instant::now() };
             self.ctl.pending_sync.fetch_add(e.credited, SeqCst);
+            if self.attribute_pressure {
+                e.by_pressure = true;
+                self.ctl.p_unlinked.fetch_add(e.credited, SeqCst);
+            }
         } else {
             e.state = SegState::Quarantined;
             self.ctl.quarantined.fetch_add(e.credited, SeqCst);
@@ -611,7 +845,7 @@ impl Ledger {
             let e = self.entries.remove(&i).unwrap();
             self.ctl.pending_sync.fetch_sub(e.credited, SeqCst);
             if e.credited > 0 {
-                out.push(ReleaseToken { shard: self.shard, gen: self.gen, bytes: e.credited });
+                out.push(ReleaseToken { shard: self.shard, gen: self.gen, bytes: e.credited, pressure: e.by_pressure });
             }
         }
         self.publish_oldest();
@@ -635,6 +869,42 @@ impl Ledger {
 
     pub fn note_explicit_skipped(&self) {
         self.ctl.sync_skipped.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+    }
+
+    /// Writer : les unlinks enregistrés tant que `on` est vrai proviennent d'un snapshot sous pression.
+    pub fn set_pressure_attribution(&mut self, on: bool) {
+        self.attribute_pressure = on;
+    }
+
+    /// Crédits des segments vivants non actifs que `remove_covered` supprimerait avec la borne `bound` : le segment `i`
+    /// est supprimable ssi le suivant existe et `first(i+1) <= bound + 1`. Le segment actif (le dernier) n'est jamais
+    /// compté ; une identité inconnue serait mise en quarantaine à l'unlink, donc n'est pas comptée non plus.
+    fn reclaimable_bytes(&self, bound: u64) -> u64 {
+        let firsts: Vec<(&u64, &u64)> = self.by_first.iter().collect();
+        firsts
+            .windows(2)
+            .filter(|w| *w[1].0 <= bound + 1)
+            .filter_map(|w| self.entries.get(w[0].1))
+            .filter(|e| matches!(e.state, SegState::Live) && e.ident.is_some())
+            .map(|e| e.credited)
+            .sum()
+    }
+
+    /// Writer, après un lot ou un événement : publie les séquences (toujours) et R_unlink (seulement si le registre a
+    /// changé ou si la borne de snapshot a bougé). `bound` : voir `Wal::reclaim_bound` ; `None` = rien de supprimable.
+    pub fn publish_pressure(&mut self, last_seq: u64, snap_seq: u64, bound: Option<u64>, registry_changed: bool) {
+        if !self.ctl.pressure_enabled() {
+            return;
+        }
+        self.pressure.publish_seqs(last_seq, snap_seq);
+        if registry_changed || self.published_snap_seq != Some(snap_seq) {
+            self.published_snap_seq = Some(snap_seq);
+            self.pressure.publish_reclaimable(bound.map_or(0, |b| self.reclaimable_bytes(b)));
+        }
+    }
+
+    pub fn pressure(&self) -> &Arc<ShardPressure> {
+        &self.pressure
     }
 
     pub fn controller(&self) -> &Arc<CapacityController> {
@@ -667,7 +937,12 @@ impl Ledger {
     /// Libère `tokens` via le contrôleur ; un rejet conserve le crédit (aucune restitution implicite).
     pub fn apply(&self, tokens: Vec<ReleaseToken>) {
         for t in tokens {
-            let _ = self.ctl.release(t);
+            let pressure = t.pressure;
+            if let Ok(b) = self.ctl.release(t) {
+                if pressure {
+                    self.ctl.p_released.fetch_add(b, SeqCst);
+                }
+            }
         }
     }
 }
@@ -976,5 +1251,83 @@ mod tests {
         drop(Credit::new(c.clone(), 1, 95).unwrap());
         let d = c.diag();
         assert_eq!((d.used, d.frozen_margin, d.refunded_margin, d.rotation_consumed), (396, 8, 16, 8));
+    }
+
+    fn pressure_ledger() -> (Arc<CapacityController>, Ledger) {
+        let (c, mut l) = ledger(1000);
+        c.set_pressure(true);
+        c.set_explicit_sync(true);
+        c.add_initial(950);
+        l.on_open_segment(1, Some((1, 1)), 400);
+        l.on_open_segment(11, Some((1, 2)), 400);
+        l.on_open_segment(21, Some((1, 3)), 150);
+        (c, l)
+    }
+
+    #[test]
+    fn pressure_request_needs_new_records_and_enough_reclaimable() {
+        let (c, mut l) = pressure_ledger();
+        // Déficit 53 ; aucun record depuis le dernier snapshot : rien à gagner.
+        l.publish_pressure(30, 30, Some(30), true);
+        c.on_refusal(0, 32);
+        assert_eq!((c.diag().pressure_no_new_records, c.diag().capacity_snapshot_requests), (1, 0));
+        // Le segment actif (21) n'est jamais compté : 400 + 400 récupérables, bien au-delà de 53.
+        l.publish_pressure(40, 30, Some(40), true);
+        c.on_refusal(0, 32);
+        c.on_refusal(0, 32);
+        let d = c.diag();
+        assert_eq!((d.capacity_snapshot_requests, d.pressure_coalesced, d.pressure_insufficient), (1, 1, 0));
+        assert!(l.pressure().wanted());
+        // Borne basse (rétention de deux générations) : seul le premier segment est couvert ; 400 >= 53 reste suffisant,
+        // mais un déficit plus grand que le récupérable est refusé.
+        l.publish_pressure(40, 30, Some(10), true);
+        assert_eq!(l.pressure().begin(&c), Some(1));
+        l.pressure().finish(&c, 1, true);
+        std::thread::sleep(std::time::Duration::from_millis(60));
+        c.on_refusal(0, 500); // déficit 553 > 400 + pending 0
+        assert_eq!(c.diag().pressure_insufficient, 1);
+        assert!(!l.pressure().wanted());
+    }
+
+    #[test]
+    fn pressure_cycle_backs_off_without_progress_and_ignores_stale_finish() {
+        let (c, mut l) = pressure_ledger();
+        l.publish_pressure(40, 30, Some(40), true);
+        c.on_refusal(0, 32);
+        let p = l.pressure().clone();
+        assert_eq!(p.begin(&c), Some(1));
+        assert_eq!(p.inflight_cycle(), Some(1));
+        p.finish(&c, 99, true); // cycle inconnu : sans effet
+        assert_eq!(p.inflight_cycle(), Some(1));
+        p.finish(&c, 1, true); // terminé sans octet restitué : cooldown
+        p.finish(&c, 1, true); // double fin : sans effet
+        let d = c.diag();
+        assert_eq!((d.capacity_snapshots_completed, d.pressure_no_progress, d.capacity_snapshot_released_bytes), (1, 1, 0));
+        c.on_refusal(0, 32);
+        assert_eq!((c.diag().pressure_cooldown_skips, c.diag().capacity_snapshot_requests), (1, 1));
+        std::thread::sleep(std::time::Duration::from_millis(60));
+        c.on_refusal(0, 32);
+        assert_eq!(c.diag().capacity_snapshot_requests, 2, "le cooldown expire");
+    }
+
+    #[test]
+    fn pressure_release_is_attributed_only_after_proof() {
+        let (c, mut l) = pressure_ledger();
+        l.publish_pressure(40, 30, Some(40), true);
+        c.on_refusal(0, 32);
+        let p = l.pressure().clone();
+        let id = p.begin(&c).unwrap();
+        l.set_pressure_attribution(true);
+        l.on_unlinked(1, 1, Some((1, 1)), Some(400));
+        l.set_pressure_attribution(false);
+        assert_eq!((c.diag().pressure_unlinked_bytes, c.diag().used, c.diag().capacity_snapshot_released_bytes), (400, 950, 0));
+        let t = l.release_due(&SyncProof::new(7, 0, 1));
+        l.apply(t);
+        p.finish(&c, id, true);
+        let d = c.diag();
+        assert_eq!((d.used, d.capacity_snapshot_released_bytes), (550, 400));
+        // Retour immédiat à Idle après une récupération.
+        c.on_refusal(0, 32);
+        assert_eq!(c.diag().pressure_cooldown_skips, 0);
     }
 }
