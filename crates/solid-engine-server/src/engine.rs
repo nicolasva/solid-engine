@@ -60,7 +60,44 @@ enum Cmd {
     Get(u128, Reply<JobView>),
     Cancel(u128, Reply<()>),
     Stats(Option<u16>, Reply<Stats>),
+    /// V3-B2 : réveille le thread d'un shard donneur pour qu'il observe `Wanted` au `flush` qui suit. Sans réponse, sans
+    /// effet sur le shard, aucun record WAL ; `epoch` identifie le cycle demandé (un réveil ancien est sans effet).
+    PressureWake(u64),
+    /// Validation uniquement : bloque le thread du shard jusqu'à la libération de la porte.
+    #[cfg(feature = "snapshot-fault-injection")]
+    TestStall(Arc<StallGate>),
     Shutdown,
+}
+
+/// Porte de blocage d'un shard (infrastructure de test, feature `snapshot-fault-injection`).
+#[cfg(feature = "snapshot-fault-injection")]
+#[derive(Default)]
+pub struct StallGate {
+    started: AtomicBool,
+    released: Mutex<bool>,
+    cv: Condvar,
+}
+
+#[cfg(feature = "snapshot-fault-injection")]
+impl StallGate {
+    pub fn wait_started(&self) {
+        let t = Instant::now();
+        while !self.started.load(Ordering::SeqCst) {
+            assert!(t.elapsed() < Duration::from_secs(10), "le shard n'a pas atteint la porte");
+            std::thread::sleep(Duration::from_millis(1));
+        }
+    }
+
+    pub fn release(&self) {
+        *self.released.lock().unwrap() = true;
+        self.cv.notify_all();
+    }
+
+    fn hold(&self) {
+        self.started.store(true, Ordering::SeqCst);
+        let g = self.released.lock().unwrap();
+        let _g = self.cv.wait_while(g, |r| !*r).unwrap();
+    }
 }
 
 /// Compteur de génération + condvar : les workers en attente sont réveillés quand un job
@@ -109,6 +146,8 @@ pub(crate) struct Mailbox {
     queue: Mutex<Vec<Cmd>>,
     capacity: usize,
     wake_fd: std::sync::atomic::AtomicI32,
+    #[cfg(feature = "snapshot-fault-injection")]
+    no_wake_fd: AtomicBool,
 }
 
 impl Mailbox {
@@ -117,6 +156,8 @@ impl Mailbox {
             queue: Mutex::new(Vec::new()),
             capacity,
             wake_fd: std::sync::atomic::AtomicI32::new(-1),
+            #[cfg(feature = "snapshot-fault-injection")]
+            no_wake_fd: AtomicBool::new(false),
         }
     }
 
@@ -134,6 +175,8 @@ impl Mailbox {
         q.push(cmd);
         drop(q);
         let fd = self.wake_fd.load(Ordering::SeqCst);
+        #[cfg(feature = "snapshot-fault-injection")]
+        let fd = if self.no_wake_fd.load(Ordering::SeqCst) { -1 } else { fd };
         if was_empty && fd >= 0 {
             extern "C" {
                 fn write(fd: i32, buf: *const std::ffi::c_void, n: usize) -> isize;
@@ -194,6 +237,15 @@ pub(crate) fn direct_enabled() -> bool {
     std::env::var("SOLID_ENGINE_REACTOR_DIRECT").is_ok()
 }
 
+fn wake_result(r: std::result::Result<(), TrySendError<Cmd>>) -> solid_engine_core::capacity::WakeResult {
+    use solid_engine_core::capacity::WakeResult;
+    match r {
+        Ok(()) => WakeResult::Sent,
+        Err(TrySendError::Full(_)) => WakeResult::Full,
+        Err(TrySendError::Disconnected(_)) => WakeResult::Gone,
+    }
+}
+
 impl Engine {
     /// `SOLID_ENGINE_WAL_CAPACITY_BYTES=<limite>` active le contrôle expérimental de l'admission des Push (désactivé
     /// sinon). Ce n'est PAS un plafond WAL global : les autres écritures ne sont pas financées.
@@ -209,7 +261,10 @@ impl Engine {
         if let Some(c) = capacity.as_ref().filter(|c| c.pressure_enabled()) {
             // Le contrôleur est global : une demande locale à un shard ne peut pas prouver qu'elle libère de la capacité
             // pour un autre. Le snapshot sous pression est donc inactif au-delà d'un shard, et sans ses prérequis.
-            let reason = if cfg.engine.shards != 1 {
+            let multi = cfg.engine.shards != 1
+                && std::env::var("SOLID_ENGINE_WAL_CAPACITY_PRESSURE_MULTISHARD").is_ok_and(|v| v == "1");
+            c.set_pressure_multi(multi);
+            let reason = if cfg.engine.shards != 1 && !multi {
                 Some("plus d'un shard")
             } else if !(c.explicit_sync_enabled() && capacity_release_enabled()) {
                 Some("SOLID_ENGINE_WAL_CAPACITY_RELEASE=1 et SOLID_ENGINE_WAL_CAPACITY_EXPLICIT_SYNC=1 requis")
@@ -237,6 +292,10 @@ impl Engine {
                 let (shard, durable) = open_shard(id, &cfg, capacity.clone())?;
                 let mailbox = Arc::new(Mailbox::new(cfg.engine.mailbox_capacity));
                 senders.push(ShardTx::Mailbox(mailbox.clone()));
+                if let Some(c) = capacity.as_ref() {
+                    let mb = mailbox.clone();
+                    c.register_wake_sender(id as u16, Box::new(move |epoch| wake_result(mb.push(Cmd::PressureWake(epoch)))));
+                }
                 direct.push(Some((shard, durable, mailbox)));
             }
             0
@@ -250,7 +309,10 @@ impl Engine {
                 .name(format!("shard-{id}"))
                 .spawn(move || shard_thread(id, c, rx, n, r, cap))
                 .map_err(|e| e.to_string())?;
-            senders.push(ShardTx::Channel(tx));
+            senders.push(ShardTx::Channel(tx.clone()));
+            if let Some(c) = capacity.as_ref() {
+                c.register_wake_sender(id as u16, Box::new(move |epoch| wake_result(tx.try_send(Cmd::PressureWake(epoch)))));
+            }
             threads.push(t);
         }
         drop(ready_tx);
@@ -289,6 +351,28 @@ impl Engine {
     /// Crédits en attente de sync par shard (diagnostic).
     pub fn capacity_pending_by_shard(&self) -> Vec<(u16, u64)> {
         self.capacity.as_ref().map(|c| c.pending_by_shard()).unwrap_or_default()
+    }
+
+    /// Contrôleur de capacité (validation uniquement : feature `snapshot-fault-injection`).
+    #[cfg(feature = "snapshot-fault-injection")]
+    pub fn capacity_controller(&self) -> Option<Arc<solid_engine_core::capacity::CapacityController>> {
+        self.capacity.clone()
+    }
+
+    /// Validation uniquement : bloque le thread du shard jusqu'à `StallGate::release` (commande en file comme les autres).
+    #[cfg(feature = "snapshot-fault-injection")]
+    pub fn stall_shard(&self, shard: usize) -> Arc<StallGate> {
+        let gate = Arc::new(StallGate::default());
+        self.shards[shard].try_send(Cmd::TestStall(gate.clone())).ok().expect("file du shard pleine");
+        gate
+    }
+
+    /// Validation uniquement : la Mailbox du shard ne signale plus son eventfd (le réacteur ne se réveille alors que par sondage).
+    #[cfg(feature = "snapshot-fault-injection")]
+    pub fn suppress_mailbox_wake_fd(&self, shard: usize, on: bool) {
+        if let ShardTx::Mailbox(m) = &self.shards[shard] {
+            m.no_wake_fd.store(on, Ordering::SeqCst);
+        }
     }
 
     #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
@@ -1685,6 +1769,7 @@ impl WalWriter {
         let slot = error.clone();
         let in_flight = Arc::new(std::sync::atomic::AtomicBool::new(false));
         let writer_flag = in_flight.clone();
+        let terminal_pressure = ledger.as_ref().map(|l| (l.pressure().clone(), l.controller().clone()));
         let explicit_sync = ledger.as_ref().is_some_and(|l| l.controller().explicit_sync_enabled());
         let done_slot = Arc::new(std::sync::Mutex::new((snapshot_worker_enabled() || explicit_sync).then(|| tx.clone())));
         if let (true, Some(l)) = (explicit_sync, ledger.as_ref()) {
@@ -1710,6 +1795,10 @@ impl WalWriter {
             .spawn(move || {
                 let fail = |what: &str, e: std::io::Error| {
                     slot.lock().unwrap().get_or_insert(format!("{what}: {e}"));
+                    // Échec définitif publié aussitôt : le contrôleur n'attend pas l'activité suivante du shard.
+                    if let Some((p, c)) = &terminal_pressure {
+                        p.mark_terminal(c);
+                    }
                 };
                 let mut due: Option<Instant> = None;
                 let mut carry: Option<WalMsg> = None;
@@ -2288,6 +2377,8 @@ fn open_shard(
         }
         wal.enable_segment_events();
         ledger = Some(l);
+        // Un donneur inactif après redémarrage doit annoncer son `reclaimable` : le writer ne publie sinon qu'à un lot.
+        ledger_step(&mut ledger, &mut wal);
         shard.set_capacity(Some(c));
     }
     wal_observer::init_from_env();
@@ -2482,7 +2573,7 @@ pub(crate) fn flush(
         // C1c : un refus de capacité a demandé un snapshot ; exécuté ici même sans nouveau record, et seulement si aucun
         // snapshot n'est en vol (le cycle suit alors exactement celui-ci).
         let pressure_due = failed.is_none()
-            && shard.pressure().is_some_and(|(_, p)| p.wanted() || p.s3_ready())
+            && shard.pressure().is_some_and(|(c, p)| p.wanted_valid(c) || p.s3_ready())
             && d.writer.as_ref().is_some_and(|w| !w.snapshot_in_flight.load(std::sync::atomic::Ordering::Acquire));
         let due_now = (failed.is_none() && every > 0 && d.since_snapshot >= every && !busy) || pressure_due;
         SNAP_BACKLOG_NOW[shard.id() as usize].store(d.since_snapshot, std::sync::atomic::Ordering::Relaxed);
@@ -2495,12 +2586,17 @@ pub(crate) fn flush(
             SNAP_GATE_DEFERRED.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
             SNAP_DEFERRED_BY_SHARD[shard.id() as usize].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         }
-        if due_now && admitted {
-            let pressure_cycle = if pressure_due {
-                shard.pressure().and_then(|(c, p)| if p.wanted() { p.begin(c) } else { p.begin_s3(c) })
-            } else {
-                None
-            };
+        let pressure_cycle = if pressure_due && admitted {
+            shard.pressure().and_then(|(c, p)| if p.wanted() { p.begin(c) } else { p.begin_s3(c) })
+        } else {
+            None
+        };
+        // `begin` perdu (abandon concurrent de `Wanted`) : aucun snapshot sans ticket.
+        let lost_claim = pressure_due && admitted && pressure_cycle.is_none();
+        if lost_claim && gated {
+            snapshot_gate_release();
+        }
+        if due_now && admitted && !lost_claim {
             let t_snap = Instant::now();
             let enc = SNAP_ENCODING.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1;
             SNAP_ENCODING_MAX.fetch_max(enc, std::sync::atomic::Ordering::Relaxed);
@@ -2676,6 +2772,13 @@ fn apply_cmd(
         Cmd::Cancel(id, tx) => defer(pending, tx, shard.cancel(id, now)),
         Cmd::Get(id, tx) => reply_read(tx, failed, || shard.get(id, now)),
         Cmd::Stats(ch, tx) => reply_read(tx, failed, || Ok(shard.stats(ch, now))),
+        Cmd::PressureWake(epoch) => {
+            if let Some((c, p)) = shard.pressure() {
+                c.on_wake_applied(p, epoch);
+            }
+        }
+        #[cfg(feature = "snapshot-fault-injection")]
+        Cmd::TestStall(gate) => gate.hold(),
         Cmd::Shutdown => return true,
     }
     false
@@ -2699,6 +2802,9 @@ fn refuse_cmd(cmd: Cmd, e: &EngineError) -> bool {
         Cmd::Cancel(_, tx) => no(tx, e),
         Cmd::Get(_, tx) => no(tx, e),
         Cmd::Stats(_, tx) => no(tx, e),
+        Cmd::PressureWake(_) => {}
+        #[cfg(feature = "snapshot-fault-injection")]
+        Cmd::TestStall(gate) => gate.release(),
         Cmd::Shutdown => return true,
     }
     false
