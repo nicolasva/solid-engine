@@ -38,6 +38,42 @@ pub fn push_cost(payload_len: usize) -> u64 {
 /// Émetteur non bloquant d'une demande `DirSync` vers le writer ; renvoie faux si le message n'a pas pu être posté.
 pub type SyncSender = Box<dyn Fn(SyncGuard) -> bool + Send + Sync>;
 
+/// Résultat d'un réveil `PressureWake` : `Full` = la file du shard n'est pas vide, il exécutera donc un tour de boucle
+/// (et son `flush`) après l'armement de `Wanted` ; `Gone` = shard arrêté ou déconnecté.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum WakeResult {
+    Sent,
+    Full,
+    Gone,
+}
+
+/// Émetteur non bloquant d'un `PressureWake(epoch)` vers le thread d'un shard.
+pub type WakeSender = Box<dyn Fn(u64) -> WakeResult + Send + Sync>;
+
+/// Vue d'un shard pour la sélection du donneur (V3-B1) : lecture d'atomiques publiés, estimation seulement.
+#[derive(Clone, Copy, Debug)]
+pub struct DonorView {
+    pub shard: u16,
+    /// État `Idle` (ou `Cooldown` échu) : un snapshot peut être demandé.
+    pub ready: bool,
+    /// `last_seq > snap_seq` : un snapshot a quelque chose à capturer.
+    pub new_record: bool,
+    pub reclaimable: u64,
+}
+
+/// V3-B1 : donneur = argmax `reclaimable` parmi les shards prêts, avec record neuf et `reclaimable ≥ need`. Égalité : plus petit
+/// numéro de shard. Fonction pure ; l'estimation peut être périmée, elle ne sert qu'à choisir, jamais à restituer.
+pub fn select_donor(views: &[DonorView], need: u64) -> Option<u16> {
+    if need == 0 {
+        return None;
+    }
+    views
+        .iter()
+        .filter(|v| v.ready && v.new_record && v.reclaimable >= need)
+        .max_by(|a, b| a.reclaimable.cmp(&b.reclaimable).then(b.shard.cmp(&a.shard)))
+        .map(|v| v.shard)
+}
+
 /// État de la demande de synchronisation d'un shard : au plus une en vol, identifiée par `request_id`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum SyncState {
@@ -110,6 +146,35 @@ const PLAN_S3: u8 = 2;
 /// Back-off d'un cycle sans progrès : 50 ms doublés à chaque échec consécutif, plafonné à 2 s.
 const PRESSURE_BACKOFF_BASE_US: u64 = 50_000;
 const PRESSURE_BACKOFF_MAX_US: u64 = 2_000_000;
+/// V3-B3 (expérimentaux, réglables en test) : réveil renvoyé après 200 ms en `Wanted`, `Wanted` abandonné après 2 s,
+/// snapshot `InFlight` signalé (jamais abandonné) après 2 s.
+const WAKE_RESEND_US: u64 = 200_000;
+const WANTED_ABANDON_US: u64 = 2_000_000;
+const INFLIGHT_STALL_US: u64 = 2_000_000;
+#[cfg(feature = "test-hooks")]
+#[doc(hidden)]
+pub static PUBLISH_HOLD: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+#[cfg(feature = "test-hooks")]
+#[doc(hidden)]
+pub static PUBLISH_HELD: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+const TOKEN_EPOCH_MASK: u64 = (1 << 48) - 1;
+
+/// Jeton global K=1 : (donneur + 1) dans les 16 bits hauts, epoch du cycle dans les 48 bits bas ; 0 = libre.
+/// Bornes : donneur ≤ 0xFFFE (donor + 1 tient sur 16 bits, 0 reste réservé), epoch ≤ 2^48 − 1 : jamais de troncature
+/// silencieuse (panique plutôt qu'un jeton qui désignerait un autre cycle).
+pub fn token_value(donor: u16, epoch: u64) -> u64 {
+    assert!(donor < u16::MAX, "donneur hors bornes du jeton");
+    assert!(epoch != 0 && epoch <= TOKEN_EPOCH_MASK, "epoch hors bornes du jeton");
+    ((donor as u64 + 1) << 48) | epoch
+}
+
+fn token_donor(tok: u64) -> u16 {
+    ((tok >> 48) - 1) as u16
+}
+
+fn token_epoch_of(tok: u64) -> u64 {
+    tok & TOKEN_EPOCH_MASK
+}
 
 /// État d'un shard pour le snapshot sous pression de capacité (C1c, désactivé par défaut) : `Idle -> Wanted ->
 /// InFlight -> (Idle | Cooldown) -> Idle`. Lectures sans verrou sur le thread du shard ; les transitions sont des
@@ -134,11 +199,35 @@ pub struct ShardPressure {
     /// Plan terminé sans récupération : aucun nouveau plan tant que `last_seq` n'a pas dépassé `block_seq`.
     has_block: AtomicBool,
     block_seq: AtomicU64,
+    /// V3-B : identifiant du dernier cycle demandé par un autre shard (un réveil ancien est reconnu et sans effet).
+    epoch: AtomicU64,
+    id: u16,
+    /// V3-B3 : epoch du cycle `Wanted` non encore pris (0 = aucun). `begin` et l'abandon l'arbitrent par CAS sur cet epoch
+    /// unique : un seul des deux gagne, et un acteur obsolète ne peut jamais toucher un cycle plus récent (pas d'ABA).
+    wanted_epoch: AtomicU64,
+    /// V3-B3 : epoch du jeton global détenu par ce shard (0 = aucun) ; sa libération est un CAS sur (shard, epoch).
+    token_epoch: AtomicU64,
+    requested_need: AtomicU64,
+    requested_cost: AtomicU64,
+    inflight_since_us: AtomicU64,
+    resent: AtomicBool,
+    stalled: AtomicBool,
+    /// Échec définitif du writer (fail-stop) : le shard ne peut plus servir de donneur. Jamais remis à faux.
+    terminal: AtomicBool,
 }
 
 impl ShardPressure {
-    fn new() -> Self {
+    fn new(id: u16) -> Self {
         Self {
+            id,
+            wanted_epoch: AtomicU64::new(0),
+            token_epoch: AtomicU64::new(0),
+            requested_need: AtomicU64::new(0),
+            requested_cost: AtomicU64::new(0),
+            inflight_since_us: AtomicU64::new(0),
+            resent: AtomicBool::new(false),
+            stalled: AtomicBool::new(false),
+            terminal: AtomicBool::new(false),
             state: AtomicU8::new(P_IDLE),
             cycle: AtomicU64::new(0),
             streak: AtomicU64::new(0),
@@ -153,6 +242,7 @@ impl ShardPressure {
             waiting_refused: AtomicBool::new(false),
             has_block: AtomicBool::new(false),
             block_seq: AtomicU64::new(0),
+            epoch: AtomicU64::new(0),
         }
     }
 
@@ -219,8 +309,14 @@ impl ShardPressure {
     }
 
     /// Thread du shard, juste avant d'envoyer le snapshot : `Wanted -> InFlight`. Renvoie l'identifiant du cycle.
+    /// Cycle de donneur (V3-B3) : `begin` doit d'abord gagner le CAS sur `wanted_epoch`, arbitre unique contre l'abandon.
     pub fn begin(&self, ctl: &CapacityController) -> Option<u64> {
+        let e = self.wanted_epoch.load(SeqCst);
+        if e != 0 {
+            self.wanted_epoch.compare_exchange(e, 0, SeqCst, SeqCst).ok()?;
+        }
         self.state.compare_exchange(P_WANTED, P_INFLIGHT, SeqCst, SeqCst).ok()?;
+        self.inflight_since_us.store(mono_us(), SeqCst);
         self.released_at_begin.store(ctl.p_released.load(SeqCst), SeqCst);
         Some(self.cycle.fetch_add(1, SeqCst) + 1)
     }
@@ -230,11 +326,28 @@ impl ShardPressure {
         (self.state.load(SeqCst) == P_INFLIGHT).then(|| self.cycle.load(SeqCst))
     }
 
+    /// Diagnostic : âge (µs) du snapshot `InFlight`, s'il y en a un.
+    fn inflight_age_us(&self) -> Option<u64> {
+        (self.state.load(SeqCst) == P_INFLIGHT).then(|| mono_us().saturating_sub(self.inflight_since_us.load(SeqCst)))
+    }
+
     /// Fin du cycle `id` (idempotente : un identifiant périmé ou déjà terminé est sans effet). `ok` faux = snapshot
     /// échoué ou sans effet. Sans octets restitués au cycle, back-off exponentiel ; sinon retour immédiat à Idle.
     pub fn finish(&self, ctl: &CapacityController, id: u64, ok: bool) {
-        if self.cycle.load(SeqCst) != id || self.state.compare_exchange(P_INFLIGHT, P_COOLDOWN, SeqCst, SeqCst).is_err() {
+        if !self.finish_cycle(ctl, id, ok) {
             return;
+        }
+        // Le jeton global est rendu en dernier, une fois l'état local final publié : aucun nouveau cycle ne peut démarrer
+        // sur ce shard avant cette libération. CAS sur (shard, epoch) : un jeton plus récent n'est jamais touché.
+        let te = self.token_epoch.swap(0, SeqCst);
+        if te != 0 {
+            ctl.release_token(token_value(self.id, te));
+        }
+    }
+
+    fn finish_cycle(&self, ctl: &CapacityController, id: u64, ok: bool) -> bool {
+        if self.cycle.load(SeqCst) != id || self.state.compare_exchange(P_INFLIGHT, P_COOLDOWN, SeqCst, SeqCst).is_err() {
+            return false;
         }
         let released = ctl.p_released.load(SeqCst).saturating_sub(self.released_at_begin.load(SeqCst));
         if ok {
@@ -251,7 +364,7 @@ impl ShardPressure {
                 ctl.p_plans_completed.fetch_add(1, SeqCst);
             }
             self.state.store(P_IDLE, SeqCst);
-            return;
+            return true;
         }
         if ok {
             ctl.p_no_progress.fetch_add(1, SeqCst);
@@ -262,7 +375,7 @@ impl ShardPressure {
                 self.plan.store(PLAN_S3, SeqCst);
                 self.waiting_refused.store(false, SeqCst);
                 self.state.store(P_WAITING, SeqCst);
-                return;
+                return true;
             }
             PLAN_NONE => {}
             _ => {
@@ -277,6 +390,7 @@ impl ShardPressure {
         let delay = (PRESSURE_BACKOFF_BASE_US << n).min(PRESSURE_BACKOFF_MAX_US);
         self.cooldown_until_us.store(mono_us() + delay, SeqCst);
         self.state.store(P_COOLDOWN, SeqCst);
+        true
     }
 
     /// Thread writer : valeurs publiées pour décider d'une demande.
@@ -288,6 +402,123 @@ impl ShardPressure {
 
     pub fn publish_reclaimable(&self, bytes: u64) {
         self.reclaimable.store(bytes, SeqCst);
+    }
+
+    /// V3-B : prêt à recevoir une demande (Idle, ou Cooldown échu).
+    fn donor_ready(&self) -> bool {
+        match self.state.load(SeqCst) {
+            P_IDLE => true,
+            P_COOLDOWN => mono_us() >= self.cooldown_until_us.load(SeqCst),
+            _ => false,
+        }
+    }
+
+    fn view(&self, shard: u16) -> DonorView {
+        use std::sync::atomic::Ordering::Relaxed;
+        DonorView {
+            shard,
+            ready: self.donor_ready() && !self.terminal.load(SeqCst),
+            new_record: self.last_seq.load(Relaxed) > self.snap_seq.load(Relaxed),
+            reclaimable: self.reclaimable.load(SeqCst),
+        }
+    }
+
+    /// V3-B3 : publie `Wanted` pour le cycle `epoch`, le jeton global étant déjà acquis par l'appelant (seul écrivain).
+    /// Faux si le shard n'est pas `Idle` (Cooldown non échu, cycle R_2…) : l'appelant doit alors rendre le jeton.
+    fn publish_wanted(&self, epoch: u64, need: u64, cost: u64) -> bool {
+        if self.terminal.load(SeqCst) {
+            return false;
+        }
+        if self.state.load(SeqCst) == P_COOLDOWN && mono_us() >= self.cooldown_until_us.load(SeqCst) {
+            let _ = self.state.compare_exchange(P_COOLDOWN, P_IDLE, SeqCst, SeqCst);
+        }
+        if self.state.load(SeqCst) != P_IDLE {
+            return false;
+        }
+        self.wanted_since_us.store(mono_us(), SeqCst);
+        self.requested_need.store(need, SeqCst);
+        self.requested_cost.store(cost, SeqCst);
+        self.resent.store(false, SeqCst);
+        self.stalled.store(false, SeqCst);
+        self.epoch.store(epoch, SeqCst);
+        self.token_epoch.store(epoch, SeqCst);
+        // Publié avant `Wanted` : `begin` ne peut voir `Wanted` qu'avec l'epoch du cycle.
+        self.wanted_epoch.store(epoch, SeqCst);
+        if self.state.compare_exchange(P_IDLE, P_WANTED, SeqCst, SeqCst).is_ok() {
+            return true;
+        }
+        self.wanted_epoch.store(0, SeqCst);
+        self.token_epoch.store(0, SeqCst);
+        false
+    }
+
+    /// Abandon du cycle `epoch` encore `Wanted`, puis restitution du jeton global (dans cet ordre : aucun `Wanted` local
+    /// ne survit à la libération du jeton). Arbitré contre `begin` par le CAS sur `wanted_epoch` : un seul gagne, et un
+    /// epoch ancien est sans effet. Renvoie vrai si cet appel a abandonné le cycle.
+    pub fn abort_cycle(&self, ctl: &CapacityController, epoch: u64) -> bool {
+        if epoch == 0 || self.wanted_epoch.compare_exchange(epoch, 0, SeqCst, SeqCst).is_err() {
+            return false;
+        }
+        let _ = self.state.compare_exchange(P_WANTED, P_IDLE, SeqCst, SeqCst);
+        if self.token_epoch.compare_exchange(epoch, 0, SeqCst, SeqCst).is_ok() {
+            ctl.release_token(token_value(self.id, epoch));
+        }
+        true
+    }
+
+    /// Publie l'échec définitif du shard (observable sans activité ultérieure). Un cycle encore `Wanted` est abandonné et
+    /// son jeton rendu (CAS contre `begin`). Un cycle `InFlight` n'est jamais touché : sa fin reste celle de `finish`.
+    pub fn mark_terminal(&self, ctl: &CapacityController) {
+        self.terminal.store(true, SeqCst);
+        self.abort_terminal(ctl);
+    }
+
+    fn abort_terminal(&self, ctl: &CapacityController) {
+        if self.state.load(SeqCst) == P_WANTED && self.abort_cycle(ctl, self.wanted_epoch.load(SeqCst)) {
+            ctl.p_donor_terminal.fetch_add(1, SeqCst);
+        }
+    }
+
+    /// Thread du shard, avant `begin` : un cycle de donneur dont la demande est devenue sans objet est abandonné (aucun
+    /// snapshot lancé) : capacité déjà libre, `reclaimable` périmé, ou plus de record neuf. Faux = ne pas démarrer.
+    pub fn wanted_valid(&self, ctl: &CapacityController) -> bool {
+        if self.state.load(SeqCst) != P_WANTED {
+            return false;
+        }
+        if self.terminal.load(SeqCst) {
+            self.abort_terminal(ctl);
+            return false;
+        }
+        let epoch = self.wanted_epoch.load(SeqCst);
+        let cost = self.requested_cost.load(SeqCst);
+        if epoch == 0 || cost == 0 {
+            return true;
+        }
+        use std::sync::atomic::Ordering::Relaxed;
+        let why = if ctl.limit.saturating_sub(ctl.used.load(SeqCst)) >= cost {
+            Some(&ctl.p_donor_unneeded)
+        } else if self.reclaimable.load(SeqCst) < self.requested_need.load(SeqCst) {
+            Some(&ctl.p_donor_stale)
+        } else if self.last_seq.load(Relaxed) <= self.snap_seq.load(Relaxed) {
+            Some(&ctl.p_donor_no_record)
+        } else {
+            None
+        };
+        match why {
+            Some(counter) => {
+                if self.abort_cycle(ctl, epoch) {
+                    counter.fetch_add(1, SeqCst);
+                }
+                false
+            }
+            None => true,
+        }
+    }
+
+    /// Thread du shard : un `PressureWake(epoch)` est traité ; vrai si l'epoch est encore le courant et le cycle vivant
+    /// (`Wanted`, ou déjà `InFlight` : le `flush` du même tour a pu démarrer le snapshot avant l'application du réveil).
+    pub fn wake_is_current(&self, epoch: u64) -> bool {
+        self.epoch.load(SeqCst) == epoch && matches!(self.state.load(SeqCst), P_WANTED | P_INFLIGHT)
     }
 
     fn request(&self, ctl: &CapacityController) {
@@ -359,6 +590,36 @@ pub struct CapacityController {
     /// C1c (désactivé par défaut) : snapshot sous pression ; exige la restitution et le `sync_dir` explicite.
     pressure: std::sync::atomic::AtomicBool,
     pressure_shards: Mutex<HashMap<u16, Arc<ShardPressure>>>,
+    /// V3-B (expérimental, hors défaut) : donneur choisi parmi tous les shards, réveillé par `PressureWake`.
+    pressure_multi: AtomicBool,
+    /// Test seulement (feature `test-hooks`) : le réveil n'est pas posté, pour démontrer qu'il est nécessaire.
+    #[cfg(feature = "test-hooks")]
+    wake_suppressed: AtomicBool,
+    p_wake_suppressed: AtomicU64,
+    wake_epoch: AtomicU64,
+    /// V3-B3 : jeton global K=1 = `token_value(donneur, epoch)`, 0 = libre. Lu uniquement au refus ; jamais sur le Push admis.
+    global_token: AtomicU64,
+    wake_resend_us: AtomicU64,
+    wanted_abandon_us: AtomicU64,
+    inflight_stall_us: AtomicU64,
+    p_token_acquired: AtomicU64,
+    p_token_released: AtomicU64,
+    p_token_release_rejected: AtomicU64,
+    p_publish_failed: AtomicU64,
+    p_wake_resent: AtomicU64,
+    p_wanted_timeout: AtomicU64,
+    p_inflight_stalled: AtomicU64,
+    p_donor_unneeded: AtomicU64,
+    p_donor_stale: AtomicU64,
+    p_donor_terminal: AtomicU64,
+    p_donor_no_record: AtomicU64,
+    wakers: Mutex<HashMap<u16, Arc<WakeSender>>>,
+    p_foreign_requests: AtomicU64,
+    p_wake_sent: AtomicU64,
+    p_wake_full: AtomicU64,
+    p_wake_gone: AtomicU64,
+    p_wake_applied: AtomicU64,
+    p_wake_stale: AtomicU64,
     p_requests: AtomicU64,
     p_coalesced: AtomicU64,
     p_cooldown_skips: AtomicU64,
@@ -414,6 +675,34 @@ pub struct Diag {
     /// refus inéligibles (aucun record depuis le dernier snapshot / récupérable insuffisant).
     pub capacity_snapshot_requests: u64,
     pub pressure_coalesced: u64,
+    /// V3-B : demandes adressées à un autre shard que celui qui a subi le refus ; réveils postés / file pleine / shard parti /
+    /// traités / traités mais périmés (epoch ancien ou cycle plus `Wanted`).
+    pub pressure_foreign_requests: u64,
+    pub pressure_wake_sent: u64,
+    pub pressure_wake_full: u64,
+    pub pressure_wake_gone: u64,
+    pub pressure_wake_applied: u64,
+    pub pressure_wake_stale: u64,
+    /// Réveils volontairement non postés par le crochet de test (distincts d'un vrai `Full`).
+    pub pressure_wake_suppressed: u64,
+    /// V3-B3 : jeton global (0 = libre), acquisitions/libérations, libérations rejetées (jeton obsolète), échecs de publication.
+    pub pressure_token: u64,
+    pub pressure_token_acquired: u64,
+    pub pressure_token_released: u64,
+    pub pressure_token_release_rejected: u64,
+    pub pressure_publish_failed: u64,
+    /// Réveils renvoyés (T1), `Wanted` abandonnés après T2, donneurs abandonnés avant `begin` (capacité libre, estimation
+    /// périmée, plus de record neuf).
+    pub pressure_wake_resent: u64,
+    pub pressure_wanted_timeout: u64,
+    pub pressure_donor_unneeded: u64,
+    pub pressure_donor_stale: u64,
+    /// Cycles `Wanted` abandonnés car le donneur est définitivement en échec.
+    pub pressure_donor_terminal: u64,
+    pub pressure_donor_no_record: u64,
+    /// Diagnostic seul : âge du snapshot `InFlight` détenant le jeton, et nombre de cycles jugés bloqués. Aucun abandon.
+    pub pressure_inflight_age_ms: u64,
+    pub pressure_inflight_stalled: u64,
     pub pressure_cooldown_skips: u64,
     pub pressure_no_new_records: u64,
     pub pressure_insufficient: u64,
@@ -493,6 +782,33 @@ impl CapacityController {
             last_refusal_epoch: AtomicU64::new(0),
             pressure: std::sync::atomic::AtomicBool::new(std::env::var("SOLID_ENGINE_WAL_CAPACITY_PRESSURE_SNAPSHOT").is_ok_and(|v| v == "1")),
             pressure_shards: Mutex::new(HashMap::new()),
+            pressure_multi: AtomicBool::new(false),
+            #[cfg(feature = "test-hooks")]
+            wake_suppressed: AtomicBool::new(false),
+            p_wake_suppressed: AtomicU64::new(0),
+            wake_epoch: AtomicU64::new(0),
+            global_token: AtomicU64::new(0),
+            wake_resend_us: AtomicU64::new(WAKE_RESEND_US),
+            wanted_abandon_us: AtomicU64::new(WANTED_ABANDON_US),
+            inflight_stall_us: AtomicU64::new(INFLIGHT_STALL_US),
+            p_token_acquired: AtomicU64::new(0),
+            p_token_released: AtomicU64::new(0),
+            p_token_release_rejected: AtomicU64::new(0),
+            p_publish_failed: AtomicU64::new(0),
+            p_wake_resent: AtomicU64::new(0),
+            p_wanted_timeout: AtomicU64::new(0),
+            p_inflight_stalled: AtomicU64::new(0),
+            p_donor_unneeded: AtomicU64::new(0),
+            p_donor_stale: AtomicU64::new(0),
+            p_donor_terminal: AtomicU64::new(0),
+            p_donor_no_record: AtomicU64::new(0),
+            wakers: Mutex::new(HashMap::new()),
+            p_foreign_requests: AtomicU64::new(0),
+            p_wake_sent: AtomicU64::new(0),
+            p_wake_full: AtomicU64::new(0),
+            p_wake_gone: AtomicU64::new(0),
+            p_wake_applied: AtomicU64::new(0),
+            p_wake_stale: AtomicU64::new(0),
             p_requests: AtomicU64::new(0),
             p_coalesced: AtomicU64::new(0),
             p_cooldown_skips: AtomicU64::new(0),
@@ -577,14 +893,17 @@ impl CapacityController {
         if recoverable && self.explicit.load(SeqCst) {
             self.request_sync_donors(shard);
         } else if !recoverable && self.pressure.load(SeqCst) && self.explicit.load(SeqCst) {
-            self.consider_pressure(shard, pending, deficit);
+            self.consider_pressure(shard, pending, deficit, push_cost(payload_len));
         }
     }
 
     /// C1c : le refus n'est pas récupérable par les seuls crédits en attente. Demande un snapshot seulement si l'état
     /// publié par le writer le justifie : des records ont été écrits depuis le dernier snapshot, et les segments qu'il
     /// rendrait supprimables (R_unlink), ajoutés au pending, couvrent le déficit. Aucune I/O, aucune attente.
-    fn consider_pressure(&self, shard: u16, pending: u64, deficit: u64) {
+    fn consider_pressure(&self, shard: u16, pending: u64, deficit: u64, cost: u64) {
+        if self.pressure_multi.load(SeqCst) {
+            return self.consider_pressure_multi(shard, pending, deficit, cost);
+        }
         let Some(p) = self.pressure_shards.lock().unwrap().get(&shard).cloned() else { return };
         use std::sync::atomic::Ordering::Relaxed;
         if p.waiting() {
@@ -606,6 +925,171 @@ impl CapacityController {
         }
     }
 
+    /// V3-B1/B2/B3, chemin de refus uniquement : choisit un donneur parmi tous les shards (`select_donor`), acquiert le
+    /// jeton global K=1, lui pose `Wanted` et le réveille. Aucun R_2 inter-shards (V3-C) : seul R_1 (`reclaimable ≥ need`).
+    fn consider_pressure_multi(&self, refused: u16, pending: u64, deficit: u64, cost: u64) {
+        let need = deficit.saturating_sub(pending);
+        let shards: Vec<(u16, Arc<ShardPressure>)> = {
+            let g = self.pressure_shards.lock().unwrap();
+            g.iter().map(|(s, p)| (*s, p.clone())).collect()
+        };
+        let tok = self.global_token.load(SeqCst);
+        if tok != 0 && !self.check_token(tok, &shards) {
+            self.p_coalesced.fetch_add(1, SeqCst);
+            return;
+        }
+        let views: Vec<DonorView> = shards.iter().map(|(s, p)| p.view(*s)).collect();
+        let Some(donor) = select_donor(&views, need) else {
+            if views.iter().all(|v| !v.new_record) {
+                self.p_no_new_records.fetch_add(1, SeqCst);
+            } else {
+                self.p_insufficient.fetch_add(1, SeqCst);
+            }
+            return;
+        };
+        let p = &shards.iter().find(|(s, _)| *s == donor).unwrap().1;
+        let Some(epoch) = self.start_cycle(donor, p, need, cost) else { return };
+        if donor == refused {
+            return; // le thread courant est celui du donneur : son `flush` suit ce Push
+        }
+        self.p_foreign_requests.fetch_add(1, SeqCst);
+        self.wake_donor(donor, p, epoch);
+    }
+
+    /// Acquiert le jeton global (CAS 0 → (donneur, epoch)) puis publie `Wanted` sur le donneur. Si la publication échoue,
+    /// le jeton est rendu aussitôt (CAS exact). Renvoie l'epoch du cycle démarré par cet appel.
+    #[doc(hidden)]
+    pub fn start_cycle(&self, donor: u16, p: &ShardPressure, need: u64, cost: u64) -> Option<u64> {
+        let epoch = self.wake_epoch.fetch_add(1, SeqCst) + 1;
+        if epoch > TOKEN_EPOCH_MASK || donor == u16::MAX {
+            self.p_publish_failed.fetch_add(1, SeqCst); // épuisement d'epoch : refus net, jamais de jeton ambigu
+            return None;
+        }
+        let tok = token_value(donor, epoch);
+        if self.global_token.compare_exchange(0, tok, SeqCst, SeqCst).is_err() {
+            self.p_coalesced.fetch_add(1, SeqCst);
+            return None;
+        }
+        self.p_token_acquired.fetch_add(1, SeqCst);
+        #[cfg(feature = "test-hooks")]
+        if PUBLISH_HOLD.load(SeqCst) {
+            PUBLISH_HELD.store(true, SeqCst); // tests SIGKILL K1 : jeton acquis, `Wanted` pas encore publié
+            while PUBLISH_HOLD.load(SeqCst) {
+                std::thread::sleep(std::time::Duration::from_millis(1));
+            }
+        }
+        if !p.publish_wanted(epoch, need, cost) {
+            self.p_publish_failed.fetch_add(1, SeqCst);
+            self.release_token(tok);
+            return None;
+        }
+        self.p_requests.fetch_add(1, SeqCst);
+        Some(epoch)
+    }
+
+    /// Libère le jeton `tok` seulement s'il est toujours le jeton courant : une libération obsolète (ancien epoch, autre
+    /// donneur) est rejetée et comptée, sans toucher un jeton plus récent.
+    #[doc(hidden)]
+    pub fn release_token(&self, tok: u64) -> bool {
+        let ok = self.global_token.compare_exchange(tok, 0, SeqCst, SeqCst).is_ok();
+        if ok {
+            self.p_token_released.fetch_add(1, SeqCst);
+        } else {
+            self.p_token_release_rejected.fetch_add(1, SeqCst);
+        }
+        ok
+    }
+
+    #[doc(hidden)]
+    pub fn global_token(&self) -> u64 {
+        self.global_token.load(SeqCst)
+    }
+
+    /// Contrôle du détenteur du jeton, à l'occasion d'un refus (aucun thread de surveillance). `Wanted` : réveil renvoyé
+    /// après T1, abandon après T2 (CAS contre `begin` : un seul gagne). `InFlight` : diagnostic seulement, jamais d'abandon
+    /// (le snapshot peut encore écrire ou supprimer des segments). Renvoie vrai si le jeton vient d'être libéré.
+    fn check_token(&self, tok: u64, shards: &[(u16, Arc<ShardPressure>)]) -> bool {
+        let (donor, epoch) = (token_donor(tok), token_epoch_of(tok));
+        let Some((_, p)) = shards.iter().find(|(s, _)| *s == donor) else { return false };
+        let now = mono_us();
+        match p.state.load(SeqCst) {
+            P_WANTED if p.epoch.load(SeqCst) == epoch => {
+                let age = now.saturating_sub(p.wanted_since_us.load(SeqCst));
+                if age >= self.wanted_abandon_us.load(SeqCst) {
+                    if p.abort_cycle(self, epoch) {
+                        self.p_wanted_timeout.fetch_add(1, SeqCst);
+                        return true;
+                    }
+                } else if age >= self.wake_resend_us.load(SeqCst) && !p.resent.swap(true, SeqCst) {
+                    self.p_wake_resent.fetch_add(1, SeqCst);
+                    self.wake_donor(donor, p, epoch);
+                }
+            }
+            P_INFLIGHT => {
+                if p.inflight_age_us().is_some_and(|a| a >= self.inflight_stall_us.load(SeqCst)) && !p.stalled.swap(true, SeqCst) {
+                    self.p_inflight_stalled.fetch_add(1, SeqCst);
+                }
+            }
+            _ => {}
+        }
+        false
+    }
+
+    /// Délais du protocole (µs) : renvoi du réveil, abandon de `Wanted`, signalement d'un `InFlight` lent.
+    #[doc(hidden)]
+    pub fn set_pressure_timeouts(&self, resend_us: u64, abandon_us: u64, stall_us: u64) {
+        self.wake_resend_us.store(resend_us, SeqCst);
+        self.wanted_abandon_us.store(abandon_us, SeqCst);
+        self.inflight_stall_us.store(stall_us, SeqCst);
+    }
+
+    /// Poste `PressureWake(epoch)` au donneur. `Full` vaut livraison : la file est non vide, donc le thread exécutera un
+    /// tour de boucle puis `flush` après l'armement de `Wanted`. `Gone` (ou aucun émetteur) : le cycle est abandonné et le
+    /// jeton rendu.
+    fn wake_donor(&self, donor: u16, p: &ShardPressure, epoch: u64) {
+        let sender = self.wakers.lock().unwrap().get(&donor).cloned();
+        #[cfg(feature = "test-hooks")]
+        if self.wake_suppressed.load(SeqCst) {
+            self.p_wake_suppressed.fetch_add(1, SeqCst);
+            return;
+        }
+        let result = sender.map_or(WakeResult::Gone, |f| f(epoch));
+        match result {
+            WakeResult::Sent => self.p_wake_sent.fetch_add(1, SeqCst),
+            WakeResult::Full => self.p_wake_full.fetch_add(1, SeqCst),
+            WakeResult::Gone => {
+                p.abort_cycle(self, epoch);
+                self.p_wake_gone.fetch_add(1, SeqCst)
+            }
+        };
+    }
+
+    /// Thread d'un shard : un `PressureWake(epoch)` a été traité (aucun effet sur le shard ; comptabilité seulement).
+    pub fn on_wake_applied(&self, p: &ShardPressure, epoch: u64) {
+        self.p_wake_applied.fetch_add(1, SeqCst);
+        if !p.wake_is_current(epoch) {
+            self.p_wake_stale.fetch_add(1, SeqCst);
+        }
+    }
+
+    pub fn register_wake_sender(&self, shard: u16, f: WakeSender) {
+        self.wakers.lock().unwrap().insert(shard, Arc::new(f));
+    }
+
+    #[cfg(feature = "test-hooks")]
+    pub fn set_wake_suppressed(&self, on: bool) {
+        self.wake_suppressed.store(on, SeqCst);
+    }
+
+    #[doc(hidden)]
+    pub fn set_pressure_multi(&self, on: bool) {
+        self.pressure_multi.store(on, SeqCst);
+    }
+
+    pub fn pressure_multi_enabled(&self) -> bool {
+        self.pressure_multi.load(SeqCst)
+    }
+
     pub fn pressure_enabled(&self) -> bool {
         self.pressure.load(SeqCst)
     }
@@ -617,7 +1101,7 @@ impl CapacityController {
 
     /// État de pression d'un shard (créé à la demande).
     pub fn pressure_handle(&self, shard: u16) -> Arc<ShardPressure> {
-        self.pressure_shards.lock().unwrap().entry(shard).or_insert_with(|| Arc::new(ShardPressure::new())).clone()
+        self.pressure_shards.lock().unwrap().entry(shard).or_insert_with(|| Arc::new(ShardPressure::new(shard))).clone()
     }
 
     /// C1b-V3-A : la capacité est globale, le pending est détenu par shard et seul le writer propriétaire peut le
@@ -710,6 +1194,12 @@ impl CapacityController {
             let m = self.oldest_pending_us.lock().unwrap();
             (m.values().map(|(since, _)| now.saturating_sub(*since)).max().unwrap_or(0), m.values().map(|(_, n)| *n).sum::<u64>())
         };
+        let tok = self.global_token.load(SeqCst);
+        let inflight_age_ms = (tok != 0)
+            .then(|| self.pressure_shards.lock().unwrap().get(&token_donor(tok)).cloned())
+            .flatten()
+            .and_then(|p| p.inflight_age_us())
+            .map_or(0, |us| us / 1000);
         Diag {
             explicit_sync_requests: self.sync_requests.load(SeqCst),
             sync_coalesced: self.sync_coalesced.load(SeqCst),
@@ -724,6 +1214,26 @@ impl CapacityController {
             refused_still_exhausted_after_sync: self.refused_after_sync.load(SeqCst),
             capacity_snapshot_requests: self.p_requests.load(SeqCst),
             pressure_coalesced: self.p_coalesced.load(SeqCst),
+            pressure_foreign_requests: self.p_foreign_requests.load(SeqCst),
+            pressure_wake_sent: self.p_wake_sent.load(SeqCst),
+            pressure_wake_full: self.p_wake_full.load(SeqCst),
+            pressure_wake_gone: self.p_wake_gone.load(SeqCst),
+            pressure_wake_applied: self.p_wake_applied.load(SeqCst),
+            pressure_wake_stale: self.p_wake_stale.load(SeqCst),
+            pressure_wake_suppressed: self.p_wake_suppressed.load(SeqCst),
+            pressure_token: tok,
+            pressure_token_acquired: self.p_token_acquired.load(SeqCst),
+            pressure_token_released: self.p_token_released.load(SeqCst),
+            pressure_token_release_rejected: self.p_token_release_rejected.load(SeqCst),
+            pressure_publish_failed: self.p_publish_failed.load(SeqCst),
+            pressure_wake_resent: self.p_wake_resent.load(SeqCst),
+            pressure_wanted_timeout: self.p_wanted_timeout.load(SeqCst),
+            pressure_donor_unneeded: self.p_donor_unneeded.load(SeqCst),
+            pressure_donor_stale: self.p_donor_stale.load(SeqCst),
+            pressure_donor_terminal: self.p_donor_terminal.load(SeqCst),
+            pressure_donor_no_record: self.p_donor_no_record.load(SeqCst),
+            pressure_inflight_age_ms: inflight_age_ms,
+            pressure_inflight_stalled: self.p_inflight_stalled.load(SeqCst),
             pressure_cooldown_skips: self.p_cooldown_skips.load(SeqCst),
             pressure_no_new_records: self.p_no_new_records.load(SeqCst),
             pressure_insufficient: self.p_insufficient.load(SeqCst),

@@ -1161,6 +1161,7 @@ mod c1_selection {
 
     #[test]
     fn t6_successive_unconfirmed_snapshots_never_trigger_cleanup_and_recover_exactly() {
+        TEST_RETAIN.with(|c| c.set(Some(2)));
         let f = fixture("c1s-t6");
         let d = clone_dir(&f.dir.0, "c1s-t6d");
         let (snaps0, wal0) = candidates(&d.0);

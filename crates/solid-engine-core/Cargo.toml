@@ -16,5 +16,7 @@ toml.workspace = true
 [features]
 default = ["split-done"]
 dense-done = []
+# Validation uniquement (désactivée par défaut) : permet de supprimer volontairement les réveils de donneur.
+test-hooks = []
 slot64 = []
 split-done = ["dense-done"]

@@ -277,6 +277,14 @@ fn injected() -> io::Result<()> {
     Ok(())
 }
 
+/// Tests SIGKILL multi-shards : arrêt (et non arrêt brutal) à la frontière indiquée ; `SNAPSHOT_HELD` signale l'arrivée.
+#[cfg(feature = "snapshot-fault-injection")]
+#[doc(hidden)]
+pub static SNAPSHOT_HOLD_AT: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(0);
+#[cfg(feature = "snapshot-fault-injection")]
+#[doc(hidden)]
+pub static SNAPSHOT_HELD: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
 /// Tests (camp35-E, chemin `snapshot_begin`/`publish`/`snapshot_finish`) : frontière (1..=6) où une erreur d'I/O est injectée.
 /// Compilé uniquement avec la feature `snapshot-fault-injection`.
 #[cfg(feature = "snapshot-fault-injection")]
@@ -302,6 +310,14 @@ pub fn set_local_snapshot_fail_at(n: u8) {
 /// d'environnement n'est lue.
 #[cfg(feature = "snapshot-fault-injection")]
 fn boundary(n: u8) -> io::Result<()> {
+    use std::sync::atomic::Ordering::SeqCst;
+    // Tests SIGKILL : le thread appelant s'arrête à la frontière `n` tant que `SNAPSHOT_HOLD_AT == n`.
+    if SNAPSHOT_HOLD_AT.load(SeqCst) == n {
+        SNAPSHOT_HELD.store(true, SeqCst);
+        while SNAPSHOT_HOLD_AT.load(SeqCst) == n {
+            std::thread::sleep(std::time::Duration::from_millis(1));
+        }
+    }
     static CRASH: std::sync::OnceLock<u8> = std::sync::OnceLock::new();
     let crash = *CRASH.get_or_init(|| std::env::var("SOLID_ENGINE_TEST_SNAPSHOT_CRASH_AT").ok().and_then(|v| v.parse().ok()).unwrap_or(0));
     if crash == n {
@@ -557,8 +573,18 @@ pub struct WalRotations {
     pub snapshot: u64,
 }
 
+#[cfg(test)]
+thread_local! {
+    /// Tests : simule `SOLID_ENGINE_SNAPSHOT_RETAIN_GENERATIONS` pour ce seul thread (l'environnement est partagé).
+    static TEST_RETAIN: std::cell::Cell<Option<u8>> = const { std::cell::Cell::new(None) };
+}
+
 /// `SOLID_ENGINE_SNAPSHOT_RETAIN_GENERATIONS` : absent = 1 ; seules les valeurs 1 et 2 sont acceptées.
 fn retain_generations_from_env() -> io::Result<u8> {
+    #[cfg(test)]
+    if let Some(n) = TEST_RETAIN.with(|c| c.get()) {
+        return Ok(n);
+    }
     match std::env::var("SOLID_ENGINE_SNAPSHOT_RETAIN_GENERATIONS") {
         Err(_) => Ok(1),
         Ok(v) => match v.trim() {
@@ -1180,6 +1206,35 @@ impl Wal {
         Ok(())
     }
 
+    /// Récupération : achève le nettoyage interrompu par un arrêt entre la durabilité du snapshot et `remove_covered`.
+    /// Une génération uniquement (le mode 2 générations conserve son invariant « aucun nettoyage sans confirmation »).
+    /// Seuls les segments initiaux dont la borne haute est PROUVÉE `<= snapshot_seq` par le contenu (`classify_segment`
+    /// = `Skippable`) sont supprimés ; jamais le dernier, aucun snapshot, aucun record écrit. `sync_dir` AVANT rend
+    /// durable l'entrée du snapshot ; `sync_dir` APRÈS rend durables les unlinks. Idempotent.
+    fn finish_covered_cleanup(&mut self, max_payload: usize) -> io::Result<()> {
+        let seq = self.snapshot_seq;
+        if seq == 0 || diag_mode() != 0 || self.retain_generations >= 2 {
+            return Ok(());
+        }
+        let segments = list(&self.dir, "wal-", ".log")?;
+        let mut doomed = Vec::new();
+        for i in 0..segments.len().saturating_sub(1) {
+            let data = fs::read(&segments[i].1)?;
+            if classify_segment(&segments, i, Some(&data), seq, self.shard_id, max_payload) != SegClass::Skippable {
+                break;
+            }
+            doomed.push(i);
+        }
+        if doomed.is_empty() {
+            return Ok(());
+        }
+        sync_dir(&self.dir)?;
+        for i in doomed {
+            self.remove_segment(segments[i].0, &segments[i].1)?;
+        }
+        sync_dir_stamped(&self.dir, &self.clock)
+    }
+
     /// C1c : borne de séquence qu'utiliserait `remove_covered` après un nouveau snapshot, estimée de façon conservatrice
     /// (une borne trop basse ne fait que sous-estimer les segments supprimables). `None` : aucune suppression
     /// (mode diagnostic). Une génération : la séquence du nouveau snapshot, au moins `last_seq` ; deux générations :
@@ -1332,6 +1387,7 @@ impl Wal {
         }
         timer.lap(5);
         lap.lap(phase_trace::FIN_ROTATE);
+        boundary(10)?; // snapshot durable et segment tourné ; aucun segment encore supprimé (tests SIGKILL, chemin synchrone)
         self.remove_covered(seq)?;
         timer.lap(6);
         lap.lap(phase_trace::FIN_CLEANUP);
@@ -1704,6 +1760,12 @@ pub(crate) fn recover_shard_with(
     let records = shard.take_log();
     wal.append(&records)?;
     wal.sync()?;
+    // Le nettoyage est facultatif : un échec laisse les segments en place (rejoué au prochain démarrage).
+    if snapshot_errors.is_empty() {
+        if let Err(e) = wal.finish_covered_cleanup(max_payload) {
+            eprintln!("wal shard {shard_id}: nettoyage des segments couverts reporté : {e}");
+        }
+    }
     Ok((shard, wal))
 }
 
