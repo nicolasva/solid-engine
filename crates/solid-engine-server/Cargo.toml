@@ -57,6 +57,14 @@ name = "c1_multishard_recovery"
 required-features = ["snapshot-fault-injection"]
 
 [[test]]
+name = "c2_t20c1c_v3c1_finalize"
+required-features = ["snapshot-fault-injection"]
+
+[[test]]
+name = "c2_t20c1c_v3c1_worker"
+required-features = ["snapshot-fault-injection"]
+
+[[test]]
 name = "c1_capture_consistency"
 
 [dev-dependencies]
