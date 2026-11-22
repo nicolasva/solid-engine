@@ -324,3 +324,101 @@ fn f4_all_donors_terminal_never_starts_a_cycle() {
     assert_eq!(token_of(&r), 0);
     assert!(r.log.lock().unwrap().is_empty());
 }
+
+/// C1 : `finish(échec)`, `finish(succès)`, `mark_terminal` et un `abort_cycle` tardif en course sur un cycle `InFlight` :
+/// jeton conservé jusqu'à la finalisation, libéré exactement une fois, un seul compteur incrémenté, aucun abandon accepté.
+#[test]
+fn c1_finish_fail_abort_races_release_exactly_once() {
+    for round in 0..2000u64 {
+        let r = rig(2, &[0, 50_000]);
+        let ep = r.c.start_cycle(1, &r.p[1], need(), need()).expect("cycle démarré");
+        let id = r.p[1].begin(&r.c).expect("begin");
+        let tok = token_value(1, ep);
+        assert_eq!(token_of(&r), tok, "tour {round} : InFlight conserve le jeton");
+        let barrier = Arc::new(Barrier::new(4));
+        let spawn = |f: Box<dyn FnOnce(&ShardPressure, &CapacityController) -> bool + Send>| {
+            let (p, c, b) = (r.p[1].clone(), r.c.clone(), barrier.clone());
+            std::thread::spawn(move || {
+                b.wait();
+                f(&p, &c)
+            })
+        };
+        let hs = [
+            spawn(Box::new(move |p, c| {
+                p.finish(c, id, false);
+                false
+            })),
+            spawn(Box::new(move |p, c| {
+                p.finish(c, id, true);
+                false
+            })),
+            spawn(Box::new(|p, c| {
+                p.mark_terminal(c);
+                false
+            })),
+            spawn(Box::new(move |p, c| p.abort_cycle(c, ep))),
+        ];
+        let aborted: Vec<bool> = hs.into_iter().map(|h| h.join().unwrap()).collect();
+        assert!(!aborted[3], "tour {round} : un abandon ne touche jamais un InFlight");
+        let d = r.c.diag();
+        assert_eq!(token_of(&r), 0, "tour {round} : jeton libre");
+        assert_eq!((d.pressure_token_acquired, d.pressure_token_released), (1, 1), "tour {round}");
+        assert_eq!(d.pressure_failed + d.capacity_snapshots_completed, 1, "tour {round} : finalisé une seule fois");
+        assert_eq!((d.pressure_token_release_rejected, d.pressure_donor_terminal), (0, 0), "tour {round}");
+        assert!(r.p[1].inflight_cycle().is_none() && !r.p[1].wanted());
+    }
+}
+
+/// C1 : finalisation et abandon tardifs d'un ancien cycle, en course, pendant qu'un cycle suivant détient le jeton :
+/// l'identité exacte du jeton (donneur, epoch) et le `Wanted` récent sont préservés, aucune libération n'est tentée.
+#[test]
+fn c1_late_finalization_never_touches_the_next_cycle_token() {
+    for round in 0..500u64 {
+        let r = rig(2, &[0, 50_000]);
+        let e1 = r.c.start_cycle(1, &r.p[1], need(), need()).unwrap();
+        let id1 = r.p[1].begin(&r.c).unwrap();
+        r.p[1].finish(&r.c, id1, true);
+        let e2 = loop {
+            if let Some(e) = r.c.start_cycle(1, &r.p[1], need(), need()) {
+                break e;
+            }
+            std::thread::yield_now();
+        };
+        assert!(e2 > e1);
+        let before = r.c.diag();
+        let barrier = Arc::new(Barrier::new(3));
+        let (p, c, b) = (r.p[1].clone(), r.c.clone(), barrier.clone());
+        let t1 = std::thread::spawn(move || {
+            b.wait();
+            p.finish(&c, id1, false);
+        });
+        let (p, c, b) = (r.p[1].clone(), r.c.clone(), barrier.clone());
+        let t2 = std::thread::spawn(move || {
+            b.wait();
+            p.finish(&c, id1, true);
+        });
+        let (p, c, b) = (r.p[1].clone(), r.c.clone(), barrier);
+        let t3 = std::thread::spawn(move || {
+            b.wait();
+            p.abort_cycle(&c, e1)
+        });
+        t1.join().unwrap();
+        t2.join().unwrap();
+        assert!(!t3.join().unwrap(), "tour {round} : abandon d'un ancien epoch sans effet");
+        let d = r.c.diag();
+        assert_eq!(token_of(&r), token_value(1, e2), "tour {round} : jeton du cycle récent intact");
+        assert!(r.p[1].wanted(), "tour {round} : Wanted récent intact");
+        assert_eq!(
+            (d.pressure_token_released, d.pressure_token_release_rejected, d.pressure_failed, d.capacity_snapshots_completed),
+            (before.pressure_token_released, before.pressure_token_release_rejected, before.pressure_failed, before.capacity_snapshots_completed),
+            "tour {round} : aucun effet comptable"
+        );
+        let id2 = r.p[1].begin(&r.c).expect("le cycle récent démarre");
+        r.p[1].finish(&r.c, id2, true);
+        let d = r.c.diag();
+        assert_eq!(
+            (token_of(&r), d.pressure_token_acquired, d.pressure_token_released),
+            (0, before.pressure_token_acquired, before.pressure_token_released + 1)
+        );
+    }
+}

@@ -69,6 +69,20 @@ enum Cmd {
     Shutdown,
 }
 
+/// Injections de pannes du writer (validation uniquement : feature `snapshot-fault-injection`, absente des builds de production).
+#[cfg(feature = "snapshot-fault-injection")]
+pub mod fault {
+    use std::sync::atomic::{AtomicBool, AtomicUsize};
+    /// Le writer échoue (`fail`) à la réception du prochain message `Snapshot`, avant tout traitement.
+    pub static FAIL_ON_SNAPSHOT_MSG: AtomicBool = AtomicBool::new(false);
+    /// `snapshot_begin` échoue au prochain appel (mode worker uniquement : seul chemin qui l'appelle).
+    pub static SNAPSHOT_BEGIN_FAIL: AtomicBool = AtomicBool::new(false);
+    /// L'envoi du job au worker de snapshot échoue au prochain appel (worker mort).
+    pub static WORKER_SEND_FAIL: AtomicBool = AtomicBool::new(false);
+    /// Le writer de ce shard panique à la réception du prochain `Append`/`Commit` (`usize::MAX` = aucun).
+    pub static PANIC_AT_APPEND: AtomicUsize = AtomicUsize::new(usize::MAX);
+}
+
 /// Porte de blocage d'un shard (infrastructure de test, feature `snapshot-fault-injection`).
 #[cfg(feature = "snapshot-fault-injection")]
 #[derive(Default)]
@@ -1861,7 +1875,15 @@ impl WalWriter {
                         if wal_observer::on() {
                             wal_observer::snapshot_start(shard_id as u16, state.len());
                         }
-                        match wal.snapshot_begin(upto) {
+                        #[cfg(feature = "snapshot-fault-injection")]
+                        let begun = if fault::SNAPSHOT_BEGIN_FAIL.swap(false, std::sync::atomic::Ordering::SeqCst) {
+                            Err(std::io::Error::other("injected snapshot_begin failure"))
+                        } else {
+                            wal.snapshot_begin(upto)
+                        };
+                        #[cfg(not(feature = "snapshot-fault-injection"))]
+                        let begun = wal.snapshot_begin(upto);
+                        match begun {
                             Ok(None) => {
                                 pressure_done!(false);
                                 snapshot_release(shard_id, state, Some(&writer_flag))
@@ -1889,19 +1911,36 @@ impl WalWriter {
                                             wtx
                                         });
                                         snap_seq_inflight = job.seq;
-                                        match wtx.send(SnapWork { job, state, done }) {
+                                        let work = SnapWork { job, state, done };
+                                        #[cfg(feature = "snapshot-fault-injection")]
+                                        let sent = if fault::WORKER_SEND_FAIL.swap(false, std::sync::atomic::Ordering::SeqCst) {
+                                            Err(std::sync::mpsc::SendError(work))
+                                        } else {
+                                            wtx.send(work)
+                                        };
+                                        #[cfg(not(feature = "snapshot-fault-injection"))]
+                                        let sent = wtx.send(work);
+                                        match sent {
                                             Ok(()) => inflight = true,
                                             Err(e) => {
+                                                // Le job n'a pas été remis : aucun effet durable, le cycle est finalisé ici.
                                                 fail("WAL snapshot failed", std::io::Error::other("snapshot worker stopped"));
+                                                pressure_done!(false);
                                                 snapshot_release(shard_id, e.0.state, Some(&writer_flag));
                                             }
                                         }
                                     }
-                                    None => snapshot_release(shard_id, state, Some(&writer_flag)),
+                                    // Seulement à l'arrêt (`done_slot` vidé) : le job est abandonné sans avoir démarré.
+                                    None => {
+                                        pressure_done!(false);
+                                        snapshot_release(shard_id, state, Some(&writer_flag))
+                                    }
                                 }
                             }
                             Err(e) => {
+                                // `snapshot_begin` n'a créé aucun job : rien n'est actif pour ce cycle.
                                 fail("WAL snapshot failed", e);
+                                pressure_done!(false);
                                 snapshot_release(shard_id, state, Some(&writer_flag));
                             }
                         }
@@ -1936,6 +1975,14 @@ impl WalWriter {
                     if msg.is_ok() {
                         tally.add(crate::stats::C::WalMsgs, 1);
                         tally.tick();
+                    }
+                    #[cfg(feature = "snapshot-fault-injection")]
+                    if matches!(&msg, Ok(WalMsg::Append(..) | WalMsg::Commit(..)))
+                        && fault::PANIC_AT_APPEND
+                            .compare_exchange(shard_id, usize::MAX, std::sync::atomic::Ordering::SeqCst, std::sync::atomic::Ordering::SeqCst)
+                            .is_ok()
+                    {
+                        panic!("injected writer panic (shard {shard_id})");
                     }
                     match msg {
                         Ok(WalMsg::Append(records, credit)) => {
@@ -2082,9 +2129,18 @@ impl WalWriter {
                         Ok(WalMsg::Snapshot(state)) if worker => {
                             snap_cnt(0);
                             pressure_take!();
+                            #[cfg(feature = "snapshot-fault-injection")]
+                            if fault::FAIL_ON_SNAPSHOT_MSG.swap(false, std::sync::atomic::Ordering::SeqCst) {
+                                fail("WAL snapshot failed", std::io::Error::other("injected failure before snapshot"));
+                            }
                             // Frontière de l'état reçu : voir « INVARIANT DE CAPTURE » à l'encodage (writer = ordre du canal).
                             let upto = wal.last_seq();
                             if slot.lock().unwrap().is_some() {
+                                // Writer déjà en échec : rien n'est démarré. Sans job en vol, le cycle est finalisé ici ; sinon
+                                // `SnapDone` du job en vol s'en charge.
+                                if !inflight {
+                                    pressure_done!(false);
+                                }
                                 snapshot_release(shard_id, state, Some(&writer_flag));
                             } else if inflight {
                                 if let Some((old, _)) = pending_snap.replace((state, upto)) {
@@ -2180,6 +2236,14 @@ impl WalWriter {
                         Ok(WalMsg::Snapshot(state)) => {
                             snap_cnt(0);
                             pressure_take!();
+                            #[cfg(feature = "snapshot-fault-injection")]
+                            if fault::FAIL_ON_SNAPSHOT_MSG.swap(false, std::sync::atomic::Ordering::SeqCst) {
+                                fail("WAL snapshot failed", std::io::Error::other("injected failure before snapshot"));
+                            }
+                            if slot.lock().unwrap().is_some() {
+                                // Writer déjà en échec : aucun snapshot démarré, le cycle est finalisé ici.
+                                pressure_done!(false);
+                            }
                             if slot.lock().unwrap().is_none() {
                                 snap_cnt(2);
                                 let t0 = wal_trace::on().then(Instant::now);
@@ -2664,6 +2728,13 @@ pub(crate) fn flush(
             if let Some(e) = d.writer.as_ref().and_then(WalWriter::take_error) {
                 *failed = Some(io_failure("WAL failure", e));
             }
+        }
+    }
+    // failed(S) => terminal(S) : toute transition vers l'échec fail-stop du shard est publiée ici, en un seul point
+    // (`failed` n'est jamais remis à `None`). Un cycle `Wanted` est abandonné ; un `InFlight` n'est jamais touché.
+    if failed.is_some() {
+        if let Some((c, p)) = shard.pressure() {
+            p.mark_terminal(c);
         }
     }
     let t_reply = shard_phase::on().then(Instant::now);
