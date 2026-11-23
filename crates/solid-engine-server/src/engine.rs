@@ -81,6 +81,10 @@ pub mod fault {
     pub static WORKER_SEND_FAIL: AtomicBool = AtomicBool::new(false);
     /// Le writer de ce shard panique à la réception du prochain `Append`/`Commit` (`usize::MAX` = aucun).
     pub static PANIC_AT_APPEND: AtomicUsize = AtomicUsize::new(usize::MAX);
+    /// Le snapshot worker panique dans `publish` au prochain job (avant toute écriture).
+    pub static WORKER_PANIC_IN_PUBLISH: AtomicBool = AtomicBool::new(false);
+    /// Idem, mais après `publish` réussi (le fichier est publié, le résultat est perdu par la panique).
+    pub static WORKER_PANIC_AFTER_PUBLISH: AtomicBool = AtomicBool::new(false);
 }
 
 /// Porte de blocage d'un shard (infrastructure de test, feature `snapshot-fault-injection`).
@@ -1901,11 +1905,34 @@ impl WalWriter {
                                                 .spawn(move || {
                                                     for w in wrx {
                                                         let t = Instant::now();
-                                                        let r = w.job.publish(&w.state);
+                                                        // Une panique est convertie en `Err` : le writer reçoit toujours `SnapDone`.
+                                                        let mut panicked = false;
+                                                        let r = match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                                                            #[cfg(feature = "snapshot-fault-injection")]
+                                                            if fault::WORKER_PANIC_IN_PUBLISH.swap(false, std::sync::atomic::Ordering::SeqCst) {
+                                                                panic!("injected snapshot worker panic");
+                                                            }
+                                                            let r = w.job.publish(&w.state);
+                                                            #[cfg(feature = "snapshot-fault-injection")]
+                                                            if fault::WORKER_PANIC_AFTER_PUBLISH.swap(false, std::sync::atomic::Ordering::SeqCst) {
+                                                                panic!("injected snapshot worker panic after publish");
+                                                            }
+                                                            r
+                                                        })) {
+                                                            Ok(r) => r,
+                                                            Err(_) => {
+                                                                panicked = true;
+                                                                Err(std::io::Error::other("snapshot worker panicked"))
+                                                            }
+                                                        };
                                                         if diag_on() {
                                                             diag_event(shard_id, 3, t);
                                                         }
                                                         let _ = w.done.send(WalMsg::SnapDone(r, w.state));
+                                                        // Plus aucun job après une panique : tout envoi ultérieur échoue (chemin L2).
+                                                        if panicked {
+                                                            break;
+                                                        }
                                                     }
                                                 });
                                             wtx

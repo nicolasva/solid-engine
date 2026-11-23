@@ -14,6 +14,11 @@ fn snap_files(root: &std::path::Path) -> usize {
 }
 
 fn scenario(tag: &str, hook: &AtomicBool) {
+    scenario_ex(tag, hook, false)
+}
+
+/// `published` : le fichier snapshot a été publié avant la panique (résultat perdu, cycle tout de même en échec).
+fn scenario_ex(tag: &str, hook: &AtomicBool, published: bool) {
     // Lu une seule fois par le moteur : défini avant la première création de moteur du processus.
     std::env::set_var("SOLID_ENGINE_SNAPSHOT_WORKER", "1");
     let (e, root, cap, big) = rig(tag);
@@ -34,7 +39,9 @@ fn scenario(tag: &str, hook: &AtomicBool) {
     assert_eq!((d1.pressure_failed, d1.capacity_snapshots_completed), (1, 0));
     assert_eq!(d1.released_bytes, d0.released_bytes, "aucune restitution");
     assert_eq!(d1.pressure_wanted_timeout, 0, "libéré par finish, jamais par timeout");
-    assert_eq!(snap_files(&root), snaps0, "aucun snapshot publié par le cycle échoué");
+    if !published {
+        assert_eq!(snap_files(&root), snaps0, "aucun snapshot publié par le cycle échoué");
+    }
 
     healthy_donor_serves_c(&e, 2);
     e.shutdown();
@@ -58,4 +65,15 @@ fn l2_worker_send_failure_finalizes_the_cycle() {
 #[test]
 fn l4_worker_mode_writer_already_failed_finalizes_the_cycle() {
     scenario("l4w", &fault::FAIL_ON_SNAPSHOT_MSG);
+}
+
+// L7 : panique du snapshot worker. `catch_unwind` la convertit en `SnapDone(Err)` ; le writer finalise (échec) et le shard devient terminal.
+#[test]
+fn l7_worker_panic_in_publish_finalizes_the_cycle() {
+    scenario("l7a", &fault::WORKER_PANIC_IN_PUBLISH);
+}
+
+#[test]
+fn l7_worker_panic_after_publish_finalizes_the_cycle() {
+    scenario_ex("l7b", &fault::WORKER_PANIC_AFTER_PUBLISH, true);
 }
