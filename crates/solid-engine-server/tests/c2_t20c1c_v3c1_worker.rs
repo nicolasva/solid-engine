@@ -77,3 +77,59 @@ fn l7_worker_panic_in_publish_finalizes_the_cycle() {
 fn l7_worker_panic_after_publish_finalizes_the_cycle() {
     scenario_ex("l7b", &fault::WORKER_PANIC_AFTER_PUBLISH, true);
 }
+
+/// L5 (worker) : le writer meurt juste après avoir remis le job au worker. Le ticket est déplacé dans le job : le writer
+/// ne peut plus le finaliser. Tant que le worker publie (I/O figée à la frontière 2), le jeton reste pris ; il n'est
+/// libéré qu'une fois `publish` terminé (le `SnapDone` n'a plus de destinataire : `Drop` du ticket dans le worker).
+#[test]
+fn l5_writer_panic_while_worker_publishes_keeps_the_token_until_the_worker_is_done() {
+    use solid_engine_storage::{SNAPSHOT_HELD, SNAPSHOT_HOLD_AT};
+    std::env::set_var("SOLID_ENGINE_SNAPSHOT_WORKER", "1");
+    let (e, root, cap, big) = rig("l5w");
+    SNAPSHOT_HELD.store(false, SeqCst);
+    SNAPSHOT_HOLD_AT.store(2, SeqCst);
+    fault::WRITER_PANIC_AFTER_WORKER_SEND.store(true, SeqCst);
+    assert!(e.push(req(1000, 0, big)).is_err(), "A refusé");
+    let mut id = 1001u128;
+    wait("worker figé à la frontière 2", 15, || {
+        let _ = e.push(req(id, 0, big));
+        id += 1;
+        SNAPSHOT_HELD.load(SeqCst)
+    });
+    wait("panique du writer", 5, || !fault::WRITER_PANIC_AFTER_WORKER_SEND.load(SeqCst));
+    // Worker bloqué : le jeton doit rester pris, aucune finalisation, aucun timeout.
+    for _ in 0..100 {
+        std::thread::sleep(std::time::Duration::from_millis(10));
+        let d = diag(&e);
+        assert_ne!(d.pressure_token, 0, "jeton libéré alors que le worker publie encore");
+        assert_eq!((d.pressure_failed, d.pressure_token_released, d.pressure_wanted_timeout), (0, 0, 0));
+    }
+    SNAPSHOT_HOLD_AT.store(0, SeqCst);
+    wait("jeton libéré après la fin du worker", 10, || diag(&e).pressure_token == 0);
+    let d = diag(&e);
+    assert_eq!((d.pressure_token_acquired, d.pressure_token_released), (1, 1));
+    assert_eq!((d.pressure_failed, d.capacity_snapshots_completed), (1, 0));
+    assert_eq!(d.pressure_wanted_timeout, 0, "libéré par le ticket, jamais par timeout");
+    healthy_donor_serves_c(&e, 2);
+    e.shutdown();
+    let e = start(&root, cap);
+    assert_eq!(jobs_present(&e), 43, "jobs acquittés conservés");
+    e.shutdown();
+    let _ = std::fs::remove_dir_all(&root);
+    env_off();
+}
+
+/// SnapDone reçu par le writer qui meurt avant d'en prendre le ticket : la destruction du message finalise le cycle.
+#[test]
+fn l5_snapdone_received_but_not_consumed_finalizes_the_cycle() {
+    scenario_ex("l5sd", &fault::WRITER_PANIC_ON_SNAPDONE, true);
+}
+
+/// SnapDone en file (worker terminé) pendant que le writer, retardé, meurt sans jamais le consommer : la destruction du
+/// `Receiver` détruit le message et son ticket. Le snapshot est publié sur disque, mais ni `snapshot_finish` ni unlink.
+#[test]
+fn l5_snapdone_queued_when_the_writer_dies_finalizes_the_cycle() {
+    fault::WRITER_PANIC_AFTER_WORKER_SEND_DELAY_MS.store(1000, SeqCst);
+    scenario_ex("l5sq", &fault::WRITER_PANIC_AFTER_WORKER_SEND, true);
+    fault::WRITER_PANIC_AFTER_WORKER_SEND_DELAY_MS.store(0, SeqCst);
+}

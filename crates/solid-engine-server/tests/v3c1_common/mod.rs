@@ -127,7 +127,14 @@ pub fn rig_mode(tag: &str, direct: bool) -> (Arc<Engine>, std::path::PathBuf, u6
 /// le plus gros `reclaimable` de B, puis C est admis après une récupération réelle. Le total de jobs acquittés ajouté ici
 /// est de 13 (A : 12, C : 1).
 pub fn healthy_donor_serves_c(e: &Engine, expect_cycles: u64) {
-    assert!(e.push(req(9998, 1, 8)).is_err(), "B est en échec définitif");
+    healthy_donor_serves_c_ex(e, expect_cycles, true)
+}
+
+/// `probe_b = false` : ne pousse pas sur B (reactor propriétaire mort : un `push` vers lui ne rend jamais la main).
+pub fn healthy_donor_serves_c_ex(e: &Engine, expect_cycles: u64, probe_b: bool) {
+    if probe_b {
+        assert!(e.push(req(9998, 1, 8)).is_err(), "B est en échec définitif");
+    }
     for i in 0..12u128 {
         e.push(req(20_000 + i, 0, 32)).expect("A admis");
     }
