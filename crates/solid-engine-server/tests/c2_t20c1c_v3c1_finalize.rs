@@ -63,6 +63,45 @@ fn c12(direct: bool) {
     env_off();
 }
 
+/// L5 (sans worker) : le writer meurt en détenant le ticket. Le writer est le seul acteur disque : le unwind prouve la
+/// quiescence ; `Drop` publie `terminal` puis finalise le cycle (jeton libéré par `finish`, jamais par timeout).
+/// `hook` : L5 (`WRITER_PANIC_ON_SNAPSHOT_MSG`) ou L6 (`SHARD_PANIC_AFTER_BEGIN` : le shard meurt entre `begin` et l'envoi).
+fn l5(tag: &str, hook: &std::sync::atomic::AtomicBool, direct: bool, reactor_dead: bool) {
+    let (e, root, cap, big) = rig_mode(tag, direct);
+    hook.store(true, SeqCst);
+    assert!(e.push(req(1000, 0, big)).is_err(), "A refusé");
+    let mut id = 1001u128;
+    wait("cycle de B finalisé", 15, || {
+        let _ = e.push(req(id, 0, big));
+        id += 1;
+        diag(&e).pressure_failed >= 1
+    });
+    wait("jeton libéré", 5, || diag(&e).pressure_token == 0);
+    let d = diag(&e);
+    assert!(!hook.load(SeqCst), "panique injectée");
+    assert_eq!((d.pressure_token_acquired, d.pressure_token_released), (1, 1));
+    assert_eq!((d.pressure_failed, d.capacity_snapshots_completed), (1, 0));
+    assert_eq!(d.pressure_wanted_timeout, 0, "libéré par finish, jamais par timeout");
+    // Reactor propriétaire mort (L6 direct) : un push vers B ne répond jamais (panique de reactor, hors périmètre C1-3B).
+    healthy_donor_serves_c_ex(&e, 2, !reactor_dead);
+    e.shutdown();
+    let e = reopen(&root, cap);
+    assert_eq!(jobs_present(&e), 43, "jobs acquittés conservés");
+    e.shutdown();
+    let _ = std::fs::remove_dir_all(&root);
+    env_off();
+}
+
+#[test]
+fn l5_writer_panic_holding_the_ticket_finalizes_the_cycle() {
+    l5("l5", &fault::WRITER_PANIC_ON_SNAPSHOT_MSG, false, false);
+}
+
+#[test]
+fn l6_shard_panic_between_begin_and_send_finalizes_the_cycle() {
+    l5("l6", &fault::SHARD_PANIC_AFTER_BEGIN, false, false);
+}
+
 #[test]
 fn l4_writer_already_failed_when_snapshot_arrives_releases_the_token() {
     l4(false);
@@ -85,4 +124,16 @@ fn l4_releases_the_token_with_reactor_owned_shards() {
 #[test]
 fn shard_side_failure_publishes_terminal_with_reactor_owned_shards() {
     c12(true);
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn l5_writer_panic_with_reactor_owned_shards() {
+    l5("l5d", &fault::WRITER_PANIC_ON_SNAPSHOT_MSG, true, false);
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn l6_shard_panic_between_begin_and_send_with_reactor_owned_shards() {
+    l5("l6d", &fault::SHARD_PANIC_AFTER_BEGIN, true, true);
 }

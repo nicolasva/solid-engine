@@ -85,6 +85,16 @@ pub mod fault {
     pub static WORKER_PANIC_IN_PUBLISH: AtomicBool = AtomicBool::new(false);
     /// Idem, mais après `publish` réussi (le fichier est publié, le résultat est perdu par la panique).
     pub static WORKER_PANIC_AFTER_PUBLISH: AtomicBool = AtomicBool::new(false);
+    /// L5 : le writer (sans worker) panique juste après avoir reçu le ticket d'un message `Snapshot`.
+    pub static WRITER_PANIC_ON_SNAPSHOT_MSG: AtomicBool = AtomicBool::new(false);
+    /// L5 : le writer (avec worker) panique juste après l'envoi réussi du job au worker, avant toute mise à jour locale.
+    pub static WRITER_PANIC_AFTER_WORKER_SEND: AtomicBool = AtomicBool::new(false);
+    /// L5 : délai (ms) avant cette panique, pour laisser le worker mettre un `SnapDone` en file que le writer ne consommera jamais.
+    pub static WRITER_PANIC_AFTER_WORKER_SEND_DELAY_MS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    /// L5 : le writer panique dès qu'il reçoit un `SnapDone`, avant d'en avoir pris le ticket.
+    pub static WRITER_PANIC_ON_SNAPDONE: AtomicBool = AtomicBool::new(false);
+    /// L6 : le shard panique juste après la création du ticket (`begin` fait), avant l'envoi du snapshot.
+    pub static SHARD_PANIC_AFTER_BEGIN: AtomicBool = AtomicBool::new(false);
 }
 
 /// Porte de blocage d'un shard (infrastructure de test, feature `snapshot-fault-injection`).
@@ -1435,9 +1445,9 @@ enum WalMsg {
     Commit(Vec<solid_engine_core::record::Record>, Pending, Option<solid_engine_core::capacity::Credit>),
     /// État encodé par le shard après l'envoi de tous les enregistrements qui le précèdent : la file étant
     /// FIFO, le writer le rattache à la séquence exacte de l'état sans que le shard attende l'I/O.
-    Snapshot(Vec<u8>),
+    Snapshot(Vec<u8>, Option<PressureTicket>),
     /// camp35-E : fin de publication d'un snapshot par le worker (résultat, état rendu au writer).
-    SnapDone(std::io::Result<()>, Vec<u8>),
+    SnapDone(std::io::Result<()>, Vec<u8>, Option<PressureTicket>),
     /// C1b-B : `sync_dir` explicite demandé sous pression de capacité ; la garde appartient à ce message.
     DirSync(solid_engine_core::capacity::SyncGuard),
 }
@@ -1454,6 +1464,56 @@ struct SnapWork {
     job: solid_engine_storage::SnapshotJob,
     state: Vec<u8>,
     done: std::sync::mpsc::SyncSender<WalMsg>,
+    ticket: Option<PressureTicket>,
+}
+
+/// Droit unique de finaliser un cycle de snapshot sous pression. Ni `Clone` ni `Copy` : il est déplacé (shard, message,
+/// writer, job du worker) et ne peut être finalisé que par son détenteur. `finish`/`cancel` le consomment ; un `Drop`
+/// restant signale une destruction anormale (panique, canal fermé) : l'échec est publié (`terminal`) avant la libération
+/// du jeton. Le détenteur est toujours le dernier acteur capable d'agir sur les fichiers de ce cycle ; une I/O figée
+/// garde donc le jeton. Atomiques seulement : aucun verrou, pas de panique secondaire pendant un unwind.
+///
+/// Sémantique (état de départ requis : cycle `InFlight` d'identifiant `id` ; sinon l'appel est sans effet, idempotent) :
+/// - `finish(true)`  : `InFlight→Cooldown`, `p_completed += 1`, jeton global libéré ; jamais `terminal`.
+/// - `finish(false)` : idem avec `p_failed += 1` ; ne rend PAS le shard terminal (le détenteur s'en charge via `fail`).
+/// - `cancel()`      : `finish(false)` pour un abandon bénin sans effet disque ; ne publie rien sur l'état de stockage
+///   du shard (`failed`/`terminal` restent ceux du détenteur) : il ne peut donc pas masquer un échec de stockage.
+/// - `drop`          : `mark_terminal` PUIS `finish(false)` (leçon C1-2 : sinon un autre shard pourrait acquérir le jeton
+///   et choisir ce shard mort comme donneur). `mark_terminal` n'abandonne qu'un cycle `Wanted` : jamais un `InFlight`.
+struct PressureTicket {
+    id: Option<u64>,
+    pressure: Arc<solid_engine_core::capacity::ShardPressure>,
+    ctl: Arc<solid_engine_core::capacity::CapacityController>,
+}
+
+impl PressureTicket {
+    fn new(
+        pressure: &Arc<solid_engine_core::capacity::ShardPressure>,
+        ctl: &Arc<solid_engine_core::capacity::CapacityController>,
+        id: u64,
+    ) -> Self {
+        Self { id: Some(id), pressure: pressure.clone(), ctl: ctl.clone() }
+    }
+
+    fn finish(mut self, ok: bool) {
+        if let Some(id) = self.id.take() {
+            self.pressure.finish(&self.ctl, id, ok);
+        }
+    }
+
+    /// Abandon bénin d'un cycle dont aucune opération disque n'a démarré (pas de `terminal`).
+    fn cancel(self) {
+        self.finish(false);
+    }
+}
+
+impl Drop for PressureTicket {
+    fn drop(&mut self) {
+        if let Some(id) = self.id.take() {
+            self.pressure.mark_terminal(&self.ctl);
+            self.pressure.finish(&self.ctl, id, false);
+        }
+    }
 }
 
 /// Libère les compteurs d'un snapshot terminé, abandonné ou en échec (mêmes effets que le chemin synchrone).
@@ -1825,20 +1885,13 @@ impl WalWriter {
                 // Snapshot en cours de publication, et le plus récent en attente (les plus anciens sont abandonnés).
                 let mut inflight = false;
                 let mut snap_seq_inflight = 0u64;
-                let mut pending_snap: Option<(Vec<u8>, u64)> = None;
+                let mut pending_snap: Option<(Vec<u8>, u64, Option<PressureTicket>)> = None;
                 // C1c : cycle de snapshot sous pression pris en charge par ce writer (identifiant du cycle).
-                let mut pressure_ticket: Option<u64> = None;
-                macro_rules! pressure_take {
-                    () => {
-                        if pressure_ticket.is_none() {
-                            pressure_ticket = ledger.as_ref().and_then(|l| l.pressure().inflight_cycle());
-                        }
-                    };
-                }
+                let mut pressure_ticket: Option<PressureTicket> = None;
                 macro_rules! pressure_done {
                     ($ok:expr) => {
-                        if let (Some(id), Some(l)) = (pressure_ticket.take(), ledger.as_ref()) {
-                            l.pressure().finish(l.controller(), id, $ok);
+                        if let Some(t) = pressure_ticket.take() {
+                            t.finish($ok);
                         }
                     };
                 }
@@ -1872,9 +1925,15 @@ impl WalWriter {
                     };
                 }
                 macro_rules! start_snapshot {
-                    ($state:expr, $upto:expr) => {{
+                    ($state:expr, $upto:expr, $ticket:expr) => {{
                         let state: Vec<u8> = $state;
                         let upto: u64 = $upto;
+                        // Le ticket du cycle accompagne ce snapshot : le writer est son détenteur jusqu'au transfert au worker.
+                        // Invariant : aucun ticket n'est encore détenu ; sinon sa destruction est anormale (terminal, jeton conservé jusqu'à `Drop`).
+                        let stale = pressure_ticket.take();
+                        debug_assert!(stale.is_none(), "ticket de pression déjà détenu au début d'un snapshot");
+                        drop(stale);
+                        pressure_ticket = $ticket;
                         let td = diag_on().then(Instant::now);
                         if wal_observer::on() {
                             wal_observer::snapshot_start(shard_id as u16, state.len());
@@ -1928,7 +1987,7 @@ impl WalWriter {
                                                         if diag_on() {
                                                             diag_event(shard_id, 3, t);
                                                         }
-                                                        let _ = w.done.send(WalMsg::SnapDone(r, w.state));
+                                                        let _ = w.done.send(WalMsg::SnapDone(r, w.state, w.ticket));
                                                         // Plus aucun job après une panique : tout envoi ultérieur échoue (chemin L2).
                                                         if panicked {
                                                             break;
@@ -1938,7 +1997,7 @@ impl WalWriter {
                                             wtx
                                         });
                                         snap_seq_inflight = job.seq;
-                                        let work = SnapWork { job, state, done };
+                                        let work = SnapWork { job, state, done, ticket: pressure_ticket.take() };
                                         #[cfg(feature = "snapshot-fault-injection")]
                                         let sent = if fault::WORKER_SEND_FAIL.swap(false, std::sync::atomic::Ordering::SeqCst) {
                                             Err(std::sync::mpsc::SendError(work))
@@ -1948,12 +2007,25 @@ impl WalWriter {
                                         #[cfg(not(feature = "snapshot-fault-injection"))]
                                         let sent = wtx.send(work);
                                         match sent {
-                                            Ok(()) => inflight = true,
+                                            Ok(()) => {
+                                                #[cfg(feature = "snapshot-fault-injection")]
+                                                if fault::WRITER_PANIC_AFTER_WORKER_SEND.swap(false, std::sync::atomic::Ordering::SeqCst) {
+                                                    let ms = fault::WRITER_PANIC_AFTER_WORKER_SEND_DELAY_MS.load(std::sync::atomic::Ordering::SeqCst);
+                                                    if ms > 0 {
+                                                        std::thread::sleep(Duration::from_millis(ms));
+                                                    }
+                                                    panic!("injected writer panic after worker send");
+                                                }
+                                                inflight = true
+                                            }
                                             Err(e) => {
                                                 // Le job n'a pas été remis : aucun effet durable, le cycle est finalisé ici.
+                                                let SnapWork { state, ticket, .. } = e.0;
                                                 fail("WAL snapshot failed", std::io::Error::other("snapshot worker stopped"));
-                                                pressure_done!(false);
-                                                snapshot_release(shard_id, e.0.state, Some(&writer_flag));
+                                                if let Some(t) = ticket {
+                                                    t.finish(false);
+                                                }
+                                                snapshot_release(shard_id, state, Some(&writer_flag));
                                             }
                                         }
                                     }
@@ -2153,9 +2225,8 @@ impl WalWriter {
                                 p(failure.as_ref());
                             }
                         }
-                        Ok(WalMsg::Snapshot(state)) if worker => {
+                        Ok(WalMsg::Snapshot(state, ticket)) if worker => {
                             snap_cnt(0);
-                            pressure_take!();
                             #[cfg(feature = "snapshot-fault-injection")]
                             if fault::FAIL_ON_SNAPSHOT_MSG.swap(false, std::sync::atomic::Ordering::SeqCst) {
                                 fail("WAL snapshot failed", std::io::Error::other("injected failure before snapshot"));
@@ -2163,23 +2234,32 @@ impl WalWriter {
                             // Frontière de l'état reçu : voir « INVARIANT DE CAPTURE » à l'encodage (writer = ordre du canal).
                             let upto = wal.last_seq();
                             if slot.lock().unwrap().is_some() {
-                                // Writer déjà en échec : rien n'est démarré. Sans job en vol, le cycle est finalisé ici ; sinon
-                                // `SnapDone` du job en vol s'en charge.
-                                if !inflight {
-                                    pressure_done!(false);
+                                // Writer déjà en échec : rien n'est démarré ; le ticket de CE message est annulé, quel que soit
+                                // le job en vol (qui possède son propre ticket).
+                                if let Some(t) = ticket {
+                                    t.cancel();
                                 }
                                 snapshot_release(shard_id, state, Some(&writer_flag));
                             } else if inflight {
-                                if let Some((old, _)) = pending_snap.replace((state, upto)) {
+                                if let Some((old, _, old_ticket)) = pending_snap.replace((state, upto, ticket)) {
                                     snap_cnt(1);
+                                    if let Some(t) = old_ticket {
+                                        t.cancel();
+                                    }
                                     snapshot_release(shard_id, old, None);
                                 }
                             } else {
-                                start_snapshot!(state, upto);
+                                start_snapshot!(state, upto, ticket);
                             }
                         }
-                        Ok(WalMsg::SnapDone(result, state)) => {
+                        Ok(WalMsg::SnapDone(result, state, ticket)) => {
+                            #[cfg(feature = "snapshot-fault-injection")]
+                            if fault::WRITER_PANIC_ON_SNAPDONE.swap(false, std::sync::atomic::Ordering::SeqCst) {
+                                panic!("injected writer panic on SnapDone");
+                            }
                             inflight = false;
+                            // Le job est terminé : le ticket revient au writer, seul détenteur pour la suite du cycle.
+                            pressure_ticket = ticket;
                             let td = diag_on().then(Instant::now);
                             if result.is_ok() && wal_observer::on() {
                                 wal_observer::snapshot_published(shard_id as u16);
@@ -2224,10 +2304,13 @@ impl WalWriter {
                                 diag_event(shard_id, 2, td);
                             }
                             snapshot_release(shard_id, state, Some(&writer_flag));
-                            if let Some((next, next_upto)) = pending_snap.take() {
+                            if let Some((next, next_upto, next_ticket)) = pending_snap.take() {
                                 if slot.lock().unwrap().is_none() {
-                                    start_snapshot!(next, next_upto);
+                                    start_snapshot!(next, next_upto, next_ticket);
                                 } else {
+                                    if let Some(t) = next_ticket {
+                                        t.cancel();
+                                    }
                                     snapshot_release(shard_id, next, Some(&writer_flag));
                                 }
                             }
@@ -2260,9 +2343,13 @@ impl WalWriter {
                                 }
                             }
                         }
-                        Ok(WalMsg::Snapshot(state)) => {
+                        Ok(WalMsg::Snapshot(state, ticket)) => {
                             snap_cnt(0);
-                            pressure_take!();
+                            pressure_ticket = ticket;
+                            #[cfg(feature = "snapshot-fault-injection")]
+                            if fault::WRITER_PANIC_ON_SNAPSHOT_MSG.swap(false, std::sync::atomic::Ordering::SeqCst) {
+                                panic!("injected writer panic holding the pressure ticket");
+                            }
                             #[cfg(feature = "snapshot-fault-injection")]
                             if fault::FAIL_ON_SNAPSHOT_MSG.swap(false, std::sync::atomic::Ordering::SeqCst) {
                                 fail("WAL snapshot failed", std::io::Error::other("injected failure before snapshot"));
@@ -2356,7 +2443,10 @@ impl WalWriter {
                             }
                         }
                         Err(RecvTimeoutError::Disconnected) => {
-                            if let Some((p, _)) = pending_snap.take() {
+                            if let Some((p, _, t)) = pending_snap.take() {
+                                if let Some(t) = t {
+                                    t.cancel();
+                                }
                                 snapshot_release(shard_id, p, Some(&writer_flag));
                             }
                             if let Err(e) = wal.sync() {
@@ -2682,6 +2772,12 @@ pub(crate) fn flush(
         } else {
             None
         };
+        // Le ticket naît avec le cycle : une panique du shard avant l'envoi le détruit (aucun effet disque démarré).
+        let mut ticket = pressure_cycle.and_then(|id| shard.pressure().map(|(c, p)| PressureTicket::new(p, c, id)));
+        #[cfg(feature = "snapshot-fault-injection")]
+        if ticket.is_some() && fault::SHARD_PANIC_AFTER_BEGIN.swap(false, std::sync::atomic::Ordering::SeqCst) {
+            panic!("injected shard panic after begin");
+        }
         // `begin` perdu (abandon concurrent de `Wanted`) : aucun snapshot sans ticket.
         let lost_claim = pressure_due && admitted && pressure_cycle.is_none();
         if lost_claim && gated {
@@ -2715,6 +2811,9 @@ pub(crate) fn flush(
                 let sent = if std::env::var_os("SOLID_ENGINE_SNAPSHOT_SKIP_IO").is_some() {
                     SNAP_LIVE_CAP.fetch_sub(state.capacity(), std::sync::atomic::Ordering::Relaxed);
                     drop(state);
+                    if let Some(t) = ticket.take() {
+                        t.cancel();
+                    }
                     if gated {
                         snapshot_gate_release();
                     }
@@ -2723,7 +2822,7 @@ pub(crate) fn flush(
                     w.snapshot_in_flight.store(true, std::sync::atomic::Ordering::Release);
                     let n = SNAPSHOTS_IN_FLIGHT.fetch_add(1, std::sync::atomic::Ordering::SeqCst) + 1;
                     SNAPSHOTS_IN_FLIGHT_MAX.fetch_max(n, std::sync::atomic::Ordering::SeqCst);
-                    let sent = w.tx.as_ref().map(|tx| tx.send(WalMsg::Snapshot(state)));
+                    let sent = w.tx.as_ref().map(|tx| tx.send(WalMsg::Snapshot(state, ticket.take())));
                     if !matches!(sent, Some(Ok(()))) {
                         SNAPSHOTS_IN_FLIGHT.fetch_sub(1, std::sync::atomic::Ordering::SeqCst);
                         if gated {
@@ -2738,12 +2837,16 @@ pub(crate) fn flush(
                     _ => Err(std::io::Error::other("WAL writer stopped")),
                 }
             } else {
+                // Inatteignable avec un cycle de pression : `pressure_due` exige `d.writer.is_some()`.
+                debug_assert!(ticket.is_none(), "ticket de pression sans writer");
                 d.wal.as_mut().unwrap().snapshot(&state)
             };
             wal_trace::snapshot(t_snap.elapsed());
             match result {
                 Ok(()) => d.since_snapshot = 0,
                 Err(e) => {
+                    // Ticket encore détenu (writer sans canal) : sa destruction publie `terminal` avant la libération.
+                    drop(ticket.take());
                     if let (Some(id), Some((c, p))) = (pressure_cycle, shard.pressure()) {
                         p.finish(c, id, false);
                     }
