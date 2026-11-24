@@ -65,6 +65,10 @@ name = "c2_t20c1c_v3c1_worker"
 required-features = ["snapshot-fault-injection"]
 
 [[test]]
+name = "r1a_reactor"
+required-features = ["snapshot-fault-injection"]
+
+[[test]]
 name = "c1_capture_consistency"
 
 [dev-dependencies]

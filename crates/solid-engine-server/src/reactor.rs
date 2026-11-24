@@ -176,6 +176,21 @@ struct Reactor {
     subs: std::cell::RefCell<Vec<u64>>,
     sub_rr: usize,
     hungry: Arc<AtomicBool>,
+    #[cfg(feature = "snapshot-fault-injection")]
+    _drop_spy: DropSpy,
+}
+
+/// Validation R1-A : observe la mailbox pendant la destruction du reactor (après `SealOnDrop`).
+#[cfg(feature = "snapshot-fault-injection")]
+struct DropSpy(usize);
+
+#[cfg(feature = "snapshot-fault-injection")]
+impl Drop for DropSpy {
+    fn drop(&mut self) {
+        if let Some(h) = crate::engine::fault::REACTOR_DROP_HOOK.lock().unwrap_or_else(|e| e.into_inner()).as_ref() {
+            h(self.0);
+        }
+    }
 }
 
 /// Transport d'une connexion : TCP ou socket Unix (même traitement des commandes).
@@ -268,6 +283,8 @@ pub fn start(
             subs: Default::default(),
             sub_rr: 0,
             hungry,
+            #[cfg(feature = "snapshot-fault-injection")]
+            _drop_spy: DropSpy(index),
             drain_us: std::env::var("SOLID_ENGINE_REACTOR_DRAIN_US").ok().and_then(|v| v.parse().ok()).unwrap_or(0),
         };
         threads.push(
@@ -275,7 +292,7 @@ pub fn start(
                 .name("se-reactor".into())
                 .spawn(move || {
                     pin_to_core(index);
-                    r.run()
+                    run_guarded(r, index)
                 })
                 .unwrap(),
         );
@@ -293,8 +310,37 @@ impl Handle {
     }
 }
 
+/// Scelle la mailbox quand le réacteur se termine, y compris par unwind. Ne fait que sceller : aucun callback,
+/// aucune allocation, aucune destruction de commande ; les commandes restent récupérables par `close_and_drain`.
+struct SealOnDrop(Option<Arc<crate::engine::Mailbox>>);
+
+impl Drop for SealOnDrop {
+    fn drop(&mut self) {
+        if let Some(m) = &self.0 {
+            m.seal();
+        }
+    }
+}
+
+/// Frontière de panic du réacteur : quelle que soit la sortie, la mailbox est fermée et ses commandes sont finalisées
+/// hors du unwind initial.
+fn run_guarded(r: Reactor, index: usize) {
+    let Some(mailbox) = r.direct.as_ref().map(|d| d.borrow().mailbox.clone()) else {
+        return r.run();
+    };
+    let engine = r.engine.clone();
+    let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| r.run()));
+    let panicked = outcome.is_err();
+    if let Err(payload) = outcome {
+        let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(move || drop(payload)));
+    }
+    engine.abandon_mailbox(index, &mailbox, panicked);
+}
+
 impl Reactor {
     fn run(mut self) {
+        // Premier local : détruit avant `self` (Direct, WAL, connexions) en cas de unwind.
+        let mut seal = SealOnDrop(self.direct.as_ref().map(|d| d.borrow().mailbox.clone()));
         let mut events = vec![EpollEvent { events: 0, data: 0 }; 256];
         let mut touched: Vec<u64> = Vec::new();
         while !self.engine.is_shutting_down() {
@@ -370,6 +416,10 @@ impl Reactor {
             }
         }
         if self.direct.is_some() {
+            // Arrêt normal : plus aucune commande acceptée ; celles déjà en file sont appliquées par le dernier tour.
+            if let Some(m) = seal.0.take() {
+                m.seal();
+            }
             self.direct_flush();
             if let Some(d) = self.direct.take() {
                 if let Some(dur) = d.into_inner().durable {
@@ -394,6 +444,18 @@ impl Reactor {
     }
 
     fn direct_flush(&mut self) {
+        #[cfg(feature = "snapshot-fault-injection")]
+        {
+            use crate::engine::fault::{REACTOR_PANIC_NEEDS_CMD, REACTOR_PANIC_SHARD};
+            use std::sync::atomic::Ordering::SeqCst;
+            let (idx, ready) = {
+                let d = self.direct.as_ref().unwrap().borrow();
+                (d.index, !REACTOR_PANIC_NEEDS_CMD.load(SeqCst) || d.mailbox.has_cmds())
+            };
+            if ready && REACTOR_PANIC_SHARD.compare_exchange(idx, usize::MAX, SeqCst, SeqCst).is_ok() {
+                panic!("R1-A injected reactor panic (shard {idx})");
+            }
+        }
         let mut d = self.direct.as_ref().unwrap().borrow_mut();
         let index = d.index;
         let Direct { shard, durable, failed, pending, waiters, mailbox, .. } = &mut *d;
