@@ -185,3 +185,35 @@ fn b2_a_stale_wake_is_recognised_and_never_starts_anything() {
     assert_eq!(r.c.diag().pressure_wake_stale, 2, "epoch inconnu");
     assert!(!r.p[1].wanted() && r.p[1].inflight_cycle().is_none(), "un réveil ne démarre jamais de snapshot");
 }
+
+/// R1-A P2 : `Gone` (reactor mort) reçu alors que le cycle est InFlight ne libère rien : le jeton reste détenu.
+#[test]
+fn r1a_p2_gone_on_inflight_cycle_never_releases_the_ticket() {
+    let r = rig(2, true, &[0, 10_000]);
+    r.c.on_refusal(0, LEN);
+    let epoch = r.log.lock().unwrap()[0].1;
+    let id = r.p[1].begin(&r.c).expect("Wanted -> InFlight");
+    assert!(!r.p[1].abort_cycle(&r.c, epoch), "InFlight : abandon refusé");
+    assert_eq!(r.p[1].inflight_cycle(), Some(id));
+    let d = r.c.diag();
+    assert_eq!((d.pressure_token_acquired, d.pressure_token_released), (1, 0));
+    r.p[1].finish(&r.c, id, true);
+    assert_eq!(r.c.diag().pressure_token_released, 1, "libéré par finish seulement");
+}
+
+/// R1-A P3 : un `Gone` tardif d'un ancien cycle ne modifie pas le cycle suivant.
+#[test]
+fn r1a_p3_late_gone_of_an_old_cycle_does_not_touch_the_next_cycle() {
+    let r = rig(2, true, &[0, 10_000]);
+    r.c.on_refusal(0, LEN);
+    let old = r.log.lock().unwrap()[0].1;
+    assert!(r.p[1].abort_cycle(&r.c, old), "P1 : Wanted abandonné");
+    assert!(!r.p[1].wanted());
+    r.c.on_refusal(0, LEN);
+    assert!(r.p[1].wanted(), "autre cycle demandé");
+    assert!(!r.p[1].abort_cycle(&r.c, old), "ancien epoch ignoré");
+    assert!(r.p[1].wanted(), "cycle suivant intact");
+    let id = r.p[1].begin(&r.c).expect("le cycle suivant démarre");
+    assert!(!r.p[1].abort_cycle(&r.c, old));
+    assert_eq!(r.p[1].inflight_cycle(), Some(id));
+}
