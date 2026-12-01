@@ -127,7 +127,10 @@ fn run_one(mode: Durability, c: &Cfg, jobs: usize, secs: u64, tag: &str) -> Stri
             })
         })
         .collect();
-    std::thread::sleep(Duration::from_secs(secs));
+    // Fin de mesure : durée écoulée ou épuisement des jobs (tous les clients terminés) ; le débit se rapporte au temps réel.
+    while !hs.iter().all(|h| h.is_finished()) && t0.elapsed() < Duration::from_secs(secs) {
+        std::thread::sleep(Duration::from_millis(5));
+    }
     stop.store(true, SeqCst);
     let mut lat: Vec<u64> = hs.into_iter().flat_map(|h| h.join().unwrap()).collect();
     let el = t0.elapsed().as_secs_f64();
