@@ -332,7 +332,7 @@ fn b3_6_snapshots_two_generations() {
 }
 
 #[test]
-fn b3_7_torn_tail_lost_claim_is_not_a_live_obligation() {
+fn b3_7_torn_tail_is_refused_and_bytes_are_preserved() {
     begin();
     let root = dir("torn");
     let server = start(&root, 1, 100_000_000);
@@ -354,21 +354,15 @@ fn b3_7_torn_tail_lost_claim_is_not_a_live_obligation() {
     };
     let len = std::fs::metadata(&seg).unwrap().len();
     std::fs::OpenOptions::new().write(true).open(&seg).unwrap().set_len(len - 10).unwrap();
-    let before = total_files(&root, 1);
-    obs::reset();
-    let server = start(&root, 1, 100_000_000);
-    let mut c = Client::connect_tcp(server.tcp_addr().unwrap()).unwrap();
-    poke(&mut c);
-    std::thread::sleep(Duration::from_millis(400));
-    let f = fulls(&root, 1, Some(0));
-    show("B3.7", &f);
-    let after = f[0].physical_total;
-    let removed_tail = before + 9 * 52 - after;
-    println!("B3.7 avant {before} o, après {after} o : 9 Retry écrits (468 o), queue tronquée retirée {removed_tail} o");
-    assert!(removed_tail <= 60, "au plus un record partiel retiré");
-    assert_eq!(f[0].wal.physical, f[0].wal.file_bytes);
-    assert_eq!(drain(&mut c, 1), 50, "le claim perdu est un job Ready, pas une obligation");
-    server.shutdown();
+    // Q-C10 option A : le démarrage est refusé et les octets de la queue sont conservés.
+    let bytes = std::fs::read(&seg).unwrap();
+    let mut cfg = Config::default();
+    cfg.engine.shards = 1;
+    cfg.server.tcp_addr = Some("127.0.0.1:0".into());
+    cfg.storage.durability = Durability::Strict;
+    cfg.storage.data_dir = Some(root.to_string_lossy().into());
+    assert!(Server::start(cfg).is_err(), "queue incomplète acceptée");
+    assert_eq!(std::fs::read(&seg).unwrap(), bytes, "octets modifiés par le refus");
     let _ = std::fs::remove_dir_all(&root);
 }
 

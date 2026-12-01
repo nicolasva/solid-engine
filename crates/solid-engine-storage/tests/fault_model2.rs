@@ -357,6 +357,22 @@ fn check_recover(d: &Path, want: &View, want_seq: Option<u64>, upto: u128, what:
     }
 }
 
+/// Frontières d'enregistrement valides, calculées indépendamment du moteur (en-tête 32 o, CRC 4 o).
+fn record_boundaries(path: &Path) -> Vec<u64> {
+    let b = fs::read(path).unwrap();
+    let mut off = MAGIC_LEN as usize;
+    let mut out = vec![off as u64];
+    while off + 4 <= b.len() {
+        let total = 32 + u32::from_le_bytes(b[off..off + 4].try_into().unwrap()) as usize + 4;
+        if off + total > b.len() {
+            break;
+        }
+        off += total;
+        out.push(off as u64);
+    }
+    out
+}
+
 fn prefix_entry(sh: &Sh, len: u64) -> &Entry {
     sh.entries.iter().rev().find(|e| e.len <= len).unwrap_or(&sh.entries[0])
 }
@@ -380,7 +396,17 @@ fn crash_checks(sh: &Sh, rng: &mut Rng, seed: u64, tag: &str) {
     for _ in 0..4 {
         let l = MAGIC_LEN + rng.below(len - MAGIC_LEN + 1);
         let d = copy("partial");
+        let bounds = record_boundaries(&files(&d.0, "wal-").pop().unwrap());
         truncate(&files(&d.0, "wal-").pop().unwrap(), l);
+        // Q-C10 option A : hors frontière d'enregistrement, la queue est refusée et les octets restent intacts.
+        if l > MAGIC_LEN && !bounds.contains(&l) {
+            let seg = files(&d.0, "wal-").pop().unwrap();
+            let before = fs::read(&seg).unwrap();
+            assert!(recover_shard(&d.0, 0, cfg()).is_err(), "seed {seed} {tag} partial len={l}: queue douteuse acceptée");
+            assert_eq!(fs::read(&seg).unwrap(), before, "seed {seed} {tag} partial len={l}: octets modifiés");
+            hit(9);
+            continue;
+        }
         let e = prefix_entry(sh, l);
         check_recover(&d.0, &e.view, Some(e.seq), upto, &format!("{tag} partial len={l}"), seed);
         hit(9);
@@ -394,7 +420,9 @@ fn crash_checks(sh: &Sh, rng: &mut Rng, seed: u64, tag: &str) {
         // on suit donc le préfixe effectif plutôt que la longueur brute.
         let mut eff = prefix_entry(sh, len);
         for round in 0..3 {
-            let l = MAGIC_LEN + rng.below(cur - MAGIC_LEN + 1);
+            // Coupures sur frontières d'enregistrement uniquement : les autres sont refusées (Q-C10 option A).
+            let bounds: Vec<u64> = record_boundaries(&seg).into_iter().filter(|&x| x <= cur).collect();
+            let l = bounds[rng.below(bounds.len() as u64) as usize];
             truncate(&seg, l);
             if l < eff.len {
                 eff = prefix_entry(sh, l);
