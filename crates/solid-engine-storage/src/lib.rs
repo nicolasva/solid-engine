@@ -1585,7 +1585,7 @@ struct ParsedSegment {
 fn parse_segment(
     data: &[u8],
     shard_id: u16,
-    is_last: bool,
+    _is_last: bool,
     max_payload: usize,
     name: &str,
 ) -> Result<ParsedSegment, StorageError> {
