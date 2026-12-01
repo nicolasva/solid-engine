@@ -2762,14 +2762,22 @@ pub(crate) fn flush(
     if let Some(d) = durable.as_mut() {
         if failed.is_none() {
             let count = records.len() as u64;
+            // AD-4 : une réservation (Claim, ClaimBatch, ClaimDispatch) n'est exploitable qu'après la synchronisation
+            // qui couvre son enregistrement. Le lot d'un shard dont les records contiennent un Claim est donc commité
+            // (group commit du writer) ; les autres lots Balanced gardent l'Append sans attente.
+            let claim_durable = d.mode == Durability::Balanced
+                && records.iter().any(|r| matches!(r, solid_engine_core::record::Record::Claim { .. }));
             if let Some(w) = &d.writer {
                 if let Some(e) = w.take_error() {
                     if obs_bytes > 0 {
                         wal_observer::dropped(shard.id(), obs_bytes, None);
                     }
                     *failed = Some(io_failure("WAL failure", e));
-                } else if d.mode == Durability::Strict {
+                } else if d.mode == Durability::Strict || claim_durable {
                     if count > 0 {
+                        if claim_durable {
+                            w.wait_for_capacity();
+                        }
                         // Les réponses partent avec les enregistrements : le writer les libère après le fsync.
                         let batch = std::mem::take(pending);
                         let t0 = wal_trace::on().then(Instant::now);
@@ -2822,7 +2830,7 @@ pub(crate) fn flush(
                     let rot0 = wal.rotations().append;
                     let mut r = wal.append(&records);
                     let rotated = wal.rotations().append > rot0;
-                    if d.mode == Durability::Strict && r.is_ok() {
+                    if (d.mode == Durability::Strict || claim_durable) && r.is_ok() {
                         r = wal.sync();
                     }
                     match r {
