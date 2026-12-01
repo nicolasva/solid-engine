@@ -99,25 +99,26 @@ fn s1_strict_crc_flip_in_last_record_is_silently_truncated() {
     let _ = std::fs::remove_dir_all(&d);
 }
 
+// Remplace (C-2.2) l'assertion historique « claim confirmé pendant fsync retenu » (comportement AD-4 corrigé).
+// Nouvelle exigence : aucune réponse tant que le sync est retenu ; réponse après libération.
 #[test]
-fn s2_balanced_claim_is_confirmed_while_fsync_is_held() {
+fn s2_balanced_claim_is_not_confirmed_while_fsync_is_held() {
     let d = dir("s2");
     let (server, mut s) = start(Durability::Balanced, &d).unwrap();
     assert!(matches!(rt(&mut s, 1, &push(1)), Response::Push(_)));
     std::thread::sleep(Duration::from_millis(100));
     HOLD_SYNC.store(1, SeqCst);
     let claim = Request::ClaimNextJob { channel_id: 1, lease_ms: 60_000, wait_ms: 0 };
-    let t = Instant::now();
-    let r = rt(&mut s, 2, &claim);
-    let got = matches!(r, Response::Claim(Some(_)));
-    let at_reply = SYNC_BLOCKED.load(SeqCst) & 1 != 0;
-    let t2 = Instant::now();
-    while SYNC_BLOCKED.load(SeqCst) & 1 == 0 && t2.elapsed() < Duration::from_secs(2) {
-        std::thread::sleep(Duration::from_millis(1));
-    }
+    write_frame(&mut s, &claim.to_frame(2)).unwrap();
+    s.set_read_timeout(Some(Duration::from_millis(1500))).unwrap();
+    let early = read_frame(&mut s, 1 << 20).is_ok();
     let blocked = SYNC_BLOCKED.load(SeqCst) & 1 != 0;
-    println!("S2 RESULT claim_confirme_avant_fsync={got} sync_bloque_a_la_reponse={at_reply} sync_atteint_ensuite={blocked} delai_ms={}", t.elapsed().as_millis());
     HOLD_SYNC.store(0, SeqCst);
+    s.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+    let f = read_frame(&mut s, 1 << 20).unwrap();
+    let got = matches!(Response::decode(f.msg_type, &f.body).unwrap(), Response::Claim(Some(_)));
+    println!("S2 RESULT reponse_avant_liberation={early} sync_bloque={blocked} claim_recu_apres_liberation={got}");
+    assert!(!early && blocked && got);
     server.shutdown();
     let _ = std::fs::remove_dir_all(&d);
 }
