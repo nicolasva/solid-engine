@@ -508,7 +508,11 @@ fn snapshot_crash_matrix(before: &Path, sh: &Sh, expect: &View, seed: u64) {
         let p = d.0.join(new_seg.file_name().unwrap());
         fs::copy(&new_seg, &p).unwrap();
         truncate(&p, k);
-        variants.push(("segment_magic_partiel", 6, d));
+        // Q-C10 : segment créé interrompu et segment tronqué sont indiscernables ; refus, octets intacts.
+        let before = fs::read(&p).unwrap();
+        assert!(recover_shard(&d.0, 0, cfg()).is_err(), "seed {seed}: en-tête magique partiel ({k} o) accepté");
+        assert_eq!(fs::read(&p).unwrap(), before, "seed {seed}: octets modifiés par le refus");
+        hit(6);
     }
     // Ancien snapshot non encore supprimé (si présent avant).
     if let Some(old) = files(before, "snap-").pop() {

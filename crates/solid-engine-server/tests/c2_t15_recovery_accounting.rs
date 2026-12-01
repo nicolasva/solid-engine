@@ -132,6 +132,12 @@ fn t15_a3_torn_segment_header_and_empty_rotated_segment() {
         let seg = t.0.join(format!("wal-{:020}.log", last + 1));
         fs::write(&seg, &b"SEWAL\0\0\x01"[..magic_bytes]).ok();
         let probe = files(&t.0, "wal-");
+        if magic_bytes < 8 {
+            // Q-C10 : segment créé interrompu et segment tronqué sont indiscernables ; refus, octets intacts.
+            assert!(recover(&t.0).is_err(), "{name} : accepté");
+            assert_eq!(fs::read(&seg).unwrap(), b"SEWAL\0\0\x01"[..magic_bytes].to_vec(), "{name} : octets modifiés");
+            continue;
+        }
         let (sh, wal) = recover(&t.0).unwrap();
         let after = files(&t.0, "wal-");
         println!("T15-A3 {name} : segments avant {probe:?} ; après recovery {after:?} ; total {before} -> {} o", wal_total(&t.0));

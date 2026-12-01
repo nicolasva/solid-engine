@@ -1590,10 +1590,8 @@ fn parse_segment(
     name: &str,
 ) -> Result<ParsedSegment, StorageError> {
     if data.len() < SEGMENT_MAGIC.len() {
-        if is_last && SEGMENT_MAGIC.starts_with(data) {
-            return Ok(ParsedSegment { records: vec![], valid_len: 0, torn: true });
-        }
-        return corrupt(format!("{name}: truncated segment header"));
+        // Q-C10 : un segment créé puis interrompu et un segment utilisé puis tronqué sont indiscernables ; refus conservatif.
+        return corrupt(format!("{name}: truncated segment header ({} bytes), repair not proven safe", data.len()));
     }
     if &data[..8] != SEGMENT_MAGIC {
         return corrupt(format!("{name}: bad segment header"));
