@@ -73,3 +73,7 @@ name = "c1_capture_consistency"
 
 [dev-dependencies]
 crc32fast.workspace = true
+
+[[test]]
+name = "levelc_smoke"
+required-features = ["snapshot-fault-injection"]
