@@ -159,7 +159,7 @@ fn wal_case(mode: Durability, name: &str, target: &str, mutate: impl Fn(&mut Vec
             println!(
                 "RESULT wal {name} mode={} cible={target} demarrage=refuse conforme={} wal_corrompu={blen} wal_apres={} octets_inchanges={} erreur={:?}",
                 mode_name(mode),
-                target == "refus",
+                target == "refus" || target == "indetermine_refus",
                 after.len(),
                 crc32fast::hash(&after) == bsum,
                 e

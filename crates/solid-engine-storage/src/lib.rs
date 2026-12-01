@@ -1600,11 +1600,10 @@ fn parse_segment(
     }
     let mut off = SEGMENT_MAGIC.len();
     let mut records = Vec::new();
-    let torn = |records, off| Ok(ParsedSegment { records, valid_len: off, torn: true });
     while off < data.len() {
         let rest = &data[off..];
         if rest.len() < RECORD_HEADER_LEN {
-            return if is_last { torn(records, off) } else { corrupt(format!("{name}: truncated record at {off}")) };
+            return corrupt(format!("{name}: incomplete record header at offset {off} ({} bytes), repair not proven safe", rest.len()));
         }
         let len = u32::from_le_bytes(rest[0..4].try_into().unwrap()) as usize;
         if len > max_payload {
@@ -1612,16 +1611,11 @@ fn parse_segment(
         }
         let total = RECORD_HEADER_LEN + len + CRC_LEN;
         if rest.len() < total {
-            return if is_last { torn(records, off) } else { corrupt(format!("{name}: truncated record at {off}")) };
+            return corrupt(format!("{name}: incomplete record at offset {off} (need {total}, have {}), repair not proven safe", rest.len()));
         }
         let crc = u32::from_le_bytes(rest[total - CRC_LEN..total].try_into().unwrap());
         if crc32fast::hash(&rest[..total - CRC_LEN]) != crc {
-            let at_eof = rest.len() == total;
-            return if is_last && at_eof {
-                torn(records, off)
-            } else {
-                corrupt(format!("{name}: checksum mismatch at offset {off}"))
-            };
+            return corrupt(format!("{name}: checksum mismatch at offset {off}"));
         }
         let (version, rtype) = (rest[4], rest[5]);
         let shard = u16::from_le_bytes(rest[6..8].try_into().unwrap());

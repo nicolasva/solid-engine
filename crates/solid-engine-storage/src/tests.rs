@@ -105,26 +105,35 @@ fn replay_restores_jobs_and_invalidates_old_reservations() {
     persist(&mut shard, &mut wal);
 }
 
+/// Q-C10 option A : toute queue douteuse est refusée et le WAL reste octet pour octet intact.
 #[test]
-fn torn_tail_is_truncated_and_log_stays_appendable() {
-    let t = TempDir::new("torn");
-    let (mut shard, mut wal) = recover_shard(&t.0, 0, cfg()).unwrap();
-    shard.push(push(1), now_ms()).unwrap();
-    shard.push(push(2), now_ms()).unwrap();
-    persist(&mut shard, &mut wal);
-    drop((shard, wal));
-
-    let seg = segment_path(&t.0);
-    let len = fs::metadata(&seg).unwrap().len();
-    OpenOptions::new().write(true).open(&seg).unwrap().set_len(len - 5).unwrap();
-
-    let (mut shard, mut wal) = recover_shard(&t.0, 0, cfg()).unwrap();
-    assert_eq!(shard.stats(Some(1), now_ms()).ready, 1);
-    shard.push(push(3), now_ms()).unwrap();
-    persist(&mut shard, &mut wal);
-    drop((shard, wal));
-    let (mut shard, _) = recover_shard(&t.0, 0, cfg()).unwrap();
-    assert_eq!(shard.stats(Some(1), now_ms()).ready, 2);
+fn doubtful_tail_is_refused_and_bytes_are_preserved() {
+    let mutations: [(&str, fn(&mut Vec<u8>)); 4] = [
+        ("truncated", |d| d.truncate(d.len() - 5)),
+        ("short_header", |d| d.truncate(d.len() - 79 + 10)),
+        ("final_crc", |d| {
+            let n = d.len();
+            d[n - 1] ^= 0xFF;
+        }),
+        ("final_len", |d| {
+            let off = d.len() - 79;
+            d[off] += 5;
+        }),
+    ];
+    for (name, mutate) in mutations {
+        let t = TempDir::new(name);
+        let (mut shard, mut wal) = recover_shard(&t.0, 0, cfg()).unwrap();
+        shard.push(push(1), now_ms()).unwrap();
+        shard.push(push(2), now_ms()).unwrap();
+        persist(&mut shard, &mut wal);
+        drop((shard, wal));
+        let seg = segment_path(&t.0);
+        let mut data = fs::read(&seg).unwrap();
+        mutate(&mut data);
+        fs::write(&seg, &data).unwrap();
+        assert!(matches!(recover_shard(&t.0, 0, cfg()), Err(StorageError::Corrupt(_))), "{name}");
+        assert_eq!(fs::read(&seg).unwrap(), data, "{name}: octets modifiés");
+    }
 }
 
 #[test]

@@ -220,6 +220,14 @@ fn truncated_copy(run: &Run, len: u64, tag: &str) -> TempDir {
 fn check_prefix(run: &Run, len: u64, tag: &str, seed: u64) -> TempDir {
     let d = truncated_copy(run, len, tag);
     let want = run.entries.iter().rev().find(|e| e.len <= len).map(|e| e.model.clone()).unwrap_or_default();
+    // Q-C10 option A : seule une coupure sur une frontière d'enregistrement est récupérable ; toute autre queue est refusée, octets intacts.
+    if len > MAGIC_LEN && !run.entries.iter().any(|e| e.len == len) {
+        let seg = files(&d.0, "wal-").pop().unwrap();
+        let before = fs::read(&seg).unwrap();
+        assert!(recover(&d.0).is_err(), "seed {seed} {tag} len={len}: queue douteuse acceptée");
+        assert_eq!(fs::read(&seg).unwrap(), before, "seed {seed} {tag} len={len}: octets modifiés");
+        return d;
+    }
     let (mut shard, _) = recover(&d.0).unwrap_or_else(|e| panic!("seed {seed} {tag} len={len}: {e:?}"));
     assert_eq!(observed(&mut shard, run.next_id), after_recovery(&want), "seed {seed} {tag} len={len}");
     d

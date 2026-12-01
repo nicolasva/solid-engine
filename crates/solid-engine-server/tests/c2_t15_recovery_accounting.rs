@@ -111,22 +111,16 @@ fn t15_a1_clean_recovery_writes_one_transition_per_claimed_job() {
 }
 
 #[test]
-fn t15_a2_torn_tail_is_truncated_and_physical_size_shrinks() {
+fn t15_a2_torn_tail_is_refused_and_bytes_are_preserved() {
+    // Q-C10 option A : une queue incomplète sans preuve de non-nécessité est refusée, rien n'est tronqué.
     let t = Tmp::new("a2");
     build(&t.0, 10, 4, 3, None);
     let full = wal_total(&t.0);
     let seg = last_wal(&t.0);
-    let cut = 5u64;
-    fs::OpenOptions::new().write(true).open(&seg).unwrap().set_len(full - cut).unwrap();
-    let (mut sh, wal) = recover(&t.0).unwrap();
-    let after = wal_total(&t.0);
-    let st = stats(&mut sh);
-    // Le dernier record (Claim, 60 o) est incomplet : il disparaît ; le job redevient Ready ; 3 Claimed -> 3 Retry (52).
-    let valid_len = full - 60;
-    println!("T15-A2 queue torn ({cut} o coupés dans le dernier Claim de 60 o) : {full} -> {} o présents avant recovery -> {after} o après ; attendu {valid_len} (préfixe valide) + 3x52 ; états {st:?}", full - cut);
-    assert_eq!(after, valid_len + 3 * 52, "le queue torn est tronqué (set_len), pas conservé");
-    assert_eq!(st.1, 0);
-    drop(wal);
+    fs::OpenOptions::new().write(true).open(&seg).unwrap().set_len(full - 5).unwrap();
+    let before = fs::read(&seg).unwrap();
+    assert!(recover(&t.0).is_err(), "queue incomplète acceptée");
+    assert_eq!(fs::read(&seg).unwrap(), before, "octets modifiés par le refus");
 }
 
 #[test]
