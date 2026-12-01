@@ -84,6 +84,13 @@ pub mod fault {
     /// Le snapshot worker panique dans `publish` au prochain job (avant toute écriture).
     /// C-2.3 : le writer panique après un sync réussi (preuve durable acquise), avant la libération des réponses.
     pub static WRITER_PANIC_AFTER_SYNC_OK: AtomicBool = AtomicBool::new(false);
+    /// C-2.3 : le prochain `flush` Commit tue d'abord le writer (message vide + panique) et attend la fin de son finaliseur,
+    /// puis tente l'envoi réel : `SendError` déterministe (le flag d'échec a été testé avant).
+    pub static KILL_WRITER_BEFORE_SEND: AtomicBool = AtomicBool::new(false);
+    /// Nombre de finaliseurs de writer terminés (après `drop(rx)` et vidage d'`Orphans`).
+    pub static WRITER_FINALIZED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    /// Nombre de passages réels par la récupération `SendError` de `flush`.
+    pub static SEND_ERROR_RECOVERED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
     pub static WORKER_PANIC_IN_PUBLISH: AtomicBool = AtomicBool::new(false);
     /// Idem, mais après `publish` réussi (le fichier est publié, le résultat est perdu par la panique).
     pub static WORKER_PANIC_AFTER_PUBLISH: AtomicBool = AtomicBool::new(false);
@@ -1541,7 +1548,30 @@ fn reply_read<T>(tx: Reply<T>, failed: &Option<EngineError>, result: impl FnOnce
 /// Détruite sans `finish`, elle ne rappelle AUCUN callback (Drop sous unwind) : elle transfère le lot, en un
 /// `push` sous verrou court, vers `Orphans`, vidé par le finaliseur du writer hors unwind et hors verrou.
 #[derive(Default)]
-pub(crate) struct Orphans(Mutex<Vec<(Pending, bool)>>);
+pub(crate) struct Orphans(Mutex<OrphanState>);
+
+#[derive(Default)]
+struct OrphanState {
+    queue: Vec<(Pending, bool)>,
+    /// Posé, sous le même verrou que le vidage final, par le finaliseur : plus aucun transfert n'est consommé.
+    closed: bool,
+}
+
+impl Orphans {
+    fn lock(&self) -> std::sync::MutexGuard<'_, OrphanState> {
+        self.0.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+    /// Vidage final atomique : prend la file et ferme. Un transfert ultérieur est refusé (voir `Responsible::drop`).
+    fn take_and_close(&self) -> Vec<(Pending, bool)> {
+        let mut g = self.lock();
+        g.closed = true;
+        std::mem::take(&mut g.queue)
+    }
+    #[cfg(test)]
+    fn len(&self) -> usize {
+        self.lock().queue.len()
+    }
+}
 
 pub(crate) struct Responsible {
     items: Pending,
@@ -1566,18 +1596,34 @@ impl Drop for Responsible {
     fn drop(&mut self) {
         if !self.items.is_empty() {
             let items = std::mem::take(&mut self.items);
-            self.orphans.0.lock().unwrap_or_else(std::sync::PoisonError::into_inner).push((items, self.durable));
+            let mut g = self.orphans.lock();
+            if !g.closed {
+                g.queue.push((items, self.durable));
+                return;
+            }
+            drop(g);
+            // Repli : le finaliseur a déjà vidé et fermé `Orphans`. Aucun propriétaire ne viendra : le lot est finalisé ici,
+            // chaque callback isolé (une panique ne s'échappe pas du Drop), sans verrou, et compté.
+            let unknown = io_failure("WAL writer", "died or stopped; outcome unknown (shard effect may exist, durability not proven)");
+            for p in items {
+                WRITER_LATE_ORPHANS.fetch_add(1, Ordering::Relaxed);
+                call_isolated(p, if self.durable { None } else { Some(&unknown) });
+            }
         }
     }
 }
 
-static WRITER_CALLBACK_PANICS: AtomicU64 = AtomicU64::new(0);
-static WRITER_ORPHANS_FINALIZED: AtomicU64 = AtomicU64::new(0);
+pub static WRITER_CALLBACK_PANICS: AtomicU64 = AtomicU64::new(0);
+pub static WRITER_ORPHANS_FINALIZED: AtomicU64 = AtomicU64::new(0);
+/// Callbacks finalisés par le repli de `Responsible::drop` (transfert tardif après fermeture d'`Orphans`).
+pub static WRITER_LATE_ORPHANS: AtomicU64 = AtomicU64::new(0);
 
 /// Appelle un callback en isolant sa panique : les callbacks restants du lot ne sont jamais perdus.
 fn call_isolated(p: Box<dyn FnOnce(Option<&EngineError>) + Send>, f: Option<&EngineError>) {
-    if std::panic::catch_unwind(std::panic::AssertUnwindSafe(move || p(f))).is_err() {
+    if let Err(payload) = std::panic::catch_unwind(std::panic::AssertUnwindSafe(move || p(f))) {
         WRITER_CALLBACK_PANICS.fetch_add(1, Ordering::Relaxed);
+        // Le Drop de la charge utile peut lui-même paniquer : il ne doit pas s'échapper (callbacks restants du lot).
+        let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(move || drop(payload)));
     }
 }
 
@@ -2637,7 +2683,7 @@ impl WalWriter {
               }
               // Fermeture de la file : un envoi concurrent aboutit soit ici (message détruit -> Orphans), soit en `SendError`.
               drop(rx);
-              owed.append(&mut orphans_thread.0.lock().unwrap_or_else(std::sync::PoisonError::into_inner));
+              owed.append(&mut orphans_thread.take_and_close());
               let unknown = io_failure("WAL writer", "died or stopped; outcome unknown (shard effect may exist, durability not proven)");
               for (items, durable) in owed {
                   for p in items {
@@ -2645,6 +2691,8 @@ impl WalWriter {
                       call_isolated(p, if durable { None } else { Some(&unknown) });
                   }
               }
+              #[cfg(feature = "snapshot-fault-injection")]
+              fault::WRITER_FINALIZED.fetch_add(1, Ordering::SeqCst);
             })
             .expect("spawn WAL writer");
         Self {
@@ -2880,11 +2928,23 @@ pub(crate) fn flush(
                         }
                         LAG_SENT[w.shard_id].fetch_add(count, std::sync::atomic::Ordering::Relaxed);
                         let sid = (obs_bytes > 0).then(|| wal_observer::seal(shard.id(), obs_bytes));
+                        #[cfg(feature = "snapshot-fault-injection")]
+                        if fault::KILL_WRITER_BEFORE_SEND.swap(false, Ordering::SeqCst) {
+                            let before = fault::WRITER_FINALIZED.load(Ordering::SeqCst);
+                            fault::PANIC_AT_APPEND.store(w.shard_id, Ordering::SeqCst);
+                            let _ = w.tx.as_ref().map(|tx| tx.send(WalMsg::Append(Vec::new(), None)));
+                            let t = Instant::now();
+                            while fault::WRITER_FINALIZED.load(Ordering::SeqCst) == before && t.elapsed() < Duration::from_secs(10) {
+                                std::thread::sleep(Duration::from_millis(1));
+                            }
+                        }
                         // `SendError` rend le message : la responsabilité du lot revient au shard (jamais vue par le writer).
                         let sent = match w.tx.as_ref().map(|tx| tx.send(WalMsg::Commit(records, batch, credit))) {
                             Some(Ok(())) => true,
                             Some(Err(std::sync::mpsc::SendError(WalMsg::Commit(_, r, _)))) => {
                                 pending.extend(r.finish().0);
+                                #[cfg(feature = "snapshot-fault-injection")]
+                                fault::SEND_ERROR_RECOVERED.fetch_add(1, Ordering::SeqCst);
                                 false
                             }
                             _ => false,
@@ -4131,6 +4191,9 @@ mod c23_tests {
     use super::*;
     use std::sync::atomic::AtomicUsize;
 
+    /// Les compteurs statiques sont partagés : les tests qui les lisent sont sérialisés.
+    static COUNTERS: Mutex<()> = Mutex::new(());
+
     fn cb(log: &Arc<Mutex<Vec<(usize, bool)>>>, i: usize) -> Box<dyn FnOnce(Option<&EngineError>) + Send> {
         let log = log.clone();
         Box::new(move |f| log.lock().unwrap().push((i, f.is_some())))
@@ -4146,7 +4209,7 @@ mod c23_tests {
         let r = Responsible::new(vec![cb(&log, 1), cb(&log, 2)], orphans.clone());
         let Err(std::sync::mpsc::SendError(WalMsg::Commit(_, r, _))) = tx.send(WalMsg::Commit(vec![], r, None)) else { panic!() };
         let (items, durable) = r.finish();
-        assert!(!durable && items.len() == 2 && orphans.0.lock().unwrap().is_empty() && log.lock().unwrap().is_empty());
+        assert!(!durable && items.len() == 2 && (orphans.len() == 0) && log.lock().unwrap().is_empty());
     }
 
     /// Une garde détruite (unwind simulé) n'appelle aucun callback : le lot passe à `Orphans`, état durable conservé.
@@ -4159,14 +4222,79 @@ mod c23_tests {
         drop(a);
         drop(Responsible::new(vec![cb(&log, 2)], orphans.clone()));
         assert!(log.lock().unwrap().is_empty());
-        let o = orphans.0.lock().unwrap();
-        assert_eq!(o.len(), 2);
-        assert!(o[0].1 && !o[1].1);
+        let o = orphans.lock();
+        assert_eq!(o.queue.len(), 2);
+        assert!(o.queue[0].1 && !o.queue[1].1);
+    }
+
+    /// Transfert tardif : après le vidage final, une garde détruite n'est pas perdue ; son lot est finalisé une fois, isolé, hors verrou.
+    #[test]
+    fn late_transfer_after_close_is_finalized_exactly_once() {
+        let _g = COUNTERS.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        let orphans = Arc::new(Orphans::default());
+        let log = Arc::new(Mutex::new(vec![]));
+        assert!(orphans.take_and_close().is_empty());
+        let before = WRITER_LATE_ORPHANS.load(Ordering::Relaxed);
+        let mut k = Responsible::new(vec![cb(&log, 1)], orphans.clone());
+        k.mark_durable();
+        drop(k);
+        let boom: Box<dyn FnOnce(Option<&EngineError>) + Send> = Box::new(|_| panic!("late callback boom"));
+        drop(Responsible::new(vec![boom, cb(&log, 3)], orphans.clone()));
+        assert_eq!(*log.lock().unwrap(), vec![(1, false), (3, true)]);
+        assert_eq!(WRITER_LATE_ORPHANS.load(Ordering::Relaxed), before + 3);
+        assert_eq!(orphans.len(), 0);
+    }
+
+    /// Course transfert / fermeture : chaque callback est appelé exactement une fois, quelle que soit l'entrelacement.
+    #[test]
+    fn transfer_close_race_finalizes_every_callback_exactly_once() {
+        let _g = COUNTERS.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        for _ in 0..300 {
+            let orphans = Arc::new(Orphans::default());
+            let count = Arc::new(AtomicUsize::new(0));
+            let mk = |n: usize| -> Responsible {
+                let items: Pending = (0..n)
+                    .map(|_| {
+                        let c = count.clone();
+                        Box::new(move |_: Option<&EngineError>| {
+                            c.fetch_add(1, Ordering::SeqCst);
+                        }) as Box<dyn FnOnce(Option<&EngineError>) + Send>
+                    })
+                    .collect();
+                Responsible::new(items, orphans.clone())
+            };
+            let guards: Vec<Responsible> = (0..8).map(|_| mk(3)).collect();
+            let gate = Arc::new(std::sync::Barrier::new(3));
+            let (g1, g2) = (gate.clone(), gate.clone());
+            let mut it = guards.into_iter();
+            let left: Vec<Responsible> = it.by_ref().take(4).collect();
+            let right: Vec<Responsible> = it.collect();
+            let t1 = std::thread::spawn(move || {
+                g1.wait();
+                drop(left);
+            });
+            let t2 = std::thread::spawn(move || {
+                g2.wait();
+                drop(right);
+            });
+            gate.wait();
+            let owed = orphans.take_and_close();
+            t1.join().unwrap();
+            t2.join().unwrap();
+            let n: usize = owed.iter().map(|(items, _)| items.len()).sum();
+            for (items, _) in owed {
+                for p in items {
+                    p(None);
+                }
+            }
+            assert_eq!(count.load(Ordering::SeqCst), 24, "{n} collectés par le vidage, le reste par le repli");
+        }
     }
 
     /// W-C-WD-8 : un callback paniquant n'empêche pas les suivants ; chacun est appelé une fois ; Known/Unknown respectés.
     #[test]
     fn panicking_callback_is_isolated() {
+        let _g = COUNTERS.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
         let orphans = Arc::new(Orphans::default());
         let log = Arc::new(Mutex::new(vec![]));
         let before = WRITER_CALLBACK_PANICS.load(Ordering::Relaxed);
@@ -4176,9 +4304,27 @@ mod c23_tests {
         finalize_batch(batch, Some(&e));
         assert_eq!(*log.lock().unwrap(), vec![(1, true), (3, true), (4, true)]);
         assert_eq!(WRITER_CALLBACK_PANICS.load(Ordering::Relaxed), before + 1);
-        assert!(orphans.0.lock().unwrap().is_empty());
+        assert!((orphans.len() == 0));
         finalize_batch(vec![Responsible::new(vec![cb(&log, 5)], orphans)], None);
         assert_eq!(log.lock().unwrap().last(), Some(&(5, false)));
+    }
+
+    /// Mort pendant la finalisation : la charge utile de la panique d'un callback a un Drop paniquant ; la finalisation du lot continue.
+    #[test]
+    fn panicking_payload_drop_does_not_abandon_the_batch() {
+        let _g = COUNTERS.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        struct Bomb;
+        impl Drop for Bomb {
+            fn drop(&mut self) {
+                panic!("payload drop boom");
+            }
+        }
+        let orphans = Arc::new(Orphans::default());
+        let log = Arc::new(Mutex::new(vec![]));
+        let bomb: Box<dyn FnOnce(Option<&EngineError>) + Send> = Box::new(|_| std::panic::panic_any(Bomb));
+        let batch = vec![Responsible::new(vec![cb(&log, 1), bomb, cb(&log, 3)], orphans.clone()), Responsible::new(vec![cb(&log, 4)], orphans)];
+        finalize_batch(batch, None);
+        assert_eq!(*log.lock().unwrap(), vec![(1, false), (3, false), (4, false)]);
     }
 
     /// W-C-WD-9 : callback réentrant (crée et détruit une garde, tente le verrou d'Orphans) : pas de verrou tenu, pas d'interblocage.
@@ -4196,7 +4342,7 @@ mod c23_tests {
         let (tx, rx) = std::sync::mpsc::channel();
         std::thread::spawn(move || {
             finalize_batch(vec![Responsible::new(vec![cbk], orphans.clone())], None);
-            let _ = tx.send(orphans.0.lock().unwrap().len());
+            let _ = tx.send(orphans.len());
         });
         assert_eq!(rx.recv_timeout(Duration::from_secs(5)).expect("interblocage"), 1);
         assert_eq!(ok.load(Ordering::SeqCst), 1);
