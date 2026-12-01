@@ -391,3 +391,60 @@ fn c22_perf() {
     );
     let _ = std::fs::remove_dir_all(&d);
 }
+
+/// C-2.3 : caractérisation seule (aucun correctif). Panique injectée dans le writer au n-ième append.
+/// Observe, pour chaque requête, réponse / silence après 12 s (≫ 1,5 s de C-1b), et les admissions ultérieures.
+#[test]
+#[ignore]
+fn c23_writer_death() {
+    use std::result::Result;
+    fn kind_of(r: &Option<Response>) -> String {
+        match r {
+            Some(Response::Error(e)) => format!("Error({:?})", e.code),
+            Some(Response::Push(_)) => "Push_ok".into(),
+            Some(Response::Claim(Some(_))) => "Claim_ok".into(),
+            Some(Response::Claim(None)) => "Claim_vide".into(),
+            Some(Response::Stats(_)) => "Stats_ok".into(),
+            Some(o) => format!("{o:?}").chars().take(30).collect(),
+            None => "SILENCE".into(),
+        }
+    }
+    let _: Option<Result<(), ()>> = None;
+    for (name, mode, nth, claim_at) in [("strict_push3", Durability::Strict, 3u32, false), ("balanced_claim", Durability::Balanced, 1u32, true)] {
+        let d = dir(name);
+        levelc::reset();
+        let (server, mut s) = start(mode, &d).unwrap();
+        for j in 1..=2u128 {
+            assert!(matches!(rt(&mut s, j as u64, &push_req(j), Duration::from_secs(5)), Some(Response::Push(_))));
+        }
+        std::thread::sleep(Duration::from_millis(100));
+        levelc::arm(Rule::new(0, Op::Append, nth, Kind::Panic, Phase::Before));
+        let t0 = Instant::now();
+        let first = if claim_at {
+            rt(&mut s, 10, &Request::ClaimNextJob { channel_id: 1, lease_ms: 60_000, wait_ms: 0 }, Duration::from_secs(12))
+        } else {
+            rt(&mut s, 10, &push_req(3), Duration::from_secs(12))
+        };
+        let d1 = t0.elapsed().as_millis();
+        let mut later = vec![];
+        for i in 0..3u64 {
+            let t = Instant::now();
+            let r = rt(&mut s, 20 + i, &push_req(100 + i as u128), Duration::from_secs(6));
+            later.push(format!("{}@{}ms", kind_of(&r), t.elapsed().as_millis()));
+        }
+        let mut s2 = TcpStream::connect(server.tcp_addr().unwrap()).unwrap();
+        let t = Instant::now();
+        let r2 = rt(&mut s2, 30, &push_req(200), Duration::from_secs(6));
+        let newconn = format!("{}@{}ms", kind_of(&r2), t.elapsed().as_millis());
+        let st = rt(&mut s2, 31, &Request::GetQueueStats { channel_id: Some(1) }, Duration::from_secs(6));
+        let fired = levelc::fired(0, Op::Append);
+        let stopped = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| stop(server))).is_ok();
+        levelc::reset();
+        println!(
+            "RESULT c23 {name} faute_declenchee={fired} requete_en_vol={}@{d1}ms requetes_suivantes={later:?} nouvelle_connexion={newconn} stats={} arret_sans_panique={stopped}",
+            kind_of(&first),
+            kind_of(&st)
+        );
+        let _ = std::fs::remove_dir_all(&d);
+    }
+}
