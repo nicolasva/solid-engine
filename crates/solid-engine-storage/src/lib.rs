@@ -257,6 +257,120 @@ pub static SYNC_BLOCKED: std::sync::atomic::AtomicU64 = std::sync::atomic::Atomi
 #[doc(hidden)]
 pub static SNAPSHOT_DELAY_MS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
+
+/// Niveau C (C-1b) : injection ciblée et journal indépendant. Compilé uniquement avec la feature `levelc-fault`.
+#[cfg(feature = "levelc-fault")]
+#[doc(hidden)]
+pub mod levelc {
+    use std::sync::atomic::{AtomicBool, AtomicU64, Ordering::SeqCst};
+    use std::sync::Mutex;
+
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    pub enum Op {
+        Append,
+        Sync,
+    }
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    pub enum Kind {
+        Enospc,
+        Eio,
+        Panic,
+    }
+    /// Position de la faute par rapport à l'effet : avant tout effet, après effet partiel (`Partial(n)` octets
+    /// écrits, Append seulement), ou après effet complet mais avant le retour de succès.
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    pub enum Phase {
+        Before,
+        Partial(usize),
+        AfterFull,
+    }
+    #[derive(Clone, Debug)]
+    pub struct Rule {
+        pub shard: u16,
+        pub op: Op,
+        pub nth: u32,
+        pub kind: Kind,
+        pub phase: Phase,
+        pub seen: u32,
+        pub fired: bool,
+    }
+    impl Rule {
+        pub fn new(shard: u16, op: Op, nth: u32, kind: Kind, phase: Phase) -> Self {
+            Self { shard, op, nth, kind, phase, seen: 0, fired: false }
+        }
+    }
+    #[derive(Clone, Debug, PartialEq, Eq)]
+    pub enum Ev {
+        /// Retour de `Wal::append` : octets effectivement écrits (partiels en cas d'échec).
+        AppendRet { first_seq: u64, last_seq: u64, bytes: usize, written: usize, ok: bool },
+        /// Appel de `sync_data` (SyncCall) puis son retour ; `upto` = dernière séquence écrite au moment de l'appel.
+        SyncCall { upto: u64 },
+        SyncRet { upto: u64, performed: bool, ok: bool },
+        Fault { op: Op, kind: Kind, phase: Phase },
+    }
+    #[derive(Clone, Debug)]
+    pub struct Event {
+        pub tick: u64,
+        pub shard: u16,
+        pub ev: Ev,
+    }
+
+    static ARMED: AtomicBool = AtomicBool::new(false);
+    static TICK: AtomicU64 = AtomicU64::new(1);
+    static RULES: Mutex<Vec<Rule>> = Mutex::new(Vec::new());
+    static EVENTS: Mutex<Vec<Event>> = Mutex::new(Vec::new());
+
+    pub fn tick() -> u64 {
+        TICK.load(SeqCst)
+    }
+    pub fn reset() {
+        ARMED.store(false, SeqCst);
+        RULES.lock().unwrap().clear();
+        EVENTS.lock().unwrap().clear();
+    }
+    /// Active le journal et ajoute une règle (le compteur d'occurrences démarre à l'armement).
+    pub fn arm(rule: Rule) {
+        RULES.lock().unwrap().push(rule);
+        ARMED.store(true, SeqCst);
+    }
+    pub fn record_only() {
+        ARMED.store(true, SeqCst);
+    }
+    pub fn events() -> Vec<Event> {
+        EVENTS.lock().unwrap().clone()
+    }
+    pub fn fired(shard: u16, op: Op) -> bool {
+        RULES.lock().unwrap().iter().any(|r| r.shard == shard && r.op == op && r.fired)
+    }
+    pub(crate) fn record(shard: u16, ev: Ev) {
+        if ARMED.load(SeqCst) {
+            let tick = TICK.fetch_add(1, SeqCst);
+            EVENTS.lock().unwrap().push(Event { tick, shard, ev });
+        }
+    }
+    pub(crate) fn hit(shard: u16, op: Op) -> Option<(Kind, Phase)> {
+        if !ARMED.load(SeqCst) {
+            return None;
+        }
+        let mut rules = RULES.lock().unwrap();
+        for r in rules.iter_mut().filter(|r| r.shard == shard && r.op == op && !r.fired) {
+            r.seen += 1;
+            if r.seen == r.nth {
+                r.fired = true;
+                return Some((r.kind, r.phase));
+            }
+        }
+        None
+    }
+    pub(crate) fn error(kind: Kind) -> std::io::Error {
+        match kind {
+            Kind::Enospc => std::io::Error::from_raw_os_error(28),
+            Kind::Eio => std::io::Error::from_raw_os_error(5),
+            Kind::Panic => panic!("levelc: panique injectée"),
+        }
+    }
+}
+
 fn hold_sync(shard_id: u16) {
     use std::sync::atomic::Ordering::SeqCst;
     let bit = 1u64 << shard_id;
@@ -1005,6 +1119,28 @@ impl Wal {
         }
         self.next_seq = seq;
         // En cas d'échec d'I/O, le WAL est considéré comme défaillant et n'est plus utilisé.
+        #[cfg(feature = "levelc-fault")]
+        {
+            let (fs, ls) = (first_seq, seq - 1);
+            let hit = levelc::hit(self.shard_id, levelc::Op::Append);
+            if let Some((kind, phase)) = hit {
+                levelc::record(self.shard_id, levelc::Ev::Fault { op: levelc::Op::Append, kind, phase });
+                let written = match phase {
+                    levelc::Phase::Before => 0,
+                    levelc::Phase::Partial(n) => n.min(buf.len().saturating_sub(1)),
+                    levelc::Phase::AfterFull => buf.len(),
+                };
+                if written > 0 {
+                    self.file.write_all(&buf[..written])?;
+                }
+                levelc::record(self.shard_id, levelc::Ev::AppendRet { first_seq: fs, last_seq: ls, bytes: buf.len(), written, ok: false });
+                return Err(levelc::error(kind));
+            }
+            let r = self.file.write_all(&buf);
+            levelc::record(self.shard_id, levelc::Ev::AppendRet { first_seq: fs, last_seq: ls, bytes: buf.len(), written: if r.is_ok() { buf.len() } else { 0 }, ok: r.is_ok() });
+            r?;
+        }
+        #[cfg(not(feature = "levelc-fault"))]
         self.file.write_all(&buf)?;
         timer.finish(self.shard_id);
         self.segment_bytes += buf.len() as u64;
@@ -1266,6 +1402,26 @@ impl Wal {
     pub fn sync(&mut self) -> io::Result<()> {
         hold_sync(self.shard_id);
         injected()?;
+        #[cfg(feature = "levelc-fault")]
+        let upto = self.next_seq - 1;
+        #[cfg(feature = "levelc-fault")]
+        if self.unsynced {
+            let hit = levelc::hit(self.shard_id, levelc::Op::Sync);
+            levelc::record(self.shard_id, levelc::Ev::SyncCall { upto });
+            if let Some((kind, phase)) = hit {
+                levelc::record(self.shard_id, levelc::Ev::Fault { op: levelc::Op::Sync, kind, phase });
+                if phase == levelc::Phase::AfterFull {
+                    let _ = self.file.sync_data();
+                }
+                levelc::record(self.shard_id, levelc::Ev::SyncRet { upto, performed: phase == levelc::Phase::AfterFull, ok: false });
+                return Err(levelc::error(kind));
+            }
+            let r = self.file.sync_data();
+            levelc::record(self.shard_id, levelc::Ev::SyncRet { upto, performed: true, ok: r.is_ok() });
+            r?;
+            self.unsynced = false;
+            return Ok(());
+        }
         if self.unsynced {
             let sev = phase_trace::sev_start();
             self.file.sync_data()?;
