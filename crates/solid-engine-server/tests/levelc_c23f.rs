@@ -455,3 +455,47 @@ fn w9_no_callback_runs_from_reply_drop_or_during_unwind() {
     stop(e, root);
     clean(b, "w9");
 }
+
+fn mem_engine() -> Arc<Engine> {
+    std::env::set_var("SOLID_ENGINE_REACTOR_DIRECT", "1");
+    let mut cfg = Config::default();
+    cfg.engine.shards = 1;
+    cfg.storage.durability = Durability::Memory;
+    Engine::start(cfg).unwrap()
+}
+
+/// Q-START, phase A : commande admise AVANT le démarrage du reactor, puis reactor démarré. La responsabilité doit être honorée une fois.
+#[test]
+fn q_start_a_admitted_before_reactor_start_is_honoured_when_reactor_starts() {
+    let _g = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+    let e = mem_engine();
+    let log: Log = Default::default();
+    let u0 = REPLY_DROPPED_UNOWNED.load(SeqCst);
+    submit(&e, &log, 9001); // soumise ; admise (aucune réponse synchrone : pas de refus)
+    assert!(responses(&log, 9001).is_empty(), "pas de refus synchrone : la commande est admise et la responsabilité transférée au moteur");
+    let live = Arc::new(AtomicUsize::new(0));
+    let (h, t) = solid_engine_server::reactor::start(&e, &live, 1, None); // reactor démarré
+    std::mem::forget((h, t, live));
+    wait_all(&log, &[9001]);
+    assert_eq!(responses(&log, 9001), vec![K::Ok]);
+    assert_eq!(REPLY_DROPPED_UNOWNED.load(SeqCst) - u0, 0);
+}
+
+/// Q-START, phase B : commande admise, reactor JAMAIS démarré, destruction de l'engine. Caractérisation : observe le sort de la responsabilité.
+#[test]
+#[ignore = "AN-C-WD-05 : échoue (finalisations=0, unowned=1) tant que l'arbitrage Q-START n'a pas tranché ; STOP demandé"]
+fn q_start_b_admitted_never_started_then_engine_destroyed_characterization() {
+    let _g = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+    let e = mem_engine();
+    let log: Log = Default::default();
+    let u0 = REPLY_DROPPED_UNOWNED.load(SeqCst);
+    submit(&e, &log, 9002);
+    let admitted = responses(&log, 9002).is_empty();
+    drop(e); // destruction de l'engine, sans reactor
+    std::thread::sleep(Duration::from_millis(300));
+    let fin = responses(&log, 9002);
+    let un = REPLY_DROPPED_UNOWNED.load(SeqCst) - u0;
+    println!("QSTART_B admitted={admitted} finalisations={} unowned={un}", fin.len());
+    assert!(admitted);
+    assert_eq!(fin.len(), 1, "responsabilité admise détruite sans finalisation (finalisations={}, unowned={un})", fin.len());
+}
