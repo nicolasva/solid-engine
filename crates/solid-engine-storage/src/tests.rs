@@ -2020,4 +2020,26 @@ mod c1_selection {
             }
         }
     }
+
+    // AN-C-WAL-03 : un dernier segment valide tronqué à moins de 8 octets est refusé sans aucune modification
+    // (la branche de réparation `valid_len < MAGIC.len()` n'est jamais atteinte : `parse_segment` ne rend jamais `torn`).
+    #[test]
+    fn wal03_last_segment_truncated_below_magic_is_refused_untouched() {
+        let f = fixture("wal03");
+        for keep in [0usize, 3, 7] {
+            let c = clone_dir(&f.dir.0, "wal03-run");
+            let segs = list(&c.0, "wal-", ".log").unwrap();
+            let last = c.0.join(segment_name(segs.last().unwrap().0));
+            let full = fs::read(&last).unwrap();
+            assert!(full.len() > 8);
+            fs::write(&last, &full[..keep]).unwrap();
+            let before = fs::read(&last).unwrap();
+            let names_before: Vec<_> = list(&c.0, "wal-", ".log").unwrap();
+            let r = recover_shard_with(&c.0, 0, cfg(), now_ms(), true, false);
+            assert!(r.is_err(), "keep={keep} : la récupération doit être refusée");
+            assert_eq!(fs::read(&last).unwrap(), before, "keep={keep} : octets inchangés");
+            assert_eq!(list(&c.0, "wal-", ".log").unwrap(), names_before, "keep={keep} : aucun segment supprimé ni créé");
+            println!("WAL03 keep={keep} refus={:?}", r.err().map(|e| format!("{e:?}")));
+        }
+    }
 }

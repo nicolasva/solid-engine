@@ -466,6 +466,10 @@ impl ShardPressure {
         true
     }
 
+    pub fn is_terminal(&self) -> bool {
+        self.terminal.load(SeqCst)
+    }
+
     /// Publie l'échec définitif du shard (observable sans activité ultérieure). Un cycle encore `Wanted` est abandonné et
     /// son jeton rendu (CAS contre `begin`). Un cycle `InFlight` n'est jamais touché : sa fin reste celle de `finish`.
     pub fn mark_terminal(&self, ctl: &CapacityController) {
@@ -583,6 +587,7 @@ pub struct CapacityController {
     sync_skipped: AtomicU64,
     explicit_send_failures: AtomicU64,
     refused_with_pending: AtomicU64,
+    refused_dead_pending: AtomicU64,
     refused_recoverable: AtomicU64,
     refused_after_sync: AtomicU64,
     barrier_epoch: AtomicU64,
@@ -669,6 +674,8 @@ pub struct Diag {
     pub sync_requests_foreign: u64,
     /// Attribution des refus : avec crédits en attente ; récupérables (pending ≥ déficit) ; encore épuisés après un barrier.
     pub refused_with_pending: u64,
+    /// E-3 : refus où du pending de shards terminaux a été exclu du calcul `recoverable`.
+    pub refused_dead_pending: u64,
     pub refused_recoverable_by_sync: u64,
     pub refused_still_exhausted_after_sync: u64,
     /// C1c : refus ayant demandé un snapshot, refus coalescés (cycle déjà demandé ou en vol), ignorés par le back-off,
@@ -776,6 +783,7 @@ impl CapacityController {
             sync_skipped: AtomicU64::new(0),
             explicit_send_failures: AtomicU64::new(0),
             refused_with_pending: AtomicU64::new(0),
+            refused_dead_pending: AtomicU64::new(0),
             refused_recoverable: AtomicU64::new(0),
             refused_after_sync: AtomicU64::new(0),
             barrier_epoch: AtomicU64::new(0),
@@ -877,7 +885,15 @@ impl CapacityController {
     /// Appelé par le shard au refus de capacité (déjà décidé, avant toute mutation) : attribue le refus, puis, seulement si
     /// les crédits en attente couvrent le déficit, demande au writer un `sync_dir` explicite. Aucune I/O, aucune attente.
     pub fn on_refusal(self: &Arc<Self>, shard: u16, payload_len: usize) {
-        let pending = self.pending_sync.load(SeqCst);
+        let mut pending = self.pending_sync.load(SeqCst);
+        if pending > 0 {
+            // E-3 : le pending d'un shard terminal reste une obligation comptable, mais n'est plus une promesse de progression.
+            let dead = self.terminal_pending();
+            if dead > 0 {
+                self.refused_dead_pending.fetch_add(1, SeqCst);
+                pending = pending.saturating_sub(dead);
+            }
+        }
         let deficit = (self.used.load(SeqCst) + push_cost(payload_len)).saturating_sub(self.limit);
         let recoverable = pending > 0 && pending >= deficit;
         if pending > 0 {
@@ -1099,6 +1115,28 @@ impl CapacityController {
         self.pressure.store(on, SeqCst);
     }
 
+    /// Le shard est-il en échec définitif ? Lecture seule du drapeau publié ; faux si aucun handle n'existe.
+    fn is_terminal_shard(&self, shard: u16) -> bool {
+        self.pressure_shards.lock().unwrap().get(&shard).is_some_and(|p| p.is_terminal())
+    }
+
+    /// Pending comptable des shards terminaux (conservé dans `pending_sync`, mais sans promesse de progression).
+    /// Chemin de refus uniquement ; les deux verrous ne sont jamais imbriqués.
+    fn terminal_pending(&self) -> u64 {
+        let v: Vec<(u16, u64)> = self.pending_by_shard.lock().unwrap().iter().map(|(s, b)| (*s, b.load(SeqCst))).filter(|(_, b)| *b > 0).collect();
+        v.into_iter().filter(|(s, _)| self.is_terminal_shard(*s)).map(|(_, b)| b).sum()
+    }
+
+    /// Publie l'échec définitif du shard, indépendamment de l'activation de la pression (le handle est créé à la demande).
+    pub fn mark_shard_terminal(&self, shard: u16) {
+        self.pressure_handle(shard).mark_terminal(self);
+    }
+
+    /// C-2 (diagnostic) : tickets détruits avant `take_credit` ; même comptabilisation du gel que `Credit::drop`.
+    pub(crate) fn note_abandoned_tickets(&self, n: u64) {
+        self.frozen.fetch_add(n * ROTATION_MARGIN, SeqCst);
+    }
+
     /// État de pression d'un shard (créé à la demande).
     pub fn pressure_handle(&self, shard: u16) -> Arc<ShardPressure> {
         self.pressure_shards.lock().unwrap().entry(shard).or_insert_with(|| Arc::new(ShardPressure::new(shard))).clone()
@@ -1116,6 +1154,8 @@ impl CapacityController {
             .map(|(s, b)| (*s, b.load(SeqCst)))
             .filter(|(_, b)| *b > 0)
             .collect();
+        // E-3 : un shard terminal ne peut plus produire de preuve ; il n'est pas sollicité (son pending reste dû).
+        donors.retain(|(s, _)| !self.is_terminal_shard(*s));
         donors.sort_by(|a, b| b.1.cmp(&a.1).then(a.0.cmp(&b.0)));
         if donors.is_empty() {
             // Compteur par shard en retard sur le global : comportement antérieur.
@@ -1210,6 +1250,7 @@ impl CapacityController {
             explicit_send_failures: self.explicit_send_failures.load(SeqCst),
             sync_requests_foreign: self.sync_requests_foreign.load(SeqCst),
             refused_with_pending: self.refused_with_pending.load(SeqCst),
+            refused_dead_pending: self.refused_dead_pending.load(SeqCst),
             refused_recoverable_by_sync: self.refused_recoverable.load(SeqCst),
             refused_still_exhausted_after_sync: self.refused_after_sync.load(SeqCst),
             capacity_snapshot_requests: self.p_requests.load(SeqCst),
@@ -1364,7 +1405,9 @@ impl ReleaseToken {
         self.bytes
     }
 
-    /// Jeton forgé pour les tests négatifs (double remboursement volontaire).
+    /// Jeton forgé pour les tests négatifs (double remboursement volontaire). C-3 : absent du build ordinaire ;
+    /// disponible uniquement avec la feature `test-hooks` (non activée par défaut) ou `cfg(test)`.
+    #[cfg(any(test, feature = "test-hooks"))]
     #[doc(hidden)]
     pub fn forged_for_test(shard: u16, gen: u64, bytes: u64) -> Self {
         Self { shard, gen, bytes, pressure: false }

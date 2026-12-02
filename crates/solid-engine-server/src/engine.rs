@@ -3445,8 +3445,8 @@ pub(crate) fn flush(
     // failed(S) => terminal(S) : toute transition vers l'échec fail-stop du shard est publiée ici, en un seul point
     // (`failed` n'est jamais remis à `None`). Un cycle `Wanted` est abandonné ; un `InFlight` n'est jamais touché.
     if failed.is_some() {
-        if let Some((c, p)) = shard.pressure() {
-            p.mark_terminal(c);
+        if let Some(c) = shard.capacity_ctl() {
+            c.mark_shard_terminal(shard.id());
         }
     }
     let t_reply = shard_phase::on().then(Instant::now);
