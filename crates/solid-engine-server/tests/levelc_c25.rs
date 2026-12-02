@@ -111,6 +111,10 @@ fn e3(pressure: bool) {
     }
     sleep(400);
     assert!(seen, "B doit détenir du pending");
+    // Précondition du snapshot sous pression : A doit porter un record neuf (sinon `pressure_no_new_records`).
+    assert!(e.push(req(id, 0)).is_ok());
+    id += 1;
+    sleep(400);
     let p0 = e.capacity_pending_by_shard();
     let d0 = e.capacity_diag().unwrap();
     println!("E3[p={pressure}] avant mort : pending {p0:?} used {} released {} frozen {}", d0.used, d0.released_bytes, d0.frozen_margin);
@@ -167,7 +171,15 @@ fn e3(pressure: bool) {
     assert_eq!(d2.refused_recoverable_by_sync, 0, "C-1 : le pending d'un shard terminal n'est plus une promesse de récupération");
     assert_eq!(d2.explicit_send_failures, 0, "C-1 : aucun donneur terminal sollicité");
     assert!(d2.refused_dead_pending >= 8, "C-1 : exclusion observée sur chaque refus");
-    assert!(d2.refused_still_exhausted_after_sync == 0 || d2.refused_with_pending >= 8);
+    let decided = d2.pressure_insufficient + d2.pressure_token_acquired + d2.pressure_plans_started + d2.capacity_snapshot_requests + d2.pressure_coalesced;
+    println!("E3 évaluation pression : décisions {decided} no_new {} insuffisant {} donor_terminal {}", d2.pressure_no_new_records, d2.pressure_insufficient, d2.pressure_donor_terminal);
+    if pressure {
+        assert_eq!(d2.pressure_no_new_records, 0, "précondition 'record neuf' satisfaite par le Push sur A");
+        assert!(decided >= 1, "C-1 : le mécanisme de pression est évalué (n'est plus court-circuité par le pending terminal)");
+        assert_eq!(d2.pressure_donor_terminal, 0, "aucun donneur terminal retenu");
+    } else {
+        assert_eq!(decided + d2.pressure_no_new_records, 0, "sans pression : aucune évaluation");
+    }
     e.shutdown();
     let _ = std::fs::remove_dir_all(&root);
 }
