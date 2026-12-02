@@ -513,6 +513,17 @@ fn rot_boundary(n: u8) -> io::Result<()> {
         });
     }
     let env_u = |k: &str| std::env::var(k).ok().and_then(|v| v.parse::<u32>().ok()).unwrap_or(0);
+    // Injection par environnement (processus serveur) : `..._FAIL_AT=n`, `..._FAIL_ERRNO`, `..._FAIL_NTH` (défaut 1).
+    if env_u("SOLID_ENGINE_TEST_ROTATION_FAIL_AT") == n as u32 {
+        static FCALLS: [AtomicU32; 16] = [const { AtomicU32::new(0) }; 16];
+        let nth = env_u("SOLID_ENGINE_TEST_ROTATION_FAIL_NTH").max(1);
+        if FCALLS[n as usize].fetch_add(1, SeqCst) + 1 == nth {
+            return Err(match env_u("SOLID_ENGINE_TEST_ROTATION_FAIL_ERRNO") {
+                0 => io::Error::other(format!("injected rotation failure at boundary {n}")),
+                errno => io::Error::from_raw_os_error(errno as i32),
+            });
+        }
+    }
     let crash = env_u("SOLID_ENGINE_TEST_SNAPSHOT_CRASH_AT");
     let pause = env_u("SOLID_ENGINE_TEST_ROTATION_PAUSE_AT");
     if crash == n as u32 || pause == n as u32 {
