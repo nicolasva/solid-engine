@@ -162,8 +162,25 @@ pub struct Shard {
     /// C1 expérimental : contrôleur de capacité Push-only (None = comportement inchangé) et Push admis du lot en cours.
     capacity: Option<Arc<crate::capacity::CapacityController>>,
     pressure: Option<Arc<crate::capacity::ShardPressure>>,
-    tickets: u64,
-    ticket_bytes: u64,
+    tickets: Tickets,
+}
+
+/// Push admis du lot en cours, pas encore transférés à un `Credit`. S'ils sont détruits avant `take_credit`, la marge
+/// de rotation abandonnée est enregistrée comme gelée (diagnostic seulement : ni `used` ni aucune restitution).
+struct Tickets {
+    n: u64,
+    bytes: u64,
+    ctl: Option<Arc<crate::capacity::CapacityController>>,
+}
+
+impl Drop for Tickets {
+    fn drop(&mut self) {
+        if self.n > 0 {
+            if let Some(c) = &self.ctl {
+                c.note_abandoned_tickets(self.n);
+            }
+        }
+    }
 }
 
 impl Shard {
@@ -197,8 +214,7 @@ impl Shard {
             log: Vec::new(),
             capacity: None,
             pressure: None,
-            tickets: 0,
-            ticket_bytes: 0,
+            tickets: Tickets { n: 0, bytes: 0, ctl: None },
         }
     }
 
@@ -214,7 +230,12 @@ impl Shard {
 
     pub fn set_capacity(&mut self, c: Option<Arc<crate::capacity::CapacityController>>) {
         self.pressure = c.as_ref().filter(|c| c.pressure_enabled()).map(|c| c.pressure_handle(self.id));
+        self.tickets.ctl = c.clone();
         self.capacity = c;
+    }
+
+    pub fn capacity_ctl(&self) -> Option<&Arc<crate::capacity::CapacityController>> {
+        self.capacity.as_ref()
     }
 
     /// C1c : contrôleur et état de pression du shard, seulement si le snapshot sous pression est actif.
@@ -224,8 +245,8 @@ impl Shard {
 
     /// Crédit des Push admis dans le lot retourné par `take_log` : à appeler juste après, sans mutation entre les deux.
     pub fn take_credit(&mut self) -> Option<crate::capacity::Credit> {
-        let n = std::mem::take(&mut self.tickets);
-        let bytes = std::mem::take(&mut self.ticket_bytes);
+        let n = std::mem::take(&mut self.tickets.n);
+        let bytes = std::mem::take(&mut self.tickets.bytes);
         self.capacity.as_ref().and_then(|c| crate::capacity::Credit::new(c.clone(), n, bytes))
     }
 
@@ -481,8 +502,8 @@ impl Shard {
                     c.on_refusal(self.id, req.payload.len());
                     return Err(EngineError::new(ErrorCode::Overloaded, "wal_capacity_exhausted"));
                 }
-                self.tickets += 1;
-                self.ticket_bytes += crate::capacity::PUSH_FIXED + req.payload.len() as u64;
+                self.tickets.n += 1;
+                self.tickets.bytes += crate::capacity::PUSH_FIXED + req.payload.len() as u64;
             }
         }
         let max_attempts =
