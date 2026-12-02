@@ -16,19 +16,136 @@ use std::time::{Duration, Instant};
 
 /// Canal de réponse d'une commande : un callback appelé une seule fois par le thread qui
 /// libère la réponse (shard ou writer WAL). Il doit rester court et ne jamais bloquer.
-pub struct Reply<T>(Box<dyn FnOnce(Result<T>) + Send>);
+///
+/// Garde C-2.3 (option B) : détruit sans `send`, un `Reply` n'appelle JAMAIS son callback (Drop). Il transfère son finaliseur
+/// vers le bac de récupération du thread courant (voir `Recovery`), finalisé hors Drop, hors unwind et hors verrou.
+pub struct Reply<T: 'static>(Option<Box<dyn Callback<T>>>);
 
-impl<T> Reply<T> {
-    fn send(self, result: Result<T>) -> std::result::Result<(), ()> {
-        (self.0)(result);
+/// Finaliseur effacé en `T` : seule la voie d'erreur est utilisable par la récupération.
+trait Fail: Send {
+    fn fail(self: Box<Self>, e: EngineError);
+}
+
+trait Callback<T>: Fail {
+    fn call(self: Box<Self>, r: Result<T>);
+}
+
+struct Cb<T, F>(F, std::marker::PhantomData<fn(T)>);
+
+impl<T, F: FnOnce(Result<T>) + Send> Fail for Cb<T, F> {
+    fn fail(self: Box<Self>, e: EngineError) {
+        (self.0)(Err(e));
+    }
+}
+
+impl<T, F: FnOnce(Result<T>) + Send> Callback<T> for Cb<T, F> {
+    fn call(self: Box<Self>, r: Result<T>) {
+        (self.0)(r);
+    }
+}
+
+impl<T: 'static> Reply<T> {
+    fn send(mut self, result: Result<T>) -> std::result::Result<(), ()> {
+        if let Some(cb) = self.0.take() {
+            cb.call(result);
+        }
         Ok(())
     }
 }
 
 impl<T: Send + 'static> Reply<T> {
     fn new(f: impl FnOnce(Result<T>) + Send + 'static) -> Self {
-        Self(Box::new(f))
+        Self(Some(Box::new(Cb(f, std::marker::PhantomData))))
     }
+}
+
+impl<T: 'static> Drop for Reply<T> {
+    /// Transfert pur, sans callback ni verrou ni atomique sur le chemin nominal (`None` : une branche).
+    fn drop(&mut self) {
+        if let Some(cb) = self.0.take() {
+            transfer_reply(cb);
+        }
+    }
+}
+
+struct Recovery {
+    armed: bool,
+    items: Vec<Box<dyn Fail>>,
+}
+
+thread_local! {
+    /// Bac de récupération du thread courant : armé uniquement par un thread propriétaire (shard, reactor). Local au thread :
+    /// aucun registre global, aucun verrou.
+    static RECOVERY: std::cell::RefCell<Recovery> = const { std::cell::RefCell::new(Recovery { armed: false, items: Vec::new() }) };
+}
+
+/// Oracles C-2.3-B.
+pub static REPLY_TRANSFERRED: AtomicU64 = AtomicU64::new(0);
+pub static REPLY_RECOVERED: AtomicU64 = AtomicU64::new(0);
+/// `Reply` armé détruit hors d'un thread propriétaire : aucune récupération possible (déconnexion de canal seule).
+pub static REPLY_DROPPED_UNOWNED: AtomicU64 = AtomicU64::new(0);
+pub static REPLY_TRANSFER_FAILED: AtomicU64 = AtomicU64::new(0);
+
+fn transfer_reply<T: 'static>(cb: Box<dyn Callback<T>>) {
+    let f: Box<dyn Fail> = cb;
+    let left = RECOVERY.try_with(|c| match c.try_borrow_mut() {
+        Ok(mut r) if r.armed => match r.items.try_reserve(1) {
+            Ok(()) => {
+                r.items.push(f);
+                REPLY_TRANSFERRED.fetch_add(1, Ordering::Relaxed);
+                None
+            }
+            Err(_) => {
+                REPLY_TRANSFER_FAILED.fetch_add(1, Ordering::SeqCst);
+                Some(f)
+            }
+        },
+        _ => {
+            REPLY_DROPPED_UNOWNED.fetch_add(1, Ordering::Relaxed);
+            Some(f)
+        }
+    });
+    // Bac indisponible (thread en fin de vie) : destruction, déconnexion de canal comme avant, jamais d'appel ici.
+    if let Ok(Some(f)) = left {
+        drop(f);
+    } else if left.is_err() {
+        REPLY_DROPPED_UNOWNED.fetch_add(1, Ordering::Relaxed);
+    }
+}
+
+fn arm_recovery() {
+    RECOVERY.with(|c| c.borrow_mut().armed = true);
+}
+
+/// Finalise (Unknown) tout ce que le thread a reçu en transfert, jusqu'à vide (transferts réentrants inclus). À appeler hors
+/// unwind, hors Drop, hors verrou, APRÈS `drop(rx)` (la std détruit le tampon du canal dans `drop(rx)`).
+fn drain_recovery(unknown: &EngineError) {
+    loop {
+        let items = RECOVERY.with(|c| std::mem::take(&mut c.borrow_mut().items));
+        if items.is_empty() {
+            return;
+        }
+        for f in items {
+            if IN_RESPONSIBLE_DROP.with(|c| c.get()) {
+                CALLBACK_FROM_DROP.fetch_add(1, Ordering::SeqCst);
+            }
+            if std::thread::panicking() {
+                CALLBACK_WHILE_PANICKING.fetch_add(1, Ordering::SeqCst);
+            }
+            REPLY_RECOVERED.fetch_add(1, Ordering::SeqCst);
+            let e = unknown.clone();
+            if let Err(payload) = std::panic::catch_unwind(std::panic::AssertUnwindSafe(move || f.fail(e))) {
+                WRITER_CALLBACK_PANICS.fetch_add(1, Ordering::Relaxed);
+                let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(move || drop(payload)));
+            }
+        }
+    }
+}
+
+/// Dernier vidage puis désarmement : plus aucun transfert ne sera récupéré sur ce thread.
+fn disarm_recovery(unknown: &EngineError) {
+    drain_recovery(unknown);
+    RECOVERY.with(|c| c.borrow_mut().armed = false);
 }
 
 enum Cmd {
@@ -526,13 +643,17 @@ impl Engine {
         });
         match self.shards[shard].try_send(make(reply)) {
             Ok(()) => {}
-            Err(TrySendError::Full(_)) => {
-                return Err(EngineError::new(
-                    ErrorCode::Overloaded,
-                    "shard mailbox is full",
-                ))
+            // Refus = non-admission : la commande rendue est défusée (réponse d'erreur à l'appelant), jamais détruite armée.
+            Err(TrySendError::Full(c)) => {
+                let e = EngineError::new(ErrorCode::Overloaded, "shard mailbox is full");
+                refuse_cmd(c, &e);
+                return Err(e);
             }
-            Err(TrySendError::Disconnected(_)) => return Err(self.shard_gone()),
+            Err(TrySendError::Disconnected(c)) => {
+                let e = self.shard_gone();
+                refuse_cmd(c, &e);
+                return Err(e);
+            }
         }
         rx.recv().map_err(|_| shutting_down())?
     }
@@ -553,13 +674,13 @@ impl Engine {
                 done(r);
             }
         });
-        let error = match self.shards[shard].try_send(make(reply)) {
+        let (cmd, error) = match self.shards[shard].try_send(make(reply)) {
             Ok(()) => return,
-            Err(TrySendError::Full(_)) => {
-                EngineError::new(ErrorCode::Overloaded, "shard mailbox is full")
-            }
-            Err(TrySendError::Disconnected(_)) => self.shard_gone(),
+            Err(TrySendError::Full(c)) => (c, EngineError::new(ErrorCode::Overloaded, "shard mailbox is full")),
+            Err(TrySendError::Disconnected(c)) => (c, self.shard_gone()),
         };
+        // Non-admission : la commande rendue est défusée par sa propre réponse d'erreur (une seule fois, via `slot`).
+        refuse_cmd(cmd, &error);
         let done = slot.lock().unwrap().take();
         if let Some(done) = done {
             done(Err(error));
@@ -2947,6 +3068,35 @@ pub(crate) fn close_durable(d: Durable) {
     }
 }
 
+/// Récupération d'un shard possédé par un réacteur mort par panique, appelée par la frontière du réacteur APRÈS l'unwind, hors Drop
+/// et hors verrou. `pending` : callbacks détenus par le shard (effet incertain, jamais présumé non exécuté). `drain_recovery` : `Reply`
+/// détruites par l'unwind (lot de `apply`, éléments partiellement consommés). Puis arrêt du writer (`finish`) : aucune reprise
+/// métier, aucune sync ajoutée au WAL.
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+pub(crate) fn recover_failed_reactor_shard(pending: Pending, durable: Option<Durable>) {
+    let unknown = io_failure("shard", "reactor panicked; outcome unknown (shard effect may exist, durability not proven)");
+    for p in pending {
+        call_isolated(p, Some(&unknown));
+    }
+    drain_recovery(&unknown);
+    if let Some(w) = durable.and_then(|d| d.writer) {
+        w.finish();
+    }
+    SHARD_PANICS.fetch_add(1, Ordering::SeqCst);
+    SHARD_RECOVERED.fetch_add(1, Ordering::SeqCst);
+}
+
+/// Arme / désarme le bac de récupération du thread appelant (réacteur). Désarmer vide d'abord le bac.
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+pub(crate) fn arm_thread_recovery() {
+    arm_recovery();
+}
+
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+pub(crate) fn disarm_thread_recovery(why: &str) {
+    disarm_recovery(&io_failure("shard", why));
+}
+
 fn io_failure(what: &str, e: impl std::fmt::Display) -> EngineError {
     EngineError::new(ErrorCode::Internal, format!("{what}: {e}"))
 }
@@ -3398,16 +3548,18 @@ fn shard_thread(
         }
     };
     shard.set_logging(durable.is_some());
+    arm_recovery();
+    let mut rx = Some(rx);
     // `shard` et `durable` (donc le writer et `Orphans`) appartiennent à ce cadre, hors de la frontière de panique : ils survivent
     // à un unwind de `shard_loop`. Le catch ne prouve pas la cohérence de l'état métier : le shard défaillant ne reprend jamais.
     let mut pending = Pending::new();
-    let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| shard_loop(id, &cfg, &rx, &notifier, &mut shard, &mut durable, &mut pending)));
+    let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| shard_loop(id, &cfg, rx.as_ref().expect("rx"), &notifier, &mut shard, &mut durable, &mut pending)));
     let panicked = outcome.is_err();
     if let Err(payload) = outcome {
         // Commandes déjà en file : refusées, chacune isolée. Puis fermeture des admissions (plus de consommateur : `shard_gone`).
         // Résiduel : une commande enfilée entre ce vidage et `drop(rx)` est détruite sans réponse (mailbox mpsc sans scellé).
         let refused = shard_unavailable();
-        while let Ok(cmd) = rx.try_recv() {
+        while let Ok(cmd) = rx.as_ref().expect("rx").try_recv() {
             let r = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| refuse_cmd(cmd, &refused)));
             if let Err(p) = r {
                 let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(move || drop(p)));
@@ -3415,12 +3567,14 @@ fn shard_thread(
         }
         #[cfg(feature = "snapshot-fault-injection")]
         fault::drain_hook(id, 0);
-        drop(rx);
+        drop(rx.take());
         // Callbacks détenus par le shard (`pending`) : effet métier incertain, jamais présumé non exécuté.
         let unknown = io_failure("shard", "panicked; outcome unknown (shard effect may exist, durability not proven)");
         for p in std::mem::take(&mut pending) {
             call_isolated(p, Some(&unknown));
         }
+        // Transferts de `Reply` (lot en cours détruit par l'unwind, tampon détruit par `drop(rx)`) : Unknown, hors unwind.
+        drain_recovery(&unknown);
         SHARD_PANICS.fetch_add(1, Ordering::SeqCst);
         eprintln!("shard {id}: panic, shard confiné (aucune reprise métier), responsabilités du writer récupérées");
         let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(move || drop(payload)));
@@ -3442,6 +3596,9 @@ fn shard_thread(
     if !panicked {
         fault::drain_hook(id, 1);
     }
+    // Arrêt normal : le tampon du canal est détruit par `drop(rx)` ; les `Reply` ainsi détruites sont récupérées (Unknown).
+    drop(rx.take());
+    disarm_recovery(&io_failure("shard", "stopped; outcome unknown (command accepted before shard end, effect not proven)"));
 }
 
 fn shard_loop(id: usize, cfg: &Config, rx: &Receiver<Cmd>, notifier: &Notifier, shard: &mut Shard, durable: &mut Option<Durable>, pending: &mut Pending) {
@@ -4498,5 +4655,109 @@ mod c23_tests {
         assert_eq!(WRITER_LATE_ORPHANS.load(Ordering::SeqCst) - l0, 1);
         assert_eq!((CALLBACK_FROM_DROP.load(Ordering::SeqCst) - d0, CALLBACK_WHILE_PANICKING.load(Ordering::SeqCst) - u0), (0, 0));
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    // ---- C-2.3 option B : garde sur `Reply` (porteur spécialisé WD-02/WD-03) ----
+
+    type Seen = Arc<Mutex<Vec<(u32, std::result::Result<u32, String>)>>>;
+
+    fn reply(seen: &Seen, tag: u32) -> Reply<u32> {
+        let seen = seen.clone();
+        Reply::new(move |r| seen.lock().unwrap().push((tag, r.map_err(|e| e.message))))
+    }
+
+    fn unknown() -> EngineError {
+        io_failure("shard", "outcome unknown")
+    }
+
+    /// Un `Reply` armé détruit n'appelle rien (Drop) : il est transféré, puis finalisé une fois, Unknown, hors Drop.
+    #[test]
+    fn reply_drop_transfers_then_recovery_finalizes_once() {
+        let _g = COUNTERS.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        let seen: Seen = Default::default();
+        arm_recovery();
+        let (t0, r0, d0) = (REPLY_TRANSFERRED.load(Ordering::SeqCst), REPLY_RECOVERED.load(Ordering::SeqCst), CALLBACK_FROM_DROP.load(Ordering::SeqCst));
+        drop(reply(&seen, 1));
+        drop(reply(&seen, 2));
+        assert!(seen.lock().unwrap().is_empty(), "aucun callback depuis Drop");
+        disarm_recovery(&unknown());
+        let s = seen.lock().unwrap().clone();
+        assert_eq!(s.len(), 2);
+        assert!(s.iter().all(|(_, r)| r.as_ref().err().is_some_and(|m| m.contains("outcome unknown"))));
+        assert_eq!(REPLY_TRANSFERRED.load(Ordering::SeqCst) - t0, 2);
+        assert_eq!(REPLY_RECOVERED.load(Ordering::SeqCst) - r0, 2);
+        assert_eq!(CALLBACK_FROM_DROP.load(Ordering::SeqCst) - d0, 0);
+        // Rien de plus à vider : pas de seconde finalisation.
+        drain_recovery(&unknown());
+        assert_eq!(seen.lock().unwrap().len(), 2);
+    }
+
+    /// Réponse déjà autorisée / Known déjà publié : `send` désarme ; la destruction ne transfère rien ; Unknown n'écrase rien.
+    #[test]
+    fn known_published_is_preserved_and_never_overwritten() {
+        let _g = COUNTERS.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        let seen: Seen = Default::default();
+        arm_recovery();
+        let t0 = REPLY_TRANSFERRED.load(Ordering::SeqCst);
+        let r = reply(&seen, 7);
+        assert!(r.send(Ok(42)).is_ok());
+        disarm_recovery(&unknown());
+        assert_eq!(REPLY_TRANSFERRED.load(Ordering::SeqCst) - t0, 0);
+        assert_eq!(*seen.lock().unwrap(), vec![(7, Ok(42))]);
+    }
+
+    /// Hors thread propriétaire (bac non armé) : aucun callback, aucun transfert ; la perte est comptée, jamais silencieuse.
+    #[test]
+    fn reply_dropped_on_unarmed_thread_is_counted_not_called() {
+        let _g = COUNTERS.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        let seen: Seen = Default::default();
+        let u0 = REPLY_DROPPED_UNOWNED.load(Ordering::SeqCst);
+        std::thread::scope(|s| {
+            s.spawn(|| drop(reply(&seen, 1))).join().unwrap();
+        });
+        assert!(seen.lock().unwrap().is_empty());
+        assert_eq!(REPLY_DROPPED_UNOWNED.load(Ordering::SeqCst) - u0, 1);
+    }
+
+    /// Finalisation partielle + callback paniquant + callback réentrant (il détruit un autre `Reply` armé pendant le vidage) :
+    /// chaque responsabilité est finalisée exactement une fois ; la panique est isolée.
+    #[test]
+    fn recovery_survives_panicking_and_reentrant_callbacks() {
+        let _g = COUNTERS.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        let seen: Seen = Default::default();
+        arm_recovery();
+        let (p0, d0, w0) = (WRITER_CALLBACK_PANICS.load(Ordering::SeqCst), CALLBACK_FROM_DROP.load(Ordering::SeqCst), CALLBACK_WHILE_PANICKING.load(Ordering::SeqCst));
+        drop(Reply::<u32>::new(|_| panic!("callback en panic")));
+        let (s2, late) = (seen.clone(), reply(&seen, 30));
+        drop(Reply::<u32>::new(move |r| {
+            s2.lock().unwrap().push((20, r.map_err(|e| e.message)));
+            drop(late); // transfert réentrant pendant le vidage
+        }));
+        drop(reply(&seen, 10));
+        disarm_recovery(&unknown());
+        let mut tags: Vec<u32> = seen.lock().unwrap().iter().map(|(t, _)| *t).collect();
+        tags.sort_unstable();
+        assert_eq!(tags, vec![10, 20, 30], "chacun une fois, malgré la panique et la réentrance");
+        assert_eq!(WRITER_CALLBACK_PANICS.load(Ordering::SeqCst) - p0, 1);
+        assert_eq!((CALLBACK_FROM_DROP.load(Ordering::SeqCst) - d0, CALLBACK_WHILE_PANICKING.load(Ordering::SeqCst) - w0), (0, 0));
+    }
+
+    /// Unwind simulé : les `Reply` détenues par un cadre qui panique sont transférées sans callback pendant l'unwind, puis finalisées
+    /// hors unwind (modèle du lot de `apply` / du lot courant du shard).
+    #[test]
+    fn replies_held_across_unwind_are_recovered_after_it() {
+        let _g = COUNTERS.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        let seen: Seen = Default::default();
+        arm_recovery();
+        let w0 = CALLBACK_WHILE_PANICKING.load(Ordering::SeqCst);
+        let held = vec![reply(&seen, 1), reply(&seen, 2), reply(&seen, 3)];
+        let out = std::panic::catch_unwind(std::panic::AssertUnwindSafe(move || {
+            let _held = held;
+            panic!("unwind");
+        }));
+        assert!(out.is_err() && seen.lock().unwrap().is_empty());
+        disarm_recovery(&unknown());
+        assert_eq!(seen.lock().unwrap().len(), 3);
+        assert_eq!(CALLBACK_WHILE_PANICKING.load(Ordering::SeqCst) - w0, 0);
     }
 }
