@@ -287,15 +287,18 @@ pub fn start(
             _drop_spy: DropSpy(index),
             drain_us: std::env::var("SOLID_ENGINE_REACTOR_DRAIN_US").ok().and_then(|v| v.parse().ok()).unwrap_or(0),
         };
+        let (ready_tx, ready_rx) = std::sync::mpsc::channel();
         threads.push(
             std::thread::Builder::new()
                 .name("se-reactor".into())
                 .spawn(move || {
                     pin_to_core(index);
-                    run_guarded(r, index)
+                    run_guarded(r, index, ready_tx)
                 })
                 .unwrap(),
         );
+        // Le moteur n'est « opérationnel » qu'au retour : mailbox ouverte par le reactor armé (démarrage atomique pour l'appelant).
+        ready_rx.recv().expect("reactor terminated before opening its mailbox");
         handles.push(Handle { shared, next_id: Arc::new(AtomicU64::new(0)) });
     }
     (handles, threads)
@@ -324,14 +327,25 @@ impl Drop for SealOnDrop {
 
 /// Frontière de panic du réacteur : quelle que soit la sortie, la mailbox est fermée et ses commandes sont finalisées
 /// hors du unwind initial.
-fn run_guarded(mut r: Reactor, index: usize) {
+fn run_guarded(mut r: Reactor, index: usize, ready: std::sync::mpsc::Sender<()>) {
     let Some(mailbox) = r.direct.as_ref().map(|d| d.borrow().mailbox.clone()) else {
+        let _ = ready.send(());
         return r.run();
     };
     let engine = r.engine.clone();
     crate::engine::arm_thread_recovery();
     // `run` emprunte `r` : `Direct` (donc `pending`) survit à l'unwind et reste récupérable ici, hors unwind.
-    let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| r.run()));
+    // Ouverture des admissions et signal `ready` DANS le périmètre protégé : une panique entre `open` et `run` suit le même
+    // chemin de récupération que toute panique du reactor (mailbox scellée puis vidée, writer joint).
+    let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        #[cfg(feature = "snapshot-fault-injection")]
+        crate::engine::fault::reactor_start_hook(false);
+        mailbox.open();
+        #[cfg(feature = "snapshot-fault-injection")]
+        crate::engine::fault::reactor_start_hook(true);
+        let _ = ready.send(());
+        r.run()
+    }));
     let panicked = outcome.is_err();
     if let Err(payload) = outcome {
         let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(move || drop(payload)));
@@ -1353,8 +1367,10 @@ mod tests {
             cfg.engine.shards = 2;
             cfg.engine.mailbox_capacity = 1;
             let e = Engine::start(cfg).unwrap();
-            let (s0, _, _) = e.take_direct(0).unwrap();
+            let (s0, _, mb0) = e.take_direct(0).unwrap();
             let (s1, _, mb1) = e.take_direct(1).unwrap();
+            mb0.open();
+            mb1.open();
             let shared = Arc::new(Shared { efd: unsafe { eventfd(0, 0) }, responses: Mutex::new(Vec::new()), new_conns: Mutex::new(Vec::new()) });
             let (a, peer) = UnixStream::pair().unwrap();
             let st = Arc::new(SubState {

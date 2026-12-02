@@ -252,6 +252,27 @@ pub mod fault {
     /// C-2.3 Linux : le reactor panique juste après `apply` si `pending` n'est pas vide, avant toute finalisation ; valeur = shard.
     pub static REACTOR_PANIC_AFTER_APPLY: AtomicUsize = AtomicUsize::new(usize::MAX);
     pub static FAIL_TRANSFER_RESERVE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+    /// Q-START : panique du reactor avant `open` (démarrage échoué).
+    pub static START_PANIC_BEFORE_OPEN: AtomicBool = AtomicBool::new(false);
+    /// Q-START : panique du reactor après `open`, avant `ready` ; attend (borné) qu'une commande ait été admise dans la fenêtre.
+    pub static START_PANIC_AFTER_OPEN: AtomicBool = AtomicBool::new(false);
+    pub static START_WINDOW_ADMITTED: AtomicBool = AtomicBool::new(false);
+    pub fn reactor_start_hook(after_open: bool) {
+        use std::sync::atomic::Ordering::SeqCst;
+        if !after_open {
+            if START_PANIC_BEFORE_OPEN.swap(false, SeqCst) {
+                panic!("Q-START injected reactor panic before open");
+            }
+            return;
+        }
+        if START_PANIC_AFTER_OPEN.swap(false, SeqCst) {
+            let t = std::time::Instant::now();
+            while !START_WINDOW_ADMITTED.load(SeqCst) && t.elapsed() < std::time::Duration::from_secs(10) {
+                std::thread::sleep(std::time::Duration::from_millis(1));
+            }
+            panic!("Q-START injected reactor panic after open, before ready");
+        }
+    }
     /// R1-A : appelé pendant la destruction du reactor (après `SealOnDrop`), pour observer la mailbox pendant le unwind.
     pub static REACTOR_DROP_HOOK: std::sync::Mutex<Option<Box<dyn Fn(usize) + Send + Sync>>> = std::sync::Mutex::new(None);
     /// AN-C-WD-02 : appelé par `shard_thread` quand le consommateur est encore ouvert mais ne lira plus rien :
@@ -356,16 +377,42 @@ pub(crate) struct Mailbox {
 struct Inner {
     cmds: Vec<Cmd>,
     dead: bool,
+    /// Lu par `open` seulement (jamais par `push`) : une fois vrai (ouverture ou fermeture), `open` est sans effet. Une mailbox
+    /// fermée ne peut donc jamais être rouverte, sans machine à états sur le chemin d'admission.
+    opened: bool,
 }
 
 impl Mailbox {
     fn new(capacity: usize) -> Self {
         Self {
-            queue: Mutex::new(Inner { cmds: Vec::new(), dead: false }),
+            queue: Mutex::new(Inner { cmds: Vec::new(), dead: false, opened: true }),
             capacity,
             wake_fd: std::sync::atomic::AtomicI32::new(-1),
             #[cfg(feature = "snapshot-fault-injection")]
             no_wake_fd: AtomicBool::new(false),
+        }
+    }
+
+    /// Mailbox d'un shard direct : refuse toute commande (même chemin que `dead`, aucun test ajouté dans `push`) tant que
+    /// son consommateur armé n'a pas appelé `open`. Aucune commande ne peut donc être admise sans propriétaire de récupération.
+    fn new_unopened(capacity: usize) -> Self {
+        let m = Self::new(capacity);
+        {
+            let mut q = m.queue.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+            q.dead = true;
+            q.opened = false;
+        }
+        m
+    }
+
+    /// Ouvre les admissions ; appelé par le seul reactor propriétaire du shard, depuis l'intérieur du périmètre `catch_unwind`
+    /// (thread de récupération armé). À usage unique : sans effet après une ouverture ou une fermeture (`seal`, `close_and_drain`).
+    #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+    pub(crate) fn open(&self) {
+        let mut q = self.queue.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        if !q.opened {
+            q.opened = true;
+            q.dead = false;
         }
     }
 
@@ -383,7 +430,9 @@ impl Mailbox {
     }
     #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
     pub(crate) fn seal(&self) {
-        self.queue.lock().unwrap_or_else(std::sync::PoisonError::into_inner).dead = true;
+        let mut q = self.queue.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        q.dead = true;
+        q.opened = true;
     }
 
     /// Scelle la mailbox et rend les commandes qu'elle détient encore, exactement une fois : un second appel rend un
@@ -392,6 +441,7 @@ impl Mailbox {
     fn close_and_drain(&self) -> Vec<Cmd> {
         let mut q = self.queue.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
         q.dead = true;
+        q.opened = true;
         std::mem::take(&mut q.cmds)
     }
 
@@ -536,7 +586,7 @@ impl Engine {
         let spawned = if direct_enabled() {
             for id in 0..cfg.engine.shards {
                 let (shard, durable) = open_shard(id, &cfg, capacity.clone())?;
-                let mailbox = Arc::new(Mailbox::new(cfg.engine.mailbox_capacity));
+                let mailbox = Arc::new(Mailbox::new_unopened(cfg.engine.mailbox_capacity));
                 senders.push(ShardTx::Mailbox(mailbox.clone()));
                 if let Some(c) = capacity.as_ref() {
                     let mb = mailbox.clone();
@@ -3834,6 +3884,37 @@ mod mailbox_close_tests {
     use super::*;
     use std::sync::mpsc::channel;
 
+    /// Primitive isolée : `open` est à usage unique ; une mailbox fermée (avant ou après ouverture) ne se rouvre jamais.
+    #[test]
+    fn unopened_mailbox_refuses_opens_once_and_never_reopens_after_close() {
+        let refused = |m: &Mailbox| match m.push(Cmd::Get(1, Reply::new(|_| {}))) {
+            Err(TrySendError::Disconnected(c)) => {
+                refuse_cmd(c, &shutting_down());
+                true
+            }
+            _ => false,
+        };
+        let m = Mailbox::new_unopened(4);
+        assert!(refused(&m));
+        m.open();
+        assert!(m.push(Cmd::Get(2, Reply::new(|_| {}))).is_ok());
+        m.seal();
+        m.open();
+        assert!(refused(&m), "rouverte après fermeture");
+        let drained = m.close_and_drain();
+        assert_eq!(drained.len(), 1);
+        for c in drained {
+            if let Cmd::Get(_, r) = c {
+                let _ = r.send(Err(shutting_down()));
+            }
+        }
+        // Fermée avant toute ouverture (moteur jamais démarré) : définitive aussi.
+        let n = Mailbox::new_unopened(4);
+        n.seal();
+        n.open();
+        assert!(refused(&n));
+    }
+
     fn get(id: u128) -> Cmd {
         Cmd::Get(id, Reply::new(|_| {}))
     }
@@ -3944,6 +4025,7 @@ mod mailbox_close_tests {
         cfg.engine.shards = 2;
         let e = Engine::start(cfg).unwrap();
         let (_shard, _, mb) = e.take_direct(0).unwrap();
+        mb.open();
         std::mem::forget(_shard);
         (e, mb)
     }
@@ -4229,6 +4311,12 @@ mod c8_routing_tests {
         cfg.engine.shards = n;
         cfg.engine.mailbox_capacity = 1;
         let e = Engine::start(cfg).unwrap();
+        // Harnais sans reactor : toutes les mailboxes sont ouvertes, y compris celles des shards non servis (elles se remplissent).
+        for s in &e.shards {
+            if let ShardTx::Mailbox(m) = s {
+                m.open();
+            }
+        }
         let mut served: Vec<Option<(Shard, Arc<Mailbox>)>> = (0..n).map(|_| None).collect();
         for &i in serve {
             let (shard, _, mb) = e.take_direct(i).unwrap();
