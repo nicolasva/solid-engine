@@ -248,7 +248,8 @@ pub fn files(dir: &Path) -> HashMap<String, u64> {
     if let Ok(rd) = std::fs::read_dir(dir) {
         for e in rd.flatten() {
             let n = e.file_name().to_string_lossy().into_owned();
-            if n.starts_with("wal-") || n.starts_with("snap-") {
+            // Les `.log.init` (temporaires d'initialisation de segment, WAL-02) ne sont ni des segments ni du crédit.
+            if (n.starts_with("wal-") && !n.ends_with(".init")) || n.starts_with("snap-") {
                 m.insert(n, e.metadata().map(|x| x.len()).unwrap_or(0));
             }
         }
