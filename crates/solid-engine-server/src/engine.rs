@@ -86,18 +86,38 @@ pub static REPLY_RECOVERED: AtomicU64 = AtomicU64::new(0);
 pub static REPLY_DROPPED_UNOWNED: AtomicU64 = AtomicU64::new(0);
 pub static REPLY_TRANSFER_FAILED: AtomicU64 = AtomicU64::new(0);
 
+#[cfg(not(feature = "snapshot-fault-injection"))]
+#[inline(always)]
+fn reserve_one(items: &mut Vec<Box<dyn Fail>>) -> std::result::Result<(), std::collections::TryReserveError> {
+    items.try_reserve(1)
+}
+
+/// Injection déterministe d'un échec de réservation (validation Q-OOM, jamais de vrai OOM) ; absente des binaires ordinaires.
+#[cfg(feature = "snapshot-fault-injection")]
+fn reserve_one(items: &mut Vec<Box<dyn Fail>>) -> std::result::Result<(), std::collections::TryReserveError> {
+    use std::io::Write;
+    if fault::FAIL_TRANSFER_RESERVE.load(Ordering::SeqCst) {
+        let _ = std::io::stderr().write_all(b"Q-OOM injection active: try_reserve(1) failure simulated\n");
+        // Erreur réelle de `try_reserve` obtenue sans allouer : capacité demandée impossible.
+        return Vec::<u8>::new().try_reserve(usize::MAX);
+    }
+    items.try_reserve(1)
+}
+
 fn transfer_reply<T: 'static>(cb: Box<dyn Callback<T>>) {
     let f: Box<dyn Fail> = cb;
     let left = RECOVERY.try_with(|c| match c.try_borrow_mut() {
-        Ok(mut r) if r.armed => match r.items.try_reserve(1) {
+        Ok(mut r) if r.armed => match reserve_one(&mut r.items) {
             Ok(()) => {
                 r.items.push(f);
                 REPLY_TRANSFERRED.fetch_add(1, Ordering::Relaxed);
                 None
             }
             Err(_) => {
+                // Fail-stop (Q-OOM) : la responsabilité ne peut plus être conservée ; la détruire en silence serait une perte.
+                // Arrêt du PROCESSUS entier (shards sains compris), sans allocation ni callback ; exception limitée à ce cas.
                 REPLY_TRANSFER_FAILED.fetch_add(1, Ordering::SeqCst);
-                Some(f)
+                std::process::abort()
             }
         },
         _ => {
@@ -231,6 +251,7 @@ pub mod fault {
     pub static REACTOR_APPLY_PANIC: AtomicUsize = AtomicUsize::new(usize::MAX);
     /// C-2.3 Linux : le reactor panique juste après `apply` si `pending` n'est pas vide, avant toute finalisation ; valeur = shard.
     pub static REACTOR_PANIC_AFTER_APPLY: AtomicUsize = AtomicUsize::new(usize::MAX);
+    pub static FAIL_TRANSFER_RESERVE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
     /// R1-A : appelé pendant la destruction du reactor (après `SealOnDrop`), pour observer la mailbox pendant le unwind.
     pub static REACTOR_DROP_HOOK: std::sync::Mutex<Option<Box<dyn Fn(usize) + Send + Sync>>> = std::sync::Mutex::new(None);
     /// AN-C-WD-02 : appelé par `shard_thread` quand le consommateur est encore ouvert mais ne lira plus rien :

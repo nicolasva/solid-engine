@@ -499,3 +499,64 @@ fn q_start_b_admitted_never_started_then_engine_destroyed_characterization() {
     assert!(admitted);
     assert_eq!(fin.len(), 1, "responsabilité admise détruite sans finalisation (finalisations={}, unowned={un})", fin.len());
 }
+
+/// Q-OOM, enfant : échec de `try_reserve(1)` injecté (jamais d'OOM réel) pendant la destruction de `Reply` par l'unwind du reactor.
+/// Ne s'exécute que lancé par le parent (`C23F_OOM_CHILD=1`).
+#[test]
+#[ignore = "sous-processus de q_oom_fail_stop_in_supervised_subprocess"]
+fn q_oom_child() {
+    if std::env::var("C23F_OOM_CHILD").is_err() {
+        return;
+    }
+    let (e, _root) = rig("qoom");
+    let gate = e.stall_shard(0);
+    gate.wait_started();
+    for id in ids_for(0, 6, 9500) {
+        e.push_async(req(id), move |_| {
+            let (from_drop, unwinding) = run_from_drop_of("engine::Reply");
+            println!("CB id={id} from_drop={from_drop} unwinding={unwinding}");
+        });
+    }
+    if std::env::var("C23F_OOM_NOINJECT").is_err() {
+        fault::FAIL_TRANSFER_RESERVE.store(true, SeqCst);
+    }
+    fault::REACTOR_APPLY_PANIC.store(2, SeqCst);
+    gate.release();
+    std::thread::sleep(Duration::from_secs(8));
+    println!("SURVIVED");
+}
+
+/// Q-OOM : le fail-stop est déclenché (abort du processus), sans poursuite silencieuse ni callback depuis Drop.
+#[test]
+fn q_oom_fail_stop_in_supervised_subprocess() {
+    use std::os::unix::process::ExitStatusExt;
+    let _g = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+    let out = std::process::Command::new(std::env::current_exe().unwrap())
+        .args(["q_oom_child", "--ignored", "--exact", "--nocapture", "--test-threads=1"])
+        .env("C23F_OOM_CHILD", "1")
+        .output()
+        .unwrap();
+    let (so, se) = (String::from_utf8_lossy(&out.stdout), String::from_utf8_lossy(&out.stderr));
+    println!("QOOM status={:?} signal={:?}", out.status.code(), out.status.signal());
+    assert!(se.contains("Q-OOM injection active"), "activation de l'injection non observée : {se}");
+    assert_eq!(out.status.signal(), Some(6), "terminaison anormale attendue (SIGABRT) ; status={:?}", out.status);
+    assert!(!so.contains("SURVIVED"), "poursuite silencieuse après l'échec de réservation");
+    assert!(!so.contains("from_drop=true") && !so.contains("unwinding=true"), "callback depuis Drop ou pendant unwind : {so}");
+}
+
+/// Contrôle négatif de Q-OOM : sans injection, le même scénario ne se termine PAS par abort (le fail-stop vient bien de l'injection).
+#[test]
+fn q_oom_control_without_injection_does_not_abort() {
+    use std::os::unix::process::ExitStatusExt;
+    let _g = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+    let out = std::process::Command::new(std::env::current_exe().unwrap())
+        .args(["q_oom_child", "--ignored", "--exact", "--nocapture", "--test-threads=1"])
+        .env("C23F_OOM_CHILD", "1")
+        .env("C23F_OOM_NOINJECT", "1")
+        .output()
+        .unwrap();
+    let so = String::from_utf8_lossy(&out.stdout);
+    assert_eq!(out.status.signal(), None);
+    assert!(so.contains("SURVIVED"));
+    assert!(so.matches("CB id=").count() >= 1 && !so.contains("from_drop=true") && !so.contains("unwinding=true"), "{so}");
+}
