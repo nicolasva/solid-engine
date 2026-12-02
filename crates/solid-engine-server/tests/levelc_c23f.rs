@@ -316,6 +316,50 @@ fn w5_writer_alive_during_reactor_panic() {
     clean(b, "w5");
 }
 
+/// W-10 (MR6) : cycle de vie du writer. Un lot A est retenu par le writer vivant, un lot B attend dans sa file, puis le reactor
+/// meurt. Oracles indépendants des réponses client : (1) le writer s'éteint effectivement (`WRITER_FINALIZED`) alors que le
+/// moteur tourne encore (aucun `shutdown`) ; (2) il est éteint AVANT que la récupération se déclare terminée
+/// (`SHARD_RECOVERED`) ; (3) A et B finalisés Known (responsabilités conservées jusqu'au bout), exactement une fois chacun.
+#[test]
+fn w10_writer_is_extinguished_before_recovery_completes_and_keeps_its_responsibilities() {
+    let _g = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+    let (e, root) = rig("w10");
+    let log: Log = Default::default();
+    let b = o();
+    fault::WRITER_COMMIT_DELAY_MS.store(600, SeqCst);
+    let a = ids_for(0, 1, 5000);
+    submit(&e, &log, a[0]);
+    std::thread::sleep(Duration::from_millis(150));
+    assert!(responses(&log, a[0]).is_empty(), "activation : lot A retenu par le writer");
+    let bb = ids_for(0, 1, 5100);
+    submit(&e, &log, bb[0]);
+    std::thread::sleep(Duration::from_millis(100));
+    assert!(responses(&log, bb[0]).is_empty(), "activation : lot B en file derrière le writer");
+    let (wf0, sr0) = (fault::WRITER_FINALIZED.load(SeqCst), solid_engine_server::engine::SHARD_RECOVERED.load(SeqCst));
+    let c0 = mailbox_close_counters()[0];
+    arm_reactor(0, true);
+    let t = ids_for(0, 1, 5200);
+    submit(&e, &log, t[0]);
+    wait_reactor_dead(c0);
+    let start = Instant::now();
+    while solid_engine_server::engine::SHARD_RECOVERED.load(SeqCst) <= sr0 {
+        assert!(start.elapsed() < Duration::from_secs(15), "récupération jamais terminée");
+        std::thread::sleep(Duration::from_millis(2));
+    }
+    assert!(
+        fault::WRITER_FINALIZED.load(SeqCst) > wf0,
+        "récupération déclarée terminée alors que le writer n'est pas éteint (moteur toujours actif)"
+    );
+    wait_all(&log, &[a[0], bb[0], t[0]]);
+    let k = once(&log, &[a[0], bb[0], t[0]]);
+    assert_eq!(k[0], K::Ok, "lot A conservé : Known");
+    assert_eq!(k[1], K::Ok, "lot B (en file) conservé : Known");
+    assert_ne!(k[2], K::Ok, "commande jamais appliquée : jamais Ok");
+    healthy_shard_serves(&e);
+    stop(e, root);
+    clean(b, "w10");
+}
+
 /// W-6 : arrêt normal avec des responsabilités encore détenues par le writer.
 #[test]
 fn w6_normal_shutdown_with_pending_responsibilities() {
