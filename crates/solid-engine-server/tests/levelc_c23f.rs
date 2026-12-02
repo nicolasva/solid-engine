@@ -466,6 +466,7 @@ fn mem_engine() -> Arc<Engine> {
 
 /// Q-START, phase A : commande admise AVANT le démarrage du reactor, puis reactor démarré. La responsabilité doit être honorée une fois.
 #[test]
+#[ignore = "témoin HISTORIQUE (comportement avant Q-START : admission avant démarrage) ; remplacé par qs_* actifs"]
 fn q_start_a_admitted_before_reactor_start_is_honoured_when_reactor_starts() {
     let _g = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
     let e = mem_engine();
@@ -483,7 +484,7 @@ fn q_start_a_admitted_before_reactor_start_is_honoured_when_reactor_starts() {
 
 /// Q-START, phase B : commande admise, reactor JAMAIS démarré, destruction de l'engine. Caractérisation : observe le sort de la responsabilité.
 #[test]
-#[ignore = "AN-C-WD-05 : échoue (finalisations=0, unowned=1) tant que l'arbitrage Q-START n'a pas tranché ; STOP demandé"]
+#[ignore = "témoin HISTORIQUE AN-C-WD-05 (échouait avant Q-START : finalisations=0, unowned=1) ; remplacé par qs_* actifs"]
 fn q_start_b_admitted_never_started_then_engine_destroyed_characterization() {
     let _g = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
     let e = mem_engine();
@@ -559,4 +560,187 @@ fn q_oom_control_without_injection_does_not_abort() {
     assert_eq!(out.status.signal(), None);
     assert!(so.contains("SURVIVED"));
     assert!(so.matches("CB id=").count() >= 1 && !so.contains("from_drop=true") && !so.contains("unwinding=true"), "{so}");
+}
+
+// ---- Témoins Q-START pour le diff proposé (mailbox fermée jusqu'à `open` par le reactor armé) ----
+
+fn start_reactor_1(e: &Arc<Engine>) {
+    let live = Arc::new(AtomicUsize::new(0));
+    let (h, t) = solid_engine_server::reactor::start(e, &live, 1, None);
+    std::mem::forget((h, t, live));
+}
+
+/// Soumission avant démarrage : refusée une fois, aucun effet ; démarrage normal ; la même identité est ensuite acceptée (aucun effet résiduel).
+#[test]
+fn qs_submit_before_start_is_refused_without_effect_then_normal_start() {
+    let _g = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+    let e = mem_engine();
+    let log: Log = Default::default();
+    let u0 = REPLY_DROPPED_UNOWNED.load(SeqCst);
+    submit(&e, &log, 9101);
+    let r = responses(&log, 9101);
+    assert!(matches!(r.as_slice(), [K::NotExec]) || matches!(r.as_slice(), [K::Refused(_)]), "refus synchrone attendu : {r:?}");
+    start_reactor_1(&e);
+    submit(&e, &log, 9101); // même identité : si un effet résiduel existait, ce serait un doublon
+    wait_all(&log, &[9101]);
+    let all = responses(&log, 9101);
+    assert_eq!(all.len(), 2, "{all:?}");
+    assert_eq!(all[1], K::Ok, "la commande refusée n'a produit aucun effet : {all:?}");
+    assert_eq!(REPLY_DROPPED_UNOWNED.load(SeqCst) - u0, 0);
+}
+
+/// Destruction sans démarrage : la commande est refusée (finalisée une fois), jamais détruite silencieusement.
+#[test]
+fn qs_destroy_without_start_loses_nothing() {
+    let _g = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+    let e = mem_engine();
+    let log: Log = Default::default();
+    let u0 = REPLY_DROPPED_UNOWNED.load(SeqCst);
+    submit(&e, &log, 9102);
+    drop(e);
+    std::thread::sleep(Duration::from_millis(300));
+    assert_eq!(responses(&log, 9102).len(), 1);
+    assert_eq!(REPLY_DROPPED_UNOWNED.load(SeqCst) - u0, 0);
+}
+
+/// Soumission concurrente avec le démarrage : exactement une réponse par identité (Ok ou refus), jamais de perte ; les Ok sont des effets réels.
+#[test]
+fn qs_concurrent_submission_with_start_one_response_per_identity() {
+    let _g = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+    let e = mem_engine();
+    let log: Log = Default::default();
+    let u0 = REPLY_DROPPED_UNOWNED.load(SeqCst);
+    let ids: Vec<u128> = (20000..20800).collect();
+    let go = Arc::new(std::sync::Barrier::new(5));
+    let producers: Vec<_> = (0..4)
+        .map(|p| {
+            let (e, log, go) = (e.clone(), log.clone(), go.clone());
+            let mine: Vec<u128> = ids.iter().copied().filter(|i| (*i as usize) % 4 == p).collect();
+            std::thread::spawn(move || {
+                go.wait();
+                for id in mine {
+                    submit(&e, &log, id);
+                }
+            })
+        })
+        .collect();
+    go.wait();
+    start_reactor_1(&e);
+    for p in producers {
+        p.join().unwrap();
+    }
+    wait_all(&log, &ids);
+    let mut ok = 0;
+    for id in &ids {
+        let r = responses(&log, *id);
+        assert_eq!(r.len(), 1, "identité {id} : {r:?}");
+        match &r[0] {
+            K::Ok => ok += 1,
+            K::NotExec | K::Refused(_) => {}
+            K::Unknown => panic!("Unknown inattendu pour {id}"),
+        }
+    }
+    println!("QS_CONCURRENT ok={ok} refused={}", ids.len() - ok);
+    assert_eq!(REPLY_DROPPED_UNOWNED.load(SeqCst) - u0, 0);
+}
+
+/// Soumet des identités jusqu'à en voir une ADMISE (aucun refus synchrone) ; renvoie son identité.
+fn submit_until_admitted(e: &Engine, log: &Log, from: u128) -> u128 {
+    let t = Instant::now();
+    let mut id = from;
+    while t.elapsed() < Duration::from_secs(10) {
+        submit(e, log, id);
+        if responses(log, id).is_empty() {
+            return id;
+        }
+        id += 1;
+        std::thread::sleep(Duration::from_micros(200));
+    }
+    panic!("aucune admission observée");
+}
+
+/// Échec du démarrage AVANT `open` : `reactor::start` échoue (pas d'attente indéfinie), la mailbox reste fermée et refuse.
+#[test]
+fn qs_start_failure_before_open_leaves_the_mailbox_closed() {
+    let _g = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+    let e = mem_engine();
+    let log: Log = Default::default();
+    let u0 = REPLY_DROPPED_UNOWNED.load(SeqCst);
+    fault::START_PANIC_BEFORE_OPEN.store(true, SeqCst);
+    let e2 = e.clone();
+    let t = std::thread::spawn(move || start_reactor_1(&e2));
+    assert!(t.join().is_err(), "le démarrage doit échouer, sans attente indéfinie");
+    assert!(!fault::START_PANIC_BEFORE_OPEN.load(SeqCst), "activation de l'injection");
+    submit(&e, &log, 9301);
+    assert_eq!(responses(&log, 9301).len(), 1, "refus synchrone attendu : {:?}", responses(&log, 9301));
+    drop(e);
+    std::thread::sleep(Duration::from_millis(200));
+    assert_eq!(responses(&log, 9301).len(), 1);
+    assert_eq!(REPLY_DROPPED_UNOWNED.load(SeqCst) - u0, 0);
+}
+
+/// Panique APRÈS `open`, AVANT `ready` : une commande admise dans la fenêtre est récupérée (une seule réponse), jamais exécutée.
+#[test]
+fn qs_panic_after_open_before_ready_recovers_the_admitted_command() {
+    let _g = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+    let e = mem_engine();
+    let log: Log = Default::default();
+    let (u0, t0, r0) = (REPLY_DROPPED_UNOWNED.load(SeqCst), REPLY_TRANSFERRED.load(SeqCst), REPLY_RECOVERED.load(SeqCst));
+    fault::START_WINDOW_ADMITTED.store(false, SeqCst);
+    fault::START_PANIC_AFTER_OPEN.store(true, SeqCst);
+    let e2 = e.clone();
+    let starter = std::thread::spawn(move || start_reactor_1(&e2));
+    let id = submit_until_admitted(&e, &log, 9400);
+    fault::START_WINDOW_ADMITTED.store(true, SeqCst);
+    assert!(starter.join().is_err(), "ready jamais envoyé : le démarrage échoue");
+    wait_all(&log, &[id]);
+    // Jamais extraite de la mailbox (la panique précède `run`) : refus « not executed », pas Unknown.
+    assert_eq!(responses(&log, id), vec![K::NotExec]);
+    submit(&e, &log, 9499);
+    assert_eq!(responses(&log, 9499).len(), 1, "mailbox définitivement fermée : refus synchrone");
+    assert_eq!(REPLY_DROPPED_UNOWNED.load(SeqCst) - u0, 0);
+    assert_eq!(REPLY_TRANSFERRED.load(SeqCst) - t0, REPLY_RECOVERED.load(SeqCst) - r0);
+}
+
+/// Soumission concurrente avec la fermeture : une réponse par identité, aucune perte.
+#[test]
+fn qs_concurrent_submission_with_close_one_response_per_identity() {
+    let _g = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+    let e = mem_engine();
+    start_reactor_1(&e);
+    let log: Log = Default::default();
+    let u0 = REPLY_DROPPED_UNOWNED.load(SeqCst);
+    let ids: Vec<u128> = (30000..33000).collect();
+    let go = Arc::new(std::sync::Barrier::new(5));
+    let producers: Vec<_> = (0..4)
+        .map(|p| {
+            let (e, log, go) = (e.clone(), log.clone(), go.clone());
+            let mine: Vec<u128> = ids.iter().copied().filter(|i| (*i as usize) % 4 == p).collect();
+            std::thread::spawn(move || {
+                go.wait();
+                for id in mine {
+                    submit(&e, &log, id);
+                }
+            })
+        })
+        .collect();
+    go.wait();
+    std::thread::sleep(Duration::from_millis(1));
+    e.shutdown();
+    for p in producers {
+        p.join().unwrap();
+    }
+    wait_all(&log, &ids);
+    let mut counts = (0, 0);
+    for id in &ids {
+        let r = responses(&log, *id);
+        assert_eq!(r.len(), 1, "identité {id} : {r:?}");
+        match r[0] {
+            K::Ok => counts.0 += 1,
+            K::Unknown => panic!("Unknown inattendu pour {id}"),
+            _ => counts.1 += 1,
+        }
+    }
+    println!("QS_CLOSE ok={} refused={}", counts.0, counts.1);
+    assert_eq!(REPLY_DROPPED_UNOWNED.load(SeqCst) - u0, 0);
 }
