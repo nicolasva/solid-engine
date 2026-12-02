@@ -112,6 +112,21 @@ pub mod fault {
     pub static REACTOR_PANIC_NEEDS_CMD: AtomicBool = AtomicBool::new(true);
     /// R1-A : appelé pendant la destruction du reactor (après `SealOnDrop`), pour observer la mailbox pendant le unwind.
     pub static REACTOR_DROP_HOOK: std::sync::Mutex<Option<Box<dyn Fn(usize) + Send + Sync>>> = std::sync::Mutex::new(None);
+    /// AN-C-WD-02 : appelé par `shard_thread` quand le consommateur est encore ouvert mais ne lira plus rien :
+    /// étape 0 = après le dernier `try_recv` du chemin de panique, avant `drop(rx)` ; étape 1 = fin du chemin normal, `rx` encore vivant.
+    pub type DrainHook = std::sync::Arc<dyn Fn(usize, u8) + Send + Sync>;
+    pub static SHARD_DRAIN_HOOK: std::sync::Mutex<Option<DrainHook>> = std::sync::Mutex::new(None);
+    pub(crate) fn drain_hook(shard: usize, stage: u8) {
+        let h = SHARD_DRAIN_HOOK.lock().unwrap_or_else(std::sync::PoisonError::into_inner).clone();
+        if let Some(h) = h {
+            h(shard, stage);
+        }
+    }
+    /// C-2.3 (M-NC-1) : retient d'autant de ms le writer après l'écriture d'un lot `Commit` (une seule fois), avant sync et libération.
+    pub static WRITER_COMMIT_DELAY_MS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    /// C-2.3 (borne) : capacité du canal du writer et taille maximale d'un groupe, pour un harnais à capacité réduite (0 = valeur réelle).
+    pub static WAL_CHANNEL_CAP_OVERRIDE: AtomicUsize = AtomicUsize::new(0);
+    pub static WAL_BATCH_CAP_OVERRIDE: AtomicUsize = AtomicUsize::new(0);
 }
 
 /// Porte de blocage d'un shard (infrastructure de test, feature `snapshot-fault-injection`).
@@ -2043,6 +2058,31 @@ struct WalWriter {
     orphans: Arc<Orphans>,
 }
 
+/// Capacité du canal du writer et taille maximale d'un groupe : constantes en production ; le harnais de borne (feature de validation) peut les réduire.
+#[inline]
+fn wal_channel_cap() -> usize {
+    #[cfg(feature = "snapshot-fault-injection")]
+    {
+        let v = fault::WAL_CHANNEL_CAP_OVERRIDE.load(Ordering::SeqCst);
+        if v > 0 {
+            return v;
+        }
+    }
+    65_536
+}
+
+#[inline]
+fn wal_batch_cap() -> usize {
+    #[cfg(feature = "snapshot-fault-injection")]
+    {
+        let v = fault::WAL_BATCH_CAP_OVERRIDE.load(Ordering::SeqCst);
+        if v > 0 {
+            return v;
+        }
+    }
+    1024
+}
+
 impl Drop for WalWriter {
     fn drop(&mut self) {
         self.done_slot.lock().unwrap().take();
@@ -2052,7 +2092,7 @@ impl Drop for WalWriter {
 impl WalWriter {
     fn spawn(shard_id: usize, mut wal: Wal, sync_interval: Duration, mut ledger: Option<solid_engine_core::capacity::Ledger>) -> Self {
         // File bornée : si le disque prend du retard, le shard est ralenti plutôt que la mémoire saturée.
-        let (tx, rx) = std::sync::mpsc::sync_channel::<WalMsg>(65_536);
+        let (tx, rx) = std::sync::mpsc::sync_channel::<WalMsg>(wal_channel_cap());
         let error = Arc::new(std::sync::Mutex::new(None::<String>));
         let slot = error.clone();
         let slot_out = error.clone();
@@ -2375,8 +2415,15 @@ impl WalWriter {
                                 }
                             };
                             write(records, credit);
+                            #[cfg(feature = "snapshot-fault-injection")]
+                            {
+                                let ms = fault::WRITER_COMMIT_DELAY_MS.swap(0, std::sync::atomic::Ordering::SeqCst);
+                                if ms > 0 {
+                                    std::thread::sleep(Duration::from_millis(ms));
+                                }
+                            }
                             // Group commit : on absorbe tout ce qui est déjà en file avant le fsync.
-                            while batch.len() < 1024 {
+                            while batch.len() < wal_batch_cap() {
                                 match rx.try_recv() {
                                     Ok(WalMsg::Commit(r, p, c)) => {
                                         if wal_trace::on() {
@@ -3366,6 +3413,8 @@ fn shard_thread(
                 let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(move || drop(p)));
             }
         }
+        #[cfg(feature = "snapshot-fault-injection")]
+        fault::drain_hook(id, 0);
         drop(rx);
         // Callbacks détenus par le shard (`pending`) : effet métier incertain, jamais présumé non exécuté.
         let unknown = io_failure("shard", "panicked; outcome unknown (shard effect may exist, durability not proven)");
@@ -3388,6 +3437,10 @@ fn shard_thread(
     }
     if panicked {
         SHARD_RECOVERED.fetch_add(1, Ordering::SeqCst);
+    }
+    #[cfg(feature = "snapshot-fault-injection")]
+    if !panicked {
+        fault::drain_hook(id, 1);
     }
 }
 
@@ -4412,5 +4465,38 @@ mod c23_tests {
         });
         assert_eq!(rx.recv_timeout(Duration::from_secs(5)).expect("interblocage"), 1);
         assert_eq!(ok.load(Ordering::SeqCst), 1);
+    }
+
+    /// M-ND-1 : un transfert STRICTEMENT postérieur au vidage du finaliseur du writer (writer déjà mort) n'est récupéré que
+    /// par le vidage final de `WalWriter::finish`. La précondition est injectée à la main (hors des chemins de production,
+    /// où elle est structurellement inatteignable) ; le callback doit être appelé une fois, hors Drop, hors unwind.
+    #[cfg(feature = "snapshot-fault-injection")]
+    #[test]
+    fn m_nd_1_late_transfer_after_writer_death_is_finalized_by_finish() {
+        let _g = COUNTERS.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        let dir = std::env::temp_dir().join(format!("se-mnd1-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let (_shard, wal) = recover_shard(&dir, 0, Arc::new(Config::default())).unwrap();
+        let w = WalWriter::spawn(0, wal, Duration::from_millis(5), None);
+        let before = fault::WRITER_FINALIZED.load(Ordering::SeqCst);
+        fault::PANIC_AT_APPEND.store(0, Ordering::SeqCst);
+        w.tx.as_ref().unwrap().send(WalMsg::Append(Vec::new(), None)).unwrap();
+        let t = Instant::now();
+        while fault::WRITER_FINALIZED.load(Ordering::SeqCst) == before && t.elapsed() < Duration::from_secs(10) {
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        assert!(fault::WRITER_FINALIZED.load(Ordering::SeqCst) > before, "writer non terminé");
+        assert_eq!(w.orphans.len(), 0);
+        let log = Arc::new(Mutex::new(vec![]));
+        let (d0, u0, l0) = (CALLBACK_FROM_DROP.load(Ordering::SeqCst), CALLBACK_WHILE_PANICKING.load(Ordering::SeqCst), WRITER_LATE_ORPHANS.load(Ordering::SeqCst));
+        drop(Responsible::new(vec![cb(&log, 7)], w.orphans.clone()));
+        assert_eq!(w.orphans.len(), 1, "transfert tardif présent dans Orphans");
+        assert!(log.lock().unwrap().is_empty(), "aucun callback depuis Drop");
+        w.finish();
+        assert_eq!(*log.lock().unwrap(), vec![(7, true)], "finalisé une fois, en Unknown (non durable)");
+        assert_eq!(WRITER_LATE_ORPHANS.load(Ordering::SeqCst) - l0, 1);
+        assert_eq!((CALLBACK_FROM_DROP.load(Ordering::SeqCst) - d0, CALLBACK_WHILE_PANICKING.load(Ordering::SeqCst) - u0), (0, 0));
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }
