@@ -222,6 +222,12 @@ fn segment_name(first_seq: u64) -> String {
     format!("wal-{first_seq:020}.log")
 }
 
+/// Temporaire d'initialisation d'un segment (AN-C-WAL-02) : réservé au protocole de `create_segment`, hors de l'espace
+/// `wal-*.log` (suffixe `.init`) et hors de la purge `*.tmp` des snapshots.
+fn segment_init_name(first_seq: u64) -> String {
+    format!("wal-{first_seq:020}.log.init")
+}
+
 fn snapshot_name(seq: u64) -> String {
     format!("snap-{seq:020}.snap")
 }
@@ -463,18 +469,68 @@ pub fn set_rotation_fail_at(n: u8) {
     ROT_FAIL_AT.with(|c| c.set(n));
 }
 
+// WAL-02 : frontières de `create_segment` : 5 avant création du temporaire, 6 après création avant en-tête, 7 après
+// en-tête avant `sync_all`, 11 après `sync_all` avant `hard_link`, 12 après `hard_link` avant suppression du
+// temporaire, 8 après suppression avant `sync_dir`, 13 après `sync_dir`. Erreur injectée : `set_rotation_fail_at`
+// (+ `set_rotation_fail_errno` pour ENOSPC/EIO). Pause pour SIGKILL externe : `SOLID_ENGINE_TEST_ROTATION_PAUSE_AT`
+// et `..._PAUSE_FILE` (le marqueur écrit prouve l'atteinte de la frontière).
+#[cfg(feature = "snapshot-fault-injection")]
+thread_local! {
+    static ROT_FAIL_ERRNO: std::cell::Cell<i32> = const { std::cell::Cell::new(0) };
+    static CREATE_TRACE: std::cell::RefCell<Vec<&'static str>> = const { std::cell::RefCell::new(Vec::new()) };
+}
+
+#[cfg(feature = "snapshot-fault-injection")]
+#[doc(hidden)]
+pub fn set_rotation_fail_errno(errno: i32) {
+    ROT_FAIL_ERRNO.with(|c| c.set(errno));
+}
+
+/// Ordre des opérations de `create_segment` (et de la sync de l'ancien segment en rotation) du thread courant.
+#[cfg(feature = "snapshot-fault-injection")]
+#[doc(hidden)]
+pub fn take_create_trace() -> Vec<&'static str> {
+    CREATE_TRACE.with(|t| std::mem::take(&mut *t.borrow_mut()))
+}
+
+#[cfg(feature = "snapshot-fault-injection")]
+fn trace_op(op: &'static str) {
+    CREATE_TRACE.with(|t| t.borrow_mut().push(op));
+}
+
+#[cfg(not(feature = "snapshot-fault-injection"))]
+#[inline(always)]
+fn trace_op(_op: &'static str) {}
+
 #[cfg(feature = "snapshot-fault-injection")]
 fn rot_boundary(n: u8) -> io::Result<()> {
     use std::sync::atomic::{AtomicU32, Ordering::SeqCst};
-    static CALLS: [AtomicU32; 2] = [AtomicU32::new(0), AtomicU32::new(0)];
+    static CALLS: [AtomicU32; 16] = [const { AtomicU32::new(0) }; 16];
     if ROT_FAIL_AT.with(|c| c.get()) == n {
-        return Err(io::Error::other(format!("injected rotation failure at boundary {n}")));
+        return Err(match ROT_FAIL_ERRNO.with(|c| c.get()) {
+            0 => io::Error::other(format!("injected rotation failure at boundary {n}")),
+            errno => io::Error::from_raw_os_error(errno),
+        });
     }
-    let crash: u8 = std::env::var("SOLID_ENGINE_TEST_SNAPSHOT_CRASH_AT").ok().and_then(|v| v.parse().ok()).unwrap_or(0);
-    if crash == n {
-        let nth: u32 = std::env::var("SOLID_ENGINE_TEST_ROTATION_CRASH_NTH").ok().and_then(|v| v.parse().ok()).unwrap_or(1);
-        if CALLS[(n - 7) as usize].fetch_add(1, SeqCst) + 1 == nth {
-            std::process::abort();
+    let env_u = |k: &str| std::env::var(k).ok().and_then(|v| v.parse::<u32>().ok()).unwrap_or(0);
+    let crash = env_u("SOLID_ENGINE_TEST_SNAPSHOT_CRASH_AT");
+    let pause = env_u("SOLID_ENGINE_TEST_ROTATION_PAUSE_AT");
+    if crash == n as u32 || pause == n as u32 {
+        let nth = match env_u("SOLID_ENGINE_TEST_ROTATION_CRASH_NTH") {
+            0 => 1,
+            v => v,
+        };
+        let call = CALLS[n as usize].fetch_add(1, SeqCst) + 1;
+        if call == nth {
+            if crash == n as u32 {
+                std::process::abort();
+            }
+            if let Ok(file) = std::env::var("SOLID_ENGINE_TEST_ROTATION_PAUSE_FILE") {
+                let _ = fs::write(file, format!("{n}\n"));
+            }
+            loop {
+                std::thread::sleep(std::time::Duration::from_secs(3600));
+            }
         }
     }
     Ok(())
@@ -1261,6 +1317,7 @@ impl Wal {
     /// `segment_first_seq` et `segment_bytes` ne changent qu'après le succès complet de `create_segment`.
     fn rotate_segment(&mut self, first_seq: u64) -> io::Result<()> {
         self.sync()?;
+        trace_op("sync_prev");
         self.file = create_segment(&self.dir, first_seq, Some(&self.clock))?;
         self.segment_first_seq = first_seq;
         self.segment_bytes = SEGMENT_MAGIC.len() as u64;
@@ -1555,25 +1612,102 @@ impl Wal {
     }
 }
 
+/// AN-C-WAL-02 : le nom définitif n'est publié qu'une fois l'en-tête complet et synchronisé.
+/// Séquence : création exclusive du temporaire, en-tête, `sync_all`, `hard_link` vers le nom définitif (jamais
+/// d'écrasement : `EEXIST`), suppression du temporaire, `sync_dir`. Aucun repli vers `rename`. Après une erreur, tout
+/// fichier dont l'état est indéterminé est conservé ; seul un `EEXIST` de `link` (aucun effet) supprime le temporaire
+/// créé par cet appel.
 fn create_segment(dir: &Path, first_seq: u64, clock: Option<&DirSyncClock>) -> io::Result<File> {
     let mut lap = phase_trace::Lap::start();
     let path = dir.join(segment_name(first_seq));
-    let mut f = OpenOptions::new().create(true).write(true).truncate(true).open(&path)?;
+    let tmp = dir.join(segment_init_name(first_seq));
+    rot_boundary(5)?;
+    let mut f = match OpenOptions::new().create_new(true).write(true).open(&tmp) {
+        Ok(f) => f,
+        Err(e) if e.kind() == io::ErrorKind::AlreadyExists => {
+            reclaim_init_temp(&tmp, &path)?;
+            OpenOptions::new().create_new(true).write(true).open(&tmp)?
+        }
+        Err(e) => return Err(e),
+    };
+    trace_op("create_tmp");
+    rot_boundary(6)?;
     f.write_all(SEGMENT_MAGIC)?;
+    trace_op("write_header");
     lap.lap(phase_trace::SEG_CREATE);
     rot_boundary(7)?;
     f.sync_all()?;
+    trace_op("sync_file");
     lap.lap(phase_trace::SEG_SYNC);
+    rot_boundary(11)?;
+    if let Err(e) = fs::hard_link(&tmp, &path) {
+        if e.kind() == io::ErrorKind::AlreadyExists && same_regular_file(&f, &tmp) {
+            let _ = fs::remove_file(&tmp);
+        }
+        return Err(e);
+    }
+    trace_op("link");
+    rot_boundary(12)?;
+    fs::remove_file(&tmp)?;
+    trace_op("unlink");
     rot_boundary(8)?;
     match clock {
         Some(c) => sync_dir_stamped(dir, c)?,
         None => sync_dir(dir)?,
     }
+    trace_op("sync_dir");
+    rot_boundary(13)?;
     lap.lap(phase_trace::SEG_DIRSYNC);
     drop(f);
     let f = OpenOptions::new().append(true).open(path)?;
     lap.lap(phase_trace::SEG_REOPEN);
+    trace_op("ok");
     Ok(f)
+}
+
+/// Vrai si `tmp` est, par périphérique et inode, le fichier que cet appel vient de créer (et lui seul).
+fn same_regular_file(f: &File, tmp: &Path) -> bool {
+    let (Ok(a), Ok(b)) = (f.metadata(), fs::symlink_metadata(tmp)) else { return false };
+    b.file_type().is_file() && ident_of(&a).is_some() && ident_of(&a) == ident_of(&b) && nlink_of(&b) == 1
+}
+
+#[cfg(unix)]
+fn nlink_of(m: &fs::Metadata) -> u64 {
+    use std::os::unix::fs::MetadataExt;
+    m.nlink()
+}
+#[cfg(not(unix))]
+fn nlink_of(_: &fs::Metadata) -> u64 {
+    1
+}
+
+/// Un temporaire d'initialisation de même `first_seq` ne peut être supprimé que si TOUTES les conditions sont prouvées :
+/// nom réservé au protocole (`.log.init`) et dérivé de la génération attendue ; fichier régulier (pas de lien
+/// symbolique) ; aucun autre lien physique (pas de jumeau d'un segment publié) ; aucun segment définitif de même nom ;
+/// contenu = préfixe exact de l'en-tête (le protocole n'écrit que l'en-tête avant publication : aucune donnée métier
+/// possible). Le propriétaire unique est garanti par le verrou du répertoire de données et un seul `Wal` par shard.
+/// Sinon : conservation et refus (`AlreadyExists`).
+fn reclaim_init_temp(tmp: &Path, fin: &Path) -> io::Result<()> {
+    let refuse = |why: &str| io::Error::new(io::ErrorKind::AlreadyExists, format!("residual segment init file {} kept: {why}", tmp.display()));
+    let md = fs::symlink_metadata(tmp)?;
+    if !md.file_type().is_file() {
+        return Err(refuse("not a regular file"));
+    }
+    if nlink_of(&md) != 1 {
+        return Err(refuse("other hard links exist (published twin or foreign alias)"));
+    }
+    match fs::symlink_metadata(fin) {
+        Ok(_) => return Err(refuse("a definitive segment of the same name exists")),
+        Err(e) if e.kind() == io::ErrorKind::NotFound => {}
+        Err(e) => return Err(e),
+    }
+    if md.len() > SEGMENT_MAGIC.len() as u64 {
+        return Err(refuse("longer than the segment header"));
+    }
+    if !SEGMENT_MAGIC.starts_with(&fs::read(tmp)?) {
+        return Err(refuse("content is not an exact prefix of the segment header"));
+    }
+    fs::remove_file(tmp)
 }
 
 struct ParsedSegment {
@@ -1919,3 +2053,5 @@ pub(crate) fn recover_shard_with(
 
 #[cfg(test)]
 mod tests;
+#[cfg(test)]
+mod tests_wal02;
