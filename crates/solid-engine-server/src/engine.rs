@@ -227,6 +227,10 @@ pub mod fault {
     pub static REACTOR_PANIC_SHARD: AtomicUsize = AtomicUsize::new(usize::MAX);
     /// R1-A : si vrai, la panique n'a lieu que lorsque la mailbox contient au moins une commande.
     pub static REACTOR_PANIC_NEEDS_CMD: AtomicBool = AtomicBool::new(true);
+    /// C-2.3 Linux : le reactor panique pendant `apply`, avant la commande d'indice k du lot ; valeur = (shard << 32) | k, usize::MAX = aucun.
+    pub static REACTOR_APPLY_PANIC: AtomicUsize = AtomicUsize::new(usize::MAX);
+    /// C-2.3 Linux : le reactor panique juste après `apply` si `pending` n'est pas vide, avant toute finalisation ; valeur = shard.
+    pub static REACTOR_PANIC_AFTER_APPLY: AtomicUsize = AtomicUsize::new(usize::MAX);
     /// R1-A : appelé pendant la destruction du reactor (après `SealOnDrop`), pour observer la mailbox pendant le unwind.
     pub static REACTOR_DROP_HOOK: std::sync::Mutex<Option<Box<dyn Fn(usize) + Send + Sync>>> = std::sync::Mutex::new(None);
     /// AN-C-WD-02 : appelé par `shard_thread` quand le consommateur est encore ouvert mais ne lira plus rien :
@@ -408,9 +412,19 @@ impl Mailbox {
     ) -> bool {
         // Empoisonnement : arrêt explicite, repris par la frontière du réacteur (comme l'ancien `unwrap`).
         let cmds = std::mem::take(&mut self.queue.lock().unwrap().cmds);
-        cmds.into_iter().fold(false, |stop, cmd| {
+        #[cfg(not(feature = "snapshot-fault-injection"))]
+        let stop = cmds.into_iter().fold(false, |stop, cmd| apply_cmd(shard, pending, failed, cmd, now) || stop);
+        // Validation C-2.3 Linux : panique au milieu du lot (commandes restantes détruites par l'unwind, thread armé).
+        #[cfg(feature = "snapshot-fault-injection")]
+        let stop = cmds.into_iter().enumerate().fold(false, |stop, (i, cmd)| {
+            let v = fault::REACTOR_APPLY_PANIC.load(Ordering::SeqCst);
+            let want = ((shard.id() as usize) << 32) | i;
+            if v == want && fault::REACTOR_APPLY_PANIC.compare_exchange(v, usize::MAX, Ordering::SeqCst, Ordering::SeqCst).is_ok() {
+                panic!("C-2.3 injected reactor panic inside apply (shard {}, command {i})", shard.id());
+            }
             apply_cmd(shard, pending, failed, cmd, now) || stop
-        })
+        });
+        stop
     }
 }
 

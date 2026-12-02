@@ -345,9 +345,10 @@ fn run_guarded(mut r: Reactor, index: usize) {
             writer = crate::engine::recover_failed_reactor_shard(pending, durable);
         }
     }
-    crate::engine::disarm_thread_recovery("reactor stopped; outcome unknown (command accepted before reactor end, effect not proven)");
-    // Même ordre que la référence : le reactor est détruit (connexions, hook de destruction) avant la clôture de la mailbox.
+    // Même ordre que la référence : le reactor est détruit (connexions, hook de destruction) avant la clôture de la mailbox,
+    // thread encore armé : toute `Reply` détruite ici est récupérée par le désarmement qui suit.
     drop(r);
+    crate::engine::disarm_thread_recovery("reactor stopped; outcome unknown (command accepted before reactor end, effect not proven)");
     engine.abandon_mailbox(index, &mailbox, panicked);
     // Jonction du writer en dernier : les responsabilités confiées au writer (`Orphans`) sont finalisées hors unwind, sans
     // retarder le refus des commandes en file ni le retrait du donneur.
@@ -480,6 +481,14 @@ impl Reactor {
         let Direct { shard, durable, failed, pending, waiters, mailbox, .. } = &mut *d;
         let now = now_ms();
         mailbox.apply(shard, pending, failed, now);
+        #[cfg(feature = "snapshot-fault-injection")]
+        if !pending.is_empty()
+            && crate::engine::fault::REACTOR_PANIC_AFTER_APPLY
+                .compare_exchange(index, usize::MAX, std::sync::atomic::Ordering::SeqCst, std::sync::atomic::Ordering::SeqCst)
+                .is_ok()
+        {
+            panic!("C-2.3 injected reactor panic after apply (shard {index}, pending non-empty)");
+        }
         // Après un fail-stop, plus de transition métier (expirations incluses) : elle ne pourrait pas être journalisée.
         if failed.is_none() {
             shard.tick(now);
