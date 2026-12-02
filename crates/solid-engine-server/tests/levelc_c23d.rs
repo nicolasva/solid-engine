@@ -321,18 +321,25 @@ fn bound_reduced_capacity_harness() {
     let bound = (8 + 4 + 1) * lot + mailbox + lot;
     let mut peaks = Vec::new();
     let (sub, ans) = (Arc::new(AtomicU64::new(0)), Arc::new(AtomicU64::new(0)));
+    // Conservation PAR IDENTITÉ : une case par requête (ronde, rang), incrémentée à la réponse ; attendu exactement 1 par requête soumise.
+    const SLOT: usize = 4_000_000;
+    let seen: Arc<Vec<std::sync::atomic::AtomicU8>> = Arc::new((0..3 * SLOT).map(|_| Default::default()).collect());
+    let mut submitted_idx: Vec<(usize, usize)> = Vec::new();
     for round in 0..3u128 {
         fault::WRITER_COMMIT_DELAY_MS.store(1500, SeqCst);
         let t = Instant::now();
         let mut k = 0u128;
         while t.elapsed() < Duration::from_millis(1200) {
             k += 1;
+            assert!((k as usize) < SLOT, "ronde trop longue pour le tableau d'identités");
             sub.fetch_add(1, SeqCst);
-            let a2 = ans.clone();
+            let (a2, s2, idx) = (ans.clone(), seen.clone(), round as usize * SLOT + k as usize);
             e.push_async(req(round * 10_000_000 + k), move |_| {
+                s2[idx].fetch_add(1, SeqCst);
                 a2.fetch_add(1, SeqCst);
             });
         }
+        submitted_idx.push((round as usize * SLOT + 1, round as usize * SLOT + k as usize));
         let held = sub.load(SeqCst) - ans.load(SeqCst);
         peaks.push(held);
         let t = Instant::now();
@@ -342,6 +349,19 @@ fn bound_reduced_capacity_harness() {
         assert_eq!(sub.load(SeqCst), ans.load(SeqCst), "round {round} : responsabilités non rendues");
     }
     let clean = stop(e);
+    let (mut exact, mut missing, mut dup, mut stray) = (0usize, 0usize, 0usize, 0usize);
+    for (i, c) in seen.iter().enumerate() {
+        let inside = submitted_idx.iter().any(|(a, b)| i >= *a && i <= *b);
+        match (inside, c.load(SeqCst)) {
+            (true, 1) => exact += 1,
+            (true, 0) => missing += 1,
+            (true, _) => dup += 1,
+            (false, 0) => {}
+            (false, _) => stray += 1,
+        }
+    }
+    println!("RESULT bound identite exactement_une_fois={exact} manquantes={missing} doublons={dup} hors_plage={stray}");
+    assert!(missing == 0 && dup == 0 && stray == 0, "conservation par identité violée");
     fault::WAL_CHANNEL_CAP_OVERRIDE.store(0, SeqCst);
     fault::WAL_BATCH_CAP_OVERRIDE.store(0, SeqCst);
     println!("RESULT bound pics_retenus={peaks:?} borne_logique={bound} soumis={} repondus={} arret_propre={clean}", sub.load(SeqCst), ans.load(SeqCst));
