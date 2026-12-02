@@ -336,16 +336,24 @@ fn run_guarded(mut r: Reactor, index: usize) {
     if let Err(payload) = outcome {
         let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(move || drop(payload)));
     }
+    let mut writer = None;
     if panicked {
         // Fermeture des admissions d'abord (la mailbox est déjà scellée par `SealOnDrop`, idempotent).
         mailbox.seal();
         if let Some(d) = r.direct.take() {
             let Direct { pending, durable, .. } = d.into_inner();
-            crate::engine::recover_failed_reactor_shard(pending, durable);
+            writer = crate::engine::recover_failed_reactor_shard(pending, durable);
         }
     }
     crate::engine::disarm_thread_recovery("reactor stopped; outcome unknown (command accepted before reactor end, effect not proven)");
+    // Même ordre que la référence : le reactor est détruit (connexions, hook de destruction) avant la clôture de la mailbox.
+    drop(r);
     engine.abandon_mailbox(index, &mailbox, panicked);
+    // Jonction du writer en dernier : les responsabilités confiées au writer (`Orphans`) sont finalisées hors unwind, sans
+    // retarder le refus des commandes en file ni le retrait du donneur.
+    if panicked {
+        crate::engine::finish_failed_reactor_writer(writer);
+    }
 }
 
 impl Reactor {
