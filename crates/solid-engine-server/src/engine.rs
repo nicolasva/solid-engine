@@ -2165,7 +2165,7 @@ fn print_diag_counters(shards: usize, t0: Instant) {
     eprintln!("{d}");
 }
 
-struct WalWriter {
+pub(crate) struct WalWriter {
     shard_id: usize,
     tx: Option<std::sync::mpsc::SyncSender<WalMsg>>,
     error: Arc<std::sync::Mutex<Option<String>>>,
@@ -3073,13 +3073,20 @@ pub(crate) fn close_durable(d: Durable) {
 /// détruites par l'unwind (lot de `apply`, éléments partiellement consommés). Puis arrêt du writer (`finish`) : aucune reprise
 /// métier, aucune sync ajoutée au WAL.
 #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
-pub(crate) fn recover_failed_reactor_shard(pending: Pending, durable: Option<Durable>) {
+pub(crate) fn recover_failed_reactor_shard(pending: Pending, durable: Option<Durable>) -> Option<WalWriter> {
     let unknown = io_failure("shard", "reactor panicked; outcome unknown (shard effect may exist, durability not proven)");
     for p in pending {
         call_isolated(p, Some(&unknown));
     }
     drain_recovery(&unknown);
-    if let Some(w) = durable.and_then(|d| d.writer) {
+    durable.and_then(|d| d.writer)
+}
+
+/// Seconde étape : arrêt et jonction du writer, APRÈS `abandon_mailbox` (la jonction peut durer le temps d'un snapshot worker ;
+/// elle ne doit retarder ni le refus des commandes en file ni le retrait du donneur mort). Vide `Orphans`.
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+pub(crate) fn finish_failed_reactor_writer(writer: Option<WalWriter>) {
+    if let Some(w) = writer {
         w.finish();
     }
     SHARD_PANICS.fetch_add(1, Ordering::SeqCst);
