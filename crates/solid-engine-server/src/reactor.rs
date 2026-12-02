@@ -324,21 +324,32 @@ impl Drop for SealOnDrop {
 
 /// Frontière de panic du réacteur : quelle que soit la sortie, la mailbox est fermée et ses commandes sont finalisées
 /// hors du unwind initial.
-fn run_guarded(r: Reactor, index: usize) {
+fn run_guarded(mut r: Reactor, index: usize) {
     let Some(mailbox) = r.direct.as_ref().map(|d| d.borrow().mailbox.clone()) else {
         return r.run();
     };
     let engine = r.engine.clone();
+    crate::engine::arm_thread_recovery();
+    // `run` emprunte `r` : `Direct` (donc `pending`) survit à l'unwind et reste récupérable ici, hors unwind.
     let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| r.run()));
     let panicked = outcome.is_err();
     if let Err(payload) = outcome {
         let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(move || drop(payload)));
     }
+    if panicked {
+        // Fermeture des admissions d'abord (la mailbox est déjà scellée par `SealOnDrop`, idempotent).
+        mailbox.seal();
+        if let Some(d) = r.direct.take() {
+            let Direct { pending, durable, .. } = d.into_inner();
+            crate::engine::recover_failed_reactor_shard(pending, durable);
+        }
+    }
+    crate::engine::disarm_thread_recovery("reactor stopped; outcome unknown (command accepted before reactor end, effect not proven)");
     engine.abandon_mailbox(index, &mailbox, panicked);
 }
 
 impl Reactor {
-    fn run(mut self) {
+    fn run(&mut self) {
         // Premier local : détruit avant `self` (Direct, WAL, connexions) en cas de unwind.
         let mut seal = SealOnDrop(self.direct.as_ref().map(|d| d.borrow().mailbox.clone()));
         let mut events = vec![EpollEvent { events: 0, data: 0 }; 256];
