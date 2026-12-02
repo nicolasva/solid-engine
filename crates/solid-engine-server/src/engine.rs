@@ -87,6 +87,8 @@ pub mod fault {
     /// C-2.3 : le prochain `flush` Commit tue d'abord le writer (message vide + panique) et attend la fin de son finaliseur,
     /// puis tente l'envoi réel : `SendError` déterministe (le flag d'échec a été testé avant).
     pub static KILL_WRITER_BEFORE_SEND: AtomicBool = AtomicBool::new(false);
+    /// AN-C-WD-01 : panique du thread du shard à la fin du prochain `flush` (après l'envoi), une seule fois.
+    pub static SHARD_PANIC_AFTER_FLUSH: AtomicBool = AtomicBool::new(false);
     /// Nombre de finaliseurs de writer terminés (après `drop(rx)` et vidage d'`Orphans`).
     pub static WRITER_FINALIZED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
     /// Nombre de passages réels par la récupération `SendError` de `flush`.
@@ -1548,28 +1550,30 @@ fn reply_read<T>(tx: Reply<T>, failed: &Option<EngineError>, result: impl FnOnce
 /// Détruite sans `finish`, elle ne rappelle AUCUN callback (Drop sous unwind) : elle transfère le lot, en un
 /// `push` sous verrou court, vers `Orphans`, vidé par le finaliseur du writer hors unwind et hors verrou.
 #[derive(Default)]
-pub(crate) struct Orphans(Mutex<OrphanState>);
-
-#[derive(Default)]
-struct OrphanState {
-    queue: Vec<(Pending, bool)>,
-    /// Posé, sous le même verrou que le vidage final, par le finaliseur : plus aucun transfert n'est consommé.
-    closed: bool,
-}
+pub(crate) struct Orphans(Mutex<Vec<(Pending, bool)>>);
 
 impl Orphans {
-    fn lock(&self) -> std::sync::MutexGuard<'_, OrphanState> {
+    fn lock(&self) -> std::sync::MutexGuard<'_, Vec<(Pending, bool)>> {
         self.0.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
     }
-    /// Vidage final atomique : prend la file et ferme. Un transfert ultérieur est refusé (voir `Responsible::drop`).
-    fn take_and_close(&self) -> Vec<(Pending, bool)> {
-        let mut g = self.lock();
-        g.closed = true;
-        std::mem::take(&mut g.queue)
+    /// Prend toutes les responsabilités transférées. Aucune fermeture : un transfert ultérieur reste dans la file
+    /// jusqu'au prochain vidage (finaliseur du writer, puis `WalWriter::finish` après `join`, hors unwind).
+    fn take_all(&self) -> Vec<(Pending, bool)> {
+        std::mem::take(&mut *self.lock())
     }
     #[cfg(test)]
     fn len(&self) -> usize {
-        self.lock().queue.len()
+        self.lock().len()
+    }
+}
+
+impl Drop for Orphans {
+    /// Oracle : une responsabilité encore présente à la destruction de la file n'a plus de propriétaire (jamais attendu).
+    fn drop(&mut self) {
+        let n: usize = self.lock().iter().map(|(p, _)| p.len()).sum();
+        if n > 0 {
+            ORPHANS_LOST.fetch_add(n as u64, Ordering::SeqCst);
+        }
     }
 }
 
@@ -1577,6 +1581,11 @@ pub(crate) struct Responsible {
     items: Pending,
     durable: bool,
     orphans: Arc<Orphans>,
+}
+
+thread_local! {
+    /// Vrai pendant `Responsible::drop` : un callback exécuté ici est une violation (oracle `CALLBACK_FROM_DROP`).
+    static IN_RESPONSIBLE_DROP: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 }
 
 impl Responsible {
@@ -1593,33 +1602,35 @@ impl Responsible {
 }
 
 impl Drop for Responsible {
+    /// Transfert pur : un `push` sous verrou court vers `Orphans`. Aucun callback, jamais (ni sous unwind, ni hors unwind).
     fn drop(&mut self) {
         if !self.items.is_empty() {
             let items = std::mem::take(&mut self.items);
-            let mut g = self.orphans.lock();
-            if !g.closed {
-                g.queue.push((items, self.durable));
-                return;
-            }
-            drop(g);
-            // Repli : le finaliseur a déjà vidé et fermé `Orphans`. Aucun propriétaire ne viendra : le lot est finalisé ici,
-            // chaque callback isolé (une panique ne s'échappe pas du Drop), sans verrou, et compté.
-            let unknown = io_failure("WAL writer", "died or stopped; outcome unknown (shard effect may exist, durability not proven)");
-            for p in items {
-                WRITER_LATE_ORPHANS.fetch_add(1, Ordering::Relaxed);
-                call_isolated(p, if self.durable { None } else { Some(&unknown) });
-            }
+            IN_RESPONSIBLE_DROP.with(|f| f.set(true));
+            self.orphans.lock().push((items, self.durable));
+            IN_RESPONSIBLE_DROP.with(|f| f.set(false));
         }
     }
 }
 
+/// Oracles AN-C-WD-01 : doivent rester à zéro.
+pub static CALLBACK_FROM_DROP: AtomicU64 = AtomicU64::new(0);
+pub static CALLBACK_WHILE_PANICKING: AtomicU64 = AtomicU64::new(0);
+pub static ORPHANS_LOST: AtomicU64 = AtomicU64::new(0);
+
 pub static WRITER_CALLBACK_PANICS: AtomicU64 = AtomicU64::new(0);
 pub static WRITER_ORPHANS_FINALIZED: AtomicU64 = AtomicU64::new(0);
-/// Callbacks finalisés par le repli de `Responsible::drop` (transfert tardif après fermeture d'`Orphans`).
+/// Callbacks finalisés par `WalWriter::finish` après `join` (transferts tardifs), hors unwind et hors `Drop`.
 pub static WRITER_LATE_ORPHANS: AtomicU64 = AtomicU64::new(0);
 
 /// Appelle un callback en isolant sa panique : les callbacks restants du lot ne sont jamais perdus.
 fn call_isolated(p: Box<dyn FnOnce(Option<&EngineError>) + Send>, f: Option<&EngineError>) {
+    if IN_RESPONSIBLE_DROP.with(|c| c.get()) {
+        CALLBACK_FROM_DROP.fetch_add(1, Ordering::SeqCst);
+    }
+    if std::thread::panicking() {
+        CALLBACK_WHILE_PANICKING.fetch_add(1, Ordering::SeqCst);
+    }
     if let Err(payload) = std::panic::catch_unwind(std::panic::AssertUnwindSafe(move || p(f))) {
         WRITER_CALLBACK_PANICS.fetch_add(1, Ordering::Relaxed);
         // Le Drop de la charge utile peut lui-même paniquer : il ne doit pas s'échapper (callbacks restants du lot).
@@ -2682,8 +2693,9 @@ impl WalWriter {
                   }
               }
               // Fermeture de la file : un envoi concurrent aboutit soit ici (message détruit -> Orphans), soit en `SendError`.
+              // Un transfert plus tardif (shard) reste dans `Orphans` jusqu'à `WalWriter::finish`.
               drop(rx);
-              owed.append(&mut orphans_thread.take_and_close());
+              owed.append(&mut orphans_thread.take_all());
               let unknown = io_failure("WAL writer", "died or stopped; outcome unknown (shard effect may exist, durability not proven)");
               for (items, durable) in owed {
                   for p in items {
@@ -2756,6 +2768,17 @@ impl WalWriter {
         self.done_slot.lock().unwrap().take();
         if let Some(h) = self.handle.take() {
             let _ = h.join();
+        }
+        // Le writer est joint et le shard n'émet plus : plus aucun producteur. Vidage final hors unwind, hors verrou.
+        let late = self.orphans.take_all();
+        if !late.is_empty() {
+            let unknown = io_failure("WAL writer", "died or stopped; outcome unknown (shard effect may exist, durability not proven)");
+            for (items, durable) in late {
+                for p in items {
+                    WRITER_LATE_ORPHANS.fetch_add(1, Ordering::Relaxed);
+                    call_isolated(p, if durable { None } else { Some(&unknown) });
+                }
+            }
         }
     }
 }
@@ -2921,7 +2944,6 @@ pub(crate) fn flush(
                             w.wait_for_capacity();
                         }
                         // Les réponses partent avec les enregistrements : le writer les libère après le fsync.
-                        let batch = Responsible::new(std::mem::take(pending), w.orphans.clone());
                         let t0 = wal_trace::on().then(Instant::now);
                         if t0.is_some() {
                             wal_trace::before_send();
@@ -2939,7 +2961,10 @@ pub(crate) fn flush(
                             }
                         }
                         // `SendError` rend le message : la responsabilité du lot revient au shard (jamais vue par le writer).
-                        let sent = match w.tx.as_ref().map(|tx| tx.send(WalMsg::Commit(records, batch, credit))) {
+                        // E : la garde est créée dans l'expression d'envoi, sans code intermédiaire ; avant, les callbacks restent dans `pending`.
+                        // `tx` n'est `None` que dans `WalWriter::finish(self)` (précondition D4 : inatteignable ici) ; sinon `pending` est conservé.
+                        let orphans = w.orphans.clone();
+                        let sent = match w.tx.as_ref().map(|tx| tx.send(WalMsg::Commit(records, Responsible::new(std::mem::take(pending), orphans), credit))) {
                             Some(Ok(())) => true,
                             Some(Err(std::sync::mpsc::SendError(WalMsg::Commit(_, r, _)))) => {
                                 pending.extend(r.finish().0);
@@ -2957,6 +2982,10 @@ pub(crate) fn flush(
                         }
                         if !sent {
                             *failed = Some(io_failure("WAL writer", "stopped before receipt; not durable, outcome unknown"));
+                        }
+                        #[cfg(feature = "snapshot-fault-injection")]
+                        if fault::SHARD_PANIC_AFTER_FLUSH.swap(false, Ordering::SeqCst) {
+                            panic!("AN-C-WD-01: shard panic after send");
                         }
                     }
                 } else if count > 0 {
@@ -3298,6 +3327,10 @@ fn pin_shard_thread(id: usize) {
     }
 }
 
+/// Shards ayant paniqué (confinés) : oracle de fermeture des admissions.
+pub static SHARD_PANICS: AtomicU64 = AtomicU64::new(0);
+pub static SHARD_RECOVERED: AtomicU64 = AtomicU64::new(0);
+
 fn shard_thread(
     id: usize,
     cfg: Arc<Config>,
@@ -3307,7 +3340,6 @@ fn shard_thread(
     capacity: Option<Arc<CapacityController>>,
 ) {
     pin_shard_thread(id);
-    let mut gate = SpinGate::default();
     let (mut shard, mut durable) = match open_shard(id, &cfg, capacity) {
         Ok(v) => {
             let _ = ready.send(Ok(()));
@@ -3319,8 +3351,49 @@ fn shard_thread(
         }
     };
     shard.set_logging(durable.is_some());
-    let mut failed: Option<EngineError> = None;
+    // `shard` et `durable` (donc le writer et `Orphans`) appartiennent à ce cadre, hors de la frontière de panique : ils survivent
+    // à un unwind de `shard_loop`. Le catch ne prouve pas la cohérence de l'état métier : le shard défaillant ne reprend jamais.
     let mut pending = Pending::new();
+    let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| shard_loop(id, &cfg, &rx, &notifier, &mut shard, &mut durable, &mut pending)));
+    let panicked = outcome.is_err();
+    if let Err(payload) = outcome {
+        // Commandes déjà en file : refusées, chacune isolée. Puis fermeture des admissions (plus de consommateur : `shard_gone`).
+        // Résiduel : une commande enfilée entre ce vidage et `drop(rx)` est détruite sans réponse (mailbox mpsc sans scellé).
+        let refused = shard_unavailable();
+        while let Ok(cmd) = rx.try_recv() {
+            let r = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| refuse_cmd(cmd, &refused)));
+            if let Err(p) = r {
+                let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(move || drop(p)));
+            }
+        }
+        drop(rx);
+        // Callbacks détenus par le shard (`pending`) : effet métier incertain, jamais présumé non exécuté.
+        let unknown = io_failure("shard", "panicked; outcome unknown (shard effect may exist, durability not proven)");
+        for p in std::mem::take(&mut pending) {
+            call_isolated(p, Some(&unknown));
+        }
+        SHARD_PANICS.fetch_add(1, Ordering::SeqCst);
+        eprintln!("shard {id}: panic, shard confiné (aucune reprise métier), responsabilités du writer récupérées");
+        let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(move || drop(payload)));
+    }
+    // Hors unwind, hors verrou, hors Drop : le writer est arrêté et joint, puis `Orphans` est vidé (`WalWriter::finish`).
+    if let Some(d) = durable.take() {
+        if panicked {
+            if let Some(w) = d.writer {
+                w.finish();
+            }
+        } else {
+            close_durable(d);
+        }
+    }
+    if panicked {
+        SHARD_RECOVERED.fetch_add(1, Ordering::SeqCst);
+    }
+}
+
+fn shard_loop(id: usize, cfg: &Config, rx: &Receiver<Cmd>, notifier: &Notifier, shard: &mut Shard, durable: &mut Option<Durable>, pending: &mut Pending) {
+    let mut gate = SpinGate::default();
+    let mut failed: Option<EngineError> = None;
     let mem_stats = std::env::var("SOLID_ENGINE_MEM_STATS").is_ok();
     let mut last_stats = Instant::now();
     let mut tally = crate::stats::Tally::default().with_cpu_role(crate::stats::C::CpuShardNs);
@@ -3343,7 +3416,7 @@ fn shard_thread(
                 eprintln!("mem_process {}", crate::stats::process_memory());
             }
         }
-        flush(&mut shard, &mut durable, &mut failed, &mut pending, &cfg);
+        flush(shard, durable, &mut failed, pending, cfg);
         if wal_observer::on() && durable.is_some() {
             wal_observer::leases(shard.id(), shard.sizes()[3]);
         }
@@ -3416,7 +3489,7 @@ fn shard_thread(
         let mut next = first;
         let mut handled = 0;
         while let Some(cmd) = next {
-            if apply_cmd(&mut shard, &mut pending, &failed, cmd, now_ms()) {
+            if apply_cmd(shard, pending, &failed, cmd, now_ms()) {
                 stop = true;
                 break;
             }
@@ -3437,7 +3510,7 @@ fn shard_thread(
             shard_phase::add(shard_phase::APPLY, f - a);
             shard_phase::count(handled as u64);
         }
-        flush(&mut shard, &mut durable, &mut failed, &mut pending, &cfg);
+        flush(shard, durable, &mut failed, pending, cfg);
         if wal_observer::on() && durable.is_some() {
             wal_observer::leases(shard.id(), shard.sizes()[3]);
         }
@@ -3445,14 +3518,6 @@ fn shard_thread(
             shard_phase::add(shard_phase::FLUSH, f.elapsed());
         }
         if stop {
-            if let Some(d) = durable.take() {
-                if let Some(mut wal) = d.wal {
-                    let _ = wal.sync();
-                }
-                if let Some(w) = d.writer {
-                    w.finish();
-                }
-            }
             return;
         }
         if shard.take_ready_flag() {
@@ -4223,25 +4288,26 @@ mod c23_tests {
         drop(Responsible::new(vec![cb(&log, 2)], orphans.clone()));
         assert!(log.lock().unwrap().is_empty());
         let o = orphans.lock();
-        assert_eq!(o.queue.len(), 2);
-        assert!(o.queue[0].1 && !o.queue[1].1);
+        assert_eq!(o.len(), 2);
+        assert!(o[0].1 && !o[1].1);
     }
 
-    /// Transfert tardif : après le vidage final, une garde détruite n'est pas perdue ; son lot est finalisé une fois, isolé, hors verrou.
+    /// Transfert tardif : après un vidage, une garde détruite ne rappelle rien (pas de callback depuis Drop) ; son lot reste
+    /// dans `Orphans`, état durable conservé, jusqu'au vidage final par un propriétaire (hors Drop).
     #[test]
-    fn late_transfer_after_close_is_finalized_exactly_once() {
+    fn late_transfer_is_kept_for_the_owner_and_never_called_from_drop() {
         let _g = COUNTERS.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
         let orphans = Arc::new(Orphans::default());
         let log = Arc::new(Mutex::new(vec![]));
-        assert!(orphans.take_and_close().is_empty());
-        let before = WRITER_LATE_ORPHANS.load(Ordering::Relaxed);
+        assert!(orphans.take_all().is_empty());
         let mut k = Responsible::new(vec![cb(&log, 1)], orphans.clone());
         k.mark_durable();
         drop(k);
-        let boom: Box<dyn FnOnce(Option<&EngineError>) + Send> = Box::new(|_| panic!("late callback boom"));
-        drop(Responsible::new(vec![boom, cb(&log, 3)], orphans.clone()));
-        assert_eq!(*log.lock().unwrap(), vec![(1, false), (3, true)]);
-        assert_eq!(WRITER_LATE_ORPHANS.load(Ordering::Relaxed), before + 3);
+        drop(Responsible::new(vec![cb(&log, 3)], orphans.clone()));
+        assert!(log.lock().unwrap().is_empty());
+        let owed = orphans.take_all();
+        assert_eq!(owed.len(), 2);
+        assert!(owed[0].1 && !owed[1].1);
         assert_eq!(orphans.len(), 0);
     }
 
@@ -4278,16 +4344,16 @@ mod c23_tests {
                 drop(right);
             });
             gate.wait();
-            let owed = orphans.take_and_close();
             t1.join().unwrap();
             t2.join().unwrap();
+            let owed = orphans.take_all();
             let n: usize = owed.iter().map(|(items, _)| items.len()).sum();
             for (items, _) in owed {
                 for p in items {
                     p(None);
                 }
             }
-            assert_eq!(count.load(Ordering::SeqCst), 24, "{n} collectés par le vidage, le reste par le repli");
+            assert_eq!((n, count.load(Ordering::SeqCst)), (24, 24));
         }
     }
 
