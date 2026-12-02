@@ -108,5 +108,9 @@ name = "levelc_c23e"
 required-features = ["levelc-fault", "snapshot-fault-injection"]
 
 [[test]]
+name = "levelc_c23f"
+required-features = ["levelc-fault", "snapshot-fault-injection"]
+
+[[test]]
 name = "levelc_c2_perf"
 required-features = ["levelc-fault"]
