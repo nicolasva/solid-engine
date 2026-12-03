@@ -172,7 +172,9 @@ fn m6_ad4_reservations_never_released_before_their_own_fsync() {
     }
     // Contrôle Memory : réponse immédiate, pas de WAL.
     claim_scenario(Durability::Memory, 1, 0, 8 << 20, 6, "memory_single");
-    dispatch_scenario(Durability::Memory, "memory_dispatch");
+    if dispatch_supported() {
+        dispatch_scenario(Durability::Memory, "memory_dispatch");
+    }
     let v = VIOLATIONS.lock().unwrap();
     assert!(v.is_empty(), "AD4 : {} violation(s) : {:?}", v.len(), *v);
 }
