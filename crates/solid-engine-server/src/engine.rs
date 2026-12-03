@@ -6,7 +6,7 @@ use solid_engine_core::config::{Config, Durability};
 use solid_engine_core::capacity::CapacityController;
 use solid_engine_core::shard::Shard;
 use solid_engine_core::*;
-use solid_engine_storage::{lock_data_dir, recover_shard, DataDirLock, Wal};
+use solid_engine_storage::{lock_data_dir, DataDirLock, Wal};
 use std::path::Path;
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::mpsc::{sync_channel, Receiver, RecvTimeoutError, SyncSender, TrySendError};
@@ -3053,12 +3053,18 @@ fn open_shard(
 ) -> std::result::Result<(Shard, Option<Durable>), String> {
     let storage = &cfg.storage;
     if storage.durability == Durability::Memory {
-        return Ok((Shard::new(id as u16, cfg.clone()), None));
+        // AD-5 (Memory) : identité de démarrage tirée une seule fois par shard ; échec = shard fermé.
+        let (inc, base) = solid_engine_core::incarnation::memory_epoch()
+            .map_err(|e| format!("shard {id}: tirage de l'identité de démarrage impossible : {e}"))?;
+        let mut shard = Shard::new(id as u16, cfg.clone());
+        shard.set_incarnation(inc);
+        shard.seed_reservation_counter(base);
+        return Ok((shard, None));
     }
     let dir = Path::new(storage.data_dir.as_deref().unwrap()).join(format!("shard-{id}"));
     let started = Instant::now();
     let (mut shard, mut wal) =
-        recover_shard(&dir, id as u16, cfg.clone()).map_err(|e| format!("shard {id}: {e}"))?;
+        solid_engine_storage::recover_shard_durable(&dir, id as u16, cfg.clone()).map_err(|e| format!("shard {id}: {e}"))?;
     let mut ledger = None;
     if let Some(c) = capacity {
         // Octets déjà présents après recovery, comptés avant toute admission ; jamais tronqués. Le registre part des
@@ -4764,7 +4770,7 @@ mod c23_tests {
         let dir = std::env::temp_dir().join(format!("se-mnd1-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
-        let (_shard, wal) = recover_shard(&dir, 0, Arc::new(Config::default())).unwrap();
+        let (_shard, wal) = solid_engine_storage::recover_shard(&dir, 0, Arc::new(Config::default())).unwrap();
         let w = WalWriter::spawn(0, wal, Duration::from_millis(5), None);
         let before = fault::WRITER_FINALIZED.load(Ordering::SeqCst);
         fault::PANIC_AT_APPEND.store(0, Ordering::SeqCst);
