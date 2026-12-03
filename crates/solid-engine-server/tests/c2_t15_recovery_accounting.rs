@@ -61,6 +61,8 @@ fn push(id: u128, max_attempts: u32) -> PushRequest {
 /// Écrit `n` jobs dont `claimed` réservés ; renvoie le dernier seq écrit. `rotate` : (rotate, hard) pendant la construction.
 fn build(dir: &Path, n: u128, claimed: usize, max_attempts: u32, rotate: Option<(u64, u64)>) -> u64 {
     let (mut sh, mut wal) = recover_shard_at(dir, 0, cfg(), T0).unwrap();
+    // C2.1 final : un état reconstruit n'est opérationnel qu'après une transition explicite (fixture, sans fichier INCARNATION).
+    sh.set_incarnation(1);
     if let Some((r, h)) = rotate {
         wal.set_rotation(r, h);
     }

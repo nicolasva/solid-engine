@@ -8,7 +8,14 @@
 use solid_engine_core::config::{BackoffStrategy, Config};
 use solid_engine_core::shard::Shard;
 use solid_engine_core::*;
-use solid_engine_storage::{recover_shard, Wal, INJECT_IO_ERROR};
+use solid_engine_storage::{recover_shard as recover_raw, StorageError, Wal, INJECT_IO_ERROR};
+
+/// C2.1 : `recover_shard` rend un état non opérationnel ; transition explicite vers l'incarnation 1 pour le banc.
+fn recover_shard(dir: &Path, id: u16, cfg: Arc<Config>) -> std::result::Result<(Shard, Wal), StorageError> {
+    let (mut shard, wal) = recover_raw(dir, id, cfg)?;
+    shard.set_incarnation(1);
+    Ok((shard, wal))
+}
 use std::collections::BTreeMap;
 use std::fs::{self, OpenOptions};
 use std::path::{Path, PathBuf};
@@ -260,7 +267,7 @@ impl Sh {
                     let j = self.model.jobs.get_mut(&c.job_id).unwrap();
                     j.state = JobState::Claimed;
                     j.attempts += 1;
-                    j.fence += 1;
+                    j.fence = solid_engine_core::incarnation::next_fence(j.fence, 1).unwrap();
                     j.res_id = c.reservation_id;
                     j.deadline = now + lease as u64;
                     assert_eq!(c.lease_deadline, j.deadline, "seed {seed}: échéance du bail");

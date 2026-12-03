@@ -877,10 +877,25 @@ impl Reactor {
                 let _ = write_frame(&mut c.out, &resp.to_frame(ty, rid));
             }
             Ok(Request::PushJob(mut p)) if self.direct.is_some() => {
-                let shard = engine.push_shard(&mut p);
-                if shard == self.index() {
-                    self.run_local(c, id, ty, rid, |sh, now| Some(to_response(sh.push(p, now).map(Response::Push))));
-                } else {
+                let (shard, auto) = engine.push_shard(&mut p);
+                let mut slot = Some(p);
+                let mut collided = false;
+                let served = shard == self.index()
+                    && self.run_local(c, id, ty, rid, |sh, now| match sh.push_marked(slot.take().unwrap(), auto, now) {
+                        Ok(solid_engine_core::shard::AutoPush::Collision(req)) => {
+                            slot = Some(req);
+                            collided = true;
+                            None
+                        }
+                        Ok(solid_engine_core::shard::AutoPush::Done(o)) => Some(to_response(Ok(Response::Push(o)))),
+                        Err(e) => Some(to_response(Err::<Response, _>(e))),
+                    });
+                if !served {
+                    // Collision d'identifiant automatique : sans effet, l'identifiant est régénéré (chemin asynchrone).
+                    let mut p = slot.take().unwrap();
+                    if collided {
+                        p.job_id = 0;
+                    }
                     submit!(|d| engine.push_async(p, d), Response::Push);
                 }
                 c.last_push_shard = Some(shard);

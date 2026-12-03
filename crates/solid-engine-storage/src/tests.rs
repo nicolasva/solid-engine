@@ -1,6 +1,14 @@
 use super::*;
 use solid_engine_core::*;
 
+/// C2.1 : `recover_shard` rend un état non opérationnel ; ces tests de format exercent des transitions worker sur un
+/// shard reconstruit : transition explicite vers l'incarnation 1 (sans fichier, hors moteur).
+fn recover_shard(dir: &Path, id: u16, cfg: Arc<Config>) -> std::result::Result<(Shard, Wal), StorageError> {
+    let (mut shard, wal) = super::recover_shard(dir, id, cfg)?;
+    shard.set_incarnation(1);
+    Ok((shard, wal))
+}
+
 struct TempDir(PathBuf);
 
 impl TempDir {

@@ -25,6 +25,7 @@ use std::sync::Arc;
 use std::time::Instant;
 
 pub mod dirsync;
+pub mod engine_gen;
 pub mod incarnation;
 use dirsync::DirSyncClock;
 use solid_engine_core::capacity::SyncProof;
@@ -1802,6 +1803,11 @@ fn read_snapshot(path: &Path, shard_id: u16) -> Result<(u64, Vec<u8>), StorageEr
 
 /// Récupère l'état d'un shard : dernier snapshot valide, puis replay des enregistrements WAL valides.
 /// Retourne le shard (journalisation activée) et le WAL prêt à recevoir de nouvelles écritures.
+///
+/// C2.1 / AD-5 : le shard rendu est un état **reconstruit non opérationnel** (aucune incarnation établie) : `claim`,
+/// `ack`, `nack` et `extend_lease` sont refusés (`Internal`, `shard_not_operational`) avant tout effet, jusqu'à une
+/// transition explicite `Shard::set_incarnation(>= 1)`. Le moteur passe par `recover_shard_durable`, qui établit
+/// durablement l'incarnation.
 pub fn recover_shard(dir: &Path, shard_id: u16, cfg: Arc<Config>) -> Result<(Shard, Wal), StorageError> {
     recover_shard_at(dir, shard_id, cfg, solid_engine_core::now_ms())
 }
@@ -2029,6 +2035,8 @@ fn recover_shard_impl(
         let (inc, origin) = incarnation::establish(dir, shard_id, &ev)?;
         shard.set_incarnation(inc);
         eprintln!("shard {shard_id}: incarnation {inc} établie durablement ({origin:?})");
+    } else {
+        shard.mark_recovered_only();
     }
     // Les `.tmp` sont des snapshots interrompus : ils n'ont jamais été visibles.
     for entry in fs::read_dir(dir)? {
