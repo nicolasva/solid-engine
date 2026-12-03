@@ -82,6 +82,8 @@ pub struct JobsConfig {
 #[serde(default)]
 pub struct LimitsConfig {
     pub max_payload_bytes: usize,
+    /// Taille maximale du corps d'une réponse `ClaimBatch` ou d'une trame `Dispatch` (en-tête et CRC exclus).
+    pub claim_response_max_bytes: usize,
     pub max_jobs_per_shard: usize,
     pub max_connections: usize,
     pub idle_timeout_ms: u64,
@@ -146,6 +148,7 @@ impl Default for LimitsConfig {
     fn default() -> Self {
         Self {
             max_payload_bytes: 1 << 20,
+            claim_response_max_bytes: DEFAULT_CLAIM_RESPONSE_MAX_BYTES,
             max_jobs_per_shard: 1_000_000,
             max_connections: 1024,
             idle_timeout_ms: 300_000,
@@ -164,6 +167,9 @@ impl Default for ServerConfig {
         }
     }
 }
+
+pub const DEFAULT_CLAIM_RESPONSE_MAX_BYTES: usize = 8 << 20;
+pub const MAX_CLAIM_RESPONSE_MAX_BYTES: usize = 32 << 20;
 
 impl Config {
     pub fn from_toml(s: &str) -> Result<Self, String> {
@@ -190,6 +196,17 @@ impl Config {
         }
         if self.storage.sync_interval_ms == 0 {
             return Err("storage.sync_interval_ms must be > 0".into());
+        }
+        let cap = self.limits.claim_response_max_bytes;
+        if cap > MAX_CLAIM_RESPONSE_MAX_BYTES {
+            return Err("limits.claim_response_max_bytes must be <= 32 MiB".into());
+        }
+        // Un job de taille maximale doit toujours tenir seul dans un ClaimBatch (4 + 48 + payload).
+        let single = crate::CLAIM_BODY_HEADER_BYTES
+            .checked_add(crate::CLAIMED_JOB_FIXED_BYTES)
+            .and_then(|h| h.checked_add(self.limits.max_payload_bytes));
+        if !single.is_some_and(|n| n <= cap) {
+            return Err("limits.max_payload_bytes + 52 must be <= limits.claim_response_max_bytes".into());
         }
         Ok(())
     }

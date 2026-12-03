@@ -121,6 +121,27 @@ pub struct ClaimMeta {
     pub attempts: u32,
 }
 
+/// Octets fixes d'un job réservé dans le corps d'une réponse `ClaimBatch`/`Dispatch` :
+/// job_id 16 + reservation_id 8 + fencing_token 8 + lease_deadline 8 + attempts 4 + longueur du payload 4.
+pub const CLAIMED_JOB_FIXED_BYTES: usize = 48;
+/// Compteur de jobs en tête du corps d'une réponse `ClaimBatch`/`Dispatch`.
+pub const CLAIM_BODY_HEADER_BYTES: usize = 4;
+
+/// Coût encodé canonique d'un job réservé (corps de trame, hors en-tête et CRC) ; `None` si débordement.
+pub fn claimed_job_cost(payload_len: usize) -> Option<usize> {
+    CLAIMED_JOB_FIXED_BYTES.checked_add(payload_len)
+}
+
+/// Issue d'une tentative de réservation sous budget d'octets.
+#[derive(Debug, PartialEq, Eq)]
+pub enum ClaimStep<R> {
+    Claimed(R),
+    /// Aucun job prêt.
+    Empty,
+    /// Le prochain job ne tient pas dans le budget : aucun effet, il reste en tête de file.
+    OverBudget,
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ClaimedJob {
     pub job_id: u128,

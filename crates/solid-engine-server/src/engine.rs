@@ -177,10 +177,12 @@ enum Cmd {
         lease_ms: u32,
         reply: Reply<Option<ClaimedJob>>,
     },
+    /// `budget` : octets encodés disponibles pour les jobs de cette réponse (`claimed_job_cost`).
     ClaimMany {
         channel_id: u16,
         lease_ms: u32,
         max: usize,
+        budget: usize,
         reply: Reply<Vec<ClaimedJob>>,
     },
     /// Comme `ClaimMany`, mais livre des trames `Dispatch` déjà encodées (payload copié une seule fois).
@@ -1021,10 +1023,27 @@ impl Engine {
         lease_ms: u32,
         max: usize,
     ) -> Result<Vec<ClaimedJob>> {
+        self.try_claim_many_within(channel_id, lease_ms, max, self.claim_budget())
+    }
+
+    /// Octets disponibles pour les jobs d'une réponse `ClaimBatch` (plafond du corps moins le compteur).
+    pub(crate) fn claim_budget(&self) -> usize {
+        self.config().limits.claim_response_max_bytes.saturating_sub(CLAIM_BODY_HEADER_BYTES)
+    }
+
+    /// Comme `try_claim_many`, sous un budget d'octets propre à la requête, transmis de shard en shard.
+    pub fn try_claim_many_within(
+        &self,
+        channel_id: u16,
+        lease_ms: u32,
+        max: usize,
+        budget: usize,
+    ) -> Result<Vec<ClaimedJob>> {
         let n = self.shards.len();
         let start = self.next_claim_shard.fetch_add(1, Ordering::Relaxed);
         let mut jobs = Vec::new();
         let mut first_err = None;
+        let mut left = budget;
         for i in 0..n {
             if jobs.len() >= max {
                 break;
@@ -1034,12 +1053,18 @@ impl Engine {
                 channel_id,
                 lease_ms,
                 max: want,
+                budget: left,
                 reply,
             }) {
-                Ok(mut got) => jobs.append(&mut got),
+                Ok(mut got) => {
+                    left = left.saturating_sub(claimed_cost_sum(&got));
+                    jobs.append(&mut got)
+                }
                 Err(e) if e.code == ErrorCode::Overloaded => note_sweep_error(&mut first_err, e),
                 Err(_) if !jobs.is_empty() => break,
-                Err(e) if e.code == ErrorCode::Internal => note_sweep_error(&mut first_err, e),
+                Err(e) if e.code == ErrorCode::Internal || is_claim_too_large(&e) => {
+                    note_sweep_error(&mut first_err, e)
+                }
                 Err(e) => return Err(merge_terminal(first_err.take(), e)),
             }
         }
@@ -1078,7 +1103,9 @@ impl Engine {
                 }
                 Err(e) if e.code == ErrorCode::Overloaded => note_sweep_error(&mut first_err, e),
                 Err(_) if !bodies.is_empty() => break,
-                Err(e) if e.code == ErrorCode::Internal => note_sweep_error(&mut first_err, e),
+                Err(e) if e.code == ErrorCode::Internal || is_claim_too_large(&e) => {
+                    note_sweep_error(&mut first_err, e)
+                }
                 Err(e) => return Err(merge_terminal(first_err.take(), e)),
             }
         }
@@ -1198,6 +1225,10 @@ impl Engine {
         }
         let quota = max.div_ceil(n);
         let start = self.next_claim_shard.fetch_add(1, Ordering::Relaxed);
+        // Les shards sont sollicités en parallèle : le budget est partitionné statiquement (somme <= budget),
+        // jamais partagé, pour qu'aucun dépassement ne résulte de l'addition des résultats.
+        let budget = self.claim_budget();
+        let share = budget / n;
         let (tx, rx) = std::sync::mpsc::channel();
         for i in 0..n {
             let (tx, shard) = (tx.clone(), (start + i) % n);
@@ -1211,6 +1242,7 @@ impl Engine {
                     channel_id,
                     lease_ms,
                     max: want,
+                    budget: share,
                     reply,
                 },
                 move |r| {
@@ -1233,11 +1265,43 @@ impl Engine {
             return error.map_or(Ok(jobs), Err);
         }
         if full && jobs.len() < max {
-            if let Ok(mut more) = self.try_claim_many(channel_id, lease_ms, max - jobs.len()) {
+            let left = budget.saturating_sub(claimed_cost_sum(&jobs));
+            if let Ok(mut more) = self.try_claim_many_within(channel_id, lease_ms, max - jobs.len(), left) {
                 jobs.append(&mut more);
             }
         }
         Ok(jobs)
+    }
+
+    /// `ClaimBatch` portable : attend jusqu'à `wait_ms` qu'un job soit prêt puis en réserve jusqu'à `max`,
+    /// sous le budget d'octets de la réponse (le premier job y est soumis comme les autres).
+    pub fn claim_batch_wait(
+        &self,
+        channel_id: u16,
+        lease_ms: u32,
+        max: usize,
+        wait_ms: u32,
+    ) -> Result<Vec<ClaimedJob>> {
+        let deadline = Instant::now() + Duration::from_millis(wait_ms as u64);
+        loop {
+            let seen = self.notifier.generation();
+            match self.try_claim_many(channel_id, lease_ms, max) {
+                Ok(jobs) if !jobs.is_empty() => return Ok(jobs),
+                Ok(_) => {}
+                Err(e) if e.code == ErrorCode::Overloaded => std::thread::yield_now(),
+                Err(e) => return Err(e),
+            }
+            if self.is_shutting_down() {
+                return Err(shutting_down());
+            }
+            let Some(left) = deadline
+                .checked_duration_since(Instant::now())
+                .filter(|d| !d.is_zero())
+            else {
+                return Ok(Vec::new());
+            };
+            self.notifier.wait_change(seen, left);
+        }
     }
 
     /// Hyperlane : attend (sans scrutation) qu'au moins un job soit prêt, puis en réserve jusqu'à `max`.
@@ -1294,6 +1358,7 @@ impl Engine {
                 max,
                 skip,
                 start,
+                budget: self.claim_budget(),
             },
             0,
             Vec::new(),
@@ -1328,6 +1393,7 @@ impl Engine {
                 channel_id: a.channel_id,
                 lease_ms: a.lease_ms,
                 max: want,
+                budget: a.budget,
                 reply,
             },
             move |r| {
@@ -1335,6 +1401,8 @@ impl Engine {
                 let mut first_err = first_err;
                 match r {
                     Ok(mut got) => {
+                        // Le budget restant suit la requête de shard en shard : une seule étape est en vol.
+                        let a = ClaimManyArgs { budget: a.budget.saturating_sub(claimed_cost_sum(&got)), ..a };
                         acc.append(&mut got);
                         me.claim_many_step(a, i + 1, acc, first_err, done)
                     }
@@ -1342,7 +1410,7 @@ impl Engine {
                         note_sweep_error(&mut first_err, e);
                         me.claim_many_step(a, i + 1, acc, first_err, done)
                     }
-                    Err(e) if e.code == ErrorCode::Internal && acc.is_empty() => {
+                    Err(e) if (e.code == ErrorCode::Internal || is_claim_too_large(&e)) && acc.is_empty() => {
                         note_sweep_error(&mut first_err, e);
                         me.claim_many_step(a, i + 1, acc, first_err, done)
                     }
@@ -1667,6 +1735,7 @@ struct ClaimManyArgs {
     max: usize,
     skip: usize,
     start: usize,
+    budget: usize,
 }
 
 /// Priorité des erreurs d'un balayage de claim sans job obtenu : `ShuttingDown` > `Internal` > `Overloaded`.
@@ -1677,6 +1746,36 @@ fn sweep_rank(e: &EngineError) -> u8 {
         ErrorCode::ShuttingDown => 3,
         _ => 2,
     }
+}
+
+/// Refus de réservation parce que le prochain job ne tient pas dans la réponse : preuve d'absence d'effet.
+fn claim_too_large() -> EngineError {
+    EngineError::new(ErrorCode::PayloadTooLarge, "claim_response_too_large")
+}
+
+fn is_claim_too_large(e: &EngineError) -> bool {
+    e.code == ErrorCode::PayloadTooLarge && e.message == "claim_response_too_large"
+}
+
+static CLAIM_REFUSALS: AtomicU64 = AtomicU64::new(0);
+
+/// Diagnostic : journalise le 1er refus puis chaque puissance de deux (jamais par tentative).
+pub(crate) fn note_claim_refusal() {
+    let n = CLAIM_REFUSALS.fetch_add(1, Ordering::Relaxed) + 1;
+    if n.is_power_of_two() {
+        eprintln!("solid-engine: claim refused, next job exceeds claim_response_max_bytes (refusals={n})");
+    }
+}
+
+/// Nombre de réservations refusées faute de budget d'octets depuis le démarrage du processus.
+pub fn claim_refusals() -> u64 {
+    CLAIM_REFUSALS.load(Ordering::Relaxed)
+}
+
+fn claimed_cost_sum(jobs: &[ClaimedJob]) -> usize {
+    jobs.iter().fold(0usize, |acc, j| {
+        acc.saturating_add(claimed_job_cost(j.payload.len()).unwrap_or(usize::MAX))
+    })
 }
 
 fn note_sweep_error(slot: &mut Option<EngineError>, e: EngineError) {
@@ -3560,14 +3659,36 @@ fn apply_cmd(
             channel_id,
             lease_ms,
             max,
+            budget,
             reply,
         } => {
             let mut jobs = Vec::with_capacity(max.min(64));
             let mut error = None;
+            let mut left = budget;
             while jobs.len() < max {
-                match shard.claim(channel_id, lease_ms, now) {
-                    Ok(Some(job)) => jobs.push(job),
-                    Ok(None) => break,
+                let step = shard.claim_budgeted(channel_id, lease_ms, now, left, |c, payload| ClaimedJob {
+                    job_id: c.job_id,
+                    reservation_id: c.reservation_id,
+                    fencing_token: c.fencing_token,
+                    lease_deadline: c.lease_deadline,
+                    attempts: c.attempts,
+                    payload: payload.to_vec(),
+                });
+                match step {
+                    Ok(ClaimStep::Claimed(job)) => {
+                        // Le contrôle a déjà établi cost <= left ; la soustraction vérifiée reste défensive.
+                        let cost = claimed_job_cost(job.payload.len()).unwrap_or(usize::MAX);
+                        left = left.saturating_sub(cost);
+                        jobs.push(job)
+                    }
+                    Ok(ClaimStep::Empty) => break,
+                    Ok(ClaimStep::OverBudget) => {
+                        if jobs.is_empty() && budget >= shard.claim_response_max_bytes() - CLAIM_BODY_HEADER_BYTES {
+                            note_claim_refusal();
+                        }
+                        error = Some(claim_too_large());
+                        break;
+                    }
                     Err(e) => {
                         error = Some(e);
                         break;
@@ -3593,10 +3714,22 @@ fn apply_cmd(
             let mut body = solid_engine_protocol::DispatchBody::new();
             let mut got = 0;
             let mut error = None;
+            let cap = shard.claim_response_max_bytes();
             while got < max {
-                match shard.claim_with(channel_id, lease_ms, now, |m, p| body.push(m, p)) {
-                    Ok(Some(())) => got += 1,
-                    Ok(None) => break,
+                let left = cap.saturating_sub(body.len());
+                match shard.claim_budgeted(channel_id, lease_ms, now, left, |m, p| body.push(m, p)) {
+                    Ok(ClaimStep::Claimed(())) => got += 1,
+                    Ok(ClaimStep::Empty) => break,
+                    // Le job suivant ne tient pas dans la trame courante : on la clôt et on réessaie sur une trame vide.
+                    Ok(ClaimStep::OverBudget) if !body.is_empty() => {
+                        bodies.push(std::mem::take(&mut body));
+                        continue;
+                    }
+                    Ok(ClaimStep::OverBudget) => {
+                        note_claim_refusal();
+                        error = Some(claim_too_large());
+                        break;
+                    }
                     Err(e) => {
                         error = Some(e);
                         break;

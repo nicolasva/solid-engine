@@ -876,20 +876,12 @@ pub(crate) fn handle(engine: &Engine, req: Request) -> Result<Response> {
             wait_ms,
         } => {
             let max = max.min(MAX_BATCH) as usize;
-            let mut jobs = Vec::with_capacity(max.min(64));
-            if max > 0 {
-                // Seul le premier job peut attendre ; les suivants ne prennent que ce qui est déjà prêt.
-                match engine.claim(channel_id, lease_ms, wait_ms)? {
-                    Some(first) => jobs.push(first),
-                    None => return Ok(Response::ClaimBatch(jobs)),
-                }
-                // Les jobs déjà réservés doivent être rendus à l'appelant, même si la suite échoue.
-                if let Ok(mut more) = engine.try_claim_many(channel_id, lease_ms, max - jobs.len())
-                {
-                    jobs.append(&mut more);
-                }
+            if max == 0 {
+                return Ok(Response::ClaimBatch(Vec::new()));
             }
-            Response::ClaimBatch(jobs)
+            // Seule l'attente d'un premier job est bloquante ; le budget d'octets de la réponse est contrôlé
+            // avant chaque réservation, premier job compris. Les jobs déjà réservés sont toujours rendus.
+            Response::ClaimBatch(engine.claim_batch_wait(channel_id, lease_ms, max, wait_ms)?)
         }
         Request::Subscribe { .. } | Request::Credit { .. } => {
             return Err(EngineError::new(
