@@ -442,9 +442,17 @@ impl Response {
     }
 
     pub fn decode(msg_type: u8, body: &[u8]) -> Result<Self, ProtocolError> {
+        Self::decode_with_raw_codes(msg_type, body, &mut Vec::new())
+    }
+
+    /// Comme `decode`, et ajoute à `raw_codes`, dans l'ordre du fil, le code numérique brut de chaque erreur décodée
+    /// (réponse d'erreur, ou erreur par élément de PushBatch/AckBatch). `EngineError` garde son repli historique.
+    pub fn decode_with_raw_codes(msg_type: u8, body: &[u8], raw_codes: &mut Vec<u16>) -> Result<Self, ProtocolError> {
         let mut r = Reader::new(body);
         let resp = if msg_type == msg::ERROR {
-            let code = ErrorCode::from_u16(r.u16()?);
+            let raw = r.u16()?;
+            raw_codes.push(raw);
+            let code = ErrorCode::from_u16(raw);
             let message = String::from_utf8_lossy(&r.bytes()?).into_owned();
             Self::Error(EngineError { code, message })
         } else {
@@ -517,7 +525,9 @@ impl Response {
                         results.push(if r.u8()? == 0 {
                             Ok(PushOutcome { job_id: r.u128()?, duplicate: r.u8()? != 0 })
                         } else {
-                            let code = ErrorCode::from_u16(r.u16()?);
+                            let raw = r.u16()?;
+                            raw_codes.push(raw);
+                            let code = ErrorCode::from_u16(raw);
                             let message = String::from_utf8_lossy(&r.bytes()?).into_owned();
                             Err(EngineError { code, message })
                         });
@@ -534,7 +544,9 @@ impl Response {
                         results.push(if r.u8()? == 0 {
                             None
                         } else {
-                            let code = ErrorCode::from_u16(r.u16()?);
+                            let raw = r.u16()?;
+                            raw_codes.push(raw);
+                            let code = ErrorCode::from_u16(raw);
                             let message = String::from_utf8_lossy(&r.bytes()?).into_owned();
                             Some(EngineError { code, message })
                         });
@@ -569,6 +581,26 @@ mod tests {
         assert_eq!((k.raw_code, k.known), (3, Some(ErrorCode::StaleReservation)));
         assert!(RawError::decode_body(0x82, &body).is_none());
         assert!(RawError::decode_body(msg::ERROR, &[1]).unwrap().is_err());
+        let mut raws = Vec::new();
+        Response::decode_with_raw_codes(msg::ERROR, &body, &mut raws).unwrap();
+        assert_eq!(raws, vec![777]);
+    }
+
+    #[test]
+    fn raw_codes_follow_batch_error_order() {
+        let mut body = 3u32.to_le_bytes().to_vec();
+        for (ok, raw) in [(1u8, 555u16), (0, 0), (1, 3)] {
+            body.push(ok);
+            if ok == 1 {
+                body.extend_from_slice(&raw.to_le_bytes());
+                body.extend_from_slice(&1u32.to_le_bytes());
+                body.push(b'm');
+            }
+        }
+        let mut raws = Vec::new();
+        let r = Response::decode_with_raw_codes(msg::ACK_BATCH | msg::RESPONSE_BIT, &body, &mut raws).unwrap();
+        assert_eq!(raws, vec![555, 3]);
+        assert!(matches!(r, Response::AckBatch(v) if v.len() == 3 && v[1].is_none()));
     }
 
     #[test]
