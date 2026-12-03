@@ -90,6 +90,49 @@ impl std::error::Error for EngineError {}
 
 pub type Result<T> = std::result::Result<T, EngineError>;
 
+/// C2.3 : erreurs d'identité, distinctes dans le moteur. Sur le fil (arbitrage D2, provisoire) : `BadRequest` + préfixe
+/// de message stable, sans nouveau code numérique ; jamais NotFound, `duplicate=true` ni preuve de non-exécution.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum IdentityError {
+    /// Identifiant déjà utilisé dans ce shard par un autre channel.
+    IdConflict,
+    /// Au moins deux shards contiennent l'identifiant : aucune mutation.
+    Ambiguous,
+    /// L'identité locale observée n'est plus la même (disparition, recréation, autre incarnation).
+    IdentityChanged,
+}
+
+impl IdentityError {
+    pub fn prefix(self) -> &'static str {
+        match self {
+            Self::IdConflict => "id_conflict:",
+            Self::Ambiguous => "ambiguous:",
+            Self::IdentityChanged => "identity_changed:",
+        }
+    }
+
+    /// Adaptateur réseau provisoire.
+    pub fn into_engine_error(self, detail: &str) -> EngineError {
+        EngineError::new(ErrorCode::BadRequest, format!("{} {detail}", self.prefix()))
+    }
+
+    pub fn of(e: &EngineError) -> Option<Self> {
+        if e.code != ErrorCode::BadRequest {
+            return None;
+        }
+        [Self::IdConflict, Self::Ambiguous, Self::IdentityChanged].into_iter().find(|k| e.message.starts_with(k.prefix()))
+    }
+}
+
+/// Jeton de naissance observé : `birth` est un compteur local u64 attribué par le shard propriétaire (jamais persisté, jamais
+/// réutilisé dans une incarnation) ; `incarnation` lie le jeton à l'ouverture du shard qui l'a émis. 0 = trace terminale.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Observation {
+    pub view: JobView,
+    pub incarnation: u32,
+    pub birth: u64,
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct PushRequest {
     /// 0 = identifiant à générer par le moteur.

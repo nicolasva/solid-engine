@@ -199,6 +199,9 @@ enum Cmd {
     Extend(Reservation, u32, Reply<u64>),
     Get(u128, Reply<JobView>),
     Cancel(u128, Reply<()>),
+    /// C2.3 : lecture avec jeton de naissance ; annulation conditionnée à l'identité observée (même tour du shard).
+    Observe(u128, Reply<Observation>),
+    CancelIf(Observation, Reply<()>),
     Stats(Option<u16>, Reply<Stats>),
     /// V3-B2 : réveille le thread d'un shard donneur pour qu'il observe `Wanted` au `flush` qui suit. Sans réponse, sans
     /// effet sur le shard, aucun record WAL ; `epoch` identifie le cycle demandé (un réveil ancien est sans effet).
@@ -512,6 +515,28 @@ impl ShardTx {
         match self {
             ShardTx::Channel(tx) => tx.try_send(cmd),
             ShardTx::Mailbox(m) => m.push(cmd),
+        }
+    }
+}
+
+/// Échéance (ms) d'une recherche exhaustive Get/Cancel ; au-delà, la recherche est incomplète (erreur technique).
+pub static SWEEP_TIMEOUT_MS: AtomicU64 = AtomicU64::new(5_000);
+
+/// Issue distincte d'une recherche exhaustive ; l'adaptateur réseau n'intervient qu'à `into_result`.
+enum Sweep {
+    Absent,
+    One(usize, Observation),
+    Many(Vec<usize>),
+    Incomplete(EngineError),
+}
+
+impl Sweep {
+    fn into_result(self) -> Result<(usize, Observation)> {
+        match self {
+            Sweep::Absent => Err(EngineError::new(ErrorCode::NotFound, "job not found")),
+            Sweep::One(i, o) => Ok((i, o)),
+            Sweep::Many(v) => Err(IdentityError::Ambiguous.into_engine_error(&format!("job_id present on shards {v:?}"))),
+            Sweep::Incomplete(e) => Err(e),
         }
     }
 }
@@ -1672,32 +1697,76 @@ impl Engine {
         self.call(s, |reply| Cmd::Extend(r, lease_ms, reply))
     }
 
+    /// Un seul shard : pas d'ambiguïté possible, chemin historique. Plusieurs shards : recherche exhaustive (D4).
     pub fn get(&self, job_id: u128) -> Result<JobView> {
-        self.first_found(|i| self.call(i, |r| Cmd::Get(job_id, r)))
+        if self.shards.len() == 1 {
+            return self.call(0, |r| Cmd::Get(job_id, r));
+        }
+        self.sweep(job_id).into_result().map(|(_, o)| o.view)
     }
 
-    /// Localise le job par une lecture sans effet de bord, puis n'annule que sur ce shard :
-    /// une erreur de mutation n'est jamais traitée comme une absence.
+    /// Annulation : observation exhaustive, puis `CancelIf` sur le seul shard observé. Le jeton de naissance protège
+    /// l'identité locale contre disparition et recréation ; un homonyme apparu ailleurs après l'observation n'est pas
+    /// détectable sans coordination (R-C23-TOCTOU-1).
     pub fn cancel(&self, job_id: u128) -> Result<()> {
-        let shard = self.first_found(|i| self.call(i, |r| Cmd::Get(job_id, r)).map(|_| i))?;
-        self.call(shard, |r| Cmd::Cancel(job_id, r))
+        if self.shards.len() == 1 {
+            return self.call(0, |r| Cmd::Cancel(job_id, r));
+        }
+        let (shard, obs) = self.sweep(job_id).into_result()?;
+        self.call(shard, |r| Cmd::CancelIf(obs, r))
     }
 
-    /// Le shard d'un job dépend de sa clé de partition : on interroge tous les shards.
-    /// Une erreur autre que NotFound ne prouve rien sur les autres shards : la recherche continue,
-    /// et l'erreur n'est renvoyée que si aucun shard ne trouve le job (jamais de faux NotFound).
-    fn first_found<T>(&self, f: impl Fn(usize) -> Result<T>) -> Result<T> {
-        let mut first_error = None;
-        for i in 0..self.shards.len() {
-            match f(i) {
-                Ok(v) => return Ok(v),
-                Err(e) if e.code == ErrorCode::NotFound => {}
-                Err(e) => {
-                    first_error.get_or_insert(e);
+    /// Validation : observation exhaustive (shard + jeton) puis annulation conditionnelle, séparées pour des barrières déterministes.
+    #[doc(hidden)]
+    pub fn observe_job(&self, job_id: u128) -> Result<(usize, Observation)> {
+        if self.shards.len() == 1 {
+            return self.call(0, |r| Cmd::Observe(job_id, r)).map(|o| (0, o));
+        }
+        self.sweep(job_id).into_result()
+    }
+
+    #[doc(hidden)]
+    pub fn cancel_observed(&self, shard: usize, obs: Observation) -> Result<()> {
+        self.call(shard, |r| Cmd::CancelIf(obs, r))
+    }
+
+    /// Interroge tous les shards en parallèle (lecture seule), avec échéance globale : un shard mort ou muet donne une
+    /// recherche incomplète, jamais un blocage indéfini ni un faux NotFound.
+    fn sweep(&self, job_id: u128) -> Sweep {
+        let n = self.shards.len();
+        let (tx, rx) = std::sync::mpsc::channel::<(usize, Result<Observation>)>();
+        for i in 0..n {
+            let tx = tx.clone();
+            self.call_async(i, |r| Cmd::Observe(job_id, r), move |res| {
+                let _ = tx.send((i, res));
+            });
+        }
+        drop(tx);
+        let deadline = Instant::now() + Duration::from_millis(SWEEP_TIMEOUT_MS.load(Ordering::Relaxed));
+        let (mut found, mut error, mut replies) = (Vec::new(), None, 0usize);
+        while replies < n {
+            let left = deadline.saturating_duration_since(Instant::now());
+            match rx.recv_timeout(left) {
+                Ok((i, Ok(o))) => found.push((i, o)),
+                Ok((_, Err(e))) if e.code == ErrorCode::NotFound => {}
+                Ok((_, Err(e))) => {
+                    error.get_or_insert(e);
+                }
+                Err(_) => {
+                    error.get_or_insert(EngineError::new(ErrorCode::Overloaded, "sweep_incomplete: a shard did not answer"));
+                    break;
                 }
             }
+            replies += 1;
         }
-        Err(first_error.unwrap_or_else(|| EngineError::new(ErrorCode::NotFound, "job not found")))
+        if found.len() >= 2 {
+            return Sweep::Many(found.into_iter().map(|(i, _)| i).collect());
+        }
+        match (found.pop(), error) {
+            (_, Some(e)) => Sweep::Incomplete(e),
+            (Some((i, o)), None) => Sweep::One(i, o),
+            (None, None) => Sweep::Absent,
+        }
     }
 
     pub fn stats(&self, channel_id: Option<u16>) -> Result<Stats> {
@@ -3778,6 +3847,8 @@ fn apply_cmd(
         Cmd::Extend(r, ms, tx) => defer(pending, tx, shard.extend_lease(r, ms, now)),
         Cmd::Cancel(id, tx) => defer(pending, tx, shard.cancel(id, now)),
         Cmd::Get(id, tx) => reply_read(tx, failed, || shard.get(id, now)),
+        Cmd::Observe(id, tx) => reply_read(tx, failed, || shard.observe(id, now)),
+        Cmd::CancelIf(obs, tx) => defer(pending, tx, shard.cancel_if(&obs, now)),
         Cmd::Stats(ch, tx) => reply_read(tx, failed, || Ok(shard.stats(ch, now))),
         Cmd::PressureWake(epoch) => {
             if let Some((c, p)) = shard.pressure() {
@@ -3808,6 +3879,8 @@ fn refuse_cmd(cmd: Cmd, e: &EngineError) -> bool {
         Cmd::Extend(_, _, tx) => no(tx, e),
         Cmd::Cancel(_, tx) => no(tx, e),
         Cmd::Get(_, tx) => no(tx, e),
+        Cmd::Observe(_, tx) => no(tx, e),
+        Cmd::CancelIf(_, tx) => no(tx, e),
         Cmd::Stats(_, tx) => no(tx, e),
         Cmd::PressureWake(_) => {}
         #[cfg(feature = "snapshot-fault-injection")]

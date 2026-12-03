@@ -30,6 +30,8 @@ struct Job {
     lease_deadline: u64,
     scheduled_at: u64,
     created_at: u64,
+    /// C2.3 (M1) : jeton de naissance local (>= 1), immuable pendant la vie du job, non persisté.
+    birth: u64,
     /// Invalide les entrées périmées des files et des heaps (suppression paresseuse).
     seq: u64,
     /// Longueur d'origine, conservée après la libération du payload d'un job terminal.
@@ -161,6 +163,8 @@ pub struct Shard {
     /// Taille du tas de leases au-delà de laquelle on le compacte (les ACK laissent des entrées périmées).
     leases_compact_at: usize,
     next_seq: u64,
+    /// Prochain jeton de naissance (u64, jamais enroulé : épuisement = refus des créations).
+    next_birth: u64,
     next_reservation: u64,
     /// AD-5 : incarnation du shard (0 = historique/tests ; le moteur n'ouvre un shard qu'avec une incarnation >= 1).
     incarnation: u32,
@@ -225,6 +229,7 @@ impl Shard {
             retention_len: 0,
             leases_compact_at: LEASES_COMPACT_MIN,
             next_seq: 1,
+            next_birth: 1,
             next_reservation: 1,
             incarnation: 0,
             recovered_only: false,
@@ -321,16 +326,17 @@ impl Shard {
             if let Record::Push { job_id, channel_id, priority, max_attempts, created_at, scheduled_at, payload } = rec {
                 self.insert_pushed(job_id, channel_id, priority, max_attempts, created_at, scheduled_at, payload);
             } else {
-                self.apply(&rec);
+                self.apply_unchecked(&rec);
             }
             return;
         }
-        self.apply(&rec);
+        self.apply_unchecked(&rec);
         self.log.push(rec);
     }
 
     #[allow(clippy::too_many_arguments)]
     fn insert_pushed(&mut self, job_id: u128, channel_id: u16, priority: u8, max_attempts: u32, created_at: u64, scheduled_at: u64, payload: Vec<u8>) {
+        let birth = self.alloc_birth().expect("birth_counter_exhausted : refusé en amont par admit_push");
         let job = Job {
             id: job_id,
             channel_id,
@@ -343,6 +349,7 @@ impl Shard {
             lease_deadline: 0,
             scheduled_at,
             created_at,
+            birth,
             seq: 0,
             payload_len: payload.len() as u32,
             payload,
@@ -356,8 +363,70 @@ impl Shard {
         }
     }
 
-    /// Rejoue un enregistrement (récupération). Ne valide rien : le WAL est la source de vérité.
-    pub fn apply(&mut self, rec: &Record) {
+    /// Attribue un jeton de naissance : arithmétique vérifiée, jamais d'enroulement ni de réutilisation.
+    fn alloc_birth(&mut self) -> std::result::Result<u64, String> {
+        let birth = self.next_birth;
+        self.next_birth = birth.checked_add(1).ok_or_else(|| "birth_counter_exhausted".to_string())?;
+        Ok(birth)
+    }
+
+    /// Prépare l'exhaustion : vrai si une création de plus est possible.
+    fn can_alloc_birth(&self) -> bool {
+        self.next_birth.checked_add(1).is_some()
+    }
+
+    #[doc(hidden)]
+    pub fn force_next_birth(&mut self, v: u64) {
+        self.next_birth = v;
+    }
+
+    #[doc(hidden)]
+    pub fn size_of_job() -> usize {
+        std::mem::size_of::<Job>()
+    }
+
+    fn drop_done(&mut self, id: u128) {
+        if let Some(d) = self.done.remove(&Id::new(id)) {
+            if d.created_off == WIDE {
+                self.wide.remove(&Id::new(id));
+            }
+            let c = &mut self.counts.entry(d.channel_id).or_insert([0; STATES])[d.state as usize];
+            *c = c.wrapping_add_signed(-1);
+        }
+    }
+
+    /// Rejoue un enregistrement (récupération). Un Push incompatible avec l'état déjà reconstruit est refusé sans
+    /// aucune mutation (jamais d'écrasement silencieux) ; une réutilisation légitime après purge de la trace terminale
+    /// et la répétition identique d'un Push restent acceptées.
+    pub fn apply(&mut self, rec: &Record) -> std::result::Result<(), String> {
+        if let Record::Push { job_id, channel_id, created_at, payload, .. } = rec {
+            if let Some(j) = self.jobs.get(job_id) {
+                if j.channel_id == *channel_id && j.created_at == *created_at && j.payload == *payload {
+                    return Ok(());
+                }
+                return Err(format!(
+                    "replay_conflict: Push job_id={job_id:#x} channel {channel_id} on an active job of channel {}",
+                    j.channel_id
+                ));
+            }
+            if let Some(d) = self.done.get(&Id::new(*job_id)) {
+                if d.purge_at > *created_at {
+                    return Err(format!(
+                        "replay_conflict: Push job_id={job_id:#x} while its terminal trace (channel {}) is retained until {} > {created_at}",
+                        d.channel_id, d.purge_at
+                    ));
+                }
+                self.drop_done(*job_id);
+            }
+            if !self.can_alloc_birth() {
+                return Err("birth_counter_exhausted".into());
+            }
+        }
+        self.apply_unchecked(rec);
+        Ok(())
+    }
+
+    fn apply_unchecked(&mut self, rec: &Record) {
         match rec {
             Record::Push { job_id, channel_id, priority, max_attempts, created_at, scheduled_at, payload } => {
                 self.insert_pushed(*job_id, *channel_id, *priority, *max_attempts, *created_at, *scheduled_at, payload.clone());
@@ -604,6 +673,9 @@ impl Shard {
     }
 
     fn admit_push(&mut self, req: PushRequest, id: u128, now: u64) -> Result<PushOutcome> {
+        if !self.can_alloc_birth() {
+            return Err(EngineError::new(ErrorCode::Internal, "birth_counter_exhausted"));
+        }
         if self.jobs.len() + self.done.len() >= self.cfg.limits.max_jobs_per_shard {
             return Err(EngineError::new(ErrorCode::Overloaded, "shard job limit reached"));
         }
@@ -782,6 +854,42 @@ impl Shard {
         Ok(())
     }
 
+    /// Lecture sans effet de bord qui rapporte aussi le jeton de naissance (0 pour une trace terminale).
+    pub fn observe(&mut self, job_id: u128, now: u64) -> Result<Observation> {
+        let view = self.get(job_id, now)?;
+        let birth = if self.done.contains_key(&Id::new(job_id)) { 0 } else { self.jobs.get(&job_id).map_or(0, |j| j.birth) };
+        Ok(Observation { view, incarnation: self.incarnation, birth })
+    }
+
+    /// Annulation conditionnée à l'identité observée : comparaison et mutation dans le même tour du shard. Un jeton
+    /// obsolète (autre incarnation, autre naissance, autre channel, job disparu) ne mute jamais.
+    pub fn cancel_if(&mut self, obs: &Observation, now: u64) -> Result<()> {
+        self.tick(now);
+        let job_id = obs.view.job_id;
+        let changed = |why: &str| IdentityError::IdentityChanged.into_engine_error(why);
+        if obs.incarnation != self.incarnation {
+            return Err(changed("shard incarnation differs from the observation"));
+        }
+        let state = match self.jobs.get(&job_id) {
+            Some(j) => {
+                if obs.birth == 0 || j.birth != obs.birth || j.channel_id != obs.view.channel_id {
+                    return Err(changed("job was recreated or replaced since the observation"));
+                }
+                j.state
+            }
+            None => match self.done.get(&Id::new(job_id)) {
+                Some(d) => d.state,
+                None if obs.birth == 0 => return Err(not_found()),
+                None => return Err(changed("observed job no longer exists")),
+            },
+        };
+        if !matches!(state, JobState::Ready | JobState::Scheduled) {
+            return Err(EngineError::new(ErrorCode::InvalidState, format!("cannot cancel a {state:?} job")));
+        }
+        self.commit(Record::Cancel { job_id, at: now });
+        Ok(())
+    }
+
     pub fn stats(&mut self, channel_id: Option<u16>, now: u64) -> Stats {
         self.tick(now);
         let mut s = self.counters;
@@ -869,6 +977,7 @@ impl Shard {
                 lease_deadline: r.u64()?,
                 scheduled_at: r.u64()?,
                 created_at: r.u64()?,
+                birth: 0,
                 seq: r.u64()?,
                 payload_len: 0,
                 payload: Vec::new(),
@@ -897,6 +1006,8 @@ impl Shard {
                     continue;
                 }
             }
+            let mut j = j;
+            j.birth = shard.alloc_birth()?;
             shard.jobs.insert(id, j);
         }
         expiring.sort_unstable();
@@ -1073,6 +1184,7 @@ fn stale() -> EngineError {
 pub const ID_CONFLICT_MSG: &str = "id_conflict: job_id already used in this shard by another channel";
 
 fn id_conflict() -> EngineError {
+    debug_assert!(ID_CONFLICT_MSG.starts_with(IdentityError::IdConflict.prefix()));
     EngineError::new(ErrorCode::BadRequest, ID_CONFLICT_MSG)
 }
 

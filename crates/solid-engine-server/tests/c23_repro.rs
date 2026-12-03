@@ -75,40 +75,313 @@ fn w_dedup_same_channel() {
     s.shutdown();
 }
 
-/// [API] C-2/C-3 : même id sur deux shards ; Get renvoie le premier ; Cancel mute celui du plus petit shard, sans signal d'ambiguïté.
+/// [API] C-2/C-3 (corrigé D4) : même id sur deux shards ; Get et Cancel signalent Ambiguous et ne mutent rien.
 #[test]
 fn w_c3_homonyms_two_shards() {
     let s = Server::start(cfg(60_000)).unwrap();
     let e = s.engine();
     let (k0, k1) = (key_on(1, 0), key_on(1, 1));
-    e.push(req(90, 1, &k1)).unwrap(); // poussé d'abord sur le shard 1
-    e.push(req(90, 1, &k0)).unwrap(); // puis sur le shard 0
-    let g = e.get(90);
-    let c = e.cancel(90);
-    // État par shard : on réclame les jobs restants (ch1) pour savoir lequel a été annulé.
-    let left = e.try_claim(1, 1000).unwrap().map(|c| c.job_id);
-    println!("C23 C3 get={:?} cancel={:?} restant_claimable={:?} (ambiguïté non signalée)", g.as_ref().map(|v| v.state), c, left);
-    assert!(g.is_ok() && c.is_ok(), "témoin : Get et Cancel réussissent malgré deux homonymes");
+    e.push(req(90, 1, &k1)).unwrap();
+    e.push(req(90, 1, &k0)).unwrap();
+    let g = e.get(90).unwrap_err();
+    let c = e.cancel(90).unwrap_err();
+    assert_eq!(IdentityError::of(&g), Some(IdentityError::Ambiguous), "{g:?}");
+    assert_eq!(IdentityError::of(&c), Some(IdentityError::Ambiguous), "{c:?}");
+    assert_ne!(g.code, ErrorCode::NotFound);
+    assert_eq!(e.stats(Some(1)).unwrap().ready, 2, "aucune mutation malgré Cancel ambigu");
     s.shutdown();
 }
 
-/// [API, interleaving modélisé séquentiellement] C-4 : un Cancel d'identité observée atteint un job recréé.
-/// Observation : job A (id 91, ch1). Intercalaire : A annulé, purgé, puis id 91 recréé (job B). Cancel(91) annule B.
+/// [shard] C-4 (corrigé M1) : disparition puis recréation avec même id et même channel ; le jeton obsolète ne mute pas B.
 #[test]
-fn w_c4_cancel_hits_recreated_job() {
-    let s = Server::start(cfg(30)).unwrap();
+fn w_c4_stale_token_after_recreation() {
+    let mut sh = Shard::new(0, Arc::new(cfg(30)));
+    sh.set_incarnation(1);
+    sh.push(req(91, 1, b"k"), 1000).unwrap();
+    let a = sh.observe(91, 1000).unwrap();
+    assert!(a.birth >= 1);
+    sh.cancel_if(&a, 1001).unwrap(); // A disparaît
+    sh.tick(2000); // purge
+    sh.push(req(91, 1, b"k"), 2001).unwrap(); // B : même id, même channel
+    let b = sh.observe(91, 2001).unwrap();
+    assert_ne!(a.birth, b.birth, "recréation = nouveau jeton");
+    let e = sh.cancel_if(&a, 2002).unwrap_err();
+    assert_eq!(IdentityError::of(&e), Some(IdentityError::IdentityChanged), "{e:?}");
+    assert_eq!(sh.get(91, 2002).unwrap().state, JobState::Ready, "B intact");
+    sh.cancel_if(&b, 2003).unwrap();
+}
+
+/// [shard] M1 : le jeton est stable pendant Claim, Extend, NACK/Retry du même job.
+#[test]
+fn w_m1_token_stable_across_transitions() {
+    let mut sh = Shard::new(0, Arc::new(cfg(60_000)));
+    sh.set_incarnation(1);
+    sh.push(req(7, 1, b"k"), 1000).unwrap();
+    let b0 = sh.observe(7, 1000).unwrap().birth;
+    let c = sh.claim(1, 1000, 1001).unwrap().unwrap();
+    let r = Reservation { job_id: 7, reservation_id: c.reservation_id, fencing_token: c.fencing_token };
+    assert_eq!(sh.observe(7, 1002).unwrap().birth, b0);
+    sh.extend_lease(r, 2000, 1003).unwrap();
+    assert_eq!(sh.observe(7, 1004).unwrap().birth, b0);
+    sh.nack(r, NackKind::Retry { delay_ms: Some(0) }, 1005).unwrap();
+    let o = sh.observe(7, 1006).unwrap();
+    assert_eq!((o.birth, o.view.state), (b0, JobState::Ready));
+    // Jetons distincts pour deux créations distinctes.
+    sh.push(req(8, 1, b"k"), 1007).unwrap();
+    assert_ne!(sh.observe(8, 1007).unwrap().birth, b0);
+}
+
+/// [shard] M1 : un jeton émis par une autre incarnation est refusé sans mutation, même si le job existe (rejeu).
+#[test]
+fn w_m1_stale_incarnation() {
+    let c = Arc::new(cfg(60_000));
+    let mut live = Shard::new(0, c.clone());
+    live.set_logging(true);
+    live.set_incarnation(1);
+    live.push(req(9, 1, b"k"), 1000).unwrap();
+    let old = live.observe(9, 1000).unwrap();
+    let log = live.take_log();
+    let mut rep = Shard::new(0, c);
+    for r in &log {
+        rep.apply(r).unwrap();
+    }
+    rep.set_incarnation(2);
+    let e = rep.cancel_if(&old, 1001).unwrap_err();
+    assert_eq!(IdentityError::of(&e), Some(IdentityError::IdentityChanged), "{e:?}");
+    assert_eq!(rep.get(9, 1001).unwrap().state, JobState::Ready);
+    let fresh = rep.observe(9, 1001).unwrap();
+    assert_eq!(fresh.incarnation, 2);
+    rep.cancel_if(&fresh, 1002).unwrap();
+}
+
+/// [shard] M1 : épuisement du compteur : refus propre des créations (aucun effet), jamais d'enroulement ni de réutilisation.
+#[test]
+fn w_m1_counter_exhaustion_no_wrap() {
+    let mut sh = Shard::new(0, Arc::new(cfg(60_000)));
+    sh.set_incarnation(1);
+    sh.force_next_birth(u64::MAX - 1);
+    sh.push(req(1, 1, b"k"), 1000).unwrap();
+    let last = sh.observe(1, 1000).unwrap();
+    assert_eq!(last.birth, u64::MAX - 1);
+    let e = sh.push(req(2, 1, b"k"), 1001).unwrap_err();
+    assert_eq!(e.message, "birth_counter_exhausted");
+    assert!(sh.get(2, 1001).is_err(), "aucun effet");
+    // Le reste du cycle de vie continue de fonctionner.
+    let c = sh.claim(1, 1000, 1002).unwrap().unwrap();
+    sh.ack(Reservation { job_id: 1, reservation_id: c.reservation_id, fencing_token: c.fencing_token }, 1003).unwrap();
+    sh.force_next_birth(u64::MAX);
+    assert_eq!(sh.push(req(3, 1, b"k"), 1004).unwrap_err().message, "birth_counter_exhausted");
+    // Replay : même refus, sans panique.
+    let rec = Record::Push { job_id: 4, channel_id: 1, priority: 0, max_attempts: 3, created_at: 1, scheduled_at: 1, payload: vec![] };
+    assert!(sh.apply(&rec).unwrap_err().contains("birth_counter_exhausted"));
+}
+
+/// [API] Recherche complète vide : NotFound ; un seul résultat : succès ; Cancel mute exactement ce job.
+#[test]
+fn w_sweep_empty_one_and_cancel() {
+    let s = Server::start(cfg(60_000)).unwrap();
+    let e = s.engine();
+    assert_eq!(e.get(555).unwrap_err().code, ErrorCode::NotFound);
+    assert_eq!(e.cancel(555).unwrap_err().code, ErrorCode::NotFound);
+    e.push(req(556, 1, &key_on(1, 1))).unwrap();
+    assert_eq!(e.get(556).unwrap().channel_id, 1);
+    e.cancel(556).unwrap();
+    assert_eq!(e.get(556).unwrap().state, JobState::Cancelled);
+    s.shutdown();
+}
+
+/// [API/concurrence] Homonyme apparu sur un autre shard APRÈS l'observation : non détectable (R-C23-TOCTOU-1, documenté).
+/// Le Cancel conditionnel n'agit que sur l'identité locale observée ; l'homonyme n'est pas touché.
+#[test]
+fn w_toctou_homonym_after_observation() {
+    let s = Server::start(cfg(60_000)).unwrap();
+    let e = s.engine();
+    e.push(req(60, 1, &key_on(1, 0))).unwrap();
+    let (shard, obs) = e.observe_job(60).unwrap();
+    assert_eq!(shard, 0);
+    e.push(req(60, 1, &key_on(1, 1))).unwrap(); // homonyme concurrent sur le shard 1
+    e.cancel_observed(shard, obs).unwrap();
+    assert_eq!(e.stats(Some(1)).unwrap().cancelled, 1);
+    assert_eq!(e.stats(Some(1)).unwrap().ready, 1, "l'homonyme reste intact");
+    s.shutdown();
+}
+
+/// [API/concurrence réelle] Cancel observé contre disparition/recréation même id, même channel, threads et barrière :
+/// jamais de mutation d'un job autre que celui observé (taille de payload = génération).
+#[test]
+fn w_c4_concurrent_cancel_vs_recreate() {
+    use std::sync::Barrier;
+    let s = Server::start(cfg(5)).unwrap();
     let e = s.engine();
     let k = key_on(1, 0);
-    e.push(req(91, 1, &k)).unwrap();
-    let seen = e.get(91).unwrap(); // « observation » de A
-    e.cancel(91).unwrap(); // A disparaît (intercalaire)
-    std::thread::sleep(std::time::Duration::from_millis(80));
-    let _ = e.get(91); // tick : purge de la trace
-    let b = e.push(req(91, 1, &k)).unwrap();
-    let rejected = e.cancel(91); // le Cancel « de A » atteint B
-    let after = e.get(91).unwrap();
-    println!("C23 C4 seen.created_at={} recréé.dup={} cancel={:?} état_final={:?} created_at={}", seen.created_at, b.duplicate, rejected, after.state, after.created_at);
-    assert!(!b.duplicate && rejected.is_ok() && after.created_at != seen.created_at);
+    let mut wrong = 0;
+    let mut stale = 0;
+    for gen in 1..=60usize {
+        let mut r = req(70, 1, &k);
+        r.payload = vec![0; gen];
+        e.push(r).unwrap();
+        let (shard, obs) = e.observe_job(70).unwrap();
+        assert_eq!(obs.view.payload_length as usize, gen);
+        let bar = Arc::new(Barrier::new(2));
+        let (e2, b2) = (e.clone(), bar.clone());
+        let t = std::thread::spawn(move || {
+            b2.wait();
+            // Disparition puis recréation (génération suivante) pendant que l'autre thread annule.
+            let _ = e2.cancel_observed(shard, obs).is_ok();
+        });
+        bar.wait();
+        // Concurrent : annule l'identité observée via un autre chemin, laisse la trace expirer, recrée.
+        let _ = e.cancel(70);
+        t.join().unwrap();
+        std::thread::sleep(std::time::Duration::from_millis(12));
+        let _ = e.get(70);
+        let mut r2 = req(70, 1, &k);
+        r2.payload = vec![0; gen + 1000];
+        e.push(r2).unwrap();
+        // Cancel avec le jeton de la génération gen : doit être refusé (jeton obsolète) et ne pas toucher la génération gen+1000.
+        match e.cancel_observed(shard, obs) {
+            Err(x) if IdentityError::of(&x) == Some(IdentityError::IdentityChanged) => stale += 1,
+            Err(_) => {}
+            Ok(()) => wrong += 1,
+        }
+        let v = e.get(70).unwrap();
+        assert_eq!(v.state, JobState::Ready, "la recréation n'a pas été annulée (gen {gen})");
+        e.cancel(70).unwrap();
+        std::thread::sleep(std::time::Duration::from_millis(12));
+        let _ = e.get(70);
+    }
+    println!("C23 C4-concurrent stale_refus={stale} mutations_sur_mauvais_job={wrong}");
+    assert_eq!(wrong, 0);
+    s.shutdown();
+}
+
+/// [API] ACK/NACK/Extend avec homonymes sur deux shards : chaque réservation agit sur son propre shard.
+#[test]
+fn w_reservations_with_homonyms() {
+    let s = Server::start(cfg(60_000)).unwrap();
+    let e = s.engine();
+    e.push(req(61, 1, &key_on(1, 0))).unwrap();
+    e.push(req(61, 1, &key_on(1, 1))).unwrap();
+    let mut rs = Vec::new();
+    while let Some(c) = e.try_claim(1, 5000).unwrap() {
+        rs.push(Reservation { job_id: c.job_id, reservation_id: c.reservation_id, fencing_token: c.fencing_token });
+    }
+    assert_eq!(rs.len(), 2);
+    e.ack(rs[0]).unwrap();
+    e.extend_lease(rs[1], 1000).unwrap();
+    e.nack(rs[1], NackKind::Retry { delay_ms: Some(0) }).unwrap();
+    let st = e.stats(Some(1)).unwrap();
+    assert_eq!((st.completed, st.ready), (1, 1));
+    assert!(e.ack(rs[0]).is_err(), "réservation consommée");
+    s.shutdown();
+}
+
+/// [shard] Réutilisation légitime après expiration de la trace terminale, y compris avec un autre channel : le rejeu l'accepte.
+#[test]
+fn w_legit_reuse_other_channel_replays() {
+    let c = Arc::new(cfg(30));
+    let mut live = Shard::new(0, c.clone());
+    live.set_logging(true);
+    live.set_incarnation(1);
+    live.push(req(5, 1, b"k"), 1000).unwrap();
+    let cl = live.claim(1, 1000, 1001).unwrap().unwrap();
+    live.ack(Reservation { job_id: 5, reservation_id: cl.reservation_id, fencing_token: cl.fencing_token }, 1002).unwrap();
+    assert!(live.push(req(5, 2, b"k"), 1010).is_err(), "pendant la rétention : conflit");
+    live.tick(1500);
+    assert!(!live.push(req(5, 2, b"k"), 1501).unwrap().duplicate);
+    let log = live.take_log();
+    let mut rep = Shard::new(0, c);
+    for r in &log {
+        rep.apply(r).expect("séquence historiquement valide");
+    }
+    assert_eq!(rep.get(5, 1501).unwrap().channel_id, 2);
+}
+
+/// [shard, ART] Récupération incohérente : refus sans aucune mutation (données préservées).
+#[test]
+fn w_c6_artificial_refused() {
+    let mut rep = Shard::new(0, Arc::new(cfg(60_000)));
+    let p = |ch| Record::Push { job_id: 6, channel_id: ch, priority: 0, max_attempts: 3, created_at: 10, scheduled_at: 10, payload: vec![ch as u8] };
+    rep.apply(&p(1)).unwrap();
+    rep.apply(&p(1)).unwrap(); // répétition identique : ignorée
+    let e = rep.apply(&p(2)).unwrap_err();
+    assert!(e.starts_with("replay_conflict"), "{e}");
+    assert_eq!(rep.get(6, 11).unwrap().channel_id, 1, "le job d'origine est intact");
+    assert_eq!(rep.sizes()[0], 1);
+}
+
+/// [storage, ART] Le refus remonte jusqu'à `recover_shard` (ouverture refusée) ; WAL inchangé sur disque.
+#[test]
+fn w_c6_artificial_wal_refuses_open() {
+    use solid_engine_storage::{recover_shard, StorageError};
+    let dir = std::env::temp_dir().join(format!("c23-c6-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    let mut c = cfg(60_000);
+    c.storage.durability = Durability::Balanced;
+    let c = Arc::new(c);
+    {
+        let (_sh, mut wal) = recover_shard(&dir, 0, c.clone()).unwrap();
+        let p = |ch| Record::Push { job_id: 6, channel_id: ch, priority: 0, max_attempts: 3, created_at: 10, scheduled_at: 10, payload: vec![ch as u8] };
+        wal.append(&[p(1), p(2)]).unwrap();
+    }
+    let snap = |d: &std::path::Path| {
+        let mut v: Vec<_> = std::fs::read_dir(d).unwrap().map(|e| e.unwrap().path()).collect();
+        v.sort();
+        v.into_iter().map(|p| (p.clone(), std::fs::read(p).unwrap())).collect::<Vec<_>>()
+    };
+    let before = snap(&dir);
+    match recover_shard(&dir, 0, c.clone()) {
+        Err(StorageError::Corrupt(m)) => assert!(m.contains("replay refused"), "{m}"),
+        Err(e) => panic!("{e}"),
+        Ok(_) => panic!("ouverture acceptée malgré l'incohérence"),
+    }
+    assert_eq!(snap(&dir), before, "aucune réparation destructive");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// [shard] Snapshot : les jetons sont réattribués (u64, uniques) et un Cancel conditionnel fonctionne après restauration.
+#[test]
+fn w_snapshot_restore_births() {
+    let c = Arc::new(cfg(60_000));
+    let mut sh = Shard::new(0, c.clone());
+    sh.set_incarnation(1);
+    for i in 1..=5u128 {
+        sh.push(req(i, 1, b"k"), 1000).unwrap();
+    }
+    let data = sh.encode_snapshot();
+    let mut r = Shard::from_snapshot(0, c, &data).unwrap();
+    r.set_incarnation(2);
+    let mut births: Vec<u64> = (1..=5u128).map(|i| r.observe(i, 1001).unwrap().birth).collect();
+    births.sort();
+    births.dedup();
+    assert_eq!(births.len(), 5);
+    assert!(births.iter().all(|b| *b >= 1));
+    let o = r.observe(3, 1001).unwrap();
+    r.cancel_if(&o, 1002).unwrap();
+}
+
+/// [API] Shard bloqué (non répondant) : la recherche se termine dans l'échéance, erreur technique, aucune mutation.
+#[cfg(feature = "snapshot-fault-injection")]
+#[test]
+fn w_sweep_stalled_shard_terminates() {
+    use std::sync::atomic::Ordering::SeqCst;
+    let s = Server::start(cfg(60_000)).unwrap();
+    let e = s.engine();
+    e.push(req(80, 1, &key_on(1, 1))).unwrap();
+    solid_engine_server::engine::SWEEP_TIMEOUT_MS.store(300, SeqCst);
+    let gate = e.stall_shard(0);
+    let t = std::time::Instant::now();
+    let g = e.get(80);
+    let c = e.cancel(80);
+    let miss = e.get(81);
+    let dt = t.elapsed();
+    gate.release();
+    solid_engine_server::engine::SWEEP_TIMEOUT_MS.store(5000, SeqCst);
+    println!("C23 stall get={:?} cancel={:?} miss={:?} dt={:?}", g.as_ref().map_err(|x| x.code), c.as_ref().map_err(|x| x.code), miss.as_ref().map_err(|x| x.code), dt);
+    assert!(g.is_err() && c.is_err() && miss.is_err());
+    assert!(g.unwrap_err().code != ErrorCode::NotFound && miss.unwrap_err().code != ErrorCode::NotFound);
+    assert!(dt < std::time::Duration::from_secs(3));
+    assert_eq!(e.get(80).unwrap().state, JobState::Ready, "aucune mutation");
     s.shutdown();
 }
 
@@ -132,7 +405,7 @@ fn w_c6_replay_legit_reuse() {
     println!("C23 C6 wal={:?}", log.iter().map(|r| r.record_type()).collect::<Vec<_>>());
     let mut rep = Shard::new(0, c.clone());
     for r in &log {
-        rep.apply(r);
+        rep.apply(r).expect("séquence historiquement valide");
     }
     let before = rep.sizes()[0];
     let v_pre = rep.get(5, t0 + 501).unwrap(); // lecture avant finish_recovery (tick à t0+501 : done déjà purgé)
@@ -142,18 +415,6 @@ fn w_c6_replay_legit_reuse() {
     println!("C23 C6 entrées(jobs+done)_avant_finish={before} état_get_t0+501={:?} état_final={:?}", v_pre.state, v.state);
     // Résultat attendu d'un moteur cohérent : un seul job Ready/Retry-able (réutilisation), pas d'état Completed hérité.
     assert!(v.state != JobState::Completed, "témoin inverse : si Completed, l'identité active a été masquée par done");
-}
-
-/// [ART] C-6 : WAL artificiel avec deux Push homonymes actifs de channels différents. NE démontre PAS un défaut du moteur nominal.
-#[test]
-fn w_c6_artificial_overwrite() {
-    let mut rep = Shard::new(0, Arc::new(cfg(60_000)));
-    let p = |ch| Record::Push { job_id: 6, channel_id: ch, priority: 0, max_attempts: 3, created_at: 10, scheduled_at: 10, payload: vec![ch as u8] };
-    rep.apply(&p(1));
-    rep.apply(&p(2));
-    let v = rep.get(6, 11).unwrap();
-    println!("C23 C6-ART channel_final={} (le job ch1 a disparu sans erreur)", v.channel_id);
-    assert_eq!(v.channel_id, 2);
 }
 
 /// [API/lecture] C-5 : différence absence certaine / observé / incomplet. Un shard sain contient l'id : Ok malgré un shard indisponible
@@ -178,11 +439,14 @@ fn w_c5_unavailable_shard() {
         assert!(t.elapsed().as_secs() < 15);
         std::thread::sleep(std::time::Duration::from_millis(5));
     }
-    let found = e.get(95).map(|v| v.job_id);
-    let absent = e.get(96).map(|v| v.job_id);
-    println!("C23 C5 present={:?} absent={:?}", found, absent.as_ref().map_err(|x| x.code));
-    assert!(found.is_ok(), "témoin : succès « certain » malgré shard 0 indisponible");
-    assert!(absent.is_err() && absent.unwrap_err().code != ErrorCode::NotFound, "absent : erreur technique, pas NotFound (correct)");
+    let found = e.get(95);
+    let absent = e.get(96);
+    let cancel = e.cancel(95);
+    println!("C23 C5 present={:?} absent={:?} cancel={:?}", found.as_ref().map_err(|x| x.code), absent.as_ref().map_err(|x| x.code), cancel.as_ref().map_err(|x| x.code));
+    // Recherche incomplète : jamais de succès « certain », jamais de NotFound, aucune mutation.
+    assert!(found.is_err() && found.unwrap_err().code != ErrorCode::NotFound);
+    assert!(absent.is_err() && absent.unwrap_err().code != ErrorCode::NotFound);
+    assert!(cancel.is_err());
     s.shutdown();
 }
 
