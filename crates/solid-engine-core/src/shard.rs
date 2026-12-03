@@ -553,7 +553,15 @@ impl Shard {
             return Err(EngineError::new(ErrorCode::PayloadTooLarge, "payload exceeds max_payload_bytes"));
         }
         let id = if req.job_id == 0 { self.generate_id(now) } else { req.job_id };
-        if self.jobs.contains_key(&id) || self.done.contains_key(&Id::new(id)) {
+        // C2.3 D2-locale : un id connu (actif ou trace retenue) n'est un doublon que dans le même channel ; sinon conflit, sans effet.
+        let known = match self.jobs.get(&id) {
+            Some(j) => Some(j.channel_id),
+            None => self.done.get(&Id::new(id)).map(|d| d.channel_id),
+        };
+        if let Some(ch) = known {
+            if ch != req.channel_id {
+                return Err(id_conflict());
+            }
             return Ok(PushOutcome { job_id: id, duplicate: true });
         }
         self.admit_push(req, id, now)
@@ -1059,6 +1067,13 @@ impl Shard {
 
 fn stale() -> EngineError {
     EngineError::new(ErrorCode::StaleReservation, "reservation is no longer active")
+}
+
+/// Encodage provisoire (arbitrage D7) : aucun nouveau code sur le fil ; `BadRequest` avec un préfixe de message stable.
+pub const ID_CONFLICT_MSG: &str = "id_conflict: job_id already used in this shard by another channel";
+
+fn id_conflict() -> EngineError {
+    EngineError::new(ErrorCode::BadRequest, ID_CONFLICT_MSG)
 }
 
 fn not_found() -> EngineError {
