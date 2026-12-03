@@ -1252,19 +1252,28 @@ impl Engine {
         }
         drop(tx);
         let (mut jobs, mut full, mut error) = (Vec::with_capacity(max), false, None);
+        let mut local_over = false;
         for (want, r) in rx {
             match r {
                 Ok(mut got) => {
                     full |= got.len() == want;
                     jobs.append(&mut got);
                 }
-                Err(e) => note_sweep_error(&mut error, e),
+                Err(e) => {
+                    local_over |= is_claim_too_large(&e);
+                    note_sweep_error(&mut error, e)
+                }
             }
         }
         if jobs.is_empty() {
-            return error.map_or(Ok(jobs), Err);
+            // Un refus de budget local (part = budget / n) n'est pas une preuve que le job ne tient pas dans le budget
+            // total : on le réexamine séquentiellement avec le budget entier avant de rendre PayloadTooLarge.
+            return match error {
+                Some(e) if local_over => self.try_claim_many_within(channel_id, lease_ms, max, budget),
+                e => e.map_or(Ok(jobs), Err),
+            };
         }
-        if full && jobs.len() < max {
+        if (full || local_over) && jobs.len() < max {
             let left = budget.saturating_sub(claimed_cost_sum(&jobs));
             if let Ok(mut more) = self.try_claim_many_within(channel_id, lease_ms, max - jobs.len(), left) {
                 jobs.append(&mut more);
