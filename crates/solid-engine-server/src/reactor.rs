@@ -758,6 +758,12 @@ impl Reactor {
             c.closing |= close;
             return;
         }
+        if let Ok(Request::GetCapabilities) = &decoded {
+            // Lecture pure, répondue sans passer par un shard ; ce chemin n'a pas de Subscribe/Dispatch.
+            let resp = crate::net::capabilities_response(engine.config(), self.max_body, false);
+            let _ = write_frame(&mut c.out, &resp.to_frame(ty, rid));
+            return;
+        }
         if let (Some(_), Ok(req)) = (&self.direct, &decoded) {
             match req {
                 Request::Subscribe { channel_id, lease_ms, credits } => {
@@ -806,6 +812,7 @@ impl Reactor {
                 ref r if failed.is_some() && is_mutation(r) => Response::Error(failed.clone().unwrap()),
                 Request::Ping => Response::Pong,
                 Request::Auth(_) => Response::Authed,
+                Request::GetCapabilities => crate::net::capabilities_response(engine.config(), self.max_body, false),
                 Request::PushJob(p) => {
                     if p.job_id == 0 {
                         to_response(shard.push_auto(p, now, auto_ids(&mut *next_id)).map(Response::Push))

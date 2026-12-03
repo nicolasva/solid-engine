@@ -57,10 +57,47 @@ pub enum Request {
     Subscribe { channel_id: u16, lease_ms: u32, credits: u32 },
     /// Ajoute des crédits à la souscription. Sans réponse : le serveur ne répond jamais à un Credit.
     Credit { credits: u32 },
+    /// Lecture pure des capacités de cette connexion : aucune mutation, aucun WAL, rejouable.
+    GetCapabilities,
+}
+
+/// Identifiants de capacités (C2.4-b). Un client ignore les identifiants qu'il ne connaît pas.
+pub mod cap {
+    pub const MAX_REQUEST_BODY: u16 = 1;
+    pub const MAX_PAYLOAD: u16 = 2;
+    pub const MAX_RESPONSE_BODY: u16 = 3;
+    pub const MAX_PUSH_BATCH: u16 = 4;
+    pub const MAX_CLAIM_BATCH: u16 = 5;
+    pub const MAX_ACK_BATCH: u16 = 6;
+    /// Masque : bit 0 = identité legacy u16, bit 1 = identité exacte u32.
+    pub const CHANNEL_IDENTITY_MODES: u16 = 7;
+    pub const LEGACY_ENABLED: u16 = 8;
+    pub const ENRICHED_OPS: u16 = 9;
+    pub const DISPATCH: u16 = 10;
+    pub const STATUS_UNSUPPORTED: u8 = 0;
+    pub const STATUS_SUPPORTED: u8 = 1;
+}
+
+/// Une capacité annoncée. `status` est transmis tel quel ; une valeur inconnue du client vaut « indéterminé ».
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct CapabilityEntry {
+    pub id: u16,
+    pub status: u8,
+    pub value: u64,
+}
+
+/// Réponse à `GetCapabilities`. `instance` : jeton aléatoire de 128 bits tiré au démarrage du serveur (0 = non fourni).
+/// Comparaison d'égalité seulement ; identité **probabiliste**, jamais une garantie d'unicité ni une preuve de durabilité.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Capabilities {
+    pub proto_version: u16,
+    pub instance: u128,
+    pub entries: Vec<CapabilityEntry>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Response {
+    Capabilities(Capabilities),
     Subscribed,
     /// Trame poussée (type `msg::DISPATCH`), jamais une réponse à une requête.
     Dispatch(Vec<ClaimedJob>),
@@ -207,6 +244,7 @@ impl Request {
             Self::PushBatch(_) => msg::PUSH_BATCH,
             Self::Subscribe { .. } => msg::SUBSCRIBE,
             Self::Credit { .. } => msg::CREDIT,
+            Self::GetCapabilities => msg::GET_CAPABILITIES,
         }
     }
 
@@ -272,6 +310,7 @@ impl Request {
                 b.put_u32(*credits);
             }
             Self::Credit { credits } => b.put_u32(*credits),
+            Self::GetCapabilities => {}
         }
         b
     }
@@ -338,6 +377,7 @@ impl Request {
             }
             msg::SUBSCRIBE => Self::Subscribe { channel_id: r.u16()?, lease_ms: r.u32()?, credits: r.u32()? },
             msg::CREDIT => Self::Credit { credits: r.u32()? },
+            msg::GET_CAPABILITIES => Self::GetCapabilities,
             _ => return Err(ProtocolError::Malformed("unknown message type")),
         };
         r.finish()?;
@@ -383,6 +423,16 @@ impl Response {
                 b.put_u64(j.scheduled_at);
                 b.put_u64(j.created_at);
                 b.put_u32(j.payload_length);
+            }
+            Self::Capabilities(c) => {
+                b.put_u16(c.proto_version);
+                b.put_u128(c.instance);
+                b.put_u16(c.entries.len() as u16);
+                for e in &c.entries {
+                    b.put_u16(e.id);
+                    b.push(e.status);
+                    b.put_u64(e.value);
+                }
             }
             Self::Wait { available } => b.push(*available as u8),
             Self::Stats(s) => {
@@ -515,6 +565,18 @@ impl Response {
                     }
                 }
                 msg::SUBSCRIBE => Self::Subscribed,
+                msg::GET_CAPABILITIES => {
+                    let (proto_version, instance, n) = (r.u16()?, r.u128()?, r.u16()? as usize);
+                    // 11 octets par entrée.
+                    if n > body.len() / 11 {
+                        return Err(ProtocolError::Malformed("capability count exceeds body"));
+                    }
+                    let mut entries = Vec::with_capacity(n);
+                    for _ in 0..n {
+                        entries.push(CapabilityEntry { id: r.u16()?, status: r.u8()?, value: r.u64()? });
+                    }
+                    Self::Capabilities(Capabilities { proto_version, instance, entries })
+                }
                 msg::PUSH_BATCH => {
                     let n = r.u32()? as usize;
                     if n > body.len() {

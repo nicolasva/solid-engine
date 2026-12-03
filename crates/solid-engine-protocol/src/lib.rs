@@ -10,7 +10,7 @@ mod codec;
 mod message;
 
 pub use codec::{append_frame, read_frame, write_frame, write_pending_and_frame, Frame, ProtocolError, HEADER_LEN, MAGIC, VERSION};
-pub use message::{DispatchBody, Request, Response};
+pub use message::{cap, Capabilities, CapabilityEntry, DispatchBody, Request, Response};
 
 pub mod msg {
     pub const PING: u8 = 1;
@@ -32,6 +32,8 @@ pub mod msg {
     pub const DISPATCH: u8 = 16;
     /// Publie plusieurs jobs en une requête ; un résultat par job dans la réponse.
     pub const PUSH_BATCH: u8 = 17;
+    /// C2.4-b : lecture pure des capacités annoncées par le serveur pour cette connexion (corps de requête vide).
+    pub const GET_CAPABILITIES: u8 = 18;
     pub const RESPONSE_BIT: u8 = 0x80;
     pub const ERROR: u8 = 0xFF;
 }
