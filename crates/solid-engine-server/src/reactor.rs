@@ -776,24 +776,18 @@ impl Reactor {
                 ref r if failed.is_some() && is_mutation(r) => Response::Error(failed.clone().unwrap()),
                 Request::Ping => Response::Pong,
                 Request::Auth(_) => Response::Authed,
-                Request::PushJob(mut p) => {
+                Request::PushJob(p) => {
                     if p.job_id == 0 {
-                        *next_id += 1;
-                        p.job_id = *next_id;
+                        to_response(shard.push_auto(p, now, auto_ids(&mut *next_id)).map(Response::Push))
+                    } else {
+                        to_response(shard.push(p, now).map(Response::Push))
                     }
-                    to_response(shard.push(p, now).map(Response::Push))
                 }
                 Request::PushBatch(ps) => match crate::net::push_batch_too_large(ps.len()) {
                     Some(e) => Response::Error(e),
                     None => Response::PushBatch(
                         ps.into_iter()
-                            .map(|mut p| {
-                                if p.job_id == 0 {
-                                    *next_id += 1;
-                                    p.job_id = *next_id;
-                                }
-                                shard.push(p, now)
-                            })
+                            .map(|p| if p.job_id == 0 { shard.push_auto(p, now, auto_ids(&mut *next_id)) } else { shard.push(p, now) })
                             .collect(),
                     ),
                 },
@@ -1124,6 +1118,20 @@ impl Reactor {
     }
 }
 
+const AUTO_COUNTER_MASK: u128 = (1 << 60) - 1;
+
+/// Générateur d'identifiants automatiques du réacteur direct : pré-incrément du compteur 60 bits, jamais de wrap
+/// (None une fois le compteur épuisé : le Push est alors refusé).
+fn auto_ids(next_id: &mut u128) -> impl FnMut() -> Option<u128> + '_ {
+    move || {
+        if *next_id & AUTO_COUNTER_MASK == AUTO_COUNTER_MASK {
+            return None;
+        }
+        *next_id += 1;
+        Some(*next_id)
+    }
+}
+
 struct Direct {
     shard: solid_engine_core::shard::Shard,
     durable: Option<crate::engine::Durable>,
@@ -1152,12 +1160,14 @@ fn direct_shard(engine: &Arc<Engine>, reactors: usize, index: usize, shared: &Sh
     assert!(reactors == engine.shard_count(), "REACTOR_DIRECT : un réacteur par shard");
     let (shard, durable, mailbox) = engine.take_direct(index).expect("shard direct indisponible");
     mailbox.set_wake_fd(shared.efd);
+    // AD-5/AS-1 : (index+1) sur 28 bits, incarnation du shard sur 40 bits (32 utilisés), compteur local sur 60 bits.
+    let next_id = ((index as u128 + 1) << 100) | ((shard.incarnation() as u128) << 60);
     Some(std::cell::RefCell::new(Direct {
         shard,
         durable,
         failed: None,
         pending: Vec::new(),
-        next_id: ((index as u128 + 1) << 100) | 1,
+        next_id,
         index,
         mailbox,
         waiters: Vec::new(),

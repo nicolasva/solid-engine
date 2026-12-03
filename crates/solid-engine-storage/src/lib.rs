@@ -25,6 +25,7 @@ use std::sync::Arc;
 use std::time::Instant;
 
 pub mod dirsync;
+pub mod incarnation;
 use dirsync::DirSyncClock;
 use solid_engine_core::capacity::SyncProof;
 
@@ -1910,14 +1911,28 @@ pub(crate) fn recover_shard_with(
     decode_fallback: bool,
     skip_unneeded: bool,
 ) -> Result<(Shard, Wal), StorageError> {
+    recover_shard_impl(dir, shard_id, cfg, now, decode_fallback, skip_unneeded, false)
+}
+
+/// Chemin du moteur (AD-5) : comme `recover_shard`, mais établit durablement l'incarnation du shard (fichier
+/// `INCARNATION`) après la lecture de l'état et avant toute écriture de récupération. Le shard retourné porte une
+/// incarnation >= 1 ; toute erreur laisse le shard fermé.
+pub fn recover_shard_durable(dir: &Path, shard_id: u16, cfg: Arc<Config>) -> Result<(Shard, Wal), StorageError> {
+    let two_generations = retain_generations_from_env()? >= 2;
+    recover_shard_impl(dir, shard_id, cfg, solid_engine_core::now_ms(), two_generations, two_generations && !test_skip_disabled(), true)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn recover_shard_impl(
+    dir: &Path,
+    shard_id: u16,
+    cfg: Arc<Config>,
+    now: u64,
+    decode_fallback: bool,
+    skip_unneeded: bool,
+    establish_incarnation: bool,
+) -> Result<(Shard, Wal), StorageError> {
     fs::create_dir_all(dir)?;
-    // Les `.tmp` sont des snapshots interrompus : ils n'ont jamais été visibles.
-    for entry in fs::read_dir(dir)? {
-        let path = entry?.path();
-        if path.extension().is_some_and(|e| e == "tmp") {
-            fs::remove_file(path)?;
-        }
-    }
     let max_payload = cfg.limits.max_payload_bytes + 4096;
 
     let mut chosen: Option<(u64, Shard)> = None;
@@ -2005,6 +2020,22 @@ pub(crate) fn recover_shard_with(
             return corrupt(format!("no valid snapshot: {}", snapshot_errors.join("; ")))
         }
         _ => {}
+    }
+
+    // AD-5 / E.3 : l'état est lu et validé ; l'incarnation est établie durablement avant la moindre écriture de
+    // récupération (nettoyage des .tmp, réparation de queue, ouverture du WAL, invalidation des réservations).
+    if establish_incarnation {
+        let ev = incarnation::Evidence { had_state: expected > 1, max_fence_inc: shard.max_fence_incarnation() };
+        let (inc, origin) = incarnation::establish(dir, shard_id, &ev)?;
+        shard.set_incarnation(inc);
+        eprintln!("shard {shard_id}: incarnation {inc} établie durablement ({origin:?})");
+    }
+    // Les `.tmp` sont des snapshots interrompus : ils n'ont jamais été visibles.
+    for entry in fs::read_dir(dir)? {
+        let path = entry?.path();
+        if path.extension().is_some_and(|e| e == "tmp") {
+            fs::remove_file(path)?;
+        }
     }
 
     let (file, segment_first_seq, segment_bytes) = match last_valid {

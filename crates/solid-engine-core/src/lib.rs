@@ -3,6 +3,7 @@
 pub mod capacity;
 pub mod config;
 mod done_table;
+pub mod incarnation;
 pub mod record;
 pub mod shard;
 

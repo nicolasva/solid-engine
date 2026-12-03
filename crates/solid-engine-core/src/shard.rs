@@ -8,7 +8,9 @@ use std::sync::Arc;
 
 const STATES: usize = 6;
 const RETENTION_SLOT_SHIFT: u32 = 7;
-const RESERVATION_MASK: u64 = (1 << 48) - 1;
+use crate::incarnation::{next_fence, RESERVATION_MASK};
+
+const AUTO_ID_ATTEMPTS: usize = 16;
 
 struct Job {
     id: u128,
@@ -154,6 +156,8 @@ pub struct Shard {
     leases_compact_at: usize,
     next_seq: u64,
     next_reservation: u64,
+    /// AD-5 : incarnation du shard (0 = historique/tests ; le moteur n'ouvre un shard qu'avec une incarnation >= 1).
+    incarnation: u32,
     rng: u64,
     counters: Stats,
     became_ready: bool,
@@ -207,6 +211,7 @@ impl Shard {
             leases_compact_at: LEASES_COMPACT_MIN,
             next_seq: 1,
             next_reservation: 1,
+            incarnation: 0,
             rng: 0x9E37_79B9_7F4A_7C15 ^ ((id as u64 + 1) << 32) ^ now_ms(),
             counters: Stats::default(),
             became_ready: false,
@@ -216,6 +221,36 @@ impl Shard {
             pressure: None,
             tickets: Tickets { n: 0, bytes: 0, ctl: None },
         }
+    }
+
+    /// AD-5 : fixe l'incarnation (>= 1). À appeler une fois, après la preuve d'établissement (durable) ou le tirage
+    /// Memory, avant toute admission.
+    pub fn set_incarnation(&mut self, inc: u32) {
+        assert!(inc >= 1, "incarnation 0 réservée aux tokens historiques");
+        self.incarnation = inc;
+    }
+
+    pub fn incarnation(&self) -> u32 {
+        self.incarnation
+    }
+
+    /// Memory : base aléatoire du compteur de réservation, dans [1, 2^47). Refusée si le shard a déjà attribué ou
+    /// récupéré une réservation.
+    pub fn seed_reservation_counter(&mut self, base: u64) {
+        assert!(self.next_reservation == 1 && (1..(1 << 47)).contains(&base));
+        self.next_reservation = base;
+    }
+
+    /// Plus grande incarnation observée dans les tokens (jobs actifs et terminés) : sert à l'établissement durable.
+    pub fn max_fence_incarnation(&self) -> u32 {
+        let active = self.jobs.values().map(|j| crate::incarnation::token_incarnation(j.fencing_token)).max().unwrap_or(0);
+        let done = self.done.iter().map(|(_, d)| crate::incarnation::token_incarnation(d.fencing_token)).max().unwrap_or(0);
+        active.max(done)
+    }
+
+    /// Vrai si le shard ne contient aucun job (récupéré ou non).
+    pub fn is_empty(&self) -> bool {
+        self.jobs.is_empty() && self.done.len() == 0
     }
 
     /// Active l'émission des enregistrements WAL (désactivée en mode mémoire et pendant le replay).
@@ -492,6 +527,29 @@ impl Shard {
         if self.jobs.contains_key(&id) || self.done.contains_key(&Id::new(id)) {
             return Ok(PushOutcome { job_id: id, duplicate: true });
         }
+        self.admit_push(req, id, now)
+    }
+
+    /// Push d'un job sans identifiant : `next` fournit les identifiants candidats (None = épuisé). Un candidat déjà connu
+    /// (actif ou terminé) est écarté, jamais déclaré doublon ; au plus `AUTO_ID_ATTEMPTS` candidats sont essayés.
+    pub fn push_auto(&mut self, req: PushRequest, now: u64, mut next: impl FnMut() -> Option<u128>) -> Result<PushOutcome> {
+        self.tick(now);
+        if req.payload.len() > self.cfg.limits.max_payload_bytes {
+            return Err(EngineError::new(ErrorCode::PayloadTooLarge, "payload exceeds max_payload_bytes"));
+        }
+        for _ in 0..AUTO_ID_ATTEMPTS {
+            let Some(id) = next() else {
+                return Err(EngineError::new(ErrorCode::Internal, "auto_id_counter_exhausted"));
+            };
+            if id == 0 || self.jobs.contains_key(&id) || self.done.contains_key(&Id::new(id)) {
+                continue;
+            }
+            return self.admit_push(req, id, now);
+        }
+        Err(EngineError::new(ErrorCode::Internal, "auto_id_collisions"))
+    }
+
+    fn admit_push(&mut self, req: PushRequest, id: u128, now: u64) -> Result<PushOutcome> {
         if self.jobs.len() + self.done.len() >= self.cfg.limits.max_jobs_per_shard {
             return Err(EngineError::new(ErrorCode::Overloaded, "shard job limit reached"));
         }
@@ -543,10 +601,18 @@ impl Shard {
         self.tick(now);
         let lease_ms = if lease_ms == 0 { self.cfg.jobs.default_lease_ms } else { lease_ms }
             .min(self.cfg.jobs.max_lease_ms);
+        // Refus avant tout effet : le compteur de réservation ne wrappe jamais.
+        if self.next_reservation > RESERVATION_MASK {
+            return Err(EngineError::new(ErrorCode::Internal, "reservation_counter_exhausted"));
+        }
         let Some(id) = self.pop_ready(channel_id) else { return Ok(None) };
 
-        let reservation_id = ((self.id as u64) << 48) | (self.next_reservation & RESERVATION_MASK);
-        let fencing_token = self.jobs[&id].fencing_token + 1;
+        let Ok(fencing_token) = next_fence(self.jobs[&id].fencing_token, self.incarnation) else {
+            // Le job redevient prêt sans record ni changement d'état : aucune réservation n'est créée.
+            self.make_ready(id);
+            return Err(EngineError::new(ErrorCode::Internal, "fencing_epoch_exhausted"));
+        };
+        let reservation_id = ((self.id as u64) << 48) | self.next_reservation;
         let lease_deadline = now + lease_ms as u64;
         self.commit(Record::Claim { job_id: id, reservation_id, fencing_token, lease_deadline });
         let job = &self.jobs[&id];
@@ -892,7 +958,7 @@ impl Shard {
     fn generate_id(&mut self, now: u64) -> u128 {
         loop {
             let id = ((self.next_rand() as u128) << 64) | (self.next_rand() ^ now) as u128;
-            if id != 0 && !self.jobs.contains_key(&id) {
+            if id != 0 && !self.jobs.contains_key(&id) && !self.done.contains_key(&Id::new(id)) {
                 return id;
             }
         }
@@ -1148,5 +1214,105 @@ mod tests {
         }
         assert_eq!(r.get(1, late + 1000).unwrap_err().code, ErrorCode::NotFound);
         assert!(r.wide.is_empty());
+    }
+
+    // ---- C2.1 : incarnation, compteurs, identifiants automatiques ----
+
+    #[test]
+    fn c21_old_reservation_rejected_across_incarnations_without_mutation() {
+        // Deux « démarrages » sans record Claim : mêmes job, même compteur de réservation, incarnations différentes.
+        for op in 0..4 {
+            let mut old = shard_with(|_| {});
+            old.set_incarnation(1);
+            old.push(push(7, 0, 0), 0).unwrap();
+            let t1 = old.claim(1, 60_000, 0).unwrap().unwrap();
+            let mut new = shard_with(|_| {});
+            new.set_incarnation(2);
+            new.push(push(7, 0, 0), 0).unwrap();
+            let t2 = new.claim(1, 60_000, 0).unwrap().unwrap();
+            assert_eq!(t1.reservation_id, t2.reservation_id, "précondition : même réservation (compteur identique)");
+            assert_ne!(t1.fencing_token, t2.fencing_token);
+            assert_eq!(t2.fencing_token >> 32, 2);
+            let before = new.get(7, 1).unwrap();
+            let r = match op {
+                0 => new.ack(res(&t1), 1),
+                1 => new.nack(res(&t1), NackKind::Retry { delay_ms: Some(0) }, 1),
+                2 => new.nack(res(&t1), NackKind::Fail, 1),
+                _ => new.extend_lease(res(&t1), 120_000, 1).map(|_| ()),
+            };
+            assert_eq!(r.unwrap_err().code, ErrorCode::StaleReservation);
+            let after = new.get(7, 1).unwrap();
+            assert_eq!((before.state, before.attempts, before.fencing_token), (after.state, after.attempts, after.fencing_token));
+            assert_eq!(before.state, JobState::Claimed);
+            new.ack(res(&t2), 2).unwrap();
+        }
+    }
+
+    #[test]
+    fn c21_fence_and_reservation_exhaustion_refuse_before_effect() {
+        let mut s = shard_with(|c| c.jobs.default_max_attempts = u32::MAX);
+        s.set_incarnation(1);
+        s.push(push(1, 0, 0), 0).unwrap();
+        // dernier token de l'incarnation : utilisable ; le suivant est refusé avant tout effet
+        s.jobs.get_mut(&1).unwrap().fencing_token = (1 << 32) + 0xFFFF_FFFE;
+        let c = s.claim(1, 10, 0).unwrap().unwrap();
+        assert_eq!(c.fencing_token, (1 << 32) + 0xFFFF_FFFF);
+        s.nack(res(&c), NackKind::Retry { delay_ms: Some(0) }, 1).unwrap();
+        s.set_logging(true);
+        let _ = s.take_log();
+        let attempts = s.get(1, 2).unwrap().attempts;
+        let e = s.claim(1, 10, 2).unwrap_err();
+        assert_eq!((e.code, e.message.as_str()), (ErrorCode::Internal, "fencing_epoch_exhausted"));
+        assert!(s.take_log().is_empty(), "aucun record");
+        let v = s.get(1, 2).unwrap();
+        assert_eq!((v.state, v.attempts, v.fencing_token), (JobState::Ready, attempts, (1 << 32) + 0xFFFF_FFFF));
+        // compteur de réservation : dernier utilisable, puis refus sans wrap
+        let mut s = shard_with(|_| {});
+        s.set_incarnation(1);
+        s.push(push(1, 0, 0), 0).unwrap();
+        s.push(push(2, 0, 0), 0).unwrap();
+        s.next_reservation = RESERVATION_MASK;
+        let c = s.claim(1, 10, 0).unwrap().unwrap();
+        assert_eq!(c.reservation_id & RESERVATION_MASK, RESERVATION_MASK);
+        let e = s.claim(1, 10, 0).unwrap_err();
+        assert_eq!(e.message, "reservation_counter_exhausted");
+        assert_eq!(s.get(2, 0).unwrap().state, JobState::Ready);
+    }
+
+    #[test]
+    fn c21_auto_id_never_reported_as_duplicate() {
+        let mut s = shard_with(|_| {});
+        s.push(push(10, 0, 0), 0).unwrap();
+        s.push(push(11, 0, 0), 0).unwrap();
+        let c = s.claim(1, 10, 0).unwrap().unwrap();
+        s.ack(res(&c), 0).unwrap(); // un id terminal reste connu (table done)
+        let known = [10u128, 11];
+        let mut n = 9u128;
+        let out = s.push_auto(push(0, 0, 0), 0, || { n += 1; Some(n) }).unwrap();
+        assert!(!out.duplicate && !known.contains(&out.job_id) && out.job_id == 12, "ids 10 et 11 écartés");
+        // épuisement du générateur et bornes des tentatives
+        let e = s.push_auto(push(0, 0, 0), 0, || None).unwrap_err();
+        assert_eq!(e.message, "auto_id_counter_exhausted");
+        let e = s.push_auto(push(0, 0, 0), 0, || Some(10)).unwrap_err();
+        assert_eq!(e.message, "auto_id_collisions");
+        assert_eq!(s.stats(Some(1), 0).pushed, 3);
+        // un doublon explicite garde son comportement
+        assert!(s.push(push(11, 0, 0), 0).unwrap().duplicate);
+    }
+
+    #[test]
+    fn c21_historical_tokens_and_snapshot_roundtrip() {
+        let mut s = shard_with(|_| {});
+        s.push(push(1, 0, 0), 0).unwrap();
+        let c = s.claim(1, 10, 0).unwrap().unwrap(); // incarnation 0 : token historique (< 2^32)
+        assert!(c.fencing_token < 1 << 32);
+        assert_eq!(s.max_fence_incarnation(), 0);
+        let mut r = Shard::from_snapshot(0, s.cfg.clone(), &s.encode_snapshot()).unwrap();
+        r.set_incarnation(3);
+        r.finish_recovery(1_000_000);
+        let c2 = r.claim(1, 10, 1_000_000).unwrap().unwrap();
+        assert_eq!(c2.fencing_token, 3 << 32, "token historique dominé par la nouvelle incarnation");
+        assert_eq!(r.max_fence_incarnation(), 3);
+        assert_eq!(r.ack(res(&c), 1_000_001).unwrap_err().code, ErrorCode::StaleReservation);
     }
 }
