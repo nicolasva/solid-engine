@@ -301,6 +301,7 @@ version = "1.1.1"
 dependencies = [
  "core_affinity",
  "crc32fast",
+ "libc",
  "solid-engine-core",
  "solid-engine-protocol",
  "solid-engine-storage",
