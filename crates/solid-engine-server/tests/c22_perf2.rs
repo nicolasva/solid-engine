@@ -132,8 +132,13 @@ fn c22_perf2() {
     let s = Server::start(cf).unwrap();
     let addr = s.tcp_addr().unwrap();
     println!("PF env mode={mode:?} shards={shards} clients={clients} secs={secs} maxr={maxr} os={}", std::env::consts::OS);
-    scenario("claim_batch256_small", addr, clients, 100_000, 8, 256, secs, maxr);
-    scenario("claim_batch100_64k", addr, clients, 800, 65536, 100, secs, maxr);
+    let only = std::env::var("AB_ONLY").unwrap_or_default();
+    if only.is_empty() || only == "small" {
+        scenario("claim_batch256_small", addr, clients, 100_000, 8, 256, secs, maxr);
+    }
+    if only.is_empty() || only == "64k" {
+        scenario("claim_batch100_64k", addr, clients, 800, 65536, 100, secs, maxr);
+    }
     s.shutdown();
     let _ = std::fs::remove_dir_all(&d);
 }
