@@ -1638,7 +1638,7 @@ mod c1_selection {
                 if *seq != expected {
                     return Err(format!("{name}: sequence gap (expected {expected}, found {seq}) first={first}"));
                 }
-                shard.apply(rec);
+                shard.apply(rec).unwrap();
                 expected += 1;
             }
         }

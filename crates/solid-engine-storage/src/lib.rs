@@ -2000,7 +2000,10 @@ fn recover_shard_impl(
             if *seq != expected {
                 return corrupt(format!("{name}: sequence gap (expected {expected}, found {seq}){skipped}"));
             }
-            shard.apply(rec);
+            // Incohérence nécessaire : ouverture refusée, WAL et snapshot intacts (aucune réparation destructive).
+            if let Err(e) = shard.apply(rec) {
+                return corrupt(format!("{name}: replay refused at sequence {seq}: {e}{skipped}"));
+            }
             expected += 1;
         }
         if is_last {
