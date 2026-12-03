@@ -66,6 +66,22 @@ impl ErrorCode {
             _ => Self::Internal,
         }
     }
+
+    /// Comme `from_u16`, mais sans repli : `None` pour une valeur que cette version ne connaît pas.
+    pub fn try_from_u16(v: u16) -> Option<Self> {
+        Some(match v {
+            1 => Self::BadRequest,
+            2 => Self::NotFound,
+            3 => Self::StaleReservation,
+            4 => Self::InvalidState,
+            5 => Self::Overloaded,
+            6 => Self::PayloadTooLarge,
+            7 => Self::Internal,
+            8 => Self::ShuttingDown,
+            9 => Self::Unauthorized,
+            _ => return None,
+        })
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
