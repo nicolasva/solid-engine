@@ -4,7 +4,7 @@
 use crate::wal_observer;
 use solid_engine_core::config::{Config, Durability};
 use solid_engine_core::capacity::CapacityController;
-use solid_engine_core::shard::Shard;
+use solid_engine_core::shard::{AutoPush, Shard, AUTO_ID_ATTEMPTS};
 use solid_engine_core::*;
 use solid_engine_storage::{lock_data_dir, DataDirLock, Wal};
 use std::path::Path;
@@ -169,8 +169,9 @@ fn disarm_recovery(unknown: &EngineError) {
 }
 
 enum Cmd {
-    Push(PushRequest, Reply<PushOutcome>),
-    PushMany(Vec<PushRequest>, Reply<Vec<Result<PushOutcome>>>),
+    /// Le booléen marque un identifiant généré par le moteur (jamais un doublon explicite).
+    Push(PushRequest, bool, Reply<AutoPush>),
+    PushMany(Vec<(PushRequest, bool)>, Reply<Vec<Result<AutoPush>>>),
     Claim {
         channel_id: u16,
         lease_ms: u32,
@@ -514,6 +515,7 @@ impl ShardTx {
 }
 
 pub struct Engine {
+    me: std::sync::Weak<Engine>,
     cfg: Arc<Config>,
     shards: Vec<ShardTx>,
     threads: Mutex<Vec<JoinHandle<()>>>,
@@ -573,10 +575,16 @@ impl Engine {
             }
         }
         let cfg = Arc::new(cfg);
+        // C2.1 / ENGINE_GEN : pré-contrôle en lecture seule, admissions fermées ; `publish_gen` = ENGINE_GEN à publier une
+        // fois tous les INCARNATION établis.
+        let mut publish_gen = false;
         let lock = match (&cfg.storage.durability, &cfg.storage.data_dir) {
             (Durability::Memory, _) | (_, None) => None,
             (_, Some(dir)) => {
-                Some(lock_data_dir(Path::new(dir), cfg.engine.shards).map_err(|e| e.to_string())?)
+                let l = lock_data_dir(Path::new(dir), cfg.engine.shards).map_err(|e| e.to_string())?;
+                publish_gen = solid_engine_storage::engine_gen::precheck(Path::new(dir), cfg.engine.shards)
+                    .map_err(|e| e.to_string())?;
+                Some(l)
             }
         };
         let notifier = Arc::new(Notifier::default());
@@ -620,7 +628,14 @@ impl Engine {
                 Err(_) => return Err("a shard thread terminated during recovery".into()),
             }
         }
-        Ok(Arc::new(Self {
+        if publish_gen {
+            if let Some(dir) = cfg.storage.data_dir.as_deref() {
+                solid_engine_storage::engine_gen::publish(Path::new(dir), cfg.engine.shards).map_err(|e| e.to_string())?;
+                eprintln!("ENGINE_GEN publié durablement ({} shard(s))", cfg.engine.shards);
+            }
+        }
+        Ok(Arc::new_cyclic(|me| Self {
+            me: me.clone(),
             cfg,
             shards: senders,
             threads: Mutex::new(threads),
@@ -813,37 +828,71 @@ impl Engine {
         }
     }
 
-    pub(crate) fn push_shard(&self, req: &mut PushRequest) -> usize {
-        if req.job_id == 0 {
+    /// Routage d'un push ; renvoie le shard et si l'identifiant vient d'être généré par le moteur.
+    pub(crate) fn push_shard(&self, req: &mut PushRequest) -> (usize, bool) {
+        let auto = req.job_id == 0;
+        if auto {
             req.job_id = self.generate_id();
         }
-        if req.partition_key.is_empty() {
+        let shard = if req.partition_key.is_empty() {
             shard_for(req.channel_id, &req.job_id.to_le_bytes(), self.shards.len())
         } else {
             shard_for(req.channel_id, &req.partition_key, self.shards.len())
-        }
+        };
+        (shard, auto)
     }
 
-    pub fn push(&self, mut req: PushRequest) -> Result<PushOutcome> {
-        let shard = self.push_shard(&mut req);
-        self.call(shard, |r| Cmd::Push(req, r))
+    /// Un essai de push. Une réémission n'a lieu que sur `AutoPush::Collision` (absence d'effet prouvée par le shard
+    /// propriétaire) ; toute autre issue (erreur, refus, arrêt, shard perdu) est rendue telle quelle. 16 essais au plus.
+    fn push_attempt(
+        self: &Arc<Self>,
+        mut req: PushRequest,
+        attempt: usize,
+        done: Box<dyn FnOnce(Result<PushOutcome>) + Send>,
+    ) -> usize {
+        let (shard, auto) = self.push_shard(&mut req);
+        let engine = self.clone();
+        self.call_async(shard, |r| Cmd::Push(req, auto, r), move |res| match res {
+            Ok(AutoPush::Done(o)) => done(Ok(o)),
+            Ok(AutoPush::Collision(mut req)) => {
+                if attempt >= AUTO_ID_ATTEMPTS {
+                    done(Err(EngineError::new(ErrorCode::Internal, "auto_id_collisions")));
+                } else {
+                    req.job_id = 0;
+                    engine.push_attempt(req, attempt + 1, done);
+                }
+            }
+            Err(e) => done(Err(e)),
+        });
+        shard
+    }
+
+    /// Poignée `Arc` du moteur pour les réémissions asynchrones (le moteur n'existe que sous `Arc`, via `start`).
+    fn arc(&self) -> Arc<Self> {
+        self.me.upgrade().expect("moteur détenu par un Arc")
+    }
+
+    pub fn push(&self, req: PushRequest) -> Result<PushOutcome> {
+        let (tx, rx) = std::sync::mpsc::channel();
+        self.arc().push_attempt(req, 1, Box::new(move |r| {
+            let _ = tx.send(r);
+        }));
+        rx.recv().unwrap_or_else(|_| Err(shutting_down()))
     }
 
     /// Renvoie le shard visé, pour que l'appelant puisse y rattacher ses réservations suivantes.
     pub fn push_async(
         &self,
-        mut req: PushRequest,
+        req: PushRequest,
         done: impl FnOnce(Result<PushOutcome>) + Send + 'static,
     ) -> usize {
-        let shard = self.push_shard(&mut req);
-        self.call_async(shard, |r| Cmd::Push(req, r), done);
-        shard
+        self.arc().push_attempt(req, 1, Box::new(done))
     }
 
     /// Publication groupée : une commande par shard concerné (routage identique à `push`), résultats
     /// individuels dans l'ordre d'entrée. Chaque groupe n'est libéré qu'une fois ses jobs durables ;
     /// en cas d'échec d'un shard, seuls ses jobs sont en erreur (succès partiel possible, rejeu idempotent
-    /// grâce au `job_id`).
+    /// grâce au `job_id`). Seuls les éléments à identifiant automatique en collision sont réémis, individuellement.
     pub fn push_many_async(
         &self,
         reqs: Vec<PushRequest>,
@@ -854,19 +903,39 @@ impl Engine {
             remaining: usize,
             done: Option<Box<dyn FnOnce(Vec<Result<PushOutcome>>) + Send>>,
         }
+        type Shared = Arc<Mutex<Gather>>;
+        fn settle(gather: &Shared, sets: Vec<(usize, Result<PushOutcome>)>, extra: usize, finished_units: usize) {
+            let finished = {
+                let mut g = gather.lock().unwrap();
+                for (i, r) in sets {
+                    g.results[i] = Some(r);
+                }
+                g.remaining += extra;
+                g.remaining -= finished_units;
+                if g.remaining == 0 {
+                    let results = std::mem::take(&mut g.results);
+                    g.done.take().map(|d| (d, results))
+                } else {
+                    None
+                }
+            };
+            if let Some((done, results)) = finished {
+                done(results.into_iter().map(|r| r.unwrap_or_else(|| Err(shutting_down()))).collect());
+            }
+        }
         let n = reqs.len();
         if n == 0 {
             return done(Vec::new());
         }
-        let mut groups: Vec<(Vec<usize>, Vec<PushRequest>)> =
+        let mut groups: Vec<(Vec<usize>, Vec<(PushRequest, bool)>)> =
             (0..self.shards.len()).map(|_| Default::default()).collect();
         for (i, mut req) in reqs.into_iter().enumerate() {
-            let shard = self.push_shard(&mut req);
+            let (shard, auto) = self.push_shard(&mut req);
             groups[shard].0.push(i);
-            groups[shard].1.push(req);
+            groups[shard].1.push((req, auto));
         }
         let used = groups.iter().filter(|g| !g.1.is_empty()).count();
-        let gather = Arc::new(Mutex::new(Gather {
+        let gather: Shared = Arc::new(Mutex::new(Gather {
             results: (0..n).map(|_| None).collect(),
             remaining: used,
             done: Some(Box::new(done)),
@@ -876,39 +945,37 @@ impl Engine {
                 continue;
             }
             let gather = gather.clone();
+            let engine = self.arc();
             self.call_async(
                 shard,
                 |reply| Cmd::PushMany(rs, reply),
                 move |res| {
-                    let finished = {
-                        let mut g = gather.lock().unwrap();
-                        match res {
-                            Ok(per_job) => {
-                                for (i, r) in idx.into_iter().zip(per_job) {
-                                    g.results[i] = Some(r);
-                                }
-                            }
-                            Err(e) => {
-                                for i in idx {
-                                    g.results[i] = Some(Err(e.clone()));
+                    let mut sets = Vec::new();
+                    let mut retry = Vec::new();
+                    match res {
+                        Ok(per_job) => {
+                            for (i, r) in idx.into_iter().zip(per_job) {
+                                match r {
+                                    Ok(AutoPush::Done(o)) => sets.push((i, Ok(o))),
+                                    Ok(AutoPush::Collision(mut req)) => {
+                                        req.job_id = 0;
+                                        retry.push((i, req));
+                                    }
+                                    Err(e) => sets.push((i, Err(e))),
                                 }
                             }
                         }
-                        g.remaining -= 1;
-                        if g.remaining == 0 {
-                            let results = std::mem::take(&mut g.results);
-                            g.done.take().map(|d| (d, results))
-                        } else {
-                            None
+                        Err(e) => {
+                            for i in idx {
+                                sets.push((i, Err(e.clone())));
+                            }
                         }
-                    };
-                    if let Some((done, results)) = finished {
-                        done(
-                            results
-                                .into_iter()
-                                .map(|r| r.unwrap_or_else(|| Err(shutting_down())))
-                                .collect(),
-                        );
+                    }
+                    let extra = retry.len();
+                    settle(&gather, sets, extra, 1);
+                    for (i, req) in retry {
+                        let g = gather.clone();
+                        engine.push_attempt(req, 2, Box::new(move |r| settle(&g, vec![(i, r)], 0, 1)));
                     }
                 },
             );
@@ -3479,9 +3546,9 @@ fn apply_cmd(
         return refuse_cmd(cmd, e);
     }
     match cmd {
-        Cmd::Push(r, tx) => defer(pending, tx, shard.push(r, now)),
+        Cmd::Push(r, auto, tx) => defer(pending, tx, shard.push_marked(r, auto, now)),
         Cmd::PushMany(rs, tx) => {
-            let results = rs.into_iter().map(|r| shard.push(r, now)).collect();
+            let results = rs.into_iter().map(|(r, auto)| shard.push_marked(r, auto, now)).collect();
             defer(pending, tx, Ok(results))
         }
         Cmd::Claim {
@@ -3579,7 +3646,7 @@ fn refuse_cmd(cmd: Cmd, e: &EngineError) -> bool {
         let _ = tx.send(Err(e.clone()));
     }
     match cmd {
-        Cmd::Push(_, tx) => no(tx, e),
+        Cmd::Push(_, _, tx) => no(tx, e),
         Cmd::PushMany(_, tx) => no(tx, e),
         Cmd::Claim { reply, .. } => no(reply, e),
         Cmd::ClaimMany { reply, .. } => no(reply, e),
@@ -4897,31 +4964,128 @@ mod c23_tests {
         assert_eq!(CALLBACK_WHILE_PANICKING.load(Ordering::SeqCst) - w0, 0);
     }
 
-    /// C2.1 complément E : témoin déterministe. Une collision effective d'identifiant automatique (même ms, même compteur,
-    /// même pid) est rendue `duplicate=true` par le chemin classique, sans distinction d'un doublon explicite.
-    #[test]
-    fn c21_classic_auto_id_collision_is_reported_as_duplicate() {
+    /// Forge une collision effective d'identifiant automatique (même ms, même compteur, même pid) : renvoie le compteur
+    /// à rejouer et les identifiants déjà insérés explicitement. `None` si la ms a changé (précondition non atteinte).
+    fn forge_collisions(e: &Engine, how_many: usize) -> Option<(u64, Vec<u128>)> {
+        let n0 = e.id_counter.load(Ordering::Relaxed);
+        let t0 = now_ms();
+        let ids: Vec<u128> = (0..how_many).map(|_| e.generate_id()).collect();
+        if now_ms() != t0 {
+            return None;
+        }
+        for id in &ids {
+            assert!(!e.push(req(*id)).unwrap().duplicate, "précondition : id explicite nouveau");
+        }
+        e.id_counter.store(n0, Ordering::Relaxed);
+        (now_ms() == t0).then_some((n0, ids))
+    }
+
+    fn req(id: u128) -> PushRequest {
+        PushRequest { job_id: id, channel_id: 1, priority: 0, max_attempts: 3, delay_ms: 0, partition_key: vec![], payload: vec![1] }
+    }
+
+    fn engine1() -> Arc<Engine> {
         let mut cfg = Config::default();
         cfg.engine.shards = 1;
-        let e = Engine::start(cfg).unwrap();
-        let req = |id: u128| PushRequest { job_id: id, channel_id: 1, priority: 0, max_attempts: 3, delay_ms: 0, partition_key: vec![], payload: vec![1] };
-        for _ in 0..200 {
-            let n0 = e.id_counter.load(Ordering::Relaxed);
-            let (t0, id1) = (now_ms(), e.generate_id());
-            if now_ms() != t0 {
-                continue;
-            }
-            assert!(!e.push(req(id1)).unwrap().duplicate, "précondition : id explicite nouveau");
-            e.id_counter.store(n0, Ordering::Relaxed);
-            let t1 = now_ms();
+        Engine::start(cfg).unwrap()
+    }
+
+    /// C2.1 final : une collision effective d'identifiant automatique n'est plus un doublon : l'identifiant est régénéré.
+    #[test]
+    fn c21_classic_auto_id_collision_is_regenerated() {
+        let e = engine1();
+        for _ in 0..500 {
+            let Some((_, ids)) = forge_collisions(&e, 1) else { continue };
             let out = e.push(req(0)).unwrap();
-            if now_ms() != t1 || t1 != t0 {
-                continue;
+            if out.job_id == ids[0] || out.duplicate {
+                panic!("collision automatique rendue comme doublon ou id réutilisé : {out:?}");
             }
-            println!("C21E classic_auto_collision duplicate={}", out.duplicate);
-            assert!(out.duplicate, "témoin : collision auto observée comme duplicate=true (comportement actuel, non corrigé)");
+            println!("C21F generate_id classique collision regeneree duplicate={} nouvel_id_distinct={}", out.duplicate, out.job_id != ids[0]);
+            // doublon explicite légitime : inchangé
+            assert!(e.push(req(ids[0])).unwrap().duplicate);
+            assert!(!e.push(req(out.job_id)).map(|o| !o.duplicate).unwrap(), "re-push explicite d'un id existant = doublon");
             return;
         }
-        println!("C21E classic_auto_collision NE (précondition non atteinte)");
+        panic!("précondition non atteinte (ms)");
+    }
+
+    /// Épuisement : 16 candidats consécutifs en collision => refus explicite, aucune insertion.
+    #[test]
+    fn c21_classic_auto_id_exhaustion_is_refused() {
+        let e = engine1();
+        for _ in 0..500 {
+            let Some((_, _)) = forge_collisions(&e, AUTO_ID_ATTEMPTS) else { continue };
+            let before = e.stats(None).unwrap();
+            let t = now_ms();
+            let r = e.push(req(0));
+            if now_ms() != t {
+                continue; // un candidat a pu changer de ms : essai non concluant
+            }
+            let err = r.expect_err("16 collisions consécutives : refus");
+            assert_eq!((err.code, err.message.as_str()), (ErrorCode::Internal, "auto_id_collisions"));
+            assert_eq!(e.stats(None).unwrap().pushed, before.pushed, "aucune insertion");
+            println!("C21F generate_id classique epuisement refus={}", err.message);
+            return;
+        }
+        panic!("précondition non atteinte (ms)");
+    }
+
+    /// PushBatch : seuls les éléments en collision sont réémis ; les autres sont inchangés et insérés une seule fois.
+    #[test]
+    fn c21_classic_push_batch_regenerates_only_collisions() {
+        let e = engine1();
+        for k in 0..500u128 {
+            let Some((_, ids)) = forge_collisions(&e, 1) else { continue };
+            let before = e.stats(None).unwrap().pushed;
+            let t = now_ms();
+            let rs = e.push_many(vec![req(0), req(424242 + k), req(0), req(ids[0])]);
+            if now_ms() != t {
+                continue;
+            }
+            let o: Vec<_> = rs.into_iter().map(|r| r.unwrap()).collect();
+            assert!(!o[0].duplicate && !o[2].duplicate && !o[1].duplicate, "{o:?}");
+            assert_ne!(o[0].job_id, ids[0]);
+            assert_eq!(o[1].job_id, 424242 + k);
+            assert!(o[3].duplicate && o[3].job_id == ids[0], "doublon explicite légitime");
+            assert_ne!(o[0].job_id, o[2].job_id);
+            assert_eq!(e.stats(None).unwrap().pushed - before, 3, "3 insertions exactement (aucune réémission des insérés)");
+            println!("C21F generate_id push_batch ok");
+            return;
+        }
+        panic!("précondition non atteinte (ms)");
+    }
+
+    /// Un résultat non-collision n'est jamais réémis : moteur arrêté => une seule erreur, immédiate.
+    #[test]
+    fn c21_auto_id_error_is_not_retried() {
+        let e = engine1();
+        e.shutdown();
+        let t = Instant::now();
+        let r = e.push(req(0));
+        assert!(r.is_err());
+        assert!(t.elapsed() < Duration::from_secs(2));
+        println!("C21F generate_id erreur non reemise code={:?}", r.unwrap_err().code);
+    }
+
+    /// Concurrence : identifiants automatiques concurrents sur plusieurs shards, jamais de doublon, tous distincts.
+    #[test]
+    fn c21_concurrent_auto_ids_are_distinct() {
+        let mut cfg = Config::default();
+        cfg.engine.shards = 4;
+        let e = Engine::start(cfg).unwrap();
+        let handles: Vec<_> = (0..8)
+            .map(|_| {
+                let e = e.clone();
+                std::thread::spawn(move || (0..1500).map(|_| e.push(req(0)).unwrap()).collect::<Vec<_>>())
+            })
+            .collect();
+        let mut all = std::collections::HashSet::new();
+        for h in handles {
+            for o in h.join().unwrap() {
+                assert!(!o.duplicate);
+                assert!(all.insert(o.job_id), "identifiant en double");
+            }
+        }
+        assert_eq!(all.len(), 12_000);
     }
 }

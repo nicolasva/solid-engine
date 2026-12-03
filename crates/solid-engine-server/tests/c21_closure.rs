@@ -275,7 +275,8 @@ fn c21x_b_migration_matrix() {
     }
 }
 
-/// C : `recover_shard` public (sans incarnation) peut-il servir des Claims ?
+/// C : `recover_shard` public (sans incarnation). Après la correction finale C2.1, le Claim est refusé (voir
+/// `c21_final_fix.rs`) : le témoin enregistre le refus au lieu de l'attribution historique d'un token d'incarnation 0.
 #[test]
 fn c21x_c_recover_shard_without_incarnation() {
     let d = dir("c");
@@ -283,9 +284,8 @@ fn c21x_c_recover_shard_without_incarnation() {
     let (mut shard, _wal) = solid_engine_storage::recover_shard(&d, 0, cfg).unwrap();
     out("C", "incarnation", shard.incarnation());
     shard.push(pr(7, b"x"), now_ms()).unwrap();
-    let t = shard.claim(1, 60_000, now_ms()).unwrap();
-    let tok = t.as_ref().map(|t| t.fencing_token);
-    out("C", "claim_token", tok);
-    out("C", "token_incarnation", tok.map(|t| t >> 32));
+    let t = shard.claim(1, 60_000, now_ms());
+    out("C", "claim", t.as_ref().map(|t| t.as_ref().map(|t| t.fencing_token)).map_err(|e| e.message.clone()));
+    assert!(t.is_err(), "Claim en incarnation 0 refusé");
     out("C", "INCARNATION_file_exists", d.join("INCARNATION").exists());
 }

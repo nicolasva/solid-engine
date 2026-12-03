@@ -10,7 +10,13 @@ const STATES: usize = 6;
 const RETENTION_SLOT_SHIFT: u32 = 7;
 use crate::incarnation::{next_fence, RESERVATION_MASK};
 
-const AUTO_ID_ATTEMPTS: usize = 16;
+pub const AUTO_ID_ATTEMPTS: usize = 16;
+
+/// Issue interne d'un push à identifiant automatique ; `Collision` prouve l'absence totale d'effet.
+pub enum AutoPush {
+    Done(PushOutcome),
+    Collision(PushRequest),
+}
 
 struct Job {
     id: u128,
@@ -158,6 +164,9 @@ pub struct Shard {
     next_reservation: u64,
     /// AD-5 : incarnation du shard (0 = historique/tests ; le moteur n'ouvre un shard qu'avec une incarnation >= 1).
     incarnation: u32,
+    /// C2.1 : faux pour un shard issu de `recover_shard` (état reconstruit, sans incarnation établie) : les opérations
+    /// worker sont refusées avant tout effet jusqu'à `set_incarnation`.
+    recovered_only: bool,
     rng: u64,
     counters: Stats,
     became_ready: bool,
@@ -212,6 +221,7 @@ impl Shard {
             next_seq: 1,
             next_reservation: 1,
             incarnation: 0,
+            recovered_only: false,
             rng: 0x9E37_79B9_7F4A_7C15 ^ ((id as u64 + 1) << 32) ^ now_ms(),
             counters: Stats::default(),
             became_ready: false,
@@ -228,6 +238,19 @@ impl Shard {
     pub fn set_incarnation(&mut self, inc: u32) {
         assert!(inc >= 1, "incarnation 0 réservée aux tokens historiques");
         self.incarnation = inc;
+        self.recovered_only = false;
+    }
+
+    /// C2.1 : marque le shard comme simple état reconstruit (non opérationnel) tant qu'aucune incarnation n'est fixée.
+    pub fn mark_recovered_only(&mut self) {
+        self.recovered_only = self.incarnation == 0;
+    }
+
+    fn require_operational(&self) -> Result<()> {
+        if self.recovered_only {
+            return Err(EngineError::new(ErrorCode::Internal, "shard_not_operational"));
+        }
+        Ok(())
     }
 
     pub fn incarnation(&self) -> u32 {
@@ -530,6 +553,23 @@ impl Shard {
         self.admit_push(req, id, now)
     }
 
+    /// Push marqué : pour un identifiant automatique (`auto`), un identifiant déjà connu n'est jamais un doublon : aucune
+    /// insertion n'a lieu et la requête est rendue (`Collision`), détection et insertion dans le même tour du shard.
+    pub fn push_marked(&mut self, req: PushRequest, auto: bool, now: u64) -> Result<AutoPush> {
+        if !auto {
+            return self.push(req, now).map(AutoPush::Done);
+        }
+        self.tick(now);
+        if req.payload.len() > self.cfg.limits.max_payload_bytes {
+            return Err(EngineError::new(ErrorCode::PayloadTooLarge, "payload exceeds max_payload_bytes"));
+        }
+        let id = req.job_id;
+        if id == 0 || self.jobs.contains_key(&id) || self.done.contains_key(&Id::new(id)) {
+            return Ok(AutoPush::Collision(req));
+        }
+        self.admit_push(req, id, now).map(AutoPush::Done)
+    }
+
     /// Push d'un job sans identifiant : `next` fournit les identifiants candidats (None = épuisé). Un candidat déjà connu
     /// (actif ou terminé) est écarté, jamais déclaré doublon ; au plus `AUTO_ID_ATTEMPTS` candidats sont essayés.
     pub fn push_auto(&mut self, req: PushRequest, now: u64, mut next: impl FnMut() -> Option<u128>) -> Result<PushOutcome> {
@@ -598,6 +638,7 @@ impl Shard {
         now: u64,
         f: impl FnOnce(&ClaimMeta, &[u8]) -> R,
     ) -> Result<Option<R>> {
+        self.require_operational()?;
         self.tick(now);
         let lease_ms = if lease_ms == 0 { self.cfg.jobs.default_lease_ms } else { lease_ms }
             .min(self.cfg.jobs.max_lease_ms);
@@ -623,6 +664,7 @@ impl Shard {
     }
 
     pub fn ack(&mut self, r: Reservation, now: u64) -> Result<()> {
+        self.require_operational()?;
         self.tick(now);
         self.validate(&r)?;
         self.commit(Record::Ack { job_id: r.job_id, at: now });
@@ -631,6 +673,7 @@ impl Shard {
     }
 
     pub fn nack(&mut self, r: Reservation, kind: NackKind, now: u64) -> Result<()> {
+        self.require_operational()?;
         self.tick(now);
         self.validate(&r)?;
         self.counters.nacks += 1;
@@ -643,6 +686,7 @@ impl Shard {
 
     /// Renouvelle le bail ; retourne la nouvelle échéance. Ne raccourcit jamais un bail.
     pub fn extend_lease(&mut self, r: Reservation, lease_ms: u32, now: u64) -> Result<u64> {
+        self.require_operational()?;
         self.tick(now);
         self.validate(&r)?;
         let lease_ms = if lease_ms == 0 { self.cfg.jobs.default_lease_ms } else { lease_ms }

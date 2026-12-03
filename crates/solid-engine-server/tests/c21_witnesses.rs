@@ -283,6 +283,8 @@ fn c21_incarnation_file_anomalies() {
         s.shutdown();
     }
     std::fs::remove_file(inc_path(&d)).unwrap();
+    // répertoire historique : ENGINE_GEN (postérieur à AD-5) n'existait pas non plus
+    std::fs::remove_file(d.join("data").join("ENGINE_GEN")).unwrap();
     let e = start_err(&d, mode);
     out("ANOM", "migration_unattested", &e);
     assert!(e.is_some() && !inc_path(&d).exists());

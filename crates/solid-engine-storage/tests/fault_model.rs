@@ -36,7 +36,9 @@ fn advance_clock(ms: u64) {
 }
 
 fn recover(dir: &Path) -> std::result::Result<(Shard, Wal), solid_engine_storage::StorageError> {
-    recover_shard_at(dir, 0, cfg(), clock_now())
+    let (mut shard, wal) = recover_shard_at(dir, 0, cfg(), clock_now())?;
+    shard.set_incarnation(1); // C2.1 : transition explicite (état reconstruit non opérationnel)
+    Ok((shard, wal))
 }
 
 struct Rng(u64);
@@ -344,6 +346,7 @@ fn wal_matches_reference_model_under_crashes_and_faults() {
 
 fn recovered_at(dir: &Path, upto: u128, now: u64) -> Model {
     let (mut shard, _) = recover_shard_at(dir, 0, cfg(), now).unwrap();
+    shard.set_incarnation(1);
     let mut out = Model::new();
     for id in 1..=upto {
         if let Ok(v) = shard.get(id, now) {
