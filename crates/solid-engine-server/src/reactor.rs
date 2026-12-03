@@ -897,10 +897,10 @@ impl Reactor {
                         _ => Response::ClaimBatch(jobs),
                     }
                 }
-                Request::AckBatch(rs) => {
-                    let n = rs.len().min(crate::net::MAX_BATCH as usize);
-                    Response::AckBatch(rs.into_iter().take(n).map(|r| shard.ack(r, now).err()).collect())
-                }
+                Request::AckBatch(rs) => match crate::net::ack_batch_too_large(rs.len()) {
+                    Some(e) => Response::Error(e),
+                    None => Response::AckBatch(rs.into_iter().map(|r| shard.ack(r, now).err()).collect()),
+                },
                 Request::Subscribe { .. } | Request::Credit { .. } => {
                     Response::Error(EngineError::new(ErrorCode::BadRequest, "subscriptions are not supported by the epoll reactor"))
                 }
@@ -1015,13 +1015,17 @@ impl Reactor {
     /// ACK groupés en mode multi-shards : ceux du shard local sont appliqués sur place, les autres partent
     /// en une commande par shard ; une seule réponse, une fois chaque partie durable.
     fn ack_batch(&self, c: &mut Conn, id: u64, ty: u8, rid: u64, rs: Vec<Reservation>) {
-        let n = rs.len().min(crate::net::MAX_BATCH as usize);
+        if let Some(e) = crate::net::ack_batch_too_large(rs.len()) {
+            let _ = write_frame(&mut c.out, &Response::Error(e).to_frame(ty, rid));
+            return;
+        }
+        let n = rs.len();
         let me = self.index();
         let (mut results, mut local, mut remote_idx, mut remote) = (vec![None; n], Vec::new(), Vec::new(), Vec::new());
         {
             let mut d = self.direct.as_ref().unwrap().borrow_mut();
             let now = now_ms();
-            for (i, r) in rs.into_iter().take(n).enumerate() {
+            for (i, r) in rs.into_iter().enumerate() {
                 if self.engine.reservation_shard(&r).is_ok_and(|s| s == me) {
                     results[i] = match d.failed.clone() {
                         Some(e) => Some(e),

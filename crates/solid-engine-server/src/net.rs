@@ -596,15 +596,19 @@ fn serve_connection<R: Read, W: Write + Send + 'static>(
                 }
             },
             // Sans attente : le lecteur enchaîne sur la trame suivante (ex. `Credit`) pendant que les shards acquittent.
-            Ok(Request::AckBatch(rs)) => {
-                let n = rs.len().min(MAX_BATCH as usize);
-                in_flight.acquire();
-                let (out, in_flight) = (out.clone(), in_flight.clone());
-                engine.ack_many_async(rs.into_iter().take(n).collect(), move |results| {
-                    out.send_resp(Response::AckBatch(results), ty, id);
-                    in_flight.release();
-                });
-            }
+            Ok(Request::AckBatch(rs)) => match ack_batch_too_large(rs.len()) {
+                Some(e) => {
+                    let _ = out.send(Response::Error(e).to_frame(ty, id));
+                }
+                None => {
+                    in_flight.acquire();
+                    let (out, in_flight) = (out.clone(), in_flight.clone());
+                    engine.ack_many_async(rs, move |results| {
+                        out.send_resp(Response::AckBatch(results), ty, id);
+                        in_flight.release();
+                    });
+                }
+            },
             Ok(Request::AckJob(r)) => submit!(|d| engine.ack_async(r, d), |_| Response::Ack),
             Ok(Request::NackJob { reservation, kind }) => {
                 submit!(|d| engine.nack_async(reservation, kind, d), |_| {
@@ -896,8 +900,10 @@ pub(crate) fn handle(engine: &Engine, req: Request) -> Result<Response> {
             Response::PushBatch(engine.push_many(ps))
         }
         Request::AckBatch(reservations) => {
-            let n = reservations.len().min(MAX_BATCH as usize);
-            Response::AckBatch(engine.ack_many(reservations.into_iter().take(n).collect()))
+            if let Some(e) = ack_batch_too_large(reservations.len()) {
+                return Err(e);
+            }
+            Response::AckBatch(engine.ack_many(reservations))
         }
     })
 }
@@ -909,6 +915,16 @@ pub(crate) const MAX_PUSH_BATCH: usize = 256;
 pub(crate) const MAX_BATCH_BODY: usize = 4 << 20;
 
 /// Rejette un lot trop gros avant tout traitement : rien n'est publié.
+/// Un lot d'ACK au-delà de `MAX_BATCH` est refusé en entier, avant toute mutation (jamais tronqué).
+pub(crate) fn ack_batch_too_large(n: usize) -> Option<EngineError> {
+    (n > MAX_BATCH as usize).then(|| {
+        EngineError::new(
+            ErrorCode::BadRequest,
+            format!("batch exceeds {MAX_BATCH} acks"),
+        )
+    })
+}
+
 pub(crate) fn push_batch_too_large(n: usize) -> Option<EngineError> {
     (n > MAX_PUSH_BATCH).then(|| {
         EngineError::new(
