@@ -1268,8 +1268,17 @@ impl Engine {
         if jobs.is_empty() {
             // Un refus de budget local (part = budget / n) n'est pas une preuve que le job ne tient pas dans le budget
             // total : on le réexamine séquentiellement avec le budget entier avant de rendre PayloadTooLarge.
+            // Aucun shard n'a répondu par un job : aucune dépense antérieure, le budget entier est donc intact.
+            // Une erreur technique (non budgétaire) déjà observée n'est jamais effacée par un balayage vide.
             return match error {
-                Some(e) if local_over => self.try_claim_many_within(channel_id, lease_ms, max, budget),
+                Some(e) if local_over => {
+                    let technical = !is_claim_too_large(&e);
+                    match self.try_claim_many_within(channel_id, lease_ms, max, budget) {
+                        Ok(j) if j.is_empty() && technical => Err(e),
+                        Err(x) if technical => Err(merge_terminal(Some(e), x)),
+                        r => r,
+                    }
+                }
                 e => e.map_or(Ok(jobs), Err),
             };
         }
