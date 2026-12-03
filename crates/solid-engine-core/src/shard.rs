@@ -196,6 +196,12 @@ impl Drop for Tickets {
     }
 }
 
+enum Popped {
+    Id(u128),
+    Empty,
+    OverBudget,
+}
+
 impl Shard {
     pub fn id(&self) -> u16 {
         self.id
@@ -619,6 +625,11 @@ impl Shard {
         Ok(PushOutcome { job_id: id, duplicate: false })
     }
 
+    /// Plafond (octets) du corps d'une réponse `ClaimBatch` ou d'une trame `Dispatch`.
+    pub fn claim_response_max_bytes(&self) -> usize {
+        self.cfg.limits.claim_response_max_bytes
+    }
+
     pub fn claim(&mut self, channel_id: u16, lease_ms: u32, now: u64) -> Result<Option<ClaimedJob>> {
         self.claim_with(channel_id, lease_ms, now, |c, payload| ClaimedJob {
             job_id: c.job_id,
@@ -638,6 +649,22 @@ impl Shard {
         now: u64,
         f: impl FnOnce(&ClaimMeta, &[u8]) -> R,
     ) -> Result<Option<R>> {
+        match self.claim_budgeted(channel_id, lease_ms, now, usize::MAX, f)? {
+            ClaimStep::Claimed(r) => Ok(Some(r)),
+            ClaimStep::Empty | ClaimStep::OverBudget => Ok(None),
+        }
+    }
+
+    /// Comme `claim_with`, sous un budget d'octets encodés (`claimed_job_cost`). Sélection, contrôle du
+    /// budget et réservation ont lieu dans le même tour ; un refus (`OverBudget`) n'a aucun effet de claim.
+    pub fn claim_budgeted<R>(
+        &mut self,
+        channel_id: u16,
+        lease_ms: u32,
+        now: u64,
+        budget: usize,
+        f: impl FnOnce(&ClaimMeta, &[u8]) -> R,
+    ) -> Result<ClaimStep<R>> {
         self.require_operational()?;
         self.tick(now);
         let lease_ms = if lease_ms == 0 { self.cfg.jobs.default_lease_ms } else { lease_ms }
@@ -646,7 +673,11 @@ impl Shard {
         if self.next_reservation > RESERVATION_MASK {
             return Err(EngineError::new(ErrorCode::Internal, "reservation_counter_exhausted"));
         }
-        let Some(id) = self.pop_ready(channel_id) else { return Ok(None) };
+        let id = match self.pop_ready_within(channel_id, budget) {
+            Popped::Id(id) => id,
+            Popped::Empty => return Ok(ClaimStep::Empty),
+            Popped::OverBudget => return Ok(ClaimStep::OverBudget),
+        };
 
         let Ok(fencing_token) = next_fence(self.jobs[&id].fencing_token, self.incarnation) else {
             // Le job redevient prêt sans record ni changement d'état : aucune réservation n'est créée.
@@ -660,7 +691,7 @@ impl Shard {
         let meta = ClaimMeta { job_id: id, reservation_id, fencing_token, lease_deadline, attempts: job.attempts };
         let out = f(&meta, &job.payload);
         self.counters.claims += 1;
-        Ok(Some(out))
+        Ok(ClaimStep::Claimed(out))
     }
 
     pub fn ack(&mut self, r: Reservation, now: u64) -> Result<()> {
@@ -955,20 +986,37 @@ impl Shard {
         self.became_ready = true;
     }
 
-    fn pop_ready(&mut self, channel_id: u16) -> Option<u128> {
-        let queue = self.queues.get_mut(&channel_id)?;
+    /// Retire le prochain job prêt si son coût encodé tient dans `budget`. La tête n'est examinée qu'une
+    /// fois : si elle ne tient pas (ou si son coût déborde), elle reste en place, sans effet.
+    fn pop_ready_within(&mut self, channel_id: u16, budget: usize) -> Popped {
+        let Some(queue) = self.queues.get_mut(&channel_id) else { return Popped::Empty };
         loop {
-            let mut entry = queue.ready.last_entry()?;
-            let Some((id, seq)) = entry.get_mut().pop_front() else {
+            let Some(mut entry) = queue.ready.last_entry() else { return Popped::Empty };
+            let Some(&(id, seq)) = entry.get().front() else {
                 entry.remove();
                 continue;
             };
+            match self.jobs.get(&id) {
+                Some(j) if j.state == JobState::Ready && j.seq == seq => {
+                    if budget != usize::MAX
+                        && !claimed_job_cost(j.payload.len()).is_some_and(|c| c <= budget)
+                    {
+                        return Popped::OverBudget;
+                    }
+                }
+                _ => {
+                    entry.get_mut().pop_front();
+                    if entry.get().is_empty() {
+                        entry.remove();
+                    }
+                    continue;
+                }
+            }
+            entry.get_mut().pop_front();
             if entry.get().is_empty() {
                 entry.remove();
             }
-            if self.jobs.get(&id).is_some_and(|j| j.state == JobState::Ready && j.seq == seq) {
-                return Some(id);
-            }
+            return Popped::Id(id);
         }
     }
 

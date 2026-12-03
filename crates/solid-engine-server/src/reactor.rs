@@ -543,6 +543,36 @@ impl Reactor {
         }
     }
 
+    fn waiter_claim(
+        &self,
+        shard: &mut solid_engine_core::shard::Shard,
+        channel_id: u16,
+        lease_ms: u32,
+        now: u64,
+        ty: u8,
+    ) -> Result<Option<ClaimedJob>> {
+        if ty != solid_engine_protocol::msg::CLAIM_BATCH {
+            return shard.claim(channel_id, lease_ms, now);
+        }
+        let budget = self.engine.claim_budget();
+        let step = shard.claim_budgeted(channel_id, lease_ms, now, budget, |c, p| ClaimedJob {
+            job_id: c.job_id,
+            reservation_id: c.reservation_id,
+            fencing_token: c.fencing_token,
+            lease_deadline: c.lease_deadline,
+            attempts: c.attempts,
+            payload: p.to_vec(),
+        });
+        match step? {
+            ClaimStep::Claimed(job) => Ok(Some(job)),
+            ClaimStep::Empty => Ok(None),
+            ClaimStep::OverBudget => {
+                crate::engine::note_claim_refusal();
+                Err(EngineError::new(ErrorCode::PayloadTooLarge, "claim_response_too_large"))
+            }
+        }
+    }
+
     fn serve_waiters(
         &self,
         shard: &mut solid_engine_core::shard::Shard,
@@ -561,7 +591,7 @@ impl Reactor {
                 Some(Response::Error(EngineError::new(ErrorCode::ShuttingDown, "server shutting down")))
             } else {
                 match w.lease_ms {
-                    Some(lease) => match shard.claim(w.channel_id, lease, now) {
+                    Some(lease) => match self.waiter_claim(shard, w.channel_id, lease, now, w.ty) {
                         Ok(Some(job)) if w.ty == solid_engine_protocol::msg::CLAIM_BATCH => Some(Response::ClaimBatch(vec![job])),
                         Ok(Some(job)) => Some(Response::Claim(Some(job))),
                         Ok(None) if now >= w.deadline && w.ty == solid_engine_protocol::msg::CLAIM_BATCH => Some(Response::ClaimBatch(Vec::new())),
@@ -829,10 +859,26 @@ impl Reactor {
                     let max = max.min(crate::net::MAX_BATCH) as usize;
                     let mut jobs = Vec::with_capacity(max.min(64));
                     let mut error = None;
+                    let mut left = shard.claim_response_max_bytes().saturating_sub(solid_engine_core::CLAIM_BODY_HEADER_BYTES);
                     while jobs.len() < max {
-                        match shard.claim(channel_id, lease_ms, now) {
-                            Ok(Some(job)) => jobs.push(job),
-                            Ok(None) => break,
+                        let step = shard.claim_budgeted(channel_id, lease_ms, now, left, |c, p| ClaimedJob {
+                            job_id: c.job_id,
+                            reservation_id: c.reservation_id,
+                            fencing_token: c.fencing_token,
+                            lease_deadline: c.lease_deadline,
+                            attempts: c.attempts,
+                            payload: p.to_vec(),
+                        });
+                        match step {
+                            Ok(ClaimStep::Claimed(job)) => {
+                                left = left.saturating_sub(claimed_job_cost(job.payload.len()).unwrap_or(usize::MAX));
+                                jobs.push(job)
+                            }
+                            Ok(ClaimStep::Empty) => break,
+                            Ok(ClaimStep::OverBudget) => {
+                                error = Some(EngineError::new(ErrorCode::PayloadTooLarge, "claim_response_too_large"));
+                                break;
+                            }
                             Err(e) => {
                                 error = Some(e);
                                 break;
@@ -1244,10 +1290,21 @@ fn dispatch_subs(
         let want = credits.min(DISPATCH_MAX) as usize;
         let mut got = 0u64;
         let mut body = solid_engine_protocol::DispatchBody::new();
+        let cap = shard.claim_response_max_bytes();
         while (got as usize) < want {
-            match shard.claim_with(channel_id, lease_ms, now, |m, p| body.push(m, p)) {
-                Ok(Some(())) => got += 1,
-                Ok(None) | Err(_) => break,
+            match shard.claim_budgeted(channel_id, lease_ms, now, cap.saturating_sub(body.len()), |m, p| body.push(m, p)) {
+                Ok(ClaimStep::Claimed(())) => got += 1,
+                // Le job suivant ne tient pas dans la trame courante : clôture puis nouvel essai sur trame vide.
+                Ok(ClaimStep::OverBudget) if !body.is_empty() => {
+                    queue_frame(std::mem::take(&mut body), id, rid, pending, shared);
+                    continue;
+                }
+                // Tête de file trop volumineuse : rien n'est réservé ; le refus est compté (diagnostic).
+                Ok(ClaimStep::OverBudget) => {
+                    crate::engine::note_claim_refusal();
+                    break;
+                }
+                Ok(ClaimStep::Empty) | Err(_) => break,
             }
             if body.len() >= DISPATCH_MAX_BYTES {
                 queue_frame(std::mem::take(&mut body), id, rid, pending, shared);
