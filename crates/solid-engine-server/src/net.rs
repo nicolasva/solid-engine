@@ -532,7 +532,7 @@ fn serve_connection<R: Read, W: Write + Send + 'static>(
         count: Mutex::new(0),
         cv: Condvar::new(),
     });
-    let max_body = (engine.config().limits.max_payload_bytes + BODY_OVERHEAD).max(MAX_BATCH_BODY);
+    let max_body = conn_max_body(engine.config());
     let affinity = crate::engine::claim_affinity();
     let (mut last_push_shard, mut claims) = (None::<usize>, 0u32);
     let mut authed = auth.is_none();
@@ -577,6 +577,10 @@ fn serve_connection<R: Read, W: Write + Send + 'static>(
         match decoded {
             Err(e) => {
                 let resp = Response::Error(EngineError::new(ErrorCode::BadRequest, e.to_string()));
+                let _ = out.send(resp.to_frame(ty, id));
+            }
+            Ok(Request::GetCapabilities) => {
+                let resp = capabilities_response(engine.config(), max_body, true);
                 let _ = out.send(resp.to_frame(ty, id));
             }
             Ok(Request::PushJob(p)) => {
@@ -848,6 +852,7 @@ pub(crate) fn handle(engine: &Engine, req: Request) -> Result<Response> {
     Ok(match req {
         Request::Ping => Response::Pong,
         Request::Auth(_) => Response::Authed,
+        Request::GetCapabilities => capabilities_response(engine.config(), conn_max_body(engine.config()), true),
         Request::PushJob(p) => Response::Push(engine.push(p)?),
         Request::ClaimNextJob {
             channel_id,
@@ -913,6 +918,58 @@ pub(crate) const MAX_BATCH: u32 = 1024;
 /// Jobs par `PushBatch`, et taille maximale (octets) d'une trame de lot.
 pub(crate) const MAX_PUSH_BATCH: usize = 256;
 pub(crate) const MAX_BATCH_BODY: usize = 4 << 20;
+
+/// Corps de requête maximal accepté par la boucle de connexion TCP/Unix de ce fichier.
+pub(crate) fn conn_max_body(cfg: &solid_engine_core::config::Config) -> usize {
+    (cfg.limits.max_payload_bytes + BODY_OVERHEAD).max(MAX_BATCH_BODY)
+}
+
+/// Jeton aléatoire de 128 bits tiré une fois par processus (`/dev/urandom`). Identité **probabiliste** d'instance : égalité
+/// seulement, aucune garantie d'unicité, aucun lien avec l'incarnation durable (C2.1). 0 si la source d'entropie est
+/// indisponible : le client doit alors traiter l'instance comme inconnue. Aucun accès disque par requête.
+fn instance_token() -> u128 {
+    static TOKEN: std::sync::OnceLock<u128> = std::sync::OnceLock::new();
+    *TOKEN.get_or_init(|| {
+        use std::io::Read;
+        let mut b = [0u8; 16];
+        match std::fs::File::open("/dev/urandom").and_then(|mut f| f.read_exact(&mut b)) {
+            Ok(()) => u128::from_le_bytes(b),
+            Err(_) => 0,
+        }
+    })
+}
+
+/// Réponse à `GetCapabilities` pour une connexion dont le corps de requête est borné par `max_body`.
+/// `dispatch` : la boucle de connexion sert `Subscribe`/`Dispatch`. Lecture pure : ne touche aucun shard.
+/// Ce qui n'est pas implémenté n'est jamais annoncé `Supported` (identité exacte, opérations enrichies).
+pub(crate) fn capabilities_response(
+    cfg: &solid_engine_core::config::Config,
+    max_body: usize,
+    dispatch: bool,
+) -> Response {
+    use solid_engine_protocol::{cap, Capabilities, CapabilityEntry};
+    let e = |id: u16, supported: bool, value: u64| CapabilityEntry {
+        id,
+        status: if supported { cap::STATUS_SUPPORTED } else { cap::STATUS_UNSUPPORTED },
+        value,
+    };
+    Response::Capabilities(Capabilities {
+        proto_version: 1,
+        instance: instance_token(),
+        entries: vec![
+            e(cap::MAX_REQUEST_BODY, true, max_body as u64),
+            e(cap::MAX_PAYLOAD, true, cfg.limits.max_payload_bytes as u64),
+            e(cap::MAX_RESPONSE_BODY, true, cfg.limits.claim_response_max_bytes as u64),
+            e(cap::MAX_PUSH_BATCH, true, MAX_PUSH_BATCH as u64),
+            e(cap::MAX_CLAIM_BATCH, true, MAX_BATCH as u64),
+            e(cap::MAX_ACK_BATCH, true, MAX_BATCH as u64),
+            e(cap::CHANNEL_IDENTITY_MODES, true, 0b01),
+            e(cap::LEGACY_ENABLED, true, 1),
+            e(cap::ENRICHED_OPS, false, 0),
+            e(cap::DISPATCH, dispatch, dispatch as u64),
+        ],
+    })
+}
 
 /// Rejette un lot trop gros avant tout traitement : rien n'est publié.
 /// Un lot d'ACK au-delà de `MAX_BATCH` est refusé en entier, avant toute mutation (jamais tronqué).
