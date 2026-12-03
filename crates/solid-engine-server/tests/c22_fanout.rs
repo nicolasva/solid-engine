@@ -205,3 +205,34 @@ fn fan_dispatch_fanout() {
     assert_eq!((st.ready, st.claimed, st.claims), (1, 0, 0));
     s.shutdown();
 }
+
+/// F2 : point d'entrée public `claim_stream` avec SOLID_ENGINE_HYPER_FANOUT (variable lue à chaque appel) : même borne.
+#[test]
+fn fan_claim_stream_hyper_entry_point() {
+    const CAP: usize = 1400;
+    std::env::set_var("SOLID_ENGINE_HYPER_FANOUT", "1");
+    let s = Server::start(cfg(None, 600, CAP)).unwrap();
+    let e = s.engine().clone();
+    let mut c = conn(&s);
+    let mut id = 1u128;
+    for sh in 0..SH {
+        for k in 0..10 {
+            assert!(matches!(c.call(&push(id, sh, [10, 500, 120, 300][(k + sh) % 4])).unwrap(), Response::Push(_)));
+            id += 1;
+        }
+    }
+    let (mut n, mut maxc) = (0, 0);
+    loop {
+        let got = e.claim_stream(1, 60_000, 40, 50).unwrap();
+        if got.is_empty() {
+            break;
+        }
+        maxc = maxc.max(cost(&got));
+        assert!(cost(&got) <= CAP);
+        n += got.len();
+    }
+    std::env::remove_var("SOLID_ENGINE_HYPER_FANOUT");
+    println!("FAN S1 claimed={n} max_body={maxc} cap={CAP}");
+    assert_eq!(n, 40);
+    s.shutdown();
+}
