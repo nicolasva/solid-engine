@@ -4896,4 +4896,32 @@ mod c23_tests {
         assert_eq!(seen.lock().unwrap().len(), 3);
         assert_eq!(CALLBACK_WHILE_PANICKING.load(Ordering::SeqCst) - w0, 0);
     }
+
+    /// C2.1 complément E : témoin déterministe. Une collision effective d'identifiant automatique (même ms, même compteur,
+    /// même pid) est rendue `duplicate=true` par le chemin classique, sans distinction d'un doublon explicite.
+    #[test]
+    fn c21_classic_auto_id_collision_is_reported_as_duplicate() {
+        let mut cfg = Config::default();
+        cfg.engine.shards = 1;
+        let e = Engine::start(cfg).unwrap();
+        let req = |id: u128| PushRequest { job_id: id, channel_id: 1, priority: 0, max_attempts: 3, delay_ms: 0, partition_key: vec![], payload: vec![1] };
+        for _ in 0..200 {
+            let n0 = e.id_counter.load(Ordering::Relaxed);
+            let (t0, id1) = (now_ms(), e.generate_id());
+            if now_ms() != t0 {
+                continue;
+            }
+            assert!(!e.push(req(id1)).unwrap().duplicate, "précondition : id explicite nouveau");
+            e.id_counter.store(n0, Ordering::Relaxed);
+            let t1 = now_ms();
+            let out = e.push(req(0)).unwrap();
+            if now_ms() != t1 || t1 != t0 {
+                continue;
+            }
+            println!("C21E classic_auto_collision duplicate={}", out.duplicate);
+            assert!(out.duplicate, "témoin : collision auto observée comme duplicate=true (comportement actuel, non corrigé)");
+            return;
+        }
+        println!("C21E classic_auto_collision NE (précondition non atteinte)");
+    }
 }
