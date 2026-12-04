@@ -41,7 +41,8 @@ fn announces_the_real_limits_and_nothing_unimplemented() {
     assert_eq!(get(&a, cap::MAX_PUSH_BATCH).1, 256);
     assert_eq!(get(&a, cap::MAX_CLAIM_BATCH).1, 1024);
     assert_eq!(get(&a, cap::MAX_ACK_BATCH).1, 1024);
-    assert_eq!(get(&a, cap::CHANNEL_IDENTITY_MODES).1, 0b01, "identité exacte non annoncée");
+    assert_eq!(get(&a, cap::CHANNEL_IDENTITY_MODES).1, 0b11, "Legacy + Exact (liaison de session obligatoire)");
+    assert_eq!(get(&a, cap::EXACT_SESSION_BIND), (cap::STATUS_SUPPORTED, 1));
     assert_eq!(get(&a, cap::ENRICHED_OPS).0, cap::STATUS_UNSUPPORTED);
     assert_eq!(get(&a, cap::DISPATCH).0, cap::STATUS_SUPPORTED);
     server.shutdown();

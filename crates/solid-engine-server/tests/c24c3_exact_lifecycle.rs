@@ -150,6 +150,8 @@ fn get_cancel_stats_exact_over_tcp() {
     cfg.server.tcp_addr = Some("127.0.0.1:0".into());
     let server = Server::start(cfg).unwrap();
     let mut c = Client::connect_tcp(server.tcp_addr().unwrap().to_string()).unwrap();
+    let Response::Capabilities(caps) = c.call(&Request::GetCapabilities).unwrap() else { panic!() };
+    assert_eq!(c.call(&Request::BindExactInstance { instance: caps.instance }).unwrap(), Response::Bound);
     let Response::Channel { channel: ex, .. } = c.call(&Request::CreateChannel { name: "n".into() }).unwrap() else { panic!() };
     let Response::Channel { channel: other, .. } = c.call(&Request::CreateChannel { name: "o".into() }).unwrap() else { panic!() };
     assert!(matches!(c.call(&Request::PushJobExact { channel: ex, req: req(1, b"") }).unwrap(), Response::Push(_)));

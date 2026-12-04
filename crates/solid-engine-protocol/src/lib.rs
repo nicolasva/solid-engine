@@ -46,6 +46,9 @@ pub mod msg {
     pub const GET_JOB_EXACT: u8 = 25;
     pub const CANCEL_JOB_EXACT: u8 = 26;
     pub const GET_QUEUE_STATS_EXACT: u8 = 27;
+    /// Liaison de la connexion à l'instance attendue (c3-g, R12-1). Obligatoire avant toute trame Exact.
+    pub const BIND_EXACT_INSTANCE: u8 = 28;
+    pub const SUBSCRIBE_EXACT: u8 = 29;
     pub const RESPONSE_BIT: u8 = 0x80;
     pub const ERROR: u8 = 0xFF;
 }

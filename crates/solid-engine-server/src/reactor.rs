@@ -132,6 +132,8 @@ struct Conn {
     last_push_shard: Option<usize>,
     claims: u32,
     authed: bool,
+    /// Liaison Exact de la connexion (R12-1) : état local, jamais partagé.
+    bound: bool,
     sub: Option<Sub>,
 }
 
@@ -644,6 +646,7 @@ impl Reactor {
                     last_push_shard: None,
                     claims: 0,
                     authed: !needs_auth,
+                    bound: false,
                     sub: None,
                 },
             );
@@ -758,9 +761,18 @@ impl Reactor {
             c.closing |= close;
             return;
         }
+        if let Ok(Request::BindExactInstance { instance }) = &decoded {
+            let resp = crate::net::bind_step(engine.instance(), *instance, &mut c.bound);
+            let _ = write_frame(&mut c.out, &resp.to_frame(ty, rid));
+            return;
+        }
+        if matches!(&decoded, Ok(r) if crate::net::requires_binding(r)) && !c.bound {
+            let _ = write_frame(&mut c.out, &crate::net::unbound_response().to_frame(ty, rid));
+            return;
+        }
         if let Ok(Request::GetCapabilities) = &decoded {
             // Lecture pure, répondue sans passer par un shard ; ce chemin n'a pas de Subscribe/Dispatch.
-            let resp = crate::net::capabilities_response(engine.config(), self.max_body, false);
+            let resp = crate::net::capabilities_response(engine.config(), self.max_body, false, engine.instance(), engine.channel_registry().is_some());
             let _ = write_frame(&mut c.out, &resp.to_frame(ty, rid));
             return;
         }
@@ -813,7 +825,7 @@ impl Reactor {
                 ref r if failed.is_some() && is_mutation(r) => Response::Error(failed.clone().unwrap()),
                 Request::Ping => Response::Pong,
                 Request::Auth(_) => Response::Authed,
-                Request::GetCapabilities => crate::net::capabilities_response(engine.config(), self.max_body, false),
+                Request::GetCapabilities => crate::net::capabilities_response(engine.config(), self.max_body, false, engine.instance(), engine.channel_registry().is_some()),
                 Request::PushJob(p) => {
                     if p.job_id == 0 {
                         to_response(shard.push_auto(p, now, auto_ids(&mut *next_id)).map(Response::Push))
@@ -921,6 +933,8 @@ impl Reactor {
                 | Request::ClaimBatchExact { .. }
                 | Request::GetJobExact { .. }
                 | Request::CancelJobExact { .. }
+                | Request::SubscribeExact { .. }
+                | Request::BindExactInstance { .. }
                 | Request::GetQueueStatsExact { .. } => Response::Error(EngineError::new(ErrorCode::BadRequest, "exact frames are not served by the direct shard path")),
             };
             c.inflight += 1;
@@ -1398,20 +1412,9 @@ fn pin_to_core(index: usize) {
     unsafe { sched_setaffinity(0, std::mem::size_of_val(&mask), mask.as_ptr()) };
 }
 
-/// Trames Exact (C2.4-c3-e) : traitées par `net::handle`.
+/// Trames Exact : traitées par `net::handle` (jamais par la lecture directe du shard).
 fn is_exact_request(r: &Request) -> bool {
-    matches!(
-        r,
-        Request::ResolveChannel { .. }
-            | Request::CreateChannel { .. }
-            | Request::PushJobExact { .. }
-            | Request::PushBatchExact { .. }
-            | Request::ClaimNextJobExact { .. }
-            | Request::ClaimBatchExact { .. }
-            | Request::GetJobExact { .. }
-            | Request::CancelJobExact { .. }
-            | Request::GetQueueStatsExact { .. }
-    )
+    crate::net::requires_binding(r)
 }
 
 /// Requêtes qui modifient l'état du shard : refusées sans effet quand il est en échec.
@@ -1512,6 +1515,7 @@ mod tests {
                 last_push_shard: None,
                 claims: 0,
                 authed: true,
+                bound: false,
                 sub: Some(Sub { channel_id: 1, lease_ms: 60_000, rid: 7, st: st.clone() }),
             };
             Self { e, s0, s1, mb1, shared, conns: HashMap::from([(1, conn)]), subs: vec![1], st, rr: 0, hungry: Arc::new(AtomicBool::new(false)), _peer: peer }
