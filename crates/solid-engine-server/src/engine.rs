@@ -4,6 +4,7 @@
 use crate::wal_observer;
 use solid_engine_core::config::{Config, Durability};
 use solid_engine_core::capacity::CapacityController;
+use solid_engine_core::channel_ref::ChannelRef;
 use solid_engine_core::shard::{AutoPush, Shard, AUTO_ID_ATTEMPTS};
 use solid_engine_core::*;
 use solid_engine_storage::{lock_data_dir, DataDirLock, Wal};
@@ -212,6 +213,9 @@ enum Cmd {
     Cancel(u128, Reply<()>),
     /// C2.3 : lecture avec jeton de naissance ; annulation conditionnée à l'identité observée (même tour du shard).
     Observe(u128, Reply<Observation>),
+    ObserveRef(ChannelRef, u128, Reply<ObservationRef>),
+    CancelIfRef(Box<ObservationRef>, Reply<()>),
+    StatsRef(ChannelRef, Reply<Stats>),
     CancelIf(Observation, Reply<()>),
     Stats(Option<u16>, Reply<Stats>),
     /// V3-B2 : réveille le thread d'un shard donneur pour qu'il observe `Wanted` au `flush` qui suit. Sans réponse, sans
@@ -534,15 +538,15 @@ impl ShardTx {
 pub static SWEEP_TIMEOUT_MS: AtomicU64 = AtomicU64::new(5_000);
 
 /// Issue distincte d'une recherche exhaustive ; l'adaptateur réseau n'intervient qu'à `into_result`.
-enum Sweep {
+enum Sweep<T = Observation> {
     Absent,
-    One(usize, Observation),
+    One(usize, T),
     Many(Vec<usize>),
     Incomplete(EngineError),
 }
 
-impl Sweep {
-    fn into_result(self) -> Result<(usize, Observation)> {
+impl<T> Sweep<T> {
+    fn into_result(self) -> Result<(usize, T)> {
         match self {
             Sweep::Absent => Err(EngineError::new(ErrorCode::NotFound, "job not found")),
             Sweep::One(i, o) => Ok((i, o)),
@@ -1968,11 +1972,15 @@ impl Engine {
     /// Interroge tous les shards en parallèle (lecture seule), avec échéance globale : un shard mort ou muet donne une
     /// recherche incomplète, jamais un blocage indéfini ni un faux NotFound.
     fn sweep(&self, job_id: u128) -> Sweep {
+        self.sweep_with(|r| Cmd::Observe(job_id, r))
+    }
+
+    fn sweep_with<T: Send + 'static>(&self, mk: impl Fn(Reply<T>) -> Cmd) -> Sweep<T> {
         let n = self.shards.len();
-        let (tx, rx) = std::sync::mpsc::channel::<(usize, Result<Observation>)>();
+        let (tx, rx) = std::sync::mpsc::channel::<(usize, Result<T>)>();
         for i in 0..n {
             let tx = tx.clone();
-            self.call_async(i, |r| Cmd::Observe(job_id, r), move |res| {
+            self.call_async(i, &mk, move |res| {
                 let _ = tx.send((i, res));
             });
         }
@@ -2002,6 +2010,38 @@ impl Engine {
             (Some((i, o)), None) => Sweep::One(i, o),
             (None, None) => Sweep::Absent,
         }
+    }
+
+    /// Lecture Exact : périmètre `(channel, job_id)`, recherche exhaustive. Un job d'un autre channel n'est jamais retourné ;
+    /// une erreur technique ou une recherche incomplète n'est jamais convertie en `NotFound`.
+    pub fn get_ref(&self, channel: ChannelRef, job_id: u128) -> Result<JobViewRef> {
+        self.check_ref(channel)?;
+        if self.shards.len() == 1 {
+            return self.call(0, |r| Cmd::ObserveRef(channel, job_id, r)).map(|o| o.view);
+        }
+        self.sweep_with(|r| Cmd::ObserveRef(channel, job_id, r)).into_result().map(|(_, o)| o.view)
+    }
+
+    /// Annulation Exact : observation dans le périmètre `(channel, job_id)` puis annulation conditionnelle dans le shard
+    /// propriétaire (jeton de naissance, incarnation et channel comparés dans le même tour du shard).
+    pub fn cancel_ref(&self, channel: ChannelRef, job_id: u128) -> Result<()> {
+        self.check_ref(channel)?;
+        let (shard, obs) = if self.shards.len() == 1 {
+            (0, self.call(0, |r| Cmd::ObserveRef(channel, job_id, r))?)
+        } else {
+            self.sweep_with(|r| Cmd::ObserveRef(channel, job_id, r)).into_result()?
+        };
+        self.call(shard, |r| Cmd::CancelIfRef(Box::new(obs), r))
+    }
+
+    /// Statistiques d'un channel Exact : somme des shards, appelés séquentiellement (pas un instantané atomique).
+    pub fn stats_ref(&self, channel: ChannelRef) -> Result<Stats> {
+        self.check_ref(channel)?;
+        let mut total = Stats::default();
+        for i in 0..self.shards.len() {
+            total.add(&self.call(i, |r| Cmd::StatsRef(channel, r))?);
+        }
+        Ok(total)
     }
 
     pub fn stats(&self, channel_id: Option<u16>) -> Result<Stats> {
@@ -4101,6 +4141,9 @@ fn apply_cmd(
         Cmd::Cancel(id, tx) => defer(pending, tx, shard.cancel(id, now)),
         Cmd::Get(id, tx) => reply_read(tx, failed, || shard.get(id, now)),
         Cmd::Observe(id, tx) => reply_read(tx, failed, || shard.observe(id, now)),
+        Cmd::ObserveRef(ch, id, tx) => reply_read(tx, failed, || shard.observe_ref(ch, id, now)),
+        Cmd::CancelIfRef(obs, tx) => defer(pending, tx, shard.cancel_if_ref(&obs, now)),
+        Cmd::StatsRef(ch, tx) => reply_read(tx, failed, || Ok(shard.stats_ref(Some(ch), now))),
         Cmd::CancelIf(obs, tx) => defer(pending, tx, shard.cancel_if(&obs, now)),
         Cmd::Stats(ch, tx) => reply_read(tx, failed, || Ok(shard.stats(ch, now))),
         Cmd::PressureWake(epoch) => {
@@ -4136,6 +4179,9 @@ fn refuse_cmd(cmd: Cmd, e: &EngineError) -> bool {
         Cmd::Cancel(_, tx) => no(tx, e),
         Cmd::Get(_, tx) => no(tx, e),
         Cmd::Observe(_, tx) => no(tx, e),
+        Cmd::ObserveRef(_, _, tx) => no(tx, e),
+        Cmd::CancelIfRef(_, tx) => no(tx, e),
+        Cmd::StatsRef(_, tx) => no(tx, e),
         Cmd::CancelIf(_, tx) => no(tx, e),
         Cmd::Stats(_, tx) => no(tx, e),
         Cmd::PressureWake(_) => {}

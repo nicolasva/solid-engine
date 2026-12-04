@@ -2,7 +2,7 @@ use crate::codec::{Frame, ProtocolError, PutExt, Reader};
 use crate::msg;
 use solid_engine_core::channel_ref::ChannelRef;
 use solid_engine_core::{
-    ClaimedJob, EngineError, ErrorCode, JobState, JobView, NackKind, PushOutcome, PushRequest, Reservation, Stats,
+    ClaimedJob, EngineError, ErrorCode, JobState, JobView, JobViewRef, NackKind, PushOutcome, PushRequest, Reservation, Stats,
 };
 
 /// `delay_ms` de NACK : valeur sentinelle pour « appliquer la politique de backoff ».
@@ -69,6 +69,12 @@ pub enum Request {
     PushBatchExact { channel: ChannelRef, reqs: Vec<PushRequest> },
     ClaimNextJobExact { channel: ChannelRef, lease_ms: u32, wait_ms: u32 },
     ClaimBatchExact { channel: ChannelRef, lease_ms: u32, max: u32, wait_ms: u32 },
+    /// Lecture d'un job dans le périmètre `(channel, job_id)`.
+    GetJobExact { channel: ChannelRef, job_id: u128 },
+    /// Annulation d'un job dans le périmètre `(channel, job_id)`.
+    CancelJobExact { channel: ChannelRef, job_id: u128 },
+    /// Statistiques d'un seul channel Exact (pas d'agrégat global).
+    GetQueueStatsExact { channel: ChannelRef },
 }
 
 /// Identifiants de capacités (C2.4-b). Un client ignore les identifiants qu'il ne connaît pas.
@@ -119,6 +125,8 @@ pub enum Response {
     Nack,
     ExtendLease { lease_deadline: u64 },
     Job(JobView),
+    /// Réponse à `GetJobExact` : identité de channel complète (4 octets).
+    JobExact(JobViewRef),
     Cancel,
     Wait { available: bool },
     Stats(Stats),
@@ -299,6 +307,9 @@ impl Request {
             Self::PushBatchExact { .. } => msg::PUSH_BATCH_EXACT,
             Self::ClaimNextJobExact { .. } => msg::CLAIM_NEXT_JOB_EXACT,
             Self::ClaimBatchExact { .. } => msg::CLAIM_BATCH_EXACT,
+            Self::GetJobExact { .. } => msg::GET_JOB_EXACT,
+            Self::CancelJobExact { .. } => msg::CANCEL_JOB_EXACT,
+            Self::GetQueueStatsExact { .. } => msg::GET_QUEUE_STATS_EXACT,
         }
     }
 
@@ -388,6 +399,11 @@ impl Request {
                 b.put_u32(*max);
                 b.put_u32(*wait_ms);
             }
+            Self::GetJobExact { channel, job_id } | Self::CancelJobExact { channel, job_id } => {
+                b.put_u32(channel.to_wire());
+                b.put_u128(*job_id);
+            }
+            Self::GetQueueStatsExact { channel } => b.put_u32(channel.to_wire()),
         }
         b
     }
@@ -480,6 +496,9 @@ impl Request {
                 max: r.u32()?,
                 wait_ms: r.u32()?,
             },
+            msg::GET_JOB_EXACT => Self::GetJobExact { channel: get_exact_ref(&mut r)?, job_id: r.u128()? },
+            msg::CANCEL_JOB_EXACT => Self::CancelJobExact { channel: get_exact_ref(&mut r)?, job_id: r.u128()? },
+            msg::GET_QUEUE_STATS_EXACT => Self::GetQueueStatsExact { channel: get_exact_ref(&mut r)? },
             _ => return Err(ProtocolError::Malformed("unknown message type")),
         };
         r.finish()?;
@@ -516,6 +535,19 @@ impl Response {
             Self::Job(j) => {
                 b.put_u128(j.job_id);
                 b.put_u16(j.channel_id);
+                b.push(j.state as u8);
+                b.push(j.priority);
+                b.put_u32(j.attempts);
+                b.put_u32(j.max_attempts);
+                b.put_u64(j.fencing_token);
+                b.put_u64(j.lease_deadline);
+                b.put_u64(j.scheduled_at);
+                b.put_u64(j.created_at);
+                b.put_u32(j.payload_length);
+            }
+            Self::JobExact(j) => {
+                b.put_u128(j.job_id);
+                b.put_u32(j.channel.to_wire());
                 b.push(j.state as u8);
                 b.push(j.priority);
                 b.put_u32(j.attempts);
@@ -639,9 +671,29 @@ impl Response {
                     created_at: r.u64()?,
                     payload_length: r.u32()?,
                 }),
-                msg::CANCEL_JOB => Self::Cancel,
+                msg::GET_JOB_EXACT => {
+                    let job_id = r.u128()?;
+                    let channel = ChannelRef::from_wire(r.u32()?).map_err(|_| ProtocolError::Malformed("invalid channel reference"))?;
+                    if !channel.is_exact() {
+                        return Err(ProtocolError::Malformed("invalid channel reference"));
+                    }
+                    Self::JobExact(JobViewRef {
+                        job_id,
+                        channel,
+                        state: JobState::from_u8(r.u8()?).ok_or(ProtocolError::Malformed("bad job state"))?,
+                        priority: r.u8()?,
+                        attempts: r.u32()?,
+                        max_attempts: r.u32()?,
+                        fencing_token: r.u64()?,
+                        lease_deadline: r.u64()?,
+                        scheduled_at: r.u64()?,
+                        created_at: r.u64()?,
+                        payload_length: r.u32()?,
+                    })
+                }
+                msg::CANCEL_JOB | msg::CANCEL_JOB_EXACT => Self::Cancel,
                 msg::WAIT_FOR_JOB => Self::Wait { available: r.u8()? != 0 },
-                msg::GET_QUEUE_STATS => Self::Stats(Stats {
+                msg::GET_QUEUE_STATS | msg::GET_QUEUE_STATS_EXACT => Self::Stats(Stats {
                     ready: r.u64()?,
                     claimed: r.u64()?,
                     scheduled: r.u64()?,
@@ -938,5 +990,30 @@ mod tests {
         assert!(Request::decode(msg::PUSH_BATCH_EXACT, &forged).is_err());
         assert!(Response::decode(msg::CREATE_CHANNEL | msg::RESPONSE_BIT, &[1, 0, 0, 0, 0]).is_err(), "réponse Legacy refusée");
         assert!(Response::decode(msg::CREATE_CHANNEL | msg::RESPONSE_BIT, &[1, 0, 0, 0x80, 2]).is_err());
+    }
+
+    #[test]
+    fn c3f_exact_frames_are_frozen_and_reject_invalid_references() {
+        let ch = ChannelRef::exact(5).unwrap();
+        let get = Request::GetJobExact { channel: ch, job_id: 7 };
+        let mut want = vec![5, 0, 0, 0x80];
+        want.extend_from_slice(&7u128.to_le_bytes());
+        assert_eq!((msg::GET_JOB_EXACT, msg::CANCEL_JOB_EXACT, msg::GET_QUEUE_STATS_EXACT), (25, 26, 27));
+        assert_eq!(get.encode_body(), want);
+        assert_eq!(Request::decode(25, &want).unwrap(), get);
+        assert_eq!(Request::GetQueueStatsExact { channel: ch }.encode_body(), [5, 0, 0, 0x80]);
+        for wire in [0u32, 1, 65535, 0x8000_0000] {
+            let mut b = wire.to_le_bytes().to_vec();
+            b.extend_from_slice(&7u128.to_le_bytes());
+            assert!(Request::decode(25, &b).is_err() && Request::decode(26, &b).is_err(), "wire {wire:#x}");
+            assert!(Request::decode(27, &wire.to_le_bytes()).is_err());
+        }
+        let v = JobViewRef { job_id: 7, channel: ch, state: JobState::Ready, priority: 1, attempts: 2, max_attempts: 3, fencing_token: 4, lease_deadline: 5, scheduled_at: 6, created_at: 8, payload_length: 9 };
+        let body = Response::JobExact(v).encode_body();
+        assert_eq!(&body[16..20], &[5, 0, 0, 0x80], "référence sur 4 octets, jamais tronquée");
+        assert_eq!(Response::decode(25 | msg::RESPONSE_BIT, &body).unwrap(), Response::JobExact(v));
+        let mut bad = body.clone();
+        bad[16..20].copy_from_slice(&1u32.to_le_bytes());
+        assert!(Response::decode(25 | msg::RESPONSE_BIT, &bad).is_err());
     }
 }
