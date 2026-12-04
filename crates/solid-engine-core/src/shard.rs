@@ -1,3 +1,4 @@
+use crate::channel_ref::ChannelRef;
 use crate::config::{BackoffStrategy, Config};
 use crate::done_table::DoneTable;
 use crate::record::{Rd, Record, Wr};
@@ -20,7 +21,7 @@ pub enum AutoPush {
 
 struct Job {
     id: u128,
-    channel_id: u16,
+    channel: ChannelRef,
     state: JobState,
     priority: u8,
     attempts: u32,
@@ -50,12 +51,28 @@ pub(crate) struct Done {
     pub(crate) attempts: u32,
     pub(crate) max_attempts: u32,
     pub(crate) payload_len: u32,
-    pub(crate) channel_id: u16,
+    pub(crate) channel: ChannelRef,
     pub(crate) state: JobState,
     pub(crate) priority: u8,
 }
 
 const WIDE: u32 = u32::MAX;
+
+/// C2.4-c1 : en c1 aucun chemin ne construit une référence Exact dans un shard (WAL/snapshot Exact = c2) ; l'invariant est
+/// donc vérifié ici plutôt que de tronquer silencieusement une référence Exact.
+const NO_EXACT_YET: &str = "c2 not implemented: an Exact channel ref cannot exist in a shard yet";
+
+impl Job {
+    fn channel_id(&self) -> u16 {
+        self.channel.legacy_id().expect(NO_EXACT_YET)
+    }
+}
+
+impl Done {
+    pub(crate) fn channel_id(&self) -> u16 {
+        self.channel.legacy_id().expect(NO_EXACT_YET)
+    }
+}
 
 impl Done {
     pub(crate) const EMPTY: Done = Done {
@@ -66,7 +83,7 @@ impl Done {
         attempts: 0,
         max_attempts: 0,
         payload_len: 0,
-        channel_id: 0,
+        channel: ChannelRef::legacy(0),
         state: JobState::Ready,
         priority: 0,
     };
@@ -103,7 +120,7 @@ impl Done {
             attempts: j.attempts,
             max_attempts: j.max_attempts,
             payload_len: j.payload_len,
-            channel_id: j.channel_id,
+            channel: j.channel,
             state: j.state,
             priority: j.priority,
         };
@@ -339,7 +356,7 @@ impl Shard {
         let birth = self.alloc_birth().expect("birth_counter_exhausted : refusé en amont par admit_push");
         let job = Job {
             id: job_id,
-            channel_id,
+            channel: ChannelRef::legacy(channel_id),
             state: JobState::Ready,
             priority,
             attempts: 0,
@@ -390,7 +407,7 @@ impl Shard {
             if d.created_off == WIDE {
                 self.wide.remove(&Id::new(id));
             }
-            let c = &mut self.counts.entry(d.channel_id).or_insert([0; STATES])[d.state as usize];
+            let c = &mut self.counts.entry(d.channel_id()).or_insert([0; STATES])[d.state as usize];
             *c = c.wrapping_add_signed(-1);
         }
     }
@@ -401,19 +418,19 @@ impl Shard {
     pub fn apply(&mut self, rec: &Record) -> std::result::Result<(), String> {
         if let Record::Push { job_id, channel_id, created_at, payload, .. } = rec {
             if let Some(j) = self.jobs.get(job_id) {
-                if j.channel_id == *channel_id && j.created_at == *created_at && j.payload == *payload {
+                if j.channel_id() == *channel_id && j.created_at == *created_at && j.payload == *payload {
                     return Ok(());
                 }
                 return Err(format!(
                     "replay_conflict: Push job_id={job_id:#x} channel {channel_id} on an active job of channel {}",
-                    j.channel_id
+                    j.channel_id()
                 ));
             }
             if let Some(d) = self.done.get(&Id::new(*job_id)) {
                 if d.purge_at > *created_at {
                     return Err(format!(
                         "replay_conflict: Push job_id={job_id:#x} while its terminal trace (channel {}) is retained until {} > {created_at}",
-                        d.channel_id, d.purge_at
+                        d.channel_id(), d.purge_at
                     ));
                 }
                 self.drop_done(*job_id);
@@ -582,7 +599,7 @@ impl Shard {
                     if d.created_off == WIDE {
                         self.wide.remove(&Id::new(id));
                     }
-                    let c = &mut self.counts.entry(d.channel_id).or_insert([0; STATES])[d.state as usize];
+                    let c = &mut self.counts.entry(d.channel_id()).or_insert([0; STATES])[d.state as usize];
                     *c = c.wrapping_add_signed(-1);
                 }
             }
@@ -624,8 +641,8 @@ impl Shard {
         let id = if req.job_id == 0 { self.generate_id(now) } else { req.job_id };
         // C2.3 D2-locale : un id connu (actif ou trace retenue) n'est un doublon que dans le même channel ; sinon conflit, sans effet.
         let known = match self.jobs.get(&id) {
-            Some(j) => Some(j.channel_id),
-            None => self.done.get(&Id::new(id)).map(|d| d.channel_id),
+            Some(j) => Some(j.channel_id()),
+            None => self.done.get(&Id::new(id)).map(|d| d.channel_id()),
         };
         if let Some(ch) = known {
             if ch != req.channel_id {
@@ -813,7 +830,7 @@ impl Shard {
             let (created_at, scheduled_at) = self.done_times(Id::new(job_id), d);
             return Ok(JobView {
                 job_id,
-                channel_id: d.channel_id,
+                channel_id: d.channel_id(),
                 state: d.state,
                 priority: d.priority,
                 attempts: d.attempts,
@@ -828,7 +845,7 @@ impl Shard {
         let j = self.jobs.get(&job_id).ok_or_else(not_found)?;
         Ok(JobView {
             job_id: j.id,
-            channel_id: j.channel_id,
+            channel_id: j.channel_id(),
             state: j.state,
             priority: j.priority,
             attempts: j.attempts,
@@ -872,7 +889,7 @@ impl Shard {
         }
         let state = match self.jobs.get(&job_id) {
             Some(j) => {
-                if obs.birth == 0 || j.birth != obs.birth || j.channel_id != obs.view.channel_id {
+                if obs.birth == 0 || j.birth != obs.birth || j.channel_id() != obs.view.channel_id {
                     return Err(changed("job was recreated or replaced since the observation"));
                 }
                 j.state
@@ -921,7 +938,7 @@ impl Shard {
         for (id, d) in self.done.iter() {
             let (created_at, scheduled_at) = self.done_times(id, d);
             w.u128(id.get());
-            w.u16(d.channel_id);
+            w.u16(d.channel_id());
             w.u8(d.state as u8);
             w.u8(d.priority);
             w.u32(d.attempts);
@@ -938,7 +955,7 @@ impl Shard {
         }
         for j in self.jobs.values() {
             w.u128(j.id);
-            w.u16(j.channel_id);
+            w.u16(j.channel_id());
             w.u8(j.state as u8);
             w.u8(j.priority);
             w.u32(j.attempts);
@@ -967,7 +984,7 @@ impl Shard {
         for _ in 0..n {
             let j = Job {
                 id: r.u128()?,
-                channel_id: r.u16()?,
+                channel: ChannelRef::legacy(r.u16()?),
                 state: crate::record::state_from(r.u8()?)?,
                 priority: r.u8()?,
                 attempts: r.u32()?,
@@ -992,7 +1009,7 @@ impl Shard {
         jobs.sort_by_key(|(j, _)| j.seq);
         let mut expiring = Vec::new();
         for (j, purge_at) in jobs {
-            let (id, seq, ch, prio) = (j.id, j.seq, j.channel_id, j.priority);
+            let (id, seq, ch, prio) = (j.id, j.seq, j.channel_id(), j.priority);
             shard.bump(ch, j.state, 1);
             match j.state {
                 JobState::Ready => {
@@ -1100,7 +1117,7 @@ impl Shard {
         self.set_state(id, JobState::Ready);
         let job = self.jobs.get_mut(&id).unwrap();
         job.seq = seq;
-        let (ch, prio) = (job.channel_id, job.priority);
+        let (ch, prio) = (job.channel_id(), job.priority);
         self.queues.entry(ch).or_default().ready.entry(prio).or_default().push_back((id, seq));
         self.became_ready = true;
     }
@@ -1141,7 +1158,7 @@ impl Shard {
 
     fn set_state(&mut self, id: u128, new: JobState) {
         let job = self.jobs.get_mut(&id).unwrap();
-        let (ch, old) = (job.channel_id, job.state);
+        let (ch, old) = (job.channel_id(), job.state);
         job.state = new;
         self.bump(ch, old, -1);
         self.bump(ch, new, 1);
@@ -1196,6 +1213,19 @@ fn not_found() -> EngineError {
 mod tests {
     use super::*;
     use crate::config::BackoffStrategy;
+
+    /// C2.4-c1 / D67 : tailles des vrais types (`--nocapture`). Ce n'est pas une mesure de RSS.
+    #[test]
+    fn real_type_sizes_with_channel_ref() {
+        use std::mem::{align_of, size_of};
+        let slot = Shard::new(0, Arc::new(Config::default())).mem_report().done_slot_size;
+        println!(
+            "SIZES Job={} (align {}) Done={} (align {}) (Id,Done)={} done_slot_size={} ready_key(u128,u64)={} ChannelRef={} queues_key(u16)={}",
+            size_of::<Job>(), align_of::<Job>(), size_of::<Done>(), align_of::<Done>(), size_of::<(Id, Done)>(), slot,
+            size_of::<(u128, u64)>(), size_of::<ChannelRef>(), size_of::<u16>()
+        );
+        assert!(size_of::<Job>() <= 128 && size_of::<Done>() <= 48, "régression de taille par rapport aux références mesurées en R5");
+    }
 
     fn shard_with(f: impl FnOnce(&mut Config)) -> Shard {
         let mut cfg = Config::default();
@@ -1388,9 +1418,10 @@ mod tests {
         assert_eq!(restored.done.get(&Id::new(1)).unwrap().payload_len, len);
     }
 
+    /// Garde de taille. Référence 56 octets jusqu'à C2.4-b ; 64 avec `ChannelRef` 32 bits (D60 : surcoût +8 o accepté, mesuré).
     #[test]
-    fn done_slot_is_56_bytes() {
-        assert_eq!(std::mem::size_of::<(Id, Done)>(), 56);
+    fn done_slot_is_64_bytes_with_channel_ref() {
+        assert_eq!(std::mem::size_of::<(Id, Done)>(), 64);
     }
 
     #[test]

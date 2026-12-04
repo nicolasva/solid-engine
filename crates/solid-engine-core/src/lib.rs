@@ -1,6 +1,9 @@
 //! Types partagés et logique d'un shard de SolidEngine (sans I/O, sans threads).
 
 pub mod capacity;
+pub mod channel_name;
+mod channel_name_data;
+pub mod channel_ref;
 pub mod config;
 mod done_table;
 pub mod incarnation;
