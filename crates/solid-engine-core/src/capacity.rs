@@ -163,6 +163,18 @@ const TOKEN_EPOCH_MASK: u64 = (1 << 48) - 1;
 /// cycle donneur », seul sens qui autorise `begin` à ne pas arbitrer). Écrasée seulement par un nouveau publieur (Idle).
 const ARB_DECIDED: u64 = u64::MAX;
 
+#[cfg(test)]
+thread_local! {
+    pub(crate) static BEGIN_HOOK: std::cell::RefCell<Option<Box<dyn FnMut(u8)>>> = const { std::cell::RefCell::new(None) };
+}
+#[cfg(test)]
+fn begin_hook(step: u8) {
+    if let Some(mut f) = BEGIN_HOOK.with(|c| c.borrow_mut().take()) {
+        f(step);
+        BEGIN_HOOK.with(|c| *c.borrow_mut() = Some(f));
+    }
+}
+
 /// Jeton global K=1 : (donneur + 1) dans les 16 bits hauts, epoch du cycle dans les 48 bits bas ; 0 = libre.
 /// Bornes : donneur ≤ 0xFFFE (donor + 1 tient sur 16 bits, 0 reste réservé), epoch ≤ 2^48 − 1 : jamais de troncature
 /// silencieuse (panique plutôt qu'un jeton qui désignerait un autre cycle).
@@ -316,13 +328,19 @@ impl ShardPressure {
     /// Thread du shard, juste avant d'envoyer le snapshot : `Wanted -> InFlight`. Renvoie l'identifiant du cycle.
     /// Cycle de donneur (V3-B3) : `begin` doit d'abord gagner le CAS sur `wanted_epoch`, arbitre unique contre l'abandon.
     pub fn begin(&self, ctl: &CapacityController) -> Option<u64> {
+        // Point de linéarisation (R8-8) : CAS(E -> ARB_DECIDED). `ARB_DECIDED` (abandon ou begin déjà gagnant) : perdu.
+        // 0 (cycle non-donneur, aucun arbitre) : seul cas sans arbitrage.
+        // Lecture epoch, état, relecture epoch (D158) : un epoch identique avant et après l'observation de `Wanted` désigne le
+        // cycle observé (epochs jamais réutilisés ; un nouvel epoch n'est publié qu'en `Idle`). Une divergence = appel périmé.
+        let e = self.wanted_epoch.load(SeqCst);
+        #[cfg(test)]
+        begin_hook(1);
         if self.state.load(SeqCst) != P_WANTED {
             return None;
         }
-        // Point de linéarisation (R8-8) : CAS(E -> ARB_DECIDED). `ARB_DECIDED` (abandon ou begin déjà gagnant) : perdu.
-        // 0 (cycle non-donneur, aucun arbitre) : seul cas sans arbitrage.
-        let e = self.wanted_epoch.load(SeqCst);
-        if e == ARB_DECIDED {
+        #[cfg(test)]
+        begin_hook(2);
+        if self.wanted_epoch.load(SeqCst) != e || e == ARB_DECIDED {
             return None;
         }
         if e != 0 {
