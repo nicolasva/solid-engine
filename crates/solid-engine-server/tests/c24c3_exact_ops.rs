@@ -110,3 +110,21 @@ fn legacy_ref_goes_through_the_historical_path() {
     assert_eq!(got.len(), 1);
     e.shutdown();
 }
+
+/// D194 : un répertoire Exact créé avec N shards est refusé avec un autre nombre de shards ; aucun job n'est déplacé ni muté.
+#[test]
+fn exact_directory_is_refused_with_a_different_shard_count() {
+    let root = tmp("shardcfg");
+    let e = Engine::start(cfg(Some(&root), 4, Durability::Strict)).unwrap();
+    let ch = e.resolve_channel("billing", true).unwrap();
+    for i in 1..=8u128 {
+        e.push_ref(ch, req(i, b"")).unwrap();
+    }
+    e.shutdown();
+    drop(e);
+    assert!(Engine::start(cfg(Some(&root), 2, Durability::Strict)).is_err(), "configuration de shards incompatible refusée");
+    let e = Engine::start(cfg(Some(&root), 4, Durability::Strict)).unwrap();
+    assert_eq!(e.try_claim_many_ref(ch, 1000, 100, BIG).unwrap().len(), 8, "données intactes après le refus");
+    e.shutdown();
+    let _ = std::fs::remove_dir_all(&root);
+}
