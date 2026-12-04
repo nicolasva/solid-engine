@@ -653,7 +653,7 @@ impl Engine {
         self.arc().push_attempt_ref(channel, req, 1, Box::new(move |r| {
             let _ = tx.send(r);
         }));
-        rx.recv().unwrap_or_else(|_| Err(shutting_down()))
+        rx.recv().unwrap_or_else(|_| Err(response_lost()))
     }
 
     /// Lot Exact : refus de toute la requête avant mutation si la référence n'est pas publiée ; sinon un résultat par job.
@@ -692,7 +692,7 @@ impl Engine {
                 Err(e) => return Err(e),
             }
             if self.is_shutting_down() {
-                return Err(shutting_down());
+                return Err(shutting_down().into_not_executed());
             }
             let Some(left) = deadline.checked_duration_since(Instant::now()).filter(|d| !d.is_zero()) else {
                 return Ok(Vec::new());
@@ -969,7 +969,7 @@ impl Engine {
                 return Err(e);
             }
         }
-        rx.recv().map_err(|_| shutting_down())?
+        rx.recv().map_err(|_| response_lost())?
     }
 
     /// Variante sans attente : `done` est appelé quand la réponse est libérée (après le fsync
@@ -1128,7 +1128,7 @@ impl Engine {
         self.arc().push_attempt(req, 1, Box::new(move |r| {
             let _ = tx.send(r);
         }));
-        rx.recv().unwrap_or_else(|_| Err(shutting_down()))
+        rx.recv().unwrap_or_else(|_| Err(response_lost()))
     }
 
     /// Renvoie le shard visé, pour que l'appelant puisse y rattacher ses réservations suivantes.
@@ -1191,7 +1191,7 @@ impl Engine {
                 }
             };
             if let Some((done, results)) = finished {
-                done(results.into_iter().map(|r| r.unwrap_or_else(|| Err(shutting_down()))).collect());
+                done(results.into_iter().map(|r| r.unwrap_or_else(|| Err(response_lost()))).collect());
             }
         }
         let n = reqs.len();
@@ -1372,14 +1372,17 @@ impl Engine {
         let mut bodies: Vec<solid_engine_protocol::DispatchBody> = Vec::new();
         let mut got = 0;
         let mut first_err = None;
+        let mut held = Held::default();
         for i in 0..n {
-            if got >= max {
+            // Crédits d'un shard indéterminé : charge potentielle conservée, jamais réattribuée (D383, D420).
+            let want = max.saturating_sub((got as usize).saturating_add(held.count));
+            if want == 0 {
                 break;
             }
             match self.call((start + i) % n, |reply| Cmd::ClaimDispatch {
                 channel_id,
                 lease_ms,
-                max: max - got,
+                max: want,
                 sent: Instant::now(),
                 reply,
             }) {
@@ -1387,12 +1390,16 @@ impl Engine {
                     got += b.iter().map(|x| x.count()).sum::<usize>();
                     bodies.extend(b);
                 }
-                Err(e) if e.code == ErrorCode::Overloaded => note_sweep_error(&mut first_err, e),
+                Err(e) if !e.is_not_executed() => {
+                    held.hold(want, 0);
+                    note_claim_error(&mut first_err, e)
+                }
+                Err(e) if e.code == ErrorCode::Overloaded => note_claim_error(&mut first_err, e),
                 Err(_) if !bodies.is_empty() => break,
                 Err(e) if e.code == ErrorCode::Internal || is_claim_too_large(&e) => {
-                    note_sweep_error(&mut first_err, e)
+                    note_claim_error(&mut first_err, e)
                 }
-                Err(e) => return Err(merge_terminal(first_err.take(), e)),
+                Err(e) => return Err(merge_claim_terminal(first_err.take(), e)),
             }
         }
         match first_err {
@@ -1438,6 +1445,7 @@ impl Engine {
         }
         drop(tx);
         let (mut bodies, mut got, mut full, mut error) = (Vec::new(), 0usize, false, None);
+        let mut held = Held::default();
         for (want, r) in rx {
             match r {
                 Ok(b) => {
@@ -1446,14 +1454,20 @@ impl Engine {
                     got += c;
                     bodies.extend(b);
                 }
-                Err(e) => note_sweep_error(&mut error, e),
+                Err(e) => {
+                    if !e.is_not_executed() {
+                        held.hold(want, 0);
+                    }
+                    note_claim_error(&mut error, e)
+                }
             }
         }
         if bodies.is_empty() {
             return error.map_or(Ok(bodies), Err);
         }
-        if full && got < max {
-            if let Ok(more) = self.try_claim_dispatch(channel_id, lease_ms, max - got) {
+        let open = max.saturating_sub(got.saturating_add(held.count));
+        if full && open > 0 {
+            if let Ok(more) = self.try_claim_dispatch(channel_id, lease_ms, open) {
                 bodies.extend(more);
             }
         }
@@ -1485,7 +1499,7 @@ impl Engine {
                 Err(e) => return Err(e),
             }
             if self.is_shutting_down() {
-                return Err(shutting_down());
+                return Err(shutting_down().into_not_executed());
             }
             let Some(left) = deadline
                 .checked_duration_since(Instant::now())
@@ -1606,7 +1620,7 @@ impl Engine {
                 Err(e) => return Err(e),
             }
             if self.is_shutting_down() {
-                return Err(shutting_down());
+                return Err(shutting_down().into_not_executed());
             }
             let Some(left) = deadline
                 .checked_duration_since(Instant::now())
@@ -1641,7 +1655,7 @@ impl Engine {
                 Err(e) => return Err(e),
             }
             if self.is_shutting_down() {
-                return Err(shutting_down());
+                return Err(shutting_down().into_not_executed());
             }
             let Some(left) = deadline
                 .checked_duration_since(Instant::now())
@@ -1662,7 +1676,7 @@ impl Engine {
         lease_ms: u32,
         max: usize,
         skip: usize,
-        done: impl FnOnce(Result<Vec<ClaimedJob>>) + Send + 'static,
+        done: impl FnOnce(Result<Vec<ClaimedJob>>, usize) + Send + 'static,
     ) {
         let start = self.next_claim_shard.fetch_add(1, Ordering::Relaxed);
         self.claim_many_step(
@@ -1688,7 +1702,7 @@ impl Engine {
         mut i: usize,
         acc: Vec<ClaimedJob>,
         first_err: Option<EngineError>,
-        done: Box<dyn FnOnce(Result<Vec<ClaimedJob>>) + Send>,
+        done: ClaimManyDone,
     ) {
         let n = self.shards.len();
         while i < n && (a.start + i) % n == a.skip {
@@ -1696,9 +1710,10 @@ impl Engine {
         }
         let want = a.max.saturating_sub(acc.len().saturating_add(a.held.count));
         if i >= n || want == 0 {
+            let held = a.held.count;
             return match first_err {
-                Some(e) if acc.is_empty() => done(Err(e)),
-                _ => done(Ok(acc)),
+                Some(e) if acc.is_empty() => done(Err(e), held),
+                _ => done(Ok(acc), held),
             };
         }
         let me = self.clone();
@@ -1737,8 +1752,8 @@ impl Engine {
                         note_claim_error(&mut first_err, e);
                         me.claim_many_step(a, i + 1, acc, first_err, done)
                     }
-                    Err(e) if acc.is_empty() => done(Err(merge_claim_terminal(first_err, e))),
-                    Err(_) => done(Ok(acc)),
+                    Err(e) if acc.is_empty() => done(Err(merge_claim_terminal(first_err, e)), a.held.count),
+                    Err(_) => done(Ok(acc), a.held.count),
                 }
             },
         );
@@ -1814,7 +1829,7 @@ impl Engine {
                 return Ok(Some(job));
             }
             if self.is_shutting_down() {
-                return Err(shutting_down());
+                return Err(shutting_down().into_not_executed());
             }
             let Some(left) = deadline
                 .checked_duration_since(Instant::now())
@@ -1835,7 +1850,7 @@ impl Engine {
                 return Ok(true);
             }
             if self.is_shutting_down() {
-                return Err(shutting_down());
+                return Err(shutting_down().into_not_executed());
             }
             let Some(left) = deadline
                 .checked_duration_since(Instant::now())
@@ -2109,6 +2124,12 @@ impl Engine {
     }
 }
 
+/// Réponse perdue après admission de la commande (callback détruit sans envoi) : l'effet n'est ni établi ni exclu.
+/// `Internal`, jamais `ShuttingDown` : le SDK Rust lit tout code autre qu'`Internal` comme une preuve de non-réservation.
+fn response_lost() -> EngineError {
+    EngineError::new(ErrorCode::Internal, "response lost after admission; outcome unknown (effect not proven)")
+}
+
 fn shutting_down() -> EngineError {
     EngineError::new(ErrorCode::ShuttingDown, "engine is shutting down")
 }
@@ -2129,6 +2150,8 @@ pub(crate) fn shard_unavailable() -> EngineError {
 }
 
 /// Réponse différée jusqu'à ce que les enregistrements WAL de la fournée soient durables.
+/// Résultat d'un balayage asynchrone de réservation et nombre de réservations à effet non prouvé (charge conservée).
+type ClaimManyDone = Box<dyn FnOnce(Result<Vec<ClaimedJob>>, usize) + Send>;
 type AckDone = Box<dyn FnOnce(Vec<Option<EngineError>>) + Send>;
 
 #[derive(Clone, Copy)]
@@ -5077,7 +5100,7 @@ mod c8_routing_tests {
     fn many(h: &mut H, failed0: bool, start: usize) -> Result<Vec<u128>> {
         from(h, start);
         let (tx, rx) = channel();
-        h.e.claim_many_async(1, 1000, 5, usize::MAX, move |r| tx.send(r.map(|v| v.into_iter().map(|j| j.job_id).collect())).unwrap());
+        h.e.claim_many_async(1, 1000, 5, usize::MAX, move |r, _| tx.send(r.map(|v| v.into_iter().map(|j| j.job_id).collect())).unwrap());
         wait(h, &rx, failed0).expect("callback jamais appelé")
     }
 
@@ -5705,5 +5728,41 @@ mod cmd_size_tests {
     fn cmd_size_does_not_grow_with_exact_variants() {
         assert_eq!(std::mem::size_of::<Cmd>(), 112);
         assert_eq!(std::mem::align_of::<Cmd>(), 16);
+    }
+}
+
+/// C2.5-c1b (D416) : projection publique d'une réponse perdue après admission.
+#[cfg(test)]
+mod c25c_lost_response_tests {
+    use super::*;
+
+    fn engine1() -> Arc<Engine> {
+        let mut cfg = solid_engine_core::config::Config::default();
+        cfg.engine.shards = 1;
+        Engine::start(cfg).unwrap()
+    }
+
+    /// Commande admise dont le callback est détruit sans envoi (thread non propriétaire) : `rx.recv()` échoue après admission.
+    /// L'effet n'est pas établi : `Internal` indéterminé, jamais `ShuttingDown` ni `NotExecuted`.
+    #[test]
+    fn response_lost_after_admission_is_internal_indeterminate() {
+        let e = engine1();
+        let r: Result<Option<JobView>> = e.call(0, |reply| {
+            drop(reply);
+            Cmd::Get(1, Reply::new(|_| {}))
+        });
+        let err = r.expect_err("réponse perdue");
+        assert_eq!(err.code, ErrorCode::Internal);
+        assert!(!err.is_not_executed());
+        e.shutdown();
+    }
+
+    /// Contrôle : une non-admission prouvée ne devient jamais `Internal`.
+    #[test]
+    fn engine_shutdown_before_transfer_is_not_internal() {
+        let e = engine1();
+        e.shutdown();
+        let err = e.try_claim_many(1, 1000, 1).expect_err("moteur arrêté");
+        assert_ne!(err.code, ErrorCode::Internal);
     }
 }

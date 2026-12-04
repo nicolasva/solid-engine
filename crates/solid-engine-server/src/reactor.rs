@@ -148,6 +148,8 @@ struct Sub {
 /// État partagé avec les callbacks des autres shards (réservations distantes).
 struct SubState {
     credits: AtomicU64,
+    /// Crédits engagés dont l'effet de réservation n'est pas prouvé : jamais restitués, jamais réattribués (C2.5-c2, U).
+    unproven: AtomicU64,
     remote_busy: AtomicBool,
     remote_empty: AtomicBool,
     remote_gen: AtomicU64,
@@ -788,6 +790,7 @@ impl Reactor {
                             rid,
                             st: Arc::new(SubState {
                                 credits: AtomicU64::new(*credits as u64),
+                                unproven: AtomicU64::new(0),
                                 remote_busy: AtomicBool::new(false),
                                 remote_empty: AtomicBool::new(false),
                                 remote_gen: AtomicU64::new(0),
@@ -1368,12 +1371,17 @@ fn dispatch_subs(
         hungry.store(true, Ordering::Release);
         st.credits.fetch_sub(rwant, Ordering::AcqRel);
         let (shared, st) = (shared.clone(), st.clone());
-        engine.claim_many_async(channel_id, lease_ms, rwant as usize, index, move |res| {
+        engine.claim_many_async(channel_id, lease_ms, rwant as usize, index, move |res, unproven| {
             let (jobs, error) = match res {
                 Ok(jobs) => (jobs, None),
                 Err(e) => (Vec::new(), Some(e)),
             };
-            st.credits.fetch_add(rwant - jobs.len() as u64, Ordering::AcqRel);
+            // Ledger B = A + E + C + U : seule la non-consommation démontrée est restituée. Les crédits dont l'effet n'est pas
+            // prouvé (U) restent engagés pour la durée de l'abonnement et ne sont jamais réattribués (D420, D421).
+            let consumed = jobs.len() as u64;
+            let unproven = (unproven as u64).min(rwant.saturating_sub(consumed));
+            st.credits.fetch_add(rwant - consumed - unproven, Ordering::AcqRel);
+            st.unproven.fetch_add(unproven, Ordering::AcqRel);
             st.remote_empty.store(jobs.is_empty(), Ordering::Release);
             let delay = if error.is_some() { 1000 } else { REMOTE_RETRY_MS };
             st.retry_at.store(now_ms() + delay, Ordering::Release);
@@ -1498,6 +1506,7 @@ mod tests {
             let (a, peer) = UnixStream::pair().unwrap();
             let st = Arc::new(SubState {
                 credits: AtomicU64::new(credits),
+                unproven: AtomicU64::new(0),
                 remote_busy: AtomicBool::new(false),
                 remote_empty: AtomicBool::new(false),
                 remote_gen: AtomicU64::new(0),
@@ -1538,6 +1547,17 @@ mod tests {
             }
         }
 
+        /// Fait servir S1, puis échoue la libération de ses réponses (flush en échec) : les réservations existent, la réponse
+        /// rendue à l'appelant est `Internal` à effet indéterminé.
+        fn serve_s1_unknown(&mut self) {
+            let mut pending: crate::engine::Pending = Vec::new();
+            self.mb1.apply(&mut self.s1, &mut pending, &None, now_ms());
+            let unknown = EngineError::new(ErrorCode::Internal, "flush failed; outcome unknown");
+            for p in pending {
+                p(Some(&unknown));
+            }
+        }
+
         fn push_s1(&mut self, n: u128) {
             for k in 0..n {
                 let p = PushRequest { job_id: 1000 + k + 1, channel_id: 1, priority: 0, max_attempts: 3, delay_ms: 0, partition_key: vec![], payload: vec![1] };
@@ -1560,7 +1580,7 @@ mod tests {
 
         /// Sature S1 (une commande en attente dans sa boîte), puis provoque `Overloaded` dans la réservation distante.
         fn overload(&mut self) {
-            self.e.claim_many_async(1, 1000, 1, 0, |_| {});
+            self.e.claim_many_async(1, 1000, 1, 0, |_, _| {});
             self.dispatch();
             let (errors, ids) = self.drain();
             assert_eq!((errors, ids), (vec![ErrorCode::Overloaded], vec![]), "trame d'erreur DISPATCH attendue, sans job");
@@ -1591,6 +1611,35 @@ mod tests {
         r.dispatch();
         r.serve_s1();
         assert_eq!(r.drain(), (vec![], vec![]), "aucun doublon");
+    }
+
+    /// C2.5-c2 (D420, D423) : réservation distante à effet indéterminé. `dispatch_subs` réel : les crédits engagés ne sont pas
+    /// restitués (ancienne formule : 10 restitués alors que 3 réservations existent). Ledger B = A + E + C + U.
+    #[test]
+    fn indeterminate_remote_claim_keeps_credits_engaged_c2() {
+        let mut r = SubRig::new(10);
+        r.push_s1(3);
+        r.dispatch();
+        r.serve_s1_unknown();
+        let (errors, ids) = r.drain();
+        let (a, u) = (r.st.credits.load(Ordering::SeqCst), r.st.unproven.load(Ordering::SeqCst));
+        let reserved = (1001..=1003u128).filter(|id| r.s1.get(*id, now_ms()).unwrap().attempts > 0).count() as u64;
+        println!("C2-LEDGER erreurs={errors:?} livrés={} A={a} U={u} réservations_réelles={reserved} (ancienne formule : A=10)", ids.len());
+        assert_eq!(errors, vec![ErrorCode::Internal]);
+        assert!(ids.is_empty());
+        assert_eq!(reserved, 3, "les réservations existent malgré l'erreur");
+        assert_eq!(a + u + ids.len() as u64, 10, "B = A + E + C + U (E = 0 en fin de balayage)");
+        assert!(a + reserved <= 10 - u + reserved && a <= 10 - reserved, "crédits restitués {a} + réservations {reserved} ne peuvent excéder 10");
+        assert!(!r.st.remote_busy.load(Ordering::SeqCst));
+    }
+
+    /// Contrôle : non-exécution prouvée (S1 saturée) : restitution intégrale, U = 0 (comportement inchangé).
+    #[test]
+    fn proven_not_executed_remote_claim_still_refunds_c2() {
+        let mut r = SubRig::new(10);
+        r.overload();
+        assert_eq!(r.st.credits.load(Ordering::SeqCst), 10);
+        assert_eq!(r.st.unproven.load(Ordering::SeqCst), 0);
     }
 
     #[test]
