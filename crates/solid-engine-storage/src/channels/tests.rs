@@ -359,3 +359,62 @@ fn residual_meta_tmp_is_never_a_proof() {
     assert_eq!(id_of(reg.resolve_or_create("a").unwrap()), 1);
     assert_eq!(meta_text(&d), meta::exact_content(SHARDS));
 }
+
+// ---- D85 : témoin logiciel du contrat « sync de l'enregistrement avant publication » (indépendant de l'état métier) ----
+
+#[test]
+fn d85_record_sync_runs_once_and_before_publication() {
+    let d = Dir::new();
+    let reg = Arc::new(open(&d).unwrap());
+    let seen = Arc::new(std::sync::Mutex::new(Vec::new()));
+    let (r2, s2) = (reg.clone(), seen.clone());
+    crate::testfault::set_sync_hook(Some(Box::new(move || s2.lock().unwrap().push(r2.lookup("alpha")))));
+    let r = reg.resolve_or_create("alpha").unwrap();
+    assert_eq!(crate::testfault::sync_calls(), 1, "exactement une sync pour l'attribution");
+    assert_eq!(*seen.lock().unwrap(), vec![None], "rien de publié au moment de la sync");
+    assert_eq!(reg.lookup("alpha"), Some(r.channel()));
+    // un nom déjà attribué ne synchronise rien
+    reg.resolve_or_create("alpha").unwrap();
+    assert_eq!(crate::testfault::sync_calls(), 1);
+    crate::testfault::set_sync_hook(None);
+}
+
+#[test]
+fn d85_blocked_sync_blocks_confirmation_and_publication() {
+    let d = Dir::new();
+    let reg = Arc::new(open(&d).unwrap());
+    let (entered_tx, entered_rx) = std::sync::mpsc::channel::<()>();
+    let (release_tx, release_rx) = std::sync::mpsc::channel::<()>();
+    let done = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let (r2, done2) = (reg.clone(), done.clone());
+    let t = std::thread::spawn(move || {
+        crate::testfault::set_sync_hook(Some(Box::new(move || {
+            entered_tx.send(()).unwrap();
+            release_rx.recv().unwrap();
+        })));
+        let r = r2.resolve_or_create("beta");
+        done2.store(true, Ordering::SeqCst);
+        crate::testfault::set_sync_hook(None);
+        r
+    });
+    entered_rx.recv().unwrap();
+    std::thread::sleep(std::time::Duration::from_millis(150));
+    assert!(!done.load(Ordering::SeqCst), "pas de confirmation pendant la sync");
+    assert_eq!(reg.lookup("beta"), None, "pas de publication pendant la sync");
+    release_tx.send(()).unwrap();
+    let r = t.join().unwrap().unwrap();
+    assert_eq!(reg.lookup("beta"), Some(r.channel()));
+}
+
+#[test]
+fn d85_failed_sync_prevents_publication_and_closes_creation() {
+    let d = Dir::new();
+    let reg = open(&d).unwrap();
+    arm(Some("sync_fail"));
+    assert!(reg.resolve_or_create("gamma").is_err());
+    arm(None);
+    assert_eq!(crate::testfault::sync_calls(), 1);
+    assert_eq!(reg.lookup("gamma"), None);
+    assert!(matches!(reg.resolve_or_create("gamma"), Err(ChannelError::Closed(_))));
+    assert_eq!(reg.lookup("gamma"), None);
+}
