@@ -1,6 +1,7 @@
 //! Enregistrements WAL logiques (redo). Un enregistrement rejoué via `Shard::apply`
 //! produit exactement la même mutation que l'opération live qui l'a émis.
 
+use crate::channel_ref::ChannelRef;
 use crate::JobState;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -8,6 +9,17 @@ pub enum Record {
     Push {
         job_id: u128,
         channel_id: u16,
+        priority: u8,
+        max_attempts: u32,
+        created_at: u64,
+        scheduled_at: u64,
+        payload: Vec<u8>,
+    },
+    /// C2.4-c2 (type 8) : Push d'un channel Exact. `channel` est encodé sur 4 octets LE par `ChannelRef::to_wire`, bit 31 = 1 obligatoire.
+    /// Les records 2 à 7 restent inchangés : ils ne portent que `job_id`.
+    PushExact {
+        job_id: u128,
+        channel: ChannelRef,
         priority: u8,
         max_attempts: u32,
         created_at: u64,
@@ -28,6 +40,7 @@ impl Record {
     pub fn job_id(&self) -> u128 {
         match self {
             Self::Push { job_id, .. }
+            | Self::PushExact { job_id, .. }
             | Self::Claim { job_id, .. }
             | Self::Extend { job_id, .. }
             | Self::Ack { job_id, .. }
@@ -46,6 +59,7 @@ impl Record {
             Self::Retry { .. } => 5,
             Self::Dead { .. } => 6,
             Self::Cancel { .. } => 7,
+            Self::PushExact { .. } => 8,
         }
     }
 
@@ -53,6 +67,7 @@ impl Record {
     pub fn wire_len(&self) -> u64 {
         let payload = match self {
             Self::Push { payload, .. } => 27 + payload.len(),
+            Self::PushExact { payload, .. } => 29 + payload.len(),
             Self::Claim { .. } => 24,
             Self::Retry { .. } => 16,
             Self::Extend { .. } | Self::Ack { .. } | Self::Dead { .. } | Self::Cancel { .. } => 8,
@@ -65,6 +80,14 @@ impl Record {
         match self {
             Self::Push { channel_id, priority, max_attempts, created_at, scheduled_at, payload, .. } => {
                 w.u16(*channel_id);
+                w.u8(*priority);
+                w.u32(*max_attempts);
+                w.u64(*created_at);
+                w.u64(*scheduled_at);
+                w.bytes(payload);
+            }
+            Self::PushExact { channel, priority, max_attempts, created_at, scheduled_at, payload, .. } => {
+                w.u32(channel.to_wire());
                 w.u8(*priority);
                 w.u32(*max_attempts);
                 w.u64(*created_at);
@@ -109,6 +132,21 @@ impl Record {
             5 => Self::Retry { job_id, at: r.u64()?, scheduled_at: r.u64()? },
             6 => Self::Dead { job_id, at: r.u64()? },
             7 => Self::Cancel { job_id, at: r.u64()? },
+            8 => {
+                let channel = ChannelRef::from_wire(r.u32()?).map_err(|e| format!("record type 8: {e}"))?;
+                if !channel.is_exact() {
+                    return Err("record type 8 requires an Exact channel reference".into());
+                }
+                Self::PushExact {
+                    job_id,
+                    channel,
+                    priority: r.u8()?,
+                    max_attempts: r.u32()?,
+                    created_at: r.u64()?,
+                    scheduled_at: r.u64()?,
+                    payload: r.bytes()?,
+                }
+            }
             t => return Err(format!("unknown record type {t}")),
         };
         r.finish()?;
