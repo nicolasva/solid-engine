@@ -189,3 +189,121 @@ fn c25_f1_wait_survives_connection_handler() {
     println!("C25-F1 recovered_only_by_lease_expiry=true");
     rig.engine.shutdown();
 }
+
+/// F-6 côté Dispatch (réacteur) : `claim_many_async` est le chemin dont le résultat alimente la restitution de crédit
+/// `credits.fetch_add(rwant - jobs.len())` (reactor.rs:1376). La fermeture du réacteur (Linux) n'est PAS exécutée ici :
+/// on applique la formule du moteur au résultat réellement observé, et on relit les réservations journalisées après redémarrage.
+#[cfg(feature = "snapshot-fault-injection")]
+mod dispatch_refund {
+    use super::*;
+    use solid_engine_core::config::Durability;
+    use solid_engine_storage::{HOLD_SYNC, INJECT_IO_ERROR, SYNC_BLOCKED};
+
+    fn cfg(shards: usize, dir: &std::path::Path) -> Config {
+        let mut cfg = Config::default();
+        cfg.engine.shards = shards;
+        cfg.storage.durability = Durability::Strict;
+        cfg.storage.sync_interval_ms = 5;
+        cfg.storage.snapshot_every_records = 0;
+        cfg.storage.data_dir = Some(dir.to_string_lossy().into());
+        cfg.jobs.retry.jitter = 0.0;
+        cfg
+    }
+
+    fn pk_for(shard: usize, shards: usize) -> Vec<u8> {
+        (0..=255u8).map(|n| vec![n]).find(|k| solid_engine_core::shard_for(1, k, shards) == shard).unwrap()
+    }
+
+    fn push(e: &Engine, id: u128, shard: usize, shards: usize) {
+        e.push(solid_engine_core::PushRequest { job_id: id, channel_id: 1, priority: 0, max_attempts: 0, delay_ms: 0, partition_key: pk_for(shard, shards), payload: vec![1; 8] }).unwrap();
+    }
+
+    fn wait_until(what: &str, f: impl Fn() -> bool) {
+        let t = Instant::now();
+        while !f() {
+            assert!(t.elapsed() < std::time::Duration::from_secs(10), "barrière non atteinte : {what}");
+            std::thread::sleep(std::time::Duration::from_millis(1));
+        }
+    }
+
+    fn attempts_after_restart(dir: &std::path::Path, shards: usize, ids: &[u128]) -> usize {
+        let e = Engine::start(cfg(shards, dir)).unwrap();
+        let n = ids.iter().filter(|i| e.get(**i).unwrap().attempts > 0).count();
+        e.shutdown();
+        n
+    }
+
+    fn dir(tag: &str) -> std::path::PathBuf {
+        let d = std::env::temp_dir().join(format!("se-c25b-{tag}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&d);
+        d
+    }
+
+    #[test]
+    fn c25_f6_dispatch_refund_after_unknown_single() {
+        let d = dir("d1");
+        let e = Engine::start(cfg(2, &d)).unwrap();
+        for i in 1..=3u128 {
+            push(&e, i, 0, 2);
+        }
+        INJECT_IO_ERROR.store(false, Ordering::SeqCst);
+        HOLD_SYNC.store(1, Ordering::SeqCst);
+        let (tx, rx) = channel();
+        e.claim_many_async(1, 600_000, 3, 1, move |r| {
+            let _ = tx.send(r);
+        });
+        wait_until("fsync shard 0 retenu", || SYNC_BLOCKED.load(Ordering::SeqCst) & 1 != 0);
+        INJECT_IO_ERROR.store(true, Ordering::SeqCst);
+        HOLD_SYNC.store(0, Ordering::SeqCst);
+        let r = rx.recv_timeout(std::time::Duration::from_secs(10)).unwrap();
+        INJECT_IO_ERROR.store(false, Ordering::SeqCst);
+        let (jobs, is_err) = match &r {
+            Ok(j) => (j.len(), false),
+            Err(_) => (0, true),
+        };
+        let rwant = 3usize;
+        e.shutdown();
+        let reserved = attempts_after_restart(&d, 2, &[1, 2, 3]);
+        println!("C25-F6-D1 result_is_err={is_err} jobs_returned={jobs} formule_moteur_restitution(rwant-jobs.len())={} reservations_journalisees={reserved}", rwant - jobs);
+        assert!(is_err && reserved > 0 && rwant - jobs > 0);
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn c25_f6_dispatch_refund_after_unknown_prefix() {
+        let d = dir("d2");
+        let e = Engine::start(cfg(3, &d)).unwrap();
+        for i in 1..=4u128 {
+            push(&e, i, 0, 3);
+        }
+        for i in 11..=16u128 {
+            push(&e, i, 1, 3);
+        }
+        INJECT_IO_ERROR.store(false, Ordering::SeqCst);
+        HOLD_SYNC.store(0b11, Ordering::SeqCst);
+        let (tx, rx) = channel();
+        e.claim_many_async(1, 600_000, 10, 2, move |r| {
+            let _ = tx.send(r);
+        });
+        wait_until("premier shard retenu", || SYNC_BLOCKED.load(Ordering::SeqCst) & 0b11 != 0);
+        let first = (SYNC_BLOCKED.load(Ordering::SeqCst) & 0b11).trailing_zeros() as usize;
+        let second = 1 - first;
+        HOLD_SYNC.store(1 << second, Ordering::SeqCst);
+        wait_until("second shard retenu", || SYNC_BLOCKED.load(Ordering::SeqCst) & (1 << second) != 0);
+        INJECT_IO_ERROR.store(true, Ordering::SeqCst);
+        HOLD_SYNC.store(0, Ordering::SeqCst);
+        let r = rx.recv_timeout(std::time::Duration::from_secs(10)).unwrap();
+        INJECT_IO_ERROR.store(false, Ordering::SeqCst);
+        let (jobs, is_err) = match &r {
+            Ok(j) => (j.len(), false),
+            Err(_) => (0, true),
+        };
+        let rwant = 10usize;
+        e.shutdown();
+        let all: Vec<u128> = (1..=4).chain(11..=16).collect();
+        let reserved = attempts_after_restart(&d, 3, &all);
+        println!("C25-F6-D2 first_shard={first} result_is_err={is_err} jobs_returned={jobs} formule_moteur_restitution(rwant-jobs.len())={} reservations_journalisees={reserved}", rwant - jobs);
+        assert!(!is_err && reserved > jobs);
+        let _ = std::fs::remove_dir_all(&d);
+    }
+}
