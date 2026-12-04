@@ -202,3 +202,104 @@ fn s3_concurrent_begin_abort_exactly_one_winner() {
     }
     println!("s3 : begin {b}, abort {a}");
 }
+
+// ---- D158 : appel `begin` ancien, suspendu à un point précis, repris après réutilisation du cycle ----
+fn set_hook(step: u8, f: impl FnOnce() + 'static) {
+    let mut f = Some(f);
+    BEGIN_HOOK.with(|c| {
+        *c.borrow_mut() = Some(Box::new(move |s| {
+            if s == step {
+                if let Some(f) = f.take() {
+                    f()
+                }
+            }
+        }))
+    });
+}
+fn clear_hook() {
+    BEGIN_HOOK.with(|c| *c.borrow_mut() = None);
+}
+
+/// g1 : `begin` a observé `Wanted(A)`, A est abandonné, B est publié en deux temps (epoch écrit, `Wanted` pas encore).
+/// L'ancien `begin` ne doit pas consommer l'arbitrage de B ; B reste démarrable après la fin de sa publication.
+#[test]
+fn g1_stale_begin_cannot_consume_partially_published_cycle() {
+    let c = ctl();
+    let p = shard(&c, 1);
+    let a = c.start_cycle(1, &p, 100, 100).unwrap();
+    let (c2, p2) = (c.clone(), p.clone());
+    let b = a + 1;
+    set_hook(2, move || {
+        assert!(p2.abort_cycle(&c2, a));
+        assert_eq!(c2.global_token(), 0);
+        assert_eq!(c2.wake_epoch.fetch_add(1, SeqCst) + 1, b);
+        assert!(c2.global_token.compare_exchange(0, token_value(1, b), SeqCst, SeqCst).is_ok());
+        p2.token_epoch.store(b, SeqCst);
+        p2.wanted_epoch.store(b, SeqCst); // publication partielle : état encore Idle
+    });
+    assert!(p.begin(&c).is_none());
+    clear_hook();
+    assert_eq!(p.wanted_epoch.load(SeqCst), b, "l'arbitrage de B n'a pas été consommé");
+    assert!(p.state.compare_exchange(P_IDLE, P_WANTED, SeqCst, SeqCst).is_ok(), "fin de la publication de B");
+    let id = p.begin(&c).expect("B démarre normalement");
+    assert!(held(&c, 1, b) && p.inflight_cycle() == Some(id));
+    p.finish(&c, id, true);
+    assert_eq!(c.global_token(), 0);
+}
+
+/// g2 : `begin` lit epoch = 0 (aucun cycle), puis un donneur publie entièrement B. Sans relecture de l'epoch, `begin` démarrerait
+/// B sans arbitrage et un abandon concurrent restituerait le jeton d'un cycle InFlight (R8-8).
+#[test]
+fn g2_zero_epoch_read_before_donor_publication_does_not_skip_arbitration() {
+    let c = ctl();
+    let p = shard(&c, 1);
+    let (c2, p2) = (c.clone(), p.clone());
+    set_hook(1, move || {
+        c2.start_cycle(1, &p2, 100, 100).unwrap();
+    });
+    assert!(p.begin(&c).is_none(), "epoch périmé : appel perdu, cycle B intact");
+    clear_hook();
+    let e = p.wanted_epoch.load(SeqCst);
+    assert!(e != 0 && e != ARB_DECIDED && held(&c, 1, e) && state(&p) == P_WANTED);
+    let id = p.begin(&c).unwrap();
+    assert!(!p.abort_cycle(&c, e) && held(&c, 1, e) && p.inflight_cycle() == Some(id));
+    p.finish(&c, id, true);
+    assert_eq!(c.global_token(), 0);
+}
+
+/// g3 : réutilisation complète (A abandonné, B publié) entre l'observation de `Wanted` et la relecture de l'epoch.
+#[test]
+fn g3_stale_begin_after_full_reuse_is_lost() {
+    let c = ctl();
+    let p = shard(&c, 1);
+    let a = c.start_cycle(1, &p, 100, 100).unwrap();
+    let (c2, p2) = (c.clone(), p.clone());
+    set_hook(2, move || {
+        assert!(p2.abort_cycle(&c2, a));
+        c2.start_cycle(1, &p2, 100, 100).unwrap();
+    });
+    assert!(p.begin(&c).is_none());
+    clear_hook();
+    let b = p.wanted_epoch.load(SeqCst);
+    assert!(b > a && b != ARB_DECIDED && held(&c, 1, b) && state(&p) == P_WANTED);
+    assert!(!p.abort_cycle(&c, a), "abandon d'une ancienne génération : sans effet");
+    assert!(held(&c, 1, b));
+}
+
+/// g4 : domaine des epochs. `ARB_DECIDED` n'est jamais attribué ; l'épuisement refuse net, sans jeton.
+#[test]
+fn g4_epoch_domain_excludes_arb_decided_and_exhaustion_is_refused() {
+    let c = ctl();
+    let p = shard(&c, 1);
+    assert!(ARB_DECIDED > TOKEN_EPOCH_MASK);
+    c.wake_epoch.store(TOKEN_EPOCH_MASK - 1, SeqCst);
+    let last = c.start_cycle(1, &p, 100, 100).unwrap();
+    assert_eq!(last, TOKEN_EPOCH_MASK);
+    assert!(p.abort_cycle(&c, last));
+    assert!(c.start_cycle(1, &p, 100, 100).is_none(), "epoch > masque : refusé");
+    assert_eq!(c.global_token(), 0);
+    c.wake_epoch.store(u64::MAX - 1, SeqCst);
+    assert!(c.start_cycle(1, &p, 100, 100).is_none(), "epoch = u64::MAX (ARB_DECIDED) : refusé");
+    assert_eq!((c.global_token(), state(&p)), (0, P_IDLE));
+    assert!(!p.abort_cycle(&c, ARB_DECIDED), "abort refuse ARB_DECIDED comme epoch");
+}
