@@ -267,6 +267,7 @@ mod dispatch_refund {
         e.shutdown();
         let reserved = attempts_after_restart(&d, 2, &[1, 2, 3]);
         // Après C2.5-c2 : restitution = rwant - jobs - non prouvés ; E = 0 à la fin du balayage.
+        assert!(jobs + unproven <= rwant, "précondition R3 : jobs {jobs} + non prouvés {unproven} > engagés {rwant}");
         let refund = rwant - jobs - unproven;
         println!("C25-F6-D1 result_is_err={is_err} jobs_returned={jobs} non_prouves={unproven} restitution_c2={refund} ancienne_formule={} reservations_journalisees={reserved}", rwant - jobs);
         assert!(is_err && reserved > 0);
@@ -307,6 +308,7 @@ mod dispatch_refund {
         e.shutdown();
         let all: Vec<u128> = (1..=4).chain(11..=16).collect();
         let reserved = attempts_after_restart(&d, 3, &all);
+        assert!(jobs + unproven <= rwant, "précondition R3 : jobs {jobs} + non prouvés {unproven} > engagés {rwant}");
         let refund = rwant - jobs - unproven;
         println!("C25-F6-D2 first_shard={first} result_is_err={is_err} jobs_returned={jobs} non_prouves={unproven} restitution_c2={refund} ancienne_formule={} reservations_journalisees={reserved}", rwant - jobs);
         assert!(!is_err && reserved > jobs, "témoin : des réservations masquées existent");

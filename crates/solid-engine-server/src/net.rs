@@ -820,6 +820,7 @@ fn start_subscription(
         credits: Mutex::new(credits as u64),
         cv: Condvar::new(),
         stop: Default::default(),
+        gate: crate::engine::CancelGate::new(),
     });
     spawn_dispatcher(engine.clone(), s.clone(), out.clone(), target, lease_ms, id);
     *sub = Some(s);
@@ -831,6 +832,8 @@ struct Subscription {
     credits: Mutex<u64>,
     cv: Condvar,
     stop: std::sync::atomic::AtomicBool,
+    /// Arbitre l'arrêt face aux réservations du dispatcher (C2.5-d, HG-1) : après `stop`, aucune nouvelle réservation.
+    gate: Arc<crate::engine::CancelGate>,
 }
 
 impl Subscription {
@@ -842,6 +845,7 @@ impl Subscription {
 
     fn stop(&self) {
         self.stop.store(true, Ordering::Release);
+        self.gate.cancel();
         self.cv.notify_all();
     }
 }
@@ -923,10 +927,10 @@ fn spawn_dispatcher(
                 // Exact : même chemin AD4 que `ClaimBatch` Exact (réponse différée jusqu'à la synchronisation du WAL).
                 let claimed = match target {
                     Target::Legacy(channel_id) => engine
-                        .claim_dispatch_stream(channel_id, lease_ms, want, DISPATCH_POLL_MS)
+                        .claim_dispatch_stream_gated(channel_id, lease_ms, want, DISPATCH_POLL_MS, Some(sub.gate.clone()))
                         .map(|b| (b.iter().map(|x| x.count()).sum::<usize>(), b.into_iter().map(|x| x.into_frame(id)).collect::<Vec<_>>())),
                     Target::Exact(channel) => engine
-                        .claim_batch_wait_ref(channel, lease_ms, want, DISPATCH_POLL_MS)
+                        .claim_batch_wait_ref_gated(channel, lease_ms, want, DISPATCH_POLL_MS, Some(sub.gate.clone()))
                         .map(|jobs| (jobs.len(), if jobs.is_empty() { Vec::new() } else { vec![Response::Dispatch(jobs).to_frame(msg::DISPATCH, id)] })),
                 };
                 let (got, bodies) = match claimed {

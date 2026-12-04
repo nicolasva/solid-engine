@@ -207,6 +207,7 @@ enum Cmd {
         lease_ms: u32,
         max: usize,
         sent: Instant,
+        gate: Option<Arc<CancelGate>>,
         reply: Reply<Vec<solid_engine_protocol::DispatchBody>>,
     },
     AckMany(Vec<Reservation>, Reply<Vec<Option<EngineError>>>),
@@ -1407,6 +1408,17 @@ impl Engine {
         lease_ms: u32,
         max: usize,
     ) -> Result<Vec<solid_engine_protocol::DispatchBody>> {
+        self.try_claim_dispatch_gated(channel_id, lease_ms, max, None)
+    }
+
+    /// Variante arbitrée par une porte d'annulation (C2.5-d, HG-1) : l'entrée dans la porte et la réservation ont lieu dans le même tour du shard.
+    pub(crate) fn try_claim_dispatch_gated(
+        &self,
+        channel_id: u16,
+        lease_ms: u32,
+        max: usize,
+        gate: Option<Arc<CancelGate>>,
+    ) -> Result<Vec<solid_engine_protocol::DispatchBody>> {
         let n = self.shards.len();
         let start = self.next_claim_shard.fetch_add(1, Ordering::Relaxed);
         let mut bodies: Vec<solid_engine_protocol::DispatchBody> = Vec::new();
@@ -1424,6 +1436,7 @@ impl Engine {
                 lease_ms,
                 max: want,
                 sent: Instant::now(),
+                gate: gate.clone(),
                 reply,
             }) {
                 Ok(b) => {
@@ -1456,9 +1469,19 @@ impl Engine {
         lease_ms: u32,
         max: usize,
     ) -> Result<Vec<solid_engine_protocol::DispatchBody>> {
+        self.try_claim_dispatch_fanout_gated(channel_id, lease_ms, max, None)
+    }
+
+    pub(crate) fn try_claim_dispatch_fanout_gated(
+        &self,
+        channel_id: u16,
+        lease_ms: u32,
+        max: usize,
+        gate: Option<Arc<CancelGate>>,
+    ) -> Result<Vec<solid_engine_protocol::DispatchBody>> {
         let n = self.shards.len();
         if n == 1 || max < n * 2 {
-            return self.try_claim_dispatch(channel_id, lease_ms, max);
+            return self.try_claim_dispatch_gated(channel_id, lease_ms, max, gate);
         }
         let quota = max.div_ceil(n);
         let start = self.next_claim_shard.fetch_add(1, Ordering::Relaxed);
@@ -1469,6 +1492,7 @@ impl Engine {
             if want == 0 {
                 continue;
             }
+            let gate = gate.clone();
             self.call_async(
                 shard,
                 |reply| Cmd::ClaimDispatch {
@@ -1476,6 +1500,7 @@ impl Engine {
                     lease_ms,
                     max: want,
                     sent: Instant::now(),
+                    gate,
                     reply,
                 },
                 move |r| {
@@ -1507,7 +1532,7 @@ impl Engine {
         }
         let open = max.saturating_sub(got.saturating_add(held.count));
         if full && open > 0 {
-            if let Ok(more) = self.try_claim_dispatch(channel_id, lease_ms, open) {
+            if let Ok(more) = self.try_claim_dispatch_gated(channel_id, lease_ms, open, gate.clone()) {
                 bodies.extend(more);
             }
         }
@@ -1522,15 +1547,26 @@ impl Engine {
         max: usize,
         wait_ms: u32,
     ) -> Result<Vec<solid_engine_protocol::DispatchBody>> {
+        self.claim_dispatch_stream_gated(channel_id, lease_ms, max, wait_ms, None)
+    }
+
+    pub(crate) fn claim_dispatch_stream_gated(
+        &self,
+        channel_id: u16,
+        lease_ms: u32,
+        max: usize,
+        wait_ms: u32,
+        gate: Option<Arc<CancelGate>>,
+    ) -> Result<Vec<solid_engine_protocol::DispatchBody>> {
         let deadline = Instant::now() + Duration::from_millis(wait_ms as u64);
         loop {
             let seen = self.notifier.generation();
             static FANOUT: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
             let fanout = *FANOUT.get_or_init(|| std::env::var_os("SOLID_ENGINE_CLAIM_FANOUT").is_some());
             let claimed = if fanout {
-                self.try_claim_dispatch_fanout(channel_id, lease_ms, max)
+                self.try_claim_dispatch_fanout_gated(channel_id, lease_ms, max, gate.clone())
             } else {
-                self.try_claim_dispatch(channel_id, lease_ms, max)
+                self.try_claim_dispatch_gated(channel_id, lease_ms, max, gate.clone())
             };
             match claimed {
                 Ok(b) if !b.is_empty() => return Ok(b),
@@ -1541,12 +1577,18 @@ impl Engine {
             if self.is_shutting_down() {
                 return Err(shutting_down().into_not_executed());
             }
-            let Some(left) = deadline
+            let Some(mut left) = deadline
                 .checked_duration_since(Instant::now())
                 .filter(|d| !d.is_zero())
             else {
                 return Ok(Vec::new());
             };
+            if let Some(g) = &gate {
+                if g.is_cancelled() {
+                    return Err(claim_cancelled());
+                }
+                left = left.min(CANCEL_POLL);
+            }
             self.notifier.wait_change(seen, left);
         }
     }
@@ -1736,9 +1778,25 @@ impl Engine {
         skip: usize,
         done: impl FnOnce(Result<Vec<ClaimedJob>>, usize) + Send + 'static,
     ) {
+        self.claim_many_async_gated(channel_id, lease_ms, max, skip, None, done)
+    }
+
+    /// Variante arbitrée par la porte de la connexion (C2.5-d, HG-3) : une obligation transférée avant la fermeture mais
+    /// exécutée après la publication de l'annulation est refusée (non exécutée).
+    #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+    pub(crate) fn claim_many_async_gated(
+        self: &Arc<Self>,
+        channel_id: u16,
+        lease_ms: u32,
+        max: usize,
+        skip: usize,
+        gate: Option<Arc<CancelGate>>,
+        done: impl FnOnce(Result<Vec<ClaimedJob>>, usize) + Send + 'static,
+    ) {
         let start = self.next_claim_shard.fetch_add(1, Ordering::Relaxed);
         self.claim_many_step(
             ClaimManyArgs {
+                gate,
                 channel_id,
                 lease_ms,
                 max,
@@ -1776,14 +1834,15 @@ impl Engine {
         }
         let me = self.clone();
         let grant = a.budget.saturating_sub(a.held.bytes);
+        let (channel_id, lease_ms, gate) = (a.channel_id, a.lease_ms, a.gate.clone());
         self.call_async(
             (a.start + i) % n,
-            |reply| Cmd::ClaimMany {
-                channel_id: a.channel_id,
-                lease_ms: a.lease_ms,
+            move |reply| Cmd::ClaimMany {
+                channel_id,
+                lease_ms,
                 max: want,
                 budget: grant,
-                gate: None,
+                gate,
                 reply,
             },
             move |r| {
@@ -2282,7 +2341,7 @@ pub(crate) fn shard_unavailable() -> EngineError {
 type ClaimManyDone = Box<dyn FnOnce(Result<Vec<ClaimedJob>>, usize) + Send>;
 type AckDone = Box<dyn FnOnce(Vec<Option<EngineError>>) + Send>;
 
-#[derive(Clone, Copy)]
+#[derive(Clone)]
 struct ClaimManyArgs {
     channel_id: u16,
     lease_ms: u32,
@@ -2291,6 +2350,7 @@ struct ClaimManyArgs {
     start: usize,
     budget: usize,
     held: Held,
+    gate: Option<Arc<CancelGate>>,
 }
 
 /// Priorité des erreurs d'un balayage de claim sans job obtenu : `ShuttingDown` > `Internal` > `Overloaded`.
@@ -4450,8 +4510,10 @@ fn apply_cmd(
             lease_ms,
             max,
             sent,
+            gate,
             reply,
         } => {
+            let result = gated_in_turn(&gate, || {
             let t_start = Instant::now();
             let mut bodies = Vec::new();
             let mut body = solid_engine_protocol::DispatchBody::new();
@@ -4488,10 +4550,11 @@ fn apply_cmd(
             if claim_trace::on() {
                 claim_trace::record(sent, t_start, Instant::now(), got);
             }
-            let result = match error {
+            match error {
                 Some(e) if bodies.is_empty() => Err(e),
                 _ => Ok(bodies),
-            };
+            }
+            });
             defer(pending, reply, result)
         }
         Cmd::AckMany(rs, tx) => {
@@ -5363,8 +5426,14 @@ mod c8_routing_tests {
     fn many(h: &mut H, failed0: bool, start: usize) -> Result<Vec<u128>> {
         from(h, start);
         let (tx, rx) = channel();
-        h.e.claim_many_async(1, 1000, 5, usize::MAX, move |r, _| tx.send(r.map(|v| v.into_iter().map(|j| j.job_id).collect())).unwrap());
-        wait(h, &rx, failed0).expect("callback jamais appelé")
+        h.e.claim_many_async(1, 1000, 5, usize::MAX, move |r, held| {
+            let n = r.as_ref().map_or(0, |v| v.len());
+            tx.send((held + n <= 5, r.map(|v| v.into_iter().map(|j| j.job_id).collect()))).unwrap()
+        });
+        let (bounded, res) = wait(h, &rx, failed0).expect("callback jamais appelé");
+        // D552 : précondition de la garde R3 du réacteur (`unproven <= rwant - consumed`), observée sur chaque scénario de la matrice.
+        assert!(bounded, "jobs rendus + crédits non prouvés > crédits engagés");
+        res
     }
 
     fn show<T: std::fmt::Debug>(r: &Result<T>) -> String {
@@ -6332,6 +6401,82 @@ mod c25c_lost_response_tests {
             assert!(r.expect_err("refusée à l'exécution").is_not_executed());
         }
         assert_eq!(total_attempts(&e), 0, "aucune réservation malgré {n} obligations transférées");
+        e.shutdown();
+    }
+
+    fn dispatch_cmd(g: &Arc<CancelGate>) -> (Cmd, std::sync::mpsc::Receiver<Result<Vec<solid_engine_protocol::DispatchBody>>>) {
+        let (tx, rx) = std::sync::mpsc::channel();
+        let reply = Reply::new(move |r| {
+            let _ = tx.send(r);
+        });
+        (Cmd::ClaimDispatch { channel_id: 1, lease_ms: 60_000, max: 4, sent: Instant::now(), gate: Some(g.clone()), reply }, rx)
+    }
+
+    /// HG-1 (C2.5-d) : le dispatcher Hyperlane classique est arbitré par la porte de son abonnement. Ordre 1 : engagement avant publication
+    /// sur S0 -> réservation préservée. Ordre 2 : obligation transférée sur S1 avant la publication, exécutée après -> aucune réservation.
+    /// Oracle indépendant : somme des tentatives (`get`).
+    #[test]
+    fn hg1_dispatch_transferred_before_stop_refused_engaged_before_preserved() {
+        let _s = C3_SERIAL.lock().unwrap_or_else(|p| p.into_inner());
+        let e = engine2_with_jobs();
+        let g = CancelGate::new();
+        let (c0, rx0) = dispatch_cmd(&g);
+        assert!(e.shards[0].try_send(c0).is_ok());
+        let b0 = rx0.recv_timeout(Duration::from_secs(5)).unwrap().unwrap();
+        let n0: usize = b0.iter().map(|b| b.count()).sum();
+        assert!(n0 > 0, "S0 réserve avant publication");
+        let stall = e.stall_shard(1);
+        stall.wait_started();
+        let (c1, rx1) = dispatch_cmd(&g);
+        assert!(e.shards[1].try_send(c1).is_ok());
+        assert!(g.cancel());
+        stall.release();
+        let r1 = rx1.recv_timeout(Duration::from_secs(5)).expect("réponse unique");
+        assert!(matches!(&r1, Err(x) if x.is_not_executed()), "refusée après publication");
+        assert_eq!(total_attempts(&e) as usize, n0, "seule la réservation engagée avant publication existe");
+        e.shutdown();
+    }
+
+    /// HG-3 (C2.5-d) : réservation distante des abonnements du réacteur. Obligation transférée (try_send accepté) avant la fermeture de la
+    /// connexion, exécutée après la publication : refusée, aucune réservation (oracle : tentatives par `get`). Sans porte, elle
+    /// réserverait pour une connexion déjà fermée.
+    #[test]
+    fn hg3_remote_claim_transferred_before_close_is_refused() {
+        let _s = C3_SERIAL.lock().unwrap_or_else(|p| p.into_inner());
+        let e = engine2_with_jobs();
+        let (s0, s1) = (e.stall_shard(0), e.stall_shard(1));
+        s0.wait_started();
+        s1.wait_started();
+        let g = CancelGate::new();
+        let (tx, rx) = std::sync::mpsc::channel();
+        e.claim_many_async_gated(1, 60_000, 8, usize::MAX, Some(g.clone()), move |r, held| {
+            let _ = tx.send((r.map(|v| v.len()), held));
+        });
+        assert!(g.cancel(), "fermeture de la connexion après le transfert");
+        s0.release();
+        s1.release();
+        let (r, _held) = rx.recv_timeout(Duration::from_secs(5)).expect("callback unique");
+        assert!(matches!(&r, Err(x) if x.is_not_executed()), "refusée : {r:?}");
+        assert_eq!(total_attempts(&e), 0, "aucune réservation pour une connexion fermée");
+        e.shutdown();
+    }
+
+    /// HG-1 : un job poussé APRÈS la publication de l'arrêt n'est jamais réservé par la boucle d'attente du dispatcher.
+    /// Sans la porte, la boucle (jusqu'à `wait_ms`) réserverait ce job après fermeture.
+    #[test]
+    fn hg1_dispatch_stream_never_reserves_after_stop() {
+        let _s = C3_SERIAL.lock().unwrap_or_else(|p| p.into_inner());
+        let e = engine1();
+        let g = CancelGate::new();
+        let (e2, g2) = (e.clone(), g.clone());
+        let t = std::thread::spawn(move || e2.claim_dispatch_stream_gated(1, 60_000, 4, 30_000, Some(g2)));
+        std::thread::sleep(Duration::from_millis(150));
+        assert!(g.cancel());
+        push1(&e, 1);
+        let r = t.join().unwrap();
+        assert!(matches!(&r, Err(x) if x.is_not_executed()), "arrêtée");
+        std::thread::sleep(Duration::from_millis(200));
+        assert_eq!(attempts(&e, 1), 0, "aucune réservation après arrêt");
         e.shutdown();
     }
 
