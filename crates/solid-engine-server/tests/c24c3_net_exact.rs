@@ -1,4 +1,4 @@
-//! C2.4-c3-e : trames Exact sur TCP (chemin portable `net::handle`). Exact n'est PAS annoncé dans GetCapabilities ; ces témoins
+//! C2.4-c3-e : trames Exact sur TCP (chemin portable `net::handle`). Exact est annoncé (c3-g) ; ces témoins
 //! qualifient seulement le comportement de ces trames, pas une capacité négociée.
 use solid_engine_core::channel_ref::ChannelRef;
 use solid_engine_core::config::Config;
@@ -11,8 +11,14 @@ fn start() -> (Server, Client<std::net::TcpStream>) {
     let mut cfg = Config::default();
     cfg.server.tcp_addr = Some("127.0.0.1:0".into());
     let server = Server::start(cfg).unwrap();
-    let c = Client::connect_tcp(server.tcp_addr().unwrap().to_string()).unwrap();
+    let mut c = Client::connect_tcp(server.tcp_addr().unwrap().to_string()).unwrap();
+    bind(&mut c);
     (server, c)
+}
+/// Liaison explicite de la connexion à l'instance (R12-1) : jeton lu dans `GetCapabilities`.
+fn bind(c: &mut Client<std::net::TcpStream>) {
+    let Response::Capabilities(caps) = c.call(&Request::GetCapabilities).unwrap() else { panic!() };
+    assert_eq!(c.call(&Request::BindExactInstance { instance: caps.instance }).unwrap(), Response::Bound);
 }
 fn job(id: u128) -> PushRequest {
     PushRequest { job_id: id, channel_id: 0, priority: 0, max_attempts: 2, delay_ms: 0, partition_key: vec![], payload: b"x".to_vec() }
@@ -98,10 +104,13 @@ fn legacy_reference_inside_an_exact_frame_is_rejected_without_effect() {
 }
 
 #[test]
-fn exact_is_not_announced_in_capabilities() {
+fn exact_is_announced_with_its_session_contract() {
     let (server, mut c) = start();
     let Response::Capabilities(caps) = c.call(&Request::GetCapabilities).unwrap() else { panic!() };
-    let modes = caps.entries.iter().find(|e| e.id == solid_engine_protocol::cap::CHANNEL_IDENTITY_MODES).unwrap();
-    assert_eq!(modes.value, 0b01, "Exact reste non annoncé tant que c3 n'est pas qualifié");
+    let get = |id| caps.entries.iter().find(|e| e.id == id).unwrap();
+    assert_eq!(get(solid_engine_protocol::cap::CHANNEL_IDENTITY_MODES).value, 0b11);
+    assert_eq!((get(solid_engine_protocol::cap::EXACT_SESSION_BIND).status, get(solid_engine_protocol::cap::EXACT_SESSION_BIND).value), (solid_engine_protocol::cap::STATUS_SUPPORTED, 1));
+    assert_eq!(get(solid_engine_protocol::cap::DISPATCH).value, 1, "Subscribe/Dispatch Exact servis sur ce chemin");
+    assert_ne!(caps.instance, 0);
     server.shutdown();
 }

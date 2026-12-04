@@ -1,7 +1,7 @@
 //! C2.4-c3 AD4 Exact : ClaimNext/ClaimBatch Exact (trames 23/24). Le fsync du shard est retenu (HOLD_SYNC) ; aucune réservation ne
 //! doit être rendue avant sa libération, en Balanced et Strict ; Memory = contrôle volatil sans exigence disque. Après libération, l'identité
 //! de la réservation est relue indépendamment après redémarrage (GetJobExact) : la réouverture invalide les réservations (job `Ready`), mais `attempts == 1` prouve que le claim était journalisé, le channel Exact est inchangé et l'ancien ACK est refusé.
-//! Un seul test : les points de blocage sont globaux au processus. Aucune qualification physique du stockage.
+//! Dispatch Exact (SubscribeExact) : mêmes points de blocage, plus une erreur de synchronisation injectée. Un seul test : les points de blocage sont globaux au processus. Aucune qualification physique du stockage.
 use solid_engine_core::channel_ref::ChannelRef;
 use solid_engine_core::config::{Config, Durability};
 use solid_engine_core::*;
@@ -34,7 +34,10 @@ fn cfg(mode: Durability, shards: usize, cap: usize, dir: &std::path::Path) -> Co
     cfg
 }
 fn connect(server: &Server) -> TcpStream {
-    TcpStream::connect(server.tcp_addr().unwrap()).unwrap()
+    let mut s = TcpStream::connect(server.tcp_addr().unwrap()).unwrap();
+    let Response::Capabilities(caps) = call(&mut s, 900, &Request::GetCapabilities) else { panic!() };
+    assert_eq!(call(&mut s, 901, &Request::BindExactInstance { instance: caps.instance }), Response::Bound);
+    s
 }
 fn send(s: &mut TcpStream, rid: u64, req: &Request) {
     write_frame(s, &req.to_frame(rid)).unwrap();
@@ -61,6 +64,12 @@ fn key_for(ch: ChannelRef, shard: usize, shards: usize) -> Vec<u8> {
 
 /// `batch` : ClaimBatch (max 10) sinon ClaimNext (1 job). Retourne les réservations rendues.
 fn scenario(mode: Durability, shards: usize, held: u16, cap: usize, batch: bool, expect: usize, tag: &str) {
+    scenario_k(mode, shards, held, cap, batch, false, expect, tag)
+}
+
+/// `dispatch` : abonnement Exact (`SubscribeExact`, 10 crédits) ; les réservations arrivent en trames `Dispatch`.
+#[allow(clippy::too_many_arguments)]
+fn scenario_k(mode: Durability, shards: usize, held: u16, cap: usize, batch: bool, dispatch: bool, expect: usize, tag: &str) {
     let dir = std::env::temp_dir().join(format!("c3-ad4x-{tag}-{}-{}", std::process::id(), now_ms()));
     let server = Server::start(cfg(mode, shards, cap, &dir)).unwrap();
     let mut s = connect(&server);
@@ -70,7 +79,9 @@ fn scenario(mode: Durability, shards: usize, held: u16, cap: usize, batch: bool,
         assert!(matches!(call(&mut s, 10 + i as u64, &Request::PushJobExact { channel: ch, req: p }), Response::Push(_)));
     }
     let durable = mode != Durability::Memory;
-    let req = if batch {
+    let req = if dispatch {
+        Request::SubscribeExact { channel: ch, lease_ms: 60_000, credits: 10 }
+    } else if batch {
         Request::ClaimBatchExact { channel: ch, lease_ms: 60_000, max: 10, wait_ms: 0 }
     } else {
         Request::ClaimNextJobExact { channel: ch, lease_ms: 60_000, wait_ms: 0 }
@@ -79,6 +90,10 @@ fn scenario(mode: Durability, shards: usize, held: u16, cap: usize, batch: bool,
         HOLD_SYNC.store(1 << held, SeqCst);
     }
     send(&mut s, 99, &req);
+    if dispatch {
+        // `Subscribed` n'est pas une réservation : il est rendu tout de suite ; seuls les `Dispatch` portent des jobs.
+        assert_eq!(recv(&mut s, PATIENCE).expect("Subscribed").1, Response::Subscribed);
+    }
     let mut first = None;
     if durable {
         wait_blocked(held);
@@ -91,7 +106,7 @@ fn scenario(mode: Durability, shards: usize, held: u16, cap: usize, batch: bool,
     let (rid, r) = first.or_else(|| recv(&mut s, PATIENCE)).expect("réponse après libération");
     assert_eq!(rid, 99);
     let claimed: Vec<ClaimedJob> = match r {
-        Response::ClaimBatch(js) => js,
+        Response::ClaimBatch(js) | Response::Dispatch(js) => js,
         Response::Claim(Some(j)) => vec![j],
         other => panic!("{tag}: {other:?}"),
     };
@@ -122,6 +137,48 @@ fn scenario(mode: Durability, shards: usize, held: u16, cap: usize, batch: bool,
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+/// Erreur de synchronisation pendant le retard d'un `Dispatch` : aucune réservation ne doit être livrée.
+fn dispatch_sync_error(mode: Durability) {
+    let tag = format!("{mode:?}_dispatch_sync_error").to_lowercase();
+    let dir = std::env::temp_dir().join(format!("c3-ad4x-{tag}-{}-{}", std::process::id(), now_ms()));
+    let server = Server::start(cfg(mode, 1, 8 << 20, &dir)).unwrap();
+    let mut s = connect(&server);
+    let Response::Channel { channel: ch, .. } = call(&mut s, 1, &Request::CreateChannel { name: "ad4".into() }) else { panic!() };
+    for i in 0..3u128 {
+        let p = PushRequest { job_id: i + 1, channel_id: 0, priority: 0, max_attempts: 5, delay_ms: 0, partition_key: vec![], payload: vec![3; 10] };
+        assert!(matches!(call(&mut s, 10 + i as u64, &Request::PushJobExact { channel: ch, req: p }), Response::Push(_)));
+    }
+    HOLD_SYNC.store(1, SeqCst);
+    send(&mut s, 99, &Request::SubscribeExact { channel: ch, lease_ms: 60_000, credits: 10 });
+    assert_eq!(recv(&mut s, PATIENCE).expect("Subscribed").1, Response::Subscribed);
+    wait_blocked(0);
+    if recv(&mut s, SILENCE).is_some() {
+        violation(format!("{tag}: réservation rendue avant le fsync"));
+    }
+    solid_engine_storage::INJECT_IO_ERROR.store(true, SeqCst);
+    HOLD_SYNC.store(0, SeqCst);
+    match recv(&mut s, PATIENCE) {
+        Some((_, Response::Dispatch(js))) => violation(format!("{tag}: {} réservation(s) livrée(s) malgré l'échec de synchronisation", js.len())),
+        Some((_, Response::Error(e))) => println!("AD4X {tag} verdict=erreur_{:?}", e.code),
+        other => violation(format!("{tag}: réponse inattendue {other:?}")),
+    }
+    solid_engine_storage::INJECT_IO_ERROR.store(false, SeqCst);
+    drop(s);
+    server.shutdown();
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+fn dispatch_cases() {
+    for mode in [Durability::Balanced, Durability::Strict] {
+        let m = format!("{mode:?}").to_lowercase();
+        scenario_k(mode, 1, 0, 8 << 20, true, true, 6, &format!("{m}_dispatch_single"));
+        scenario_k(mode, 2, 0, 8 << 20, true, true, 6, &format!("{m}_dispatch_two_shards_hold0"));
+        scenario_k(mode, 2, 1, 8 << 20, true, true, 6, &format!("{m}_dispatch_two_shards_hold1"));
+        dispatch_sync_error(mode);
+    }
+    scenario_k(Durability::Memory, 1, 0, 8 << 20, true, true, 6, "memory_dispatch");
+}
+
 #[test]
 fn ad4_exact_reservations_never_released_before_their_own_fsync() {
     for mode in [Durability::Balanced, Durability::Strict] {
@@ -132,6 +189,7 @@ fn ad4_exact_reservations_never_released_before_their_own_fsync() {
         scenario(mode, 2, 0, 8 << 20, true, 6, &format!("{m}_batch_two_shards_hold0"));
         scenario(mode, 2, 1, 8 << 20, true, 6, &format!("{m}_batch_two_shards_hold1"));
     }
+    dispatch_cases();
     scenario(Durability::Memory, 1, 0, 8 << 20, true, 6, "memory_batch");
     scenario(Durability::Memory, 1, 0, 8 << 20, false, 1, "memory_next");
     let v = VIOLATIONS.lock().unwrap();

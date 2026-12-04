@@ -58,6 +58,10 @@ pub enum Request {
     Subscribe { channel_id: u16, lease_ms: u32, credits: u32 },
     /// Ajoute des crédits à la souscription. Sans réponse : le serveur ne répond jamais à un Credit.
     Credit { credits: u32 },
+    /// Lie la connexion à l'instance dont le jeton (`Capabilities::instance`) est attendu. Sans mutation métier.
+    BindExactInstance { instance: u128 },
+    /// Comme `Subscribe`, pour un channel Exact ; les crédits restent ceux de `Credit`.
+    SubscribeExact { channel: ChannelRef, lease_ms: u32, credits: u32 },
     /// Lecture pure des capacités de cette connexion : aucune mutation, aucun WAL, rejouable.
     GetCapabilities,
     /// Lecture pure : jamais de création (D180).
@@ -90,6 +94,8 @@ pub mod cap {
     pub const LEGACY_ENABLED: u16 = 8;
     pub const ENRICHED_OPS: u16 = 9;
     pub const DISPATCH: u16 = 10;
+    /// Valeur 1 quand l'identité Exact est annoncée : `BindExactInstance` est obligatoire avant toute trame Exact (R12-1).
+    pub const EXACT_SESSION_BIND: u16 = 11;
     pub const STATUS_UNSUPPORTED: u8 = 0;
     pub const STATUS_SUPPORTED: u8 = 1;
 }
@@ -115,6 +121,7 @@ pub struct Capabilities {
 pub enum Response {
     Capabilities(Capabilities),
     Subscribed,
+    Bound,
     /// Trame poussée (type `msg::DISPATCH`), jamais une réponse à une requête.
     Dispatch(Vec<ClaimedJob>),
     Pong,
@@ -300,6 +307,8 @@ impl Request {
             Self::PushBatch(_) => msg::PUSH_BATCH,
             Self::Subscribe { .. } => msg::SUBSCRIBE,
             Self::Credit { .. } => msg::CREDIT,
+            Self::BindExactInstance { .. } => msg::BIND_EXACT_INSTANCE,
+            Self::SubscribeExact { .. } => msg::SUBSCRIBE_EXACT,
             Self::GetCapabilities => msg::GET_CAPABILITIES,
             Self::ResolveChannel { .. } => msg::RESOLVE_CHANNEL,
             Self::CreateChannel { .. } => msg::CREATE_CHANNEL,
@@ -375,6 +384,12 @@ impl Request {
                 b.put_u32(*credits);
             }
             Self::Credit { credits } => b.put_u32(*credits),
+            Self::BindExactInstance { instance } => b.put_u128(*instance),
+            Self::SubscribeExact { channel, lease_ms, credits } => {
+                b.put_u32(channel.to_wire());
+                b.put_u32(*lease_ms);
+                b.put_u32(*credits);
+            }
             Self::GetCapabilities => {}
             Self::ResolveChannel { name } | Self::CreateChannel { name } => b.put_bytes(name.as_bytes()),
             Self::PushJobExact { channel, req } => {
@@ -470,6 +485,8 @@ impl Request {
             }
             msg::SUBSCRIBE => Self::Subscribe { channel_id: r.u16()?, lease_ms: r.u32()?, credits: r.u32()? },
             msg::CREDIT => Self::Credit { credits: r.u32()? },
+            msg::BIND_EXACT_INSTANCE => Self::BindExactInstance { instance: r.u128()? },
+            msg::SUBSCRIBE_EXACT => Self::SubscribeExact { channel: get_exact_ref(&mut r)?, lease_ms: r.u32()?, credits: r.u32()? },
             msg::GET_CAPABILITIES => Self::GetCapabilities,
             msg::RESOLVE_CHANNEL => Self::ResolveChannel { name: get_name(&mut r)? },
             msg::CREATE_CHANNEL => Self::CreateChannel { name: get_name(&mut r)? },
@@ -521,7 +538,7 @@ impl Response {
     pub fn encode_body(&self) -> Vec<u8> {
         let mut b = Vec::new();
         match self {
-            Self::Pong | Self::Authed | Self::Ack | Self::Nack | Self::Cancel | Self::Subscribed => {}
+            Self::Pong | Self::Authed | Self::Ack | Self::Nack | Self::Cancel | Self::Subscribed | Self::Bound => {}
             Self::Push(o) => {
                 b.put_u128(o.job_id);
                 b.push(o.duplicate as u8);
@@ -722,7 +739,8 @@ impl Response {
                         Self::ClaimBatch(jobs)
                     }
                 }
-                msg::SUBSCRIBE => Self::Subscribed,
+                msg::SUBSCRIBE | msg::SUBSCRIBE_EXACT => Self::Subscribed,
+                msg::BIND_EXACT_INSTANCE => Self::Bound,
                 msg::RESOLVE_CHANNEL | msg::CREATE_CHANNEL => {
                     let channel = get_exact_ref(&mut r)?;
                     let created = match r.u8()? {
@@ -990,6 +1008,25 @@ mod tests {
         assert!(Request::decode(msg::PUSH_BATCH_EXACT, &forged).is_err());
         assert!(Response::decode(msg::CREATE_CHANNEL | msg::RESPONSE_BIT, &[1, 0, 0, 0, 0]).is_err(), "réponse Legacy refusée");
         assert!(Response::decode(msg::CREATE_CHANNEL | msg::RESPONSE_BIT, &[1, 0, 0, 0x80, 2]).is_err());
+    }
+
+    #[test]
+    fn c3g_bind_and_subscribe_exact_frames_are_frozen() {
+        assert_eq!((msg::BIND_EXACT_INSTANCE, msg::SUBSCRIBE_EXACT), (28, 29));
+        let bind = Request::BindExactInstance { instance: 0x0102_0304_0506_0708_090a_0b0c_0d0e_0f10 };
+        assert_eq!(bind.encode_body(), 0x0102_0304_0506_0708_090a_0b0c_0d0e_0f10u128.to_le_bytes());
+        assert_eq!(Request::decode(28, &bind.encode_body()).unwrap(), bind);
+        assert!(Request::decode(28, &[0u8; 15]).is_err());
+        let sub = Request::SubscribeExact { channel: ChannelRef::exact(5).unwrap(), lease_ms: 9, credits: 3 };
+        assert_eq!(sub.encode_body(), [5, 0, 0, 0x80, 9, 0, 0, 0, 3, 0, 0, 0]);
+        assert_eq!(Request::decode(29, &sub.encode_body()).unwrap(), sub);
+        for wire in [0u32, 1, 0x8000_0000] {
+            let mut b = wire.to_le_bytes().to_vec();
+            b.extend([0u8; 8]);
+            assert!(Request::decode(29, &b).is_err(), "wire {wire:#x}");
+        }
+        assert_eq!(Response::decode(28 | msg::RESPONSE_BIT, &[]).unwrap(), Response::Bound);
+        assert_eq!(Response::decode(29 | msg::RESPONSE_BIT, &[]).unwrap(), Response::Subscribed);
     }
 
     #[test]

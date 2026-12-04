@@ -564,6 +564,8 @@ pub struct Engine {
     notifier: Arc<Notifier>,
     next_claim_shard: AtomicUsize,
     id_counter: AtomicU64,
+    /// Jeton d'instance (128 bits aléatoires, tiré à l'ouverture de ce moteur) : lie les connexions Exact (R12-1). 0 = indisponible.
+    instance: u128,
     shutting_down: AtomicBool,
     lock: Mutex<Option<DataDirLock>>,
     /// Prototype Zero-Dispatch : shard 0 (et son WAL) confié au réacteur.
@@ -589,6 +591,10 @@ fn wake_result(r: std::result::Result<(), TrySendError<Cmd>>) -> solid_engine_co
 }
 
 impl Engine {
+    pub(crate) fn instance(&self) -> u128 {
+        self.instance
+    }
+
     /// `SOLID_ENGINE_WAL_CAPACITY_BYTES=<limite>` active le contrôle expérimental de l'admission des Push (désactivé
     /// sinon). Ce n'est PAS un plafond WAL global : les autres écritures ne sont pas financées.
     /// Registre CHANNELS validé (lecture seule ; aucune création n'est exposée avant c3-opérations).
@@ -841,6 +847,7 @@ impl Engine {
             notifier,
             next_claim_shard: AtomicUsize::new(0),
             id_counter: AtomicU64::new(1),
+            instance: crate::net::fresh_instance_token(),
             shutting_down: AtomicBool::new(false),
             lock: Mutex::new(lock),
             registry,

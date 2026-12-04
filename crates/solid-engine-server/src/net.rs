@@ -537,6 +537,7 @@ fn serve_connection<R: Read, W: Write + Send + 'static>(
     let (mut last_push_shard, mut claims) = (None::<usize>, 0u32);
     let mut authed = auth.is_none();
     let mut sub: Option<Arc<Subscription>> = None;
+    let mut bound = false;
     let _stop_sub = StopOnDrop(&mut sub as *mut _);
     loop {
         if !out.wait_room() {
@@ -579,8 +580,14 @@ fn serve_connection<R: Read, W: Write + Send + 'static>(
                 let resp = Response::Error(EngineError::new(ErrorCode::BadRequest, e.to_string()));
                 let _ = out.send(resp.to_frame(ty, id));
             }
+            Ok(Request::BindExactInstance { instance }) => {
+                let _ = out.send(bind_step(engine.instance(), instance, &mut bound).to_frame(ty, id));
+            }
+            Ok(ref r) if requires_binding(r) && !bound => {
+                let _ = out.send(unbound_response().to_frame(ty, id));
+            }
             Ok(Request::GetCapabilities) => {
-                let resp = capabilities_response(engine.config(), max_body, true);
+                let resp = capabilities_response(engine.config(), max_body, true, engine.instance(), engine.channel_registry().is_some());
                 let _ = out.send(resp.to_frame(ty, id));
             }
             Ok(Request::PushJob(p)) => {
@@ -662,28 +669,18 @@ fn serve_connection<R: Read, W: Write + Send + 'static>(
                 channel_id,
                 lease_ms,
                 credits,
-            }) => {
-                if sub.is_some() {
-                    let e = EngineError::new(ErrorCode::BadRequest, "already subscribed");
+            }) => start_subscription(&engine, &out, &mut sub, Target::Legacy(channel_id), lease_ms, credits, ty, id),
+            // Référence publiée vérifiée avant toute souscription : un refus ne crée ni thread ni crédit.
+            Ok(Request::SubscribeExact {
+                channel,
+                lease_ms,
+                credits,
+            }) => match engine.check_ref(channel) {
+                Ok(()) => start_subscription(&engine, &out, &mut sub, Target::Exact(channel), lease_ms, credits, ty, id),
+                Err(e) => {
                     let _ = out.send(Response::Error(e).to_frame(ty, id));
-                } else {
-                    let s = Arc::new(Subscription {
-                        credits: Mutex::new(credits as u64),
-                        cv: Condvar::new(),
-                        stop: Default::default(),
-                    });
-                    spawn_dispatcher(
-                        engine.clone(),
-                        s.clone(),
-                        out.clone(),
-                        channel_id,
-                        lease_ms,
-                        id,
-                    );
-                    sub = Some(s);
-                    let _ = out.send(Response::Subscribed.to_frame(ty, id));
                 }
-            }
+            },
             Ok(Request::Credit { credits }) => match &sub {
                 Some(s) => s.add(credits),
                 None => {
@@ -709,6 +706,38 @@ fn serve_connection<R: Read, W: Write + Send + 'static>(
             }
         }
     }
+}
+
+#[derive(Clone, Copy)]
+enum Target {
+    Legacy(u16),
+    Exact(solid_engine_core::channel_ref::ChannelRef),
+}
+
+#[allow(clippy::too_many_arguments)]
+fn start_subscription(
+    engine: &Arc<Engine>,
+    out: &Out,
+    sub: &mut Option<Arc<Subscription>>,
+    target: Target,
+    lease_ms: u32,
+    credits: u32,
+    ty: u8,
+    id: u64,
+) {
+    if sub.is_some() {
+        let e = EngineError::new(ErrorCode::BadRequest, "already subscribed");
+        let _ = out.send(Response::Error(e).to_frame(ty, id));
+        return;
+    }
+    let s = Arc::new(Subscription {
+        credits: Mutex::new(credits as u64),
+        cv: Condvar::new(),
+        stop: Default::default(),
+    });
+    spawn_dispatcher(engine.clone(), s.clone(), out.clone(), target, lease_ms, id);
+    *sub = Some(s);
+    let _ = out.send(Response::Subscribed.to_frame(ty, id));
 }
 
 /// Hyperlane : crédits d'un abonnement. Le serveur ne pousse jamais plus de jobs que de crédits.
@@ -753,7 +782,7 @@ fn spawn_dispatcher(
     engine: Arc<Engine>,
     sub: Arc<Subscription>,
     out: Out,
-    channel_id: u16,
+    target: Target,
     lease_ms: u32,
     id: u64,
 ) {
@@ -805,8 +834,17 @@ fn spawn_dispatcher(
                 }
                 let t1 = std::time::Instant::now();
                 t_credit += (t1 - t0).as_nanos() as u64;
-                let bodies = match engine.claim_dispatch_stream(channel_id, lease_ms, want, DISPATCH_POLL_MS) {
-                    Ok(b) if b.is_empty() => {
+                // Exact : même chemin AD4 que `ClaimBatch` Exact (réponse différée jusqu'à la synchronisation du WAL).
+                let claimed = match target {
+                    Target::Legacy(channel_id) => engine
+                        .claim_dispatch_stream(channel_id, lease_ms, want, DISPATCH_POLL_MS)
+                        .map(|b| (b.iter().map(|x| x.count()).sum::<usize>(), b.into_iter().map(|x| x.into_frame(id)).collect::<Vec<_>>())),
+                    Target::Exact(channel) => engine
+                        .claim_batch_wait_ref(channel, lease_ms, want, DISPATCH_POLL_MS)
+                        .map(|jobs| (jobs.len(), if jobs.is_empty() { Vec::new() } else { vec![Response::Dispatch(jobs).to_frame(msg::DISPATCH, id)] })),
+                };
+                let (got, bodies) = match claimed {
+                    Ok((_, b)) if b.is_empty() => {
                         n_empty += 1;
                         t_claim += t1.elapsed().as_nanos() as u64;
                         continue;
@@ -819,7 +857,6 @@ fn spawn_dispatcher(
                 };
                 let t2 = std::time::Instant::now();
                 t_claim += (t2 - t1).as_nanos() as u64;
-                let got: usize = bodies.iter().map(|b| b.count()).sum();
                 {
                     let mut c = sub.credits.lock().unwrap();
                     *c = c.saturating_sub(got as u64);
@@ -831,7 +868,7 @@ fn spawn_dispatcher(
                 let mut closed = false;
                 for body in bodies {
                     n_frames += 1;
-                    if out.send(body.into_frame(id)).is_err() {
+                    if out.send(body).is_err() {
                         closed = true;
                         break;
                     }
@@ -852,7 +889,7 @@ pub(crate) fn handle(engine: &Engine, req: Request) -> Result<Response> {
     Ok(match req {
         Request::Ping => Response::Pong,
         Request::Auth(_) => Response::Authed,
-        Request::GetCapabilities => capabilities_response(engine.config(), conn_max_body(engine.config()), true),
+        Request::GetCapabilities => capabilities_response(engine.config(), conn_max_body(engine.config()), true, engine.instance(), engine.channel_registry().is_some()),
         Request::PushJob(p) => Response::Push(engine.push(p)?),
         Request::ClaimNextJob {
             channel_id,
@@ -919,7 +956,10 @@ pub(crate) fn handle(engine: &Engine, req: Request) -> Result<Response> {
         Request::GetJobExact { channel, job_id } => Response::JobExact(engine.get_ref(channel, job_id)?),
         Request::CancelJobExact { channel, job_id } => engine.cancel_ref(channel, job_id).map(|_| Response::Cancel)?,
         Request::GetQueueStatsExact { channel } => Response::Stats(engine.stats_ref(channel)?),
-        Request::Subscribe { .. } | Request::Credit { .. } => {
+        Request::BindExactInstance { .. } => {
+            return Err(EngineError::new(ErrorCode::BadRequest, "BindExactInstance is a connection-level frame"))
+        }
+        Request::Subscribe { .. } | Request::SubscribeExact { .. } | Request::Credit { .. } => {
             return Err(EngineError::new(
                 ErrorCode::BadRequest,
                 "subscriptions are not supported on this transport",
@@ -951,19 +991,56 @@ pub(crate) fn conn_max_body(cfg: &solid_engine_core::config::Config) -> usize {
     (cfg.limits.max_payload_bytes + BODY_OVERHEAD).max(MAX_BATCH_BODY)
 }
 
-/// Jeton aléatoire de 128 bits tiré une fois par processus (`/dev/urandom`). Identité **probabiliste** d'instance : égalité
-/// seulement, aucune garantie d'unicité, aucun lien avec l'incarnation durable (C2.1). 0 si la source d'entropie est
-/// indisponible : le client doit alors traiter l'instance comme inconnue. Aucun accès disque par requête.
-fn instance_token() -> u128 {
-    static TOKEN: std::sync::OnceLock<u128> = std::sync::OnceLock::new();
-    *TOKEN.get_or_init(|| {
-        use std::io::Read;
-        let mut b = [0u8; 16];
-        match std::fs::File::open("/dev/urandom").and_then(|mut f| f.read_exact(&mut b)) {
-            Ok(()) => u128::from_le_bytes(b),
-            Err(_) => 0,
-        }
-    })
+/// Jeton aléatoire de 128 bits tiré à l'ouverture de chaque `Engine` (`/dev/urandom`) : identité **probabiliste** d'instance,
+/// égalité seulement, aucune garantie d'unicité, aucun lien avec l'incarnation durable (C2.1). Un redémarrage, ou une seconde
+/// ouverture dans le même processus, change le jeton. 0 si la source d'entropie est indisponible : l'instance est alors
+/// inconnue et aucune liaison Exact n'est possible. Aucun accès disque par requête.
+pub(crate) fn fresh_instance_token() -> u128 {
+    use std::io::Read;
+    let mut b = [0u8; 16];
+    match std::fs::File::open("/dev/urandom").and_then(|mut f| f.read_exact(&mut b)) {
+        Ok(()) => u128::from_le_bytes(b),
+        Err(_) => 0,
+    }
+}
+
+/// Trames qui exigent une connexion liée à l'instance (R12-1, D225). `Ack`/`Nack`/`Extend` restent historiques : elles ne
+/// portent aucune `ChannelRef` et sont validées par `(job_id, reservation_id, fencing_token)`.
+pub(crate) fn requires_binding(r: &Request) -> bool {
+    matches!(
+        r,
+        Request::ResolveChannel { .. }
+            | Request::CreateChannel { .. }
+            | Request::PushJobExact { .. }
+            | Request::PushBatchExact { .. }
+            | Request::ClaimNextJobExact { .. }
+            | Request::ClaimBatchExact { .. }
+            | Request::GetJobExact { .. }
+            | Request::CancelJobExact { .. }
+            | Request::GetQueueStatsExact { .. }
+            | Request::SubscribeExact { .. }
+    )
+}
+
+/// `BindExactInstance` : état local à la connexion, aucune mutation métier, aucun accès disque, aucun verrou. Un refus
+/// invalide aussi une liaison antérieure : un client qui présente une instance incohérente doit se re-lier explicitement.
+pub(crate) fn bind_step(current: u128, expected: u128, bound: &mut bool) -> Response {
+    if expected == 0 || current == 0 || expected != current {
+        *bound = false;
+        return Response::Error(EngineError::new(
+            ErrorCode::BadRequest,
+            "instance mismatch: the connection is not bound to this instance",
+        ));
+    }
+    *bound = true;
+    Response::Bound
+}
+
+pub(crate) fn unbound_response() -> Response {
+    Response::Error(EngineError::new(
+        ErrorCode::BadRequest,
+        "exact session not bound: send BindExactInstance with the instance token first",
+    ))
 }
 
 /// Réponse à `GetCapabilities` pour une connexion dont le corps de requête est borné par `max_body`.
@@ -973,6 +1050,8 @@ pub(crate) fn capabilities_response(
     cfg: &solid_engine_core::config::Config,
     max_body: usize,
     dispatch: bool,
+    instance: u128,
+    exact: bool,
 ) -> Response {
     use solid_engine_protocol::{cap, Capabilities, CapabilityEntry};
     let e = |id: u16, supported: bool, value: u64| CapabilityEntry {
@@ -982,7 +1061,7 @@ pub(crate) fn capabilities_response(
     };
     Response::Capabilities(Capabilities {
         proto_version: 1,
-        instance: instance_token(),
+        instance,
         entries: vec![
             e(cap::MAX_REQUEST_BODY, true, max_body as u64),
             e(cap::MAX_PAYLOAD, true, cfg.limits.max_payload_bytes as u64),
@@ -990,10 +1069,12 @@ pub(crate) fn capabilities_response(
             e(cap::MAX_PUSH_BATCH, true, MAX_PUSH_BATCH as u64),
             e(cap::MAX_CLAIM_BATCH, true, MAX_BATCH as u64),
             e(cap::MAX_ACK_BATCH, true, MAX_BATCH as u64),
-            e(cap::CHANNEL_IDENTITY_MODES, true, 0b01),
+            // Bit 1 : identité Exact, annoncée seulement si le registre existe et si l'instance est identifiable (liaison possible).
+            e(cap::CHANNEL_IDENTITY_MODES, true, if exact && instance != 0 { 0b11 } else { 0b01 }),
             e(cap::LEGACY_ENABLED, true, 1),
             e(cap::ENRICHED_OPS, false, 0),
             e(cap::DISPATCH, dispatch, dispatch as u64),
+            e(cap::EXACT_SESSION_BIND, exact && instance != 0, (exact && instance != 0) as u64),
         ],
     })
 }
