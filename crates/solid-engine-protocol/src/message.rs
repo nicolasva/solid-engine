@@ -1,5 +1,6 @@
 use crate::codec::{Frame, ProtocolError, PutExt, Reader};
 use crate::msg;
+use solid_engine_core::channel_ref::ChannelRef;
 use solid_engine_core::{
     ClaimedJob, EngineError, ErrorCode, JobState, JobView, NackKind, PushOutcome, PushRequest, Reservation, Stats,
 };
@@ -59,6 +60,15 @@ pub enum Request {
     Credit { credits: u32 },
     /// Lecture pure des capacités de cette connexion : aucune mutation, aucun WAL, rejouable.
     GetCapabilities,
+    /// Lecture pure : jamais de création (D180).
+    ResolveChannel { name: String },
+    /// Création explicite et idempotente ; seule voie de publication d'une identité Exact.
+    CreateChannel { name: String },
+    /// Les `channel_id` des `PushRequest` Exact ne sont pas portés par le fil (valeur 0 au décodage) : l'identité est `channel`.
+    PushJobExact { channel: ChannelRef, req: PushRequest },
+    PushBatchExact { channel: ChannelRef, reqs: Vec<PushRequest> },
+    ClaimNextJobExact { channel: ChannelRef, lease_ms: u32, wait_ms: u32 },
+    ClaimBatchExact { channel: ChannelRef, lease_ms: u32, max: u32, wait_ms: u32 },
 }
 
 /// Identifiants de capacités (C2.4-b). Un client ignore les identifiants qu'il ne connaît pas.
@@ -117,7 +127,45 @@ pub enum Response {
     AckBatch(Vec<Option<EngineError>>),
     /// Un résultat par job, dans l'ordre de la requête.
     PushBatch(Vec<Result<PushOutcome, EngineError>>),
+    /// Réponse à `ResolveChannel` / `CreateChannel` ; `created` n'est vrai que pour une création effective par cette requête.
+    Channel { channel: ChannelRef, created: bool },
     Error(EngineError),
+}
+
+/// Référence Exact sur le fil : u32 avec le bit 31 posé. Une référence Legacy, nulle ou hors domaine est refusée au décodage, jamais
+/// réinterprétée (D179).
+fn get_exact_ref(r: &mut Reader) -> Result<ChannelRef, ProtocolError> {
+    let c = ChannelRef::from_wire(r.u32()?).map_err(|_| ProtocolError::Malformed("invalid channel reference"))?;
+    if c.is_exact() {
+        Ok(c)
+    } else {
+        Err(ProtocolError::Malformed("legacy channel reference in an exact message"))
+    }
+}
+
+fn get_name(r: &mut Reader) -> Result<String, ProtocolError> {
+    String::from_utf8(r.bytes()?).map_err(|_| ProtocolError::Malformed("channel name is not utf-8"))
+}
+
+fn put_push_exact(b: &mut Vec<u8>, p: &PushRequest) {
+    b.put_u128(p.job_id);
+    b.push(p.priority);
+    b.put_u32(p.max_attempts);
+    b.put_u64(p.delay_ms);
+    b.put_bytes(&p.partition_key);
+    b.put_bytes(&p.payload);
+}
+
+fn get_push_exact(r: &mut Reader) -> Result<PushRequest, ProtocolError> {
+    Ok(PushRequest {
+        job_id: r.u128()?,
+        channel_id: 0,
+        priority: r.u8()?,
+        max_attempts: r.u32()?,
+        delay_ms: r.u64()?,
+        partition_key: r.bytes()?,
+        payload: r.bytes()?,
+    })
 }
 
 fn put_push(b: &mut Vec<u8>, p: &PushRequest) {
@@ -245,6 +293,12 @@ impl Request {
             Self::Subscribe { .. } => msg::SUBSCRIBE,
             Self::Credit { .. } => msg::CREDIT,
             Self::GetCapabilities => msg::GET_CAPABILITIES,
+            Self::ResolveChannel { .. } => msg::RESOLVE_CHANNEL,
+            Self::CreateChannel { .. } => msg::CREATE_CHANNEL,
+            Self::PushJobExact { .. } => msg::PUSH_JOB_EXACT,
+            Self::PushBatchExact { .. } => msg::PUSH_BATCH_EXACT,
+            Self::ClaimNextJobExact { .. } => msg::CLAIM_NEXT_JOB_EXACT,
+            Self::ClaimBatchExact { .. } => msg::CLAIM_BATCH_EXACT,
         }
     }
 
@@ -311,6 +365,29 @@ impl Request {
             }
             Self::Credit { credits } => b.put_u32(*credits),
             Self::GetCapabilities => {}
+            Self::ResolveChannel { name } | Self::CreateChannel { name } => b.put_bytes(name.as_bytes()),
+            Self::PushJobExact { channel, req } => {
+                b.put_u32(channel.to_wire());
+                put_push_exact(&mut b, req);
+            }
+            Self::PushBatchExact { channel, reqs } => {
+                b.put_u32(channel.to_wire());
+                b.put_u32(reqs.len() as u32);
+                for p in reqs {
+                    put_push_exact(&mut b, p);
+                }
+            }
+            Self::ClaimNextJobExact { channel, lease_ms, wait_ms } => {
+                b.put_u32(channel.to_wire());
+                b.put_u32(*lease_ms);
+                b.put_u32(*wait_ms);
+            }
+            Self::ClaimBatchExact { channel, lease_ms, max, wait_ms } => {
+                b.put_u32(channel.to_wire());
+                b.put_u32(*lease_ms);
+                b.put_u32(*max);
+                b.put_u32(*wait_ms);
+            }
         }
         b
     }
@@ -378,6 +455,31 @@ impl Request {
             msg::SUBSCRIBE => Self::Subscribe { channel_id: r.u16()?, lease_ms: r.u32()?, credits: r.u32()? },
             msg::CREDIT => Self::Credit { credits: r.u32()? },
             msg::GET_CAPABILITIES => Self::GetCapabilities,
+            msg::RESOLVE_CHANNEL => Self::ResolveChannel { name: get_name(&mut r)? },
+            msg::CREATE_CHANNEL => Self::CreateChannel { name: get_name(&mut r)? },
+            msg::PUSH_JOB_EXACT => Self::PushJobExact { channel: get_exact_ref(&mut r)?, req: get_push_exact(&mut r)? },
+            msg::PUSH_BATCH_EXACT => {
+                let channel = get_exact_ref(&mut r)?;
+                let n = r.u32()? as usize;
+                // 37 octets au minimum par job (champs fixes + deux préfixes de longueur).
+                if n > body.len() / 37 {
+                    return Err(ProtocolError::Malformed("batch count exceeds body"));
+                }
+                let mut reqs = Vec::with_capacity(n);
+                for _ in 0..n {
+                    reqs.push(get_push_exact(&mut r)?);
+                }
+                Self::PushBatchExact { channel, reqs }
+            }
+            msg::CLAIM_NEXT_JOB_EXACT => {
+                Self::ClaimNextJobExact { channel: get_exact_ref(&mut r)?, lease_ms: r.u32()?, wait_ms: r.u32()? }
+            }
+            msg::CLAIM_BATCH_EXACT => Self::ClaimBatchExact {
+                channel: get_exact_ref(&mut r)?,
+                lease_ms: r.u32()?,
+                max: r.u32()?,
+                wait_ms: r.u32()?,
+            },
             _ => return Err(ProtocolError::Malformed("unknown message type")),
         };
         r.finish()?;
@@ -479,6 +581,10 @@ impl Response {
                     }
                 }
             }
+            Self::Channel { channel, created } => {
+                b.put_u32(channel.to_wire());
+                b.push(*created as u8);
+            }
             Self::Error(e) => {
                 b.put_u16(e.code as u16);
                 b.put_bytes(e.message.as_bytes());
@@ -509,8 +615,8 @@ impl Response {
             match msg_type & !msg::RESPONSE_BIT {
                 msg::PING => Self::Pong,
                 msg::AUTH => Self::Authed,
-                msg::PUSH_JOB => Self::Push(PushOutcome { job_id: r.u128()?, duplicate: r.u8()? != 0 }),
-                msg::CLAIM_NEXT_JOB => {
+                msg::PUSH_JOB | msg::PUSH_JOB_EXACT => Self::Push(PushOutcome { job_id: r.u128()?, duplicate: r.u8()? != 0 }),
+                msg::CLAIM_NEXT_JOB | msg::CLAIM_NEXT_JOB_EXACT => {
                     if r.u8()? == 0 {
                         Self::Claim(None)
                     } else {
@@ -548,7 +654,7 @@ impl Response {
                     nacks: r.u64()?,
                     lease_expirations: r.u64()?,
                 }),
-                msg::CLAIM_BATCH | msg::DISPATCH => {
+                msg::CLAIM_BATCH | msg::CLAIM_BATCH_EXACT | msg::DISPATCH => {
                     let n = r.u32()? as usize;
                     // Au moins 44 octets par job réservé.
                     if n > body.len() / 44 {
@@ -565,6 +671,15 @@ impl Response {
                     }
                 }
                 msg::SUBSCRIBE => Self::Subscribed,
+                msg::RESOLVE_CHANNEL | msg::CREATE_CHANNEL => {
+                    let channel = get_exact_ref(&mut r)?;
+                    let created = match r.u8()? {
+                        0 => false,
+                        1 => true,
+                        _ => return Err(ProtocolError::Malformed("invalid created flag")),
+                    };
+                    Self::Channel { channel, created }
+                }
                 msg::GET_CAPABILITIES => {
                     let (proto_version, instance, n) = (r.u16()?, r.u128()?, r.u16()? as usize);
                     // 11 octets par entrée.
@@ -577,7 +692,7 @@ impl Response {
                     }
                     Self::Capabilities(Capabilities { proto_version, instance, entries })
                 }
-                msg::PUSH_BATCH => {
+                msg::PUSH_BATCH | msg::PUSH_BATCH_EXACT => {
                     let n = r.u32()? as usize;
                     if n > body.len() {
                         return Err(ProtocolError::Malformed("batch count exceeds body"));
@@ -749,5 +864,79 @@ mod tests {
         assert_eq!(Response::decode(f.msg_type, &f.body).unwrap(), resp);
         // Un compteur forgé ne doit pas provoquer d'allocation géante.
         assert!(Request::decode(msg::ACK_BATCH, &u32::MAX.to_be_bytes()).is_err());
+    }
+
+    fn exact(n: u32) -> ChannelRef {
+        ChannelRef::exact(n).unwrap()
+    }
+
+    /// C2.4-c3-e : discriminants gelés (19 à 24) ; ceux de 1 à 18 sont inchangés.
+    #[test]
+    fn exact_message_discriminants_are_frozen() {
+        assert_eq!(
+            [msg::GET_CAPABILITIES, msg::RESOLVE_CHANNEL, msg::CREATE_CHANNEL, msg::PUSH_JOB_EXACT, msg::PUSH_BATCH_EXACT, msg::CLAIM_NEXT_JOB_EXACT, msg::CLAIM_BATCH_EXACT],
+            [18, 19, 20, 21, 22, 23, 24]
+        );
+    }
+
+    /// Octets écrits à la main (sans passer par l'encodeur) : u32 LE de fil avec le bit 31 posé.
+    #[test]
+    fn exact_frames_have_frozen_wire_bytes() {
+        let claim = Request::ClaimBatchExact { channel: exact(5), lease_ms: 1000, max: 10, wait_ms: 7 };
+        assert_eq!(claim.encode_body(), [5, 0, 0, 0x80, 0xE8, 3, 0, 0, 10, 0, 0, 0, 7, 0, 0, 0]);
+        let resolve = Request::ResolveChannel { name: "ab".into() };
+        assert_eq!(resolve.encode_body(), [2, 0, 0, 0, b'a', b'b'][..]);
+        let resp = Response::Channel { channel: exact(1), created: true };
+        assert_eq!(resp.encode_body(), [1, 0, 0, 0x80, 1]);
+        let push = Request::PushJobExact {
+            channel: exact(2),
+            req: PushRequest { job_id: 9, channel_id: 77, priority: 3, max_attempts: 4, delay_ms: 5, partition_key: vec![], payload: vec![0xAA] },
+        };
+        let mut want = vec![2, 0, 0, 0x80, 9];
+        want.extend([0u8; 15]);
+        want.extend([3, 4, 0, 0, 0, 5, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1, 0, 0, 0, 0xAA]);
+        assert_eq!(push.encode_body(), want, "le channel_id u16 n'est jamais porté par une trame Exact");
+    }
+
+    #[test]
+    fn exact_requests_and_responses_round_trip() {
+        let p = |id| PushRequest { job_id: id, channel_id: 0, priority: 1, max_attempts: 2, delay_ms: 3, partition_key: b"k".to_vec(), payload: vec![9; 5] };
+        let reqs = [
+            Request::ResolveChannel { name: "billing".into() },
+            Request::CreateChannel { name: "é".into() },
+            Request::PushJobExact { channel: exact(7), req: p(1) },
+            Request::PushBatchExact { channel: exact(7), reqs: vec![p(1), p(2)] },
+            Request::ClaimNextJobExact { channel: exact(EXACT_MAX_ID), lease_ms: 1, wait_ms: 2 },
+            Request::ClaimBatchExact { channel: exact(1), lease_ms: 1, max: 2, wait_ms: 3 },
+        ];
+        for r in reqs {
+            let f = r.to_frame(1);
+            assert_eq!(Request::decode(f.msg_type, &f.body).unwrap(), r);
+        }
+        let resp = Response::Channel { channel: exact(3), created: false };
+        let f = resp.to_frame(msg::RESOLVE_CHANNEL, 1);
+        assert_eq!(f.msg_type, msg::RESOLVE_CHANNEL | msg::RESPONSE_BIT);
+        assert_eq!(Response::decode(f.msg_type, &f.body).unwrap(), resp);
+        let f = Response::Push(PushOutcome { job_id: 4, duplicate: true }).to_frame(msg::PUSH_JOB_EXACT, 1);
+        assert_eq!(Response::decode(f.msg_type, &f.body).unwrap(), Response::Push(PushOutcome { job_id: 4, duplicate: true }));
+    }
+    const EXACT_MAX_ID: u32 = 0x7FFF_FFFF;
+
+    /// Refus au décodage, avant tout effet : Legacy dans une trame Exact, identité nulle, bit 31 seul, UTF-8 invalide, compteur forgé.
+    #[test]
+    fn exact_frames_reject_non_exact_or_invalid_references() {
+        let tail = [1u8, 0, 0, 0, 2, 0, 0, 0];
+        let body = |wire: u32| [&wire.to_le_bytes()[..], &tail[..]].concat();
+        for wire in [0u32, 1, 65535, 0x8000_0000, 65536] {
+            assert!(Request::decode(msg::CLAIM_NEXT_JOB_EXACT, &body(wire)).is_err(), "wire {wire:#x}");
+            assert!(Request::decode(msg::CLAIM_BATCH_EXACT, &[&wire.to_le_bytes()[..], &[0u8; 12]].concat()).is_err(), "wire {wire:#x}");
+        }
+        assert!(Request::decode(msg::CLAIM_NEXT_JOB_EXACT, &body(0x8000_0001)).is_ok());
+        assert!(Request::decode(msg::RESOLVE_CHANNEL, &[1, 0, 0, 0, 0xFF]).is_err());
+        let mut forged = 0x8000_0001u32.to_le_bytes().to_vec();
+        forged.extend(u32::MAX.to_le_bytes());
+        assert!(Request::decode(msg::PUSH_BATCH_EXACT, &forged).is_err());
+        assert!(Response::decode(msg::CREATE_CHANNEL | msg::RESPONSE_BIT, &[1, 0, 0, 0, 0]).is_err(), "réponse Legacy refusée");
+        assert!(Response::decode(msg::CREATE_CHANNEL | msg::RESPONSE_BIT, &[1, 0, 0, 0x80, 2]).is_err());
     }
 }

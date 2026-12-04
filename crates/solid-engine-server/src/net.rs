@@ -892,6 +892,30 @@ pub(crate) fn handle(engine: &Engine, req: Request) -> Result<Response> {
             // avant chaque réservation, premier job compris. Les jobs déjà réservés sont toujours rendus.
             Response::ClaimBatch(engine.claim_batch_wait(channel_id, lease_ms, max, wait_ms)?)
         }
+        Request::ResolveChannel { name } => {
+            let (channel, created) = engine.resolve_channel_flag(&name, false)?;
+            Response::Channel { channel, created }
+        }
+        Request::CreateChannel { name } => {
+            let (channel, created) = engine.resolve_channel_flag(&name, true)?;
+            Response::Channel { channel, created }
+        }
+        Request::PushJobExact { channel, req } => Response::Push(engine.push_ref(channel, req)?),
+        Request::PushBatchExact { channel, reqs } => {
+            if let Some(e) = push_batch_too_large(reqs.len()) {
+                return Err(e);
+            }
+            Response::PushBatch(engine.push_many_ref(channel, reqs)?)
+        }
+        Request::ClaimNextJobExact { channel, lease_ms, wait_ms } => Response::Claim(engine.claim_ref(channel, lease_ms, wait_ms)?),
+        Request::ClaimBatchExact { channel, lease_ms, max, wait_ms } => {
+            let max = max.min(MAX_BATCH) as usize;
+            if max == 0 {
+                engine.check_ref(channel)?;
+                return Ok(Response::ClaimBatch(Vec::new()));
+            }
+            Response::ClaimBatch(engine.claim_batch_wait_ref(channel, lease_ms, max, wait_ms)?)
+        }
         Request::Subscribe { .. } | Request::Credit { .. } => {
             return Err(EngineError::new(
                 ErrorCode::BadRequest,
