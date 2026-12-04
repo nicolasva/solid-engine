@@ -204,12 +204,11 @@ fn fr1_artificial_push_of_other_channel_on_active_job_is_refused() {
     assert_eq!(s.get(X, 1001).unwrap().channel_id, 1, "l'identité du job actif est inchangée");
 }
 
-/// RÉEL (atteignable : `now` provient de `SystemTime`, sans garde de monotonie). Constat F-R2 : après un recul de l'horloge murale suivant la purge
-/// vivante d'une trace, le vivant accepte B (la trace n'existe plus) mais B est daté AVANT l'échéance de A, et le rejeu le refuse (`replay_conflict`).
-/// Direction fail-closed (aucune confusion d'identité) mais rejeu impossible = indisponibilité à la récupération. Ce témoin FIGE le comportement
-/// observé ; il devra être inversé si une correction est arbitrée.
+/// RÉEL (atteignable : `now` provient de `SystemTime`, sans garde de monotonie). Constat F-R2 (commit 6f93622 : le rejeu REFUSAIT ce Push).
+/// Après la correction par `purge_hw`, le vivant date B de l'échéance de la trace purgée et le rejeu l'accepte. Voir `c24c2_fr2.rs` pour la
+/// qualification complète.
 #[test]
-fn fr2_wall_clock_regression_after_purge_makes_replay_refuse_a_legitimate_push() {
+fn fr2_wall_clock_regression_after_purge_now_replays() {
     let mut live = Shard::new(0, cfg());
     live.set_logging(true);
     live.set_incarnation(1);
@@ -219,10 +218,11 @@ fn fr2_wall_clock_regression_after_purge_makes_replay_refuse_a_legitimate_push()
     live.tick(1200); // trace de A purgée (échéance 1102)
     assert!(live.get(X, 1200).is_err());
     let out = live.push(req(2, 0xB), 1050).unwrap(); // l'horloge a reculé de 150 ms
-    assert!(!out.duplicate, "le vivant accepte B : la trace de A n'existe plus");
+    assert!(!out.duplicate);
     let log = live.take_log();
     let mut replay = Shard::new(0, cfg());
-    let refused = log.iter().find_map(|r| replay.apply(r).err());
-    let e = refused.expect("constat F-R2 : le rejeu refuse ce Push");
-    assert!(e.contains("replay_conflict") && e.contains("retained until 1102 > 1050"), "{e}");
+    for r in &log {
+        replay.apply(r).unwrap_or_else(|e| panic!("le rejeu doit accepter : {e}"));
+    }
+    assert_eq!(replay.get(X, 1200).unwrap().channel_id, 2);
 }
