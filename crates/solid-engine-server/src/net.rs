@@ -432,6 +432,13 @@ impl InFlight {
     }
 }
 
+/// Accès aux tests d'intégration (processus dédié, compteurs d'abandon exacts) : même fonction, sans authentification.
+#[cfg(feature = "snapshot-fault-injection")]
+#[doc(hidden)]
+pub fn serve_connection_for_witness<R: Read, W: Write + Send + 'static>(engine: Arc<Engine>, reader: R, writer: W) {
+    serve_connection(engine, reader, writer, None)
+}
+
 /// `write_all` qui rapporte les octets effectivement acceptés par le système (offset d'écriture), y compris en cas d'échec.
 fn write_all_counted<W: Write>(w: &mut W, buf: &[u8]) -> (bool, usize) {
     let mut off = 0;
