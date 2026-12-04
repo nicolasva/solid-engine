@@ -124,3 +124,19 @@ fn c4_carry_abandon_is_recorded_once() {
     drop(Carry(Some(Response::Pong.to_frame(0, 2))));
     assert_eq!(OUT_ABANDONED_QUEUED.load(Ordering::SeqCst), before + 1);
 }
+
+/// D498 : tailles (octets). Le porteur n'ajoute pas de champ : `Option<OutMsg>` utilise la niche de l'énumération.
+#[test]
+fn c4_sizes() {
+    println!(
+        "C4-SIZES EngineError={} CancelGate={} Out={} OutMsg={} OutCarrier={} Carry={} Frame={}",
+        std::mem::size_of::<EngineError>(),
+        std::mem::size_of::<crate::engine::CancelGate>(),
+        std::mem::size_of::<Out>(),
+        std::mem::size_of::<OutMsg>(),
+        std::mem::size_of::<OutCarrier>(),
+        std::mem::size_of::<Carry>(),
+        std::mem::size_of::<Frame>()
+    );
+    assert_eq!(std::mem::size_of::<OutCarrier>(), std::mem::size_of::<OutMsg>(), "le porteur ne grossit pas le message");
+}
