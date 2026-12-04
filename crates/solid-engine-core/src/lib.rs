@@ -87,15 +87,46 @@ impl ErrorCode {
     }
 }
 
-#[derive(Clone, Debug, PartialEq, Eq)]
+/// Effet connu d'une erreur sur l'état du moteur (C2.5-c, D382). Information interne : jamais encodée sur le fil, jamais
+/// déduite du texte du message. `NotExecuted` exige une preuve du producteur ; tout le reste est `Indeterminate`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Effect {
+    NotExecuted,
+    Indeterminate,
+}
+
+#[derive(Clone, Debug, Eq)]
 pub struct EngineError {
     pub code: ErrorCode,
     pub message: String,
+    pub effect: Effect,
+}
+
+/// L'égalité porte sur l'erreur publique (code, message) : l'effet est une annotation interne.
+impl PartialEq for EngineError {
+    fn eq(&self, other: &Self) -> bool {
+        self.code == other.code && self.message == other.message
+    }
 }
 
 impl EngineError {
+    /// Erreur sans preuve de non-exécution : effet `Indeterminate`.
     pub fn new(code: ErrorCode, message: impl Into<String>) -> Self {
-        Self { code, message: message.into() }
+        Self { code, message: message.into(), effect: Effect::Indeterminate }
+    }
+
+    /// Erreur dont le producteur établit qu'aucun effet n'a eu lieu.
+    pub fn not_executed(code: ErrorCode, message: impl Into<String>) -> Self {
+        Self::new(code, message).into_not_executed()
+    }
+
+    pub fn into_not_executed(mut self) -> Self {
+        self.effect = Effect::NotExecuted;
+        self
+    }
+
+    pub fn is_not_executed(&self) -> bool {
+        self.effect == Effect::NotExecuted
     }
 }
 

@@ -93,6 +93,9 @@ fn c25_f6_internal_is_ambiguous_single_shard() {
     let (claimed, ready) = claimed_after_restart(&dir, 1, &[1, 2]);
     println!("C25-F6-T1/T2 effet journalisé (attempts relu après redémarrage) : attempts>0={claimed:?} attempts==0={ready:?}");
     assert_eq!(unknown.code, refused.code, "les deux issues portent le même ErrorCode");
+    // C2.5-c1 : l'effet est typé, sans lecture du message.
+    assert!(!unknown.is_not_executed(), "T1 : effet indéterminé");
+    assert!(refused.is_not_executed(), "T2 : non-exécution prouvée");
     assert_eq!(claimed, vec![1], "T1 : l'effet existe malgré l'erreur");
     assert_eq!(ready, vec![2], "T2 : non-exécution, même ErrorCode");
     let _ = std::fs::remove_dir_all(&dir);
@@ -136,10 +139,10 @@ fn c25_f6_prefix_masks_unknown_obligation() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
-/// F-6 / T7 : shard indéterminé d'abord ; le budget n'est pas consommé et le shard suivant reçoit la demande entière.
-/// Le shard suivant est retenu par une porte (StallGate) pour que l'injection ne le touche pas.
+/// F-6 / T7 après C2.5-c1 : un shard indéterminé d'abord conserve sa charge potentielle ; le shard suivant ne reçoit
+/// pas la demande entière (le témoin C2.5-b observait 8 réservations pour max=4). Le shard suivant est retenu par une porte.
 #[test]
-fn c25_f6_unknown_first_budget_reused() {
+fn c25_f6_unknown_first_budget_not_reused() {
     let _g = SERIAL.lock().unwrap_or_else(|p| p.into_inner());
     for attempt in 1..=5 {
         reset();
@@ -162,7 +165,7 @@ fn c25_f6_unknown_first_budget_reused() {
         INJECT_IO_ERROR.store(true, SeqCst);
         HOLD_SYNC.store(0, SeqCst);
         wait_until("hold libéré", || SYNC_BLOCKED.load(SeqCst) & 1 == 0);
-        std::thread::sleep(Duration::from_millis(300)); // laisse le writer du shard 0 évaluer l'injection ; vérifié par l'issue
+        std::thread::sleep(Duration::from_millis(300));
         INJECT_IO_ERROR.store(false, SeqCst);
         gate.release();
         let got = h.join().unwrap();
@@ -171,9 +174,17 @@ fn c25_f6_unknown_first_budget_reused() {
         let all: Vec<u128> = ids0.iter().chain(ids1.iter()).copied().collect();
         let (claimed, _ready) = claimed_after_restart(&dir, 2, &all);
         let _ = std::fs::remove_dir_all(&dir);
-        println!("C25-F6-T7 attempt={attempt} requested_max=4 returned={returned:?} reserved_journaled={} attempts>0={claimed:?}", claimed.len());
-        if returned.len() == 4 && returned.iter().all(|i| *i >= 11) {
-            assert!(claimed.len() > 4, "budget réutilisé : plus de réservations que demandé");
+        println!(
+            "C25-F6-T7 attempt={attempt} requested_max=4 result={:?} returned={returned:?} reserved_journaled={} attempts>0={claimed:?}",
+            got.as_ref().map(|_| ()).map_err(|e| (e.code, e.effect)),
+            claimed.len()
+        );
+        assert!(claimed.len() <= 4, "budget réutilisé : plus de réservations que demandé");
+        assert!(returned.len() <= claimed.len(), "un job rendu doit être journalisé réservé");
+        if returned.is_empty() && !claimed.is_empty() {
+            // Shard 0 : réservations journalisées, réponse inconnue : l'erreur indéterminée est rendue, non masquée.
+            let e = got.expect_err("erreur indéterminée rendue");
+            assert!(!e.is_not_executed(), "l'effet indéterminé ne doit pas être déclaré non exécuté");
             return;
         }
     }

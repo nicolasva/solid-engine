@@ -711,19 +711,26 @@ impl Engine {
         let n = self.shards.len();
         let start = self.next_claim_shard.fetch_add(1, Ordering::Relaxed);
         let (mut jobs, mut left, mut first_err) = (Vec::new(), budget, None);
+        let mut held = Held::default();
         for i in 0..n {
-            if jobs.len() >= max {
+            let want = max.saturating_sub(jobs.len().saturating_add(held.count));
+            if want == 0 {
                 break;
             }
-            match self.call((start + i) % n, |reply| Cmd::ClaimManyRef { channel, lease_ms, max: max - jobs.len(), budget: left, reply }) {
+            let grant = left.saturating_sub(held.bytes);
+            match self.call((start + i) % n, |reply| Cmd::ClaimManyRef { channel, lease_ms, max: want, budget: grant, reply }) {
                 Ok(mut got) => {
                     left = left.saturating_sub(claimed_cost_sum(&got));
                     jobs.append(&mut got)
                 }
-                Err(e) if e.code == ErrorCode::Overloaded => note_sweep_error(&mut first_err, e),
+                Err(e) if !e.is_not_executed() => {
+                    held.hold(want, grant);
+                    note_claim_error(&mut first_err, e)
+                }
+                Err(e) if e.code == ErrorCode::Overloaded => note_claim_error(&mut first_err, e),
                 Err(_) if !jobs.is_empty() => break,
-                Err(e) if e.code == ErrorCode::Internal || is_claim_too_large(&e) => note_sweep_error(&mut first_err, e),
-                Err(e) => return Err(merge_terminal(first_err.take(), e)),
+                Err(e) if e.code == ErrorCode::Internal || is_claim_too_large(&e) => note_claim_error(&mut first_err, e),
+                Err(e) => return Err(merge_claim_terminal(first_err.take(), e)),
             }
         }
         match first_err {
@@ -952,7 +959,7 @@ impl Engine {
             Ok(()) => {}
             // Refus = non-admission : la commande rendue est défusée (réponse d'erreur à l'appelant), jamais détruite armée.
             Err(TrySendError::Full(c)) => {
-                let e = EngineError::new(ErrorCode::Overloaded, "shard mailbox is full");
+                let e = EngineError::not_executed(ErrorCode::Overloaded, "shard mailbox is full");
                 refuse_cmd(c, &e);
                 return Err(e);
             }
@@ -983,7 +990,7 @@ impl Engine {
         });
         let (cmd, error) = match self.shards[shard].try_send(make(reply)) {
             Ok(()) => return,
-            Err(TrySendError::Full(c)) => (c, EngineError::new(ErrorCode::Overloaded, "shard mailbox is full")),
+            Err(TrySendError::Full(c)) => (c, EngineError::not_executed(ErrorCode::Overloaded, "shard mailbox is full")),
             Err(TrySendError::Disconnected(c)) => (c, self.shard_gone()),
         };
         // Non-admission : la commande rendue est défusée par sa propre réponse d'erreur (une seule fois, via `slot`).
@@ -997,8 +1004,9 @@ impl Engine {
     /// Erreur d'une commande refusée parce que son shard n'a plus de consommateur. Le code reste `ShuttingDown`
     /// (protocole public inchangé) ; seul le message distingue un shard perdu d'un arrêt du moteur.
     pub(crate) fn shard_gone(&self) -> EngineError {
+        // Commande rendue ou jamais consommée : non-admission prouvée dans tous les appels.
         if self.is_shutting_down() {
-            shutting_down()
+            shutting_down().into_not_executed()
         } else {
             shard_unavailable()
         }
@@ -1315,28 +1323,35 @@ impl Engine {
         let mut jobs = Vec::new();
         let mut first_err = None;
         let mut left = budget;
+        let mut held = Held::default();
         for i in 0..n {
-            if jobs.len() >= max {
+            // Une obligation indéterminée garde sa charge potentielle : elle n'est pas réattribuée (D383).
+            let want = max.saturating_sub(jobs.len().saturating_add(held.count));
+            if want == 0 {
                 break;
             }
-            let want = max - jobs.len();
+            let grant = left.saturating_sub(held.bytes);
             match self.call((start + i) % n, |reply| Cmd::ClaimMany {
                 channel_id,
                 lease_ms,
                 max: want,
-                budget: left,
+                budget: grant,
                 reply,
             }) {
                 Ok(mut got) => {
                     left = left.saturating_sub(claimed_cost_sum(&got));
                     jobs.append(&mut got)
                 }
-                Err(e) if e.code == ErrorCode::Overloaded => note_sweep_error(&mut first_err, e),
+                Err(e) if !e.is_not_executed() => {
+                    held.hold(want, grant);
+                    note_claim_error(&mut first_err, e)
+                }
+                Err(e) if e.code == ErrorCode::Overloaded => note_claim_error(&mut first_err, e),
                 Err(_) if !jobs.is_empty() => break,
                 Err(e) if e.code == ErrorCode::Internal || is_claim_too_large(&e) => {
-                    note_sweep_error(&mut first_err, e)
+                    note_claim_error(&mut first_err, e)
                 }
-                Err(e) => return Err(merge_terminal(first_err.take(), e)),
+                Err(e) => return Err(merge_claim_terminal(first_err.take(), e)),
             }
         }
         match first_err {
@@ -1524,6 +1539,7 @@ impl Engine {
         drop(tx);
         let (mut jobs, mut full, mut error) = (Vec::with_capacity(max), false, None);
         let mut local_over = false;
+        let mut held = Held::default();
         for (want, r) in rx {
             match r {
                 Ok(mut got) => {
@@ -1531,10 +1547,18 @@ impl Engine {
                     jobs.append(&mut got);
                 }
                 Err(e) => {
+                    if !e.is_not_executed() {
+                        // Effet indéterminé : quota et part d'octets restent imputés (D383).
+                        held.hold(want, share);
+                    }
                     local_over |= is_claim_too_large(&e);
-                    note_sweep_error(&mut error, e)
+                    note_claim_error(&mut error, e)
                 }
             }
+        }
+        if jobs.is_empty() && held.count > 0 {
+            // Le budget entier n'est pas intact : pas de réexamen séquentiel.
+            return error.map_or(Ok(jobs), Err);
         }
         if jobs.is_empty() {
             // Un refus de budget local (part = budget / n) n'est pas une preuve que le job ne tient pas dans le budget
@@ -1546,16 +1570,17 @@ impl Engine {
                     let technical = !is_claim_too_large(&e);
                     match self.try_claim_many_within(channel_id, lease_ms, max, budget) {
                         Ok(j) if j.is_empty() && technical => Err(e),
-                        Err(x) if technical => Err(merge_terminal(Some(e), x)),
+                        Err(x) if technical => Err(merge_claim_terminal(Some(e), x)),
                         r => r,
                     }
                 }
                 e => e.map_or(Ok(jobs), Err),
             };
         }
-        if (full || local_over) && jobs.len() < max {
-            let left = budget.saturating_sub(claimed_cost_sum(&jobs));
-            if let Ok(mut more) = self.try_claim_many_within(channel_id, lease_ms, max - jobs.len(), left) {
+        let open = max.saturating_sub(jobs.len().saturating_add(held.count));
+        if (full || local_over) && open > 0 {
+            let left = budget.saturating_sub(claimed_cost_sum(&jobs)).saturating_sub(held.bytes);
+            if let Ok(mut more) = self.try_claim_many_within(channel_id, lease_ms, open, left) {
                 jobs.append(&mut more);
             }
         }
@@ -1648,6 +1673,7 @@ impl Engine {
                 skip,
                 start,
                 budget: self.claim_budget(),
+                held: Held::default(),
             },
             0,
             Vec::new(),
@@ -1668,21 +1694,22 @@ impl Engine {
         while i < n && (a.start + i) % n == a.skip {
             i += 1;
         }
-        if i >= n || acc.len() >= a.max {
+        let want = a.max.saturating_sub(acc.len().saturating_add(a.held.count));
+        if i >= n || want == 0 {
             return match first_err {
                 Some(e) if acc.is_empty() => done(Err(e)),
                 _ => done(Ok(acc)),
             };
         }
         let me = self.clone();
-        let want = a.max - acc.len();
+        let grant = a.budget.saturating_sub(a.held.bytes);
         self.call_async(
             (a.start + i) % n,
             |reply| Cmd::ClaimMany {
                 channel_id: a.channel_id,
                 lease_ms: a.lease_ms,
                 max: want,
-                budget: a.budget,
+                budget: grant,
                 reply,
             },
             move |r| {
@@ -1695,15 +1722,22 @@ impl Engine {
                         acc.append(&mut got);
                         me.claim_many_step(a, i + 1, acc, first_err, done)
                     }
+                    Err(e) if !e.is_not_executed() => {
+                        // Effet indéterminé : la charge potentielle reste imputée (D383).
+                        let mut a = a;
+                        a.held.hold(want, grant);
+                        note_claim_error(&mut first_err, e);
+                        me.claim_many_step(a, i + 1, acc, first_err, done)
+                    }
                     Err(e) if e.code == ErrorCode::Overloaded => {
-                        note_sweep_error(&mut first_err, e);
+                        note_claim_error(&mut first_err, e);
                         me.claim_many_step(a, i + 1, acc, first_err, done)
                     }
                     Err(e) if (e.code == ErrorCode::Internal || is_claim_too_large(&e)) && acc.is_empty() => {
-                        note_sweep_error(&mut first_err, e);
+                        note_claim_error(&mut first_err, e);
                         me.claim_many_step(a, i + 1, acc, first_err, done)
                     }
-                    Err(e) if acc.is_empty() => done(Err(merge_terminal(first_err, e))),
+                    Err(e) if acc.is_empty() => done(Err(merge_claim_terminal(first_err, e))),
                     Err(_) => done(Ok(acc)),
                 }
             },
@@ -2091,7 +2125,7 @@ pub fn mailbox_close_counters() -> [u64; 3] {
 }
 
 pub(crate) fn shard_unavailable() -> EngineError {
-    EngineError::new(ErrorCode::ShuttingDown, "shard unavailable: its reactor terminated, command not executed")
+    EngineError::not_executed(ErrorCode::ShuttingDown, "shard unavailable: its reactor terminated, command not executed")
 }
 
 /// Réponse différée jusqu'à ce que les enregistrements WAL de la fournée soient durables.
@@ -2105,6 +2139,7 @@ struct ClaimManyArgs {
     skip: usize,
     start: usize,
     budget: usize,
+    held: Held,
 }
 
 /// Priorité des erreurs d'un balayage de claim sans job obtenu : `ShuttingDown` > `Internal` > `Overloaded`.
@@ -2119,7 +2154,7 @@ fn sweep_rank(e: &EngineError) -> u8 {
 
 /// Refus de réservation parce que le prochain job ne tient pas dans la réponse : preuve d'absence d'effet.
 fn claim_too_large() -> EngineError {
-    EngineError::new(ErrorCode::PayloadTooLarge, "claim_response_too_large")
+    EngineError::not_executed(ErrorCode::PayloadTooLarge, "claim_response_too_large")
 }
 
 fn is_claim_too_large(e: &EngineError) -> bool {
@@ -2145,6 +2180,41 @@ fn claimed_cost_sum(jobs: &[ClaimedJob]) -> usize {
     jobs.iter().fold(0usize, |acc, j| {
         acc.saturating_add(claimed_job_cost(j.payload.len()).unwrap_or(usize::MAX))
     })
+}
+
+/// Rang d'une erreur de balayage de réservation : une erreur à effet indéterminé n'est jamais masquée par une erreur
+/// prouvée (le SDK Rust lit tout code autre qu'`Internal` comme une preuve d'absence de réservation).
+fn claim_rank(e: &EngineError) -> u8 {
+    if e.is_not_executed() { sweep_rank(e) } else { 4 }
+}
+
+fn note_claim_error(slot: &mut Option<EngineError>, e: EngineError) {
+    if slot.as_ref().map_or(true, |prev| claim_rank(&e) > claim_rank(prev)) {
+        *slot = Some(e);
+    }
+}
+
+/// Comme `merge_terminal`, avec le rang des balayages de réservation.
+fn merge_claim_terminal(first: Option<EngineError>, e: EngineError) -> EngineError {
+    match first {
+        Some(prev) if claim_rank(&prev) >= claim_rank(&e) => prev,
+        _ => e,
+    }
+}
+
+/// Imputation d'un balayage de réservation (D383) : la charge potentielle d'une obligation à effet indéterminé reste
+/// imputée, en nombre de réservations et en octets, et n'est jamais réattribuée à un autre shard sans preuve.
+#[derive(Clone, Copy, Default)]
+struct Held {
+    count: usize,
+    bytes: usize,
+}
+
+impl Held {
+    fn hold(&mut self, count: usize, bytes: usize) {
+        self.count = self.count.saturating_add(count);
+        self.bytes = self.bytes.saturating_add(bytes);
+    }
 }
 
 fn note_sweep_error(slot: &mut Option<EngineError>, e: EngineError) {
@@ -4167,8 +4237,10 @@ fn apply_cmd(
 
 /// Shard en échec : chaque commande reçoit immédiatement l'erreur, sans toucher à l'état. Rend `true` pour `Shutdown`.
 fn refuse_cmd(cmd: Cmd, e: &EngineError) -> bool {
+    // Refus avant toute mutation (shard en échec collant, file refusée) : preuve de non-exécution, quelle que soit
+    // l'erreur d'origine du shard (qui, elle, qualifie la commande ayant déclenché l'échec).
     fn no<T>(tx: Reply<T>, e: &EngineError) {
-        let _ = tx.send(Err(e.clone()));
+        let _ = tx.send(Err(e.clone().into_not_executed()));
     }
     match cmd {
         Cmd::Push(_, _, tx) => no(tx, e),
