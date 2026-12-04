@@ -1933,12 +1933,22 @@ impl Engine {
         // Le travail et `done` voyagent dans une cellule : un échec de `spawn` les rend à l'appelant, sans fuite de capacité.
         let cell = Arc::new(Mutex::new(Some((work, done))));
         let c2 = cell.clone();
-        let spawned = std::thread::Builder::new().spawn(move || {
+        let body = move || {
             let _slot = slot;
             if let Some((work, done)) = c2.lock().unwrap().take() {
                 done(work(&me));
             }
-        });
+        };
+        // Injection ciblée d'un échec de création (un vrai échec système n'est pas reproductible) : le corps, et son `WaitSlot`, sont détruits.
+        #[cfg(any(test, feature = "snapshot-fault-injection"))]
+        let spawned: std::io::Result<JoinHandle<()>> = if FAIL_WAIT_SPAWN.with(|f| f.get()) {
+            drop(body);
+            Err(std::io::Error::other("spawn injecté"))
+        } else {
+            std::thread::Builder::new().spawn(body)
+        };
+        #[cfg(not(any(test, feature = "snapshot-fault-injection")))]
+        let spawned = std::thread::Builder::new().spawn(body);
         if spawned.is_err() {
             if let Some((_, done)) = cell.lock().unwrap().take() {
                 done(Err(EngineError::not_executed(ErrorCode::Overloaded, "cannot spawn wait thread")));
@@ -1956,14 +1966,7 @@ impl Engine {
         gate: Arc<CancelGate>,
         done: impl FnOnce(Result<Option<ClaimedJob>>) + Send + 'static,
     ) {
-        let Some(slot) = WaitSlot::acquire() else {
-            return done(Err(EngineError::not_executed(ErrorCode::Overloaded, "too many blocked waits")));
-        };
-        let me = self.clone();
-        std::thread::spawn(move || {
-            let _slot = slot;
-            done(me.claim_gated(channel_id, lease_ms, wait_ms, Some(gate)));
-        });
+        self.spawn_wait(move |e| e.claim_gated(channel_id, lease_ms, wait_ms, Some(gate)), done);
     }
 
     /// Attend qu'un job soit disponible sur le canal, sans le réserver.
@@ -2436,6 +2439,12 @@ impl Drop for CancelOnDrop {
 /// Capacité agrégée des attentes bloquantes hors moteur (un thread par attente) : réservée avant le `spawn`.
 pub(crate) const MAX_WAIT_THREADS: usize = 1024;
 static WAIT_THREADS: AtomicUsize = AtomicUsize::new(0);
+
+#[cfg(any(test, feature = "snapshot-fault-injection"))]
+thread_local! {
+    /// Local au thread appelant : n'affecte pas les tests parallèles.
+    pub static FAIL_WAIT_SPAWN: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
 
 pub fn wait_threads_in_use() -> usize {
     WAIT_THREADS.load(Ordering::SeqCst)
@@ -6256,6 +6265,24 @@ mod c25c_lost_response_tests {
         assert_eq!(refused.load(Ordering::SeqCst), 1);
         drop(held);
         assert_eq!(wait_threads_in_use(), base, "aucune fuite après refus");
+        e.shutdown();
+    }
+
+    /// D484 : échec de création du thread d'attente (injecté) : `done` appelé une fois avec un refus non exécuté, capacité restituée une fois.
+    #[test]
+    fn c3_spawn_wait_failure_returns_capacity_and_calls_done_once() {
+        let e = Engine::start(Config::default()).unwrap();
+        let base = wait_threads_in_use();
+        FAIL_WAIT_SPAWN.with(|f| f.set(true));
+        let calls = Arc::new(AtomicUsize::new(0));
+        let c2 = calls.clone();
+        e.spawn_wait(|_| Ok(1u8), move |r| {
+            assert!(matches!(r, Err(ref x) if x.is_not_executed() && x.code == ErrorCode::Overloaded));
+            c2.fetch_add(1, Ordering::SeqCst);
+        });
+        FAIL_WAIT_SPAWN.with(|f| f.set(false));
+        assert_eq!(calls.load(Ordering::SeqCst), 1);
+        assert_eq!(wait_threads_in_use(), base, "capacité restituée une seule fois");
         e.shutdown();
     }
 
