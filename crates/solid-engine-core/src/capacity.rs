@@ -2127,4 +2127,27 @@ mod tests {
         c.on_refusal(0, 400);
         assert_eq!(c.diag().pressure_plans_started, 2, "un record neuf autorise un nouveau plan");
     }
+
+    /// R8-8 (C2.4-c3, D127) : entrelacement déterministe `abort_cycle` (1er CAS gagné) puis `begin` complet, puis suite d'`abort_cycle`.
+    /// Attendu (arbitre unique) : `begin` refusé. Observé sur le code actuel : `begin` gagne aussi.
+    #[test]
+    #[ignore = "R8-8 : défaut réel démontré ; ce témoin échoue tant que begin() saute l'arbitrage quand wanted_epoch == 0"]
+    fn r8_8_begin_after_abort_won_the_epoch_cas_must_not_win() {
+        let c = CapacityController::new(1_000_000);
+        c.set_explicit_sync(true);
+        c.set_pressure(true);
+        c.set_pressure_multi(true);
+        let p = c.pressure_handle(1);
+        let ep = c.start_cycle(1, &p, 100, 100).expect("cycle démarré");
+        // abort_cycle, étape 1 : gagne l'arbitrage sur wanted_epoch.
+        assert!(p.wanted_epoch.compare_exchange(ep, 0, SeqCst, SeqCst).is_ok());
+        // begin s'exécute entièrement ici.
+        let began = p.begin(&c);
+        // abort_cycle, suite : le CAS d'état échoue si begin a gagné, mais le jeton est tout de même restitué.
+        let _ = p.state.compare_exchange(P_WANTED, P_IDLE, SeqCst, SeqCst);
+        if p.token_epoch.compare_exchange(ep, 0, SeqCst, SeqCst).is_ok() {
+            c.release_token(token_value(1, ep));
+        }
+        assert!(began.is_none(), "deux vainqueurs : abort a gagné l'arbitrage et begin a quand même démarré le cycle");
+    }
 }
