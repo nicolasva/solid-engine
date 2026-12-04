@@ -5858,7 +5858,7 @@ mod c23_tests {
 
     /// Forge une collision effective d'identifiant automatique (même ms, même compteur, même pid) : renvoie le compteur
     /// à rejouer et les identifiants déjà insérés explicitement. `None` si la ms a changé (précondition non atteinte).
-    fn forge_collisions(e: &Engine, how_many: usize) -> Option<(u64, Vec<u128>)> {
+    fn forge_collisions(e: &Engine, how_many: usize) -> Option<(u64, Vec<u128>, u64)> {
         let n0 = e.id_counter.load(Ordering::Relaxed);
         let t0 = now_ms();
         let ids: Vec<u128> = (0..how_many).map(|_| e.generate_id()).collect();
@@ -5869,7 +5869,7 @@ mod c23_tests {
             assert!(!e.push(req(*id)).unwrap().duplicate, "précondition : id explicite nouveau");
         }
         e.id_counter.store(n0, Ordering::Relaxed);
-        (now_ms() == t0).then_some((n0, ids))
+        (now_ms() == t0).then_some((n0, ids, t0))
     }
 
     fn req(id: u128) -> PushRequest {
@@ -5887,7 +5887,7 @@ mod c23_tests {
     fn c21_classic_auto_id_collision_is_regenerated() {
         let e = engine1();
         for _ in 0..500 {
-            let Some((_, ids)) = forge_collisions(&e, 1) else { continue };
+            let Some((_, ids, _)) = forge_collisions(&e, 1) else { continue };
             let out = e.push(req(0)).unwrap();
             if out.job_id == ids[0] || out.duplicate {
                 panic!("collision automatique rendue comme doublon ou id réutilisé : {out:?}");
@@ -5906,9 +5906,8 @@ mod c23_tests {
     fn c21_classic_auto_id_exhaustion_is_refused() {
         let e = engine1();
         for _ in 0..500 {
-            let Some((_, _)) = forge_collisions(&e, AUTO_ID_ATTEMPTS) else { continue };
+            let Some((_, _, t)) = forge_collisions(&e, AUTO_ID_ATTEMPTS) else { continue };
             let before = e.stats(None).unwrap();
-            let t = now_ms();
             let r = e.push(req(0));
             if now_ms() != t {
                 continue; // un candidat a pu changer de ms : essai non concluant
@@ -5927,9 +5926,8 @@ mod c23_tests {
     fn c21_classic_push_batch_regenerates_only_collisions() {
         let e = engine1();
         for k in 0..500u128 {
-            let Some((_, ids)) = forge_collisions(&e, 1) else { continue };
+            let Some((_, ids, t)) = forge_collisions(&e, 1) else { continue };
             let before = e.stats(None).unwrap().pushed;
-            let t = now_ms();
             let rs = e.push_many(vec![req(0), req(424242 + k), req(0), req(ids[0])]);
             if now_ms() != t {
                 continue;
