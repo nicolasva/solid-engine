@@ -102,11 +102,44 @@ fn resolve_channel_is_durable_bijective_and_survives_restart() {
 }
 
 #[test]
-fn resolve_channel_is_refused_in_memory_mode() {
+fn memory_mode_has_volatile_registry_without_files() {
     let mut c = Config::default();
     c.engine.shards = 1;
     c.storage.durability = Durability::Memory;
+    c.storage.data_dir = None;
     let e = Engine::start(c).unwrap();
-    assert!(e.resolve_channel("x", true).is_err() && e.channel_registry().is_none());
+    let a = e.resolve_channel("x", true).unwrap();
+    let b = e.resolve_channel("y", true).unwrap();
+    assert!(a != b && e.resolve_channel("x", true).unwrap() == a && e.resolve_channel("z", false).is_err());
+    let reg = e.channel_registry().unwrap();
+    assert!(reg.is_published(a) && reg.is_published(b) && !reg.is_published(ChannelRef::exact(3).unwrap()) && !reg.is_published(ChannelRef::legacy(1)));
     e.shutdown();
+}
+
+/// D174/D175 : tout identifiant observable (lookup ou retour de création) est déjà publié pour la validation sans verrou.
+#[test]
+fn published_mark_is_never_behind_an_observable_reference() {
+    let reg = Arc::new(ChannelRegistry::in_memory(10_000));
+    let mut hs = vec![];
+    for t in 0..4 {
+        let r = reg.clone();
+        hs.push(std::thread::spawn(move || {
+            for i in 0..500 {
+                let name = format!("c{}", (i * 4 + t) % 700);
+                let got = match r.resolve_or_create(&name).unwrap() {
+                    Resolved::Created(x) | Resolved::Existing(x) => x,
+                };
+                assert!(r.is_published(got), "référence rendue mais non publiée");
+                let seen = r.lookup(&format!("c{}", (i + t) % 700));
+                if let Some(x) = seen {
+                    assert!(r.is_published(x));
+                }
+            }
+        }));
+    }
+    for h in hs {
+        h.join().unwrap();
+    }
+    assert_eq!(reg.len(), 700);
+    assert!(!reg.is_published(ChannelRef::exact(701).unwrap()));
 }

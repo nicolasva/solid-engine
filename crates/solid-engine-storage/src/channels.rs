@@ -109,6 +109,10 @@ struct Writer {
 
 pub struct ChannelRegistry {
     maps: RwLock<Maps>,
+    /// Plus grand identifiant publié (D174). Les identifiants sont attribués `1..=n` sans trou ni réutilisation ; ce compteur n'est
+    /// incrémenté (Release) qu'APRÈS la persistance (marqueur, en-tête, enregistrement synchronisé) et l'insertion dans les maps :
+    /// `id <= published` équivaut donc à « publié », sans verrou ni allocation (chemin chaud).
+    published: std::sync::atomic::AtomicU32,
     writer: Mutex<Writer>,
     quota: u32,
 }
@@ -204,9 +208,10 @@ impl ChannelRegistry {
         for (i, n) in names.iter().enumerate() {
             maps.by_name.insert(n.clone(), ChannelRef::exact(i as u32 + 1).expect("id <= EXACT_MAX vérifié par parse"));
         }
-        let next = names.len() as u32 + 1;
+        let names_len = names.len() as u32;
+        let next = names_len + 1;
         maps.names = names;
-        Self { maps: RwLock::new(maps), writer: Mutex::new(Writer { backend, next, closed: None }), quota: quota.min(EXACT_MAX) }
+        Self { published: std::sync::atomic::AtomicU32::new(names_len), maps: RwLock::new(maps), writer: Mutex::new(Writer { backend, next, closed: None }), quota: quota.min(EXACT_MAX) }
     }
 
     /// Registre volatile (mode Memory) : aucune dépendance disque ; les identifiants ne sont pas stables entre instances.
@@ -270,7 +275,7 @@ impl ChannelRegistry {
     /// Vrai si la référence Exact est publiée (identifiants attribués `1..=len`, jamais réutilisés).
     pub fn is_published(&self, r: ChannelRef) -> bool {
         match r.kind() {
-            solid_engine_core::channel_ref::ChannelKind::Exact(id) => (id as usize) <= self.maps.read().unwrap().names.len(),
+            solid_engine_core::channel_ref::ChannelKind::Exact(id) => id <= self.published.load(std::sync::atomic::Ordering::Acquire),
             _ => false,
         }
     }
@@ -325,6 +330,7 @@ impl ChannelRegistry {
         m.by_name.insert(name.into(), r);
         m.names.push(name.into());
         w.next = id + 1;
+        self.published.store(id, std::sync::atomic::Ordering::Release);
         Ok(Resolved::Created(r))
     }
 
