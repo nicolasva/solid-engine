@@ -611,6 +611,14 @@ impl Engine {
                 let l = lock_data_dir(Path::new(dir), cfg.engine.shards).map_err(|e| e.to_string())?;
                 publish_gen = solid_engine_storage::engine_gen::precheck(Path::new(dir), cfg.engine.shards)
                     .map_err(|e| e.to_string())?;
+                // C2.4-c1 : validation de CHANNELS avant toute admission. Sans marqueur META : aucun accès (usage legacy inchangé).
+                solid_engine_storage::channels::ChannelRegistry::open(
+                    &l,
+                    Path::new(dir),
+                    cfg.engine.shards,
+                    solid_engine_storage::channels::DEFAULT_QUOTA,
+                )
+                .map_err(|e| e.to_string())?;
                 Some(l)
             }
         };
