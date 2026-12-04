@@ -267,6 +267,14 @@ impl ChannelRegistry {
         self.maps.read().unwrap().by_name.get(name).copied()
     }
 
+    /// Vrai si la référence Exact est publiée (identifiants attribués `1..=len`, jamais réutilisés).
+    pub fn is_published(&self, r: ChannelRef) -> bool {
+        match r.kind() {
+            solid_engine_core::channel_ref::ChannelKind::Exact(id) => (id as usize) <= self.maps.read().unwrap().names.len(),
+            _ => false,
+        }
+    }
+
     pub fn name_of(&self, r: ChannelRef) -> Option<String> {
         let id = match r.kind() {
             solid_engine_core::channel_ref::ChannelKind::Exact(id) => id,
