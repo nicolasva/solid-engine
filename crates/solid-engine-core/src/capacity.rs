@@ -158,6 +158,10 @@ pub static PUBLISH_HOLD: std::sync::atomic::AtomicBool = std::sync::atomic::Atom
 #[doc(hidden)]
 pub static PUBLISH_HELD: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 const TOKEN_EPOCH_MASK: u64 = (1 << 48) - 1;
+/// R8-8 : valeur terminale de `wanted_epoch` = arbitrage `begin`/`abort_cycle` tranché pour le cycle courant. Hors du domaine
+/// des epochs (> TOKEN_EPOCH_MASK), donc jamais confondue avec un epoch ; jamais remise à 0 par le gagnant (0 = « aucun
+/// cycle donneur », seul sens qui autorise `begin` à ne pas arbitrer). Écrasée seulement par un nouveau publieur (Idle).
+const ARB_DECIDED: u64 = u64::MAX;
 
 /// Jeton global K=1 : (donneur + 1) dans les 16 bits hauts, epoch du cycle dans les 48 bits bas ; 0 = libre.
 /// Bornes : donneur ≤ 0xFFFE (donor + 1 tient sur 16 bits, 0 reste réservé), epoch ≤ 2^48 − 1 : jamais de troncature
@@ -284,6 +288,7 @@ impl ShardPressure {
         }
         match self.state.load(SeqCst) {
             P_IDLE => {
+                let _ = self.wanted_epoch.compare_exchange(ARB_DECIDED, 0, SeqCst, SeqCst);
                 self.plan.store(PLAN_S2, SeqCst);
                 self.wanted_since_us.store(mono_us(), SeqCst);
                 if self.state.compare_exchange(P_IDLE, P_WANTED, SeqCst, SeqCst).is_ok() {
@@ -311,11 +316,23 @@ impl ShardPressure {
     /// Thread du shard, juste avant d'envoyer le snapshot : `Wanted -> InFlight`. Renvoie l'identifiant du cycle.
     /// Cycle de donneur (V3-B3) : `begin` doit d'abord gagner le CAS sur `wanted_epoch`, arbitre unique contre l'abandon.
     pub fn begin(&self, ctl: &CapacityController) -> Option<u64> {
-        let e = self.wanted_epoch.load(SeqCst);
-        if e != 0 {
-            self.wanted_epoch.compare_exchange(e, 0, SeqCst, SeqCst).ok()?;
+        if self.state.load(SeqCst) != P_WANTED {
+            return None;
         }
-        self.state.compare_exchange(P_WANTED, P_INFLIGHT, SeqCst, SeqCst).ok()?;
+        // Point de linéarisation (R8-8) : CAS(E -> ARB_DECIDED). `ARB_DECIDED` (abandon ou begin déjà gagnant) : perdu.
+        // 0 (cycle non-donneur, aucun arbitre) : seul cas sans arbitrage.
+        let e = self.wanted_epoch.load(SeqCst);
+        if e == ARB_DECIDED {
+            return None;
+        }
+        if e != 0 {
+            self.wanted_epoch.compare_exchange(e, ARB_DECIDED, SeqCst, SeqCst).ok()?;
+        }
+        if self.state.compare_exchange(P_WANTED, P_INFLIGHT, SeqCst, SeqCst).is_err() {
+            // Arbitrage gagné mais cycle plus `Wanted` : la responsabilité du jeton de cet epoch revient à ce chemin.
+            self.release_token_of(ctl, e);
+            return None;
+        }
         self.inflight_since_us.store(mono_us(), SeqCst);
         self.released_at_begin.store(ctl.p_released.load(SeqCst), SeqCst);
         Some(self.cycle.fetch_add(1, SeqCst) + 1)
@@ -456,14 +473,19 @@ impl ShardPressure {
     /// ne survit à la libération du jeton). Arbitré contre `begin` par le CAS sur `wanted_epoch` : un seul gagne, et un
     /// epoch ancien est sans effet. Renvoie vrai si cet appel a abandonné le cycle.
     pub fn abort_cycle(&self, ctl: &CapacityController, epoch: u64) -> bool {
-        if epoch == 0 || self.wanted_epoch.compare_exchange(epoch, 0, SeqCst, SeqCst).is_err() {
+        if epoch == 0 || epoch > TOKEN_EPOCH_MASK || self.wanted_epoch.compare_exchange(epoch, ARB_DECIDED, SeqCst, SeqCst).is_err() {
             return false;
         }
         let _ = self.state.compare_exchange(P_WANTED, P_IDLE, SeqCst, SeqCst);
-        if self.token_epoch.compare_exchange(epoch, 0, SeqCst, SeqCst).is_ok() {
+        self.release_token_of(ctl, epoch);
+        true
+    }
+
+    /// Restitue le jeton du cycle `epoch` s'il est encore détenu par ce shard (CAS exact sur l'epoch : au plus une fois).
+    fn release_token_of(&self, ctl: &CapacityController, epoch: u64) {
+        if epoch != 0 && self.token_epoch.compare_exchange(epoch, 0, SeqCst, SeqCst).is_ok() {
             ctl.release_token(token_value(self.id, epoch));
         }
-        true
     }
 
     pub fn is_terminal(&self) -> bool {
@@ -494,6 +516,9 @@ impl ShardPressure {
             return false;
         }
         let epoch = self.wanted_epoch.load(SeqCst);
+        if epoch == ARB_DECIDED {
+            return false; // arbitrage déjà tranché : ne pas démarrer un cycle décidé
+        }
         let cost = self.requested_cost.load(SeqCst);
         if epoch == 0 || cost == 0 {
             return true;
@@ -531,6 +556,7 @@ impl ShardPressure {
         }
         match self.state.load(SeqCst) {
             P_IDLE => {
+                let _ = self.wanted_epoch.compare_exchange(ARB_DECIDED, 0, SeqCst, SeqCst);
                 self.wanted_since_us.store(mono_us(), SeqCst);
                 if self.state.compare_exchange(P_IDLE, P_WANTED, SeqCst, SeqCst).is_ok() {
                     ctl.p_requests.fetch_add(1, SeqCst);
@@ -2127,27 +2153,8 @@ mod tests {
         c.on_refusal(0, 400);
         assert_eq!(c.diag().pressure_plans_started, 2, "un record neuf autorise un nouveau plan");
     }
-
-    /// R8-8 (C2.4-c3, D127) : entrelacement déterministe `abort_cycle` (1er CAS gagné) puis `begin` complet, puis suite d'`abort_cycle`.
-    /// Attendu (arbitre unique) : `begin` refusé. Observé sur le code actuel : `begin` gagne aussi.
-    #[test]
-    #[ignore = "R8-8 : défaut réel démontré ; ce témoin échoue tant que begin() saute l'arbitrage quand wanted_epoch == 0"]
-    fn r8_8_begin_after_abort_won_the_epoch_cas_must_not_win() {
-        let c = CapacityController::new(1_000_000);
-        c.set_explicit_sync(true);
-        c.set_pressure(true);
-        c.set_pressure_multi(true);
-        let p = c.pressure_handle(1);
-        let ep = c.start_cycle(1, &p, 100, 100).expect("cycle démarré");
-        // abort_cycle, étape 1 : gagne l'arbitrage sur wanted_epoch.
-        assert!(p.wanted_epoch.compare_exchange(ep, 0, SeqCst, SeqCst).is_ok());
-        // begin s'exécute entièrement ici.
-        let began = p.begin(&c);
-        // abort_cycle, suite : le CAS d'état échoue si begin a gagné, mais le jeton est tout de même restitué.
-        let _ = p.state.compare_exchange(P_WANTED, P_IDLE, SeqCst, SeqCst);
-        if p.token_epoch.compare_exchange(ep, 0, SeqCst, SeqCst).is_ok() {
-            c.release_token(token_value(1, ep));
-        }
-        assert!(began.is_none(), "deux vainqueurs : abort a gagné l'arbitrage et begin a quand même démarré le cycle");
-    }
 }
+
+#[cfg(test)]
+#[path = "capacity_r88_tests.rs"]
+mod r88_tests;
