@@ -229,6 +229,22 @@ pub enum NackKind {
     Fail,
 }
 
+/// Vue d'un job avec sa référence de channel complète (Legacy ou Exact). `JobView` reste la vue Legacy publiée.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct JobViewRef {
+    pub job_id: u128,
+    pub channel: crate::channel_ref::ChannelRef,
+    pub state: JobState,
+    pub priority: u8,
+    pub attempts: u32,
+    pub max_attempts: u32,
+    pub fencing_token: u64,
+    pub lease_deadline: u64,
+    pub scheduled_at: u64,
+    pub created_at: u64,
+    pub payload_length: u32,
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct JobView {
     pub job_id: u128,

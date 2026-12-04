@@ -7,6 +7,9 @@ use std::cmp::Reverse;
 use std::collections::{BTreeMap, BinaryHeap, HashMap, VecDeque};
 use std::sync::Arc;
 
+/// Marqueur du format de snapshot V3 (Exact) : octet de poids fort 0xFF, jamais produit par le format historique (next_reservation <= 2^48).
+pub const SNAPSHOT_V3_SENTINEL: u64 = 0xFF00_0000_0000_0003;
+
 const STATES: usize = 6;
 const RETENTION_SLOT_SHIFT: u32 = 7;
 use crate::incarnation::{next_fence, RESERVATION_MASK};
@@ -58,19 +61,15 @@ pub(crate) struct Done {
 
 const WIDE: u32 = u32::MAX;
 
-/// C2.4-c1 : en c1 aucun chemin ne construit une référence Exact dans un shard (WAL/snapshot Exact = c2) ; l'invariant est
-/// donc vérifié ici plutôt que de tronquer silencieusement une référence Exact.
-const NO_EXACT_YET: &str = "c2 not implemented: an Exact channel ref cannot exist in a shard yet";
-
 impl Job {
-    fn channel_id(&self) -> u16 {
-        self.channel.legacy_id().expect(NO_EXACT_YET)
+    fn channel_id(&self) -> ChannelRef {
+        self.channel
     }
 }
 
 impl Done {
-    pub(crate) fn channel_id(&self) -> u16 {
-        self.channel.legacy_id().expect(NO_EXACT_YET)
+    pub(crate) fn channel_id(&self) -> ChannelRef {
+        self.channel
     }
 }
 
@@ -174,8 +173,8 @@ pub struct Shard {
     shrink_finished: bool,
     /// Horodatages exacts des rares jobs terminés dont l'écart à `purge_at` ne tient pas dans un u32.
     wide: HashMap<Id, (u64, u64)>,
-    queues: HashMap<u16, Queue>,
-    counts: HashMap<u16, [u64; STATES]>,
+    queues: HashMap<ChannelRef, Queue>,
+    counts: HashMap<ChannelRef, [u64; STATES]>,
     scheduled: BinaryHeap<Deadline>,
     leases: BinaryHeap<Deadline>,
     /// Identifiants des jobs terminaux par tranche d'échéance (`purge_at >> RETENTION_SLOT_SHIFT`), dans l'ordre d'insertion.
@@ -346,7 +345,9 @@ impl Shard {
         if !self.logging {
             // Rien à journaliser : le payload passe dans le job sans copie.
             if let Record::Push { job_id, channel_id, priority, max_attempts, created_at, scheduled_at, payload } = rec {
-                self.insert_pushed(job_id, channel_id, priority, max_attempts, created_at, scheduled_at, payload);
+                self.insert_pushed(job_id, ChannelRef::legacy(channel_id), priority, max_attempts, created_at, scheduled_at, payload);
+            } else if let Record::PushExact { job_id, channel, priority, max_attempts, created_at, scheduled_at, payload } = rec {
+                self.insert_pushed(job_id, channel, priority, max_attempts, created_at, scheduled_at, payload);
             } else {
                 self.apply_unchecked(&rec);
             }
@@ -357,11 +358,11 @@ impl Shard {
     }
 
     #[allow(clippy::too_many_arguments)]
-    fn insert_pushed(&mut self, job_id: u128, channel_id: u16, priority: u8, max_attempts: u32, created_at: u64, scheduled_at: u64, payload: Vec<u8>) {
+    fn insert_pushed(&mut self, job_id: u128, channel: ChannelRef, priority: u8, max_attempts: u32, created_at: u64, scheduled_at: u64, payload: Vec<u8>) {
         let birth = self.alloc_birth().expect("birth_counter_exhausted : refusé en amont par admit_push");
         let job = Job {
             id: job_id,
-            channel: ChannelRef::legacy(channel_id),
+            channel,
             state: JobState::Ready,
             priority,
             attempts: 0,
@@ -376,7 +377,7 @@ impl Shard {
             payload_len: payload.len() as u32,
             payload,
         };
-        self.bump(channel_id, JobState::Ready, 1);
+        self.bump(channel, JobState::Ready, 1);
         self.jobs.insert(job_id, job);
         if scheduled_at > created_at {
             self.schedule(job_id, scheduled_at);
@@ -421,24 +422,30 @@ impl Shard {
     /// aucune mutation (jamais d'écrasement silencieux) ; une réutilisation légitime après purge de la trace terminale
     /// et la répétition identique d'un Push restent acceptées.
     pub fn apply(&mut self, rec: &Record) -> std::result::Result<(), String> {
-        if let Record::Push { job_id, channel_id, created_at, payload, .. } = rec {
-            if let Some(j) = self.jobs.get(job_id) {
-                if j.channel_id() == *channel_id && j.created_at == *created_at && j.payload == *payload {
+        let push = match rec {
+            Record::Push { job_id, channel_id, created_at, payload, .. } => Some((*job_id, ChannelRef::legacy(*channel_id), *created_at, payload)),
+            Record::PushExact { job_id, channel, created_at, payload, .. } => Some((*job_id, *channel, *created_at, payload)),
+            _ => None,
+        };
+        if let Some((job_id, channel, created_at, payload)) = push {
+            if let Some(j) = self.jobs.get(&job_id) {
+                if j.channel_id() == channel && j.created_at == created_at && j.payload == *payload {
                     return Ok(());
                 }
                 return Err(format!(
-                    "replay_conflict: Push job_id={job_id:#x} channel {channel_id} on an active job of channel {}",
-                    j.channel_id()
+                    "replay_conflict: Push job_id={job_id:#x} channel {:?} on an active job of channel {:?}",
+                    channel.kind(),
+                    j.channel_id().kind()
                 ));
             }
-            if let Some(d) = self.done.get(&Id::new(*job_id)) {
-                if d.purge_at > *created_at {
+            if let Some(d) = self.done.get(&Id::new(job_id)) {
+                if d.purge_at > created_at {
                     return Err(format!(
-                        "replay_conflict: Push job_id={job_id:#x} while its terminal trace (channel {}) is retained until {} > {created_at}",
-                        d.channel_id(), d.purge_at
+                        "replay_conflict: Push job_id={job_id:#x} while its terminal trace (channel {:?}) is retained until {} > {created_at}",
+                        d.channel_id().kind(), d.purge_at
                     ));
                 }
-                self.drop_done(*job_id);
+                self.drop_done(job_id);
             }
             if !self.can_alloc_birth() {
                 return Err("birth_counter_exhausted".into());
@@ -451,7 +458,10 @@ impl Shard {
     fn apply_unchecked(&mut self, rec: &Record) {
         match rec {
             Record::Push { job_id, channel_id, priority, max_attempts, created_at, scheduled_at, payload } => {
-                self.insert_pushed(*job_id, *channel_id, *priority, *max_attempts, *created_at, *scheduled_at, payload.clone());
+                self.insert_pushed(*job_id, ChannelRef::legacy(*channel_id), *priority, *max_attempts, *created_at, *scheduled_at, payload.clone());
+            }
+            Record::PushExact { job_id, channel, priority, max_attempts, created_at, scheduled_at, payload } => {
+                self.insert_pushed(*job_id, *channel, *priority, *max_attempts, *created_at, *scheduled_at, payload.clone());
             }
             Record::Claim { job_id, reservation_id, fencing_token, lease_deadline } => {
                 let Some(job) = self.jobs.get_mut(job_id) else { return };
@@ -640,6 +650,12 @@ impl Shard {
     }
 
     pub fn push(&mut self, req: PushRequest, now: u64) -> Result<PushOutcome> {
+        self.push_ref(ChannelRef::legacy(req.channel_id), req, now)
+    }
+
+    /// Push vers une référence de channel quelconque (Legacy ou Exact). `req.channel_id` est ignoré : `channel` fait foi.
+    /// Une référence Exact produit un record de type 8 ; l'appelant garantit qu'elle provient du registre CHANNELS durable.
+    pub fn push_ref(&mut self, channel: ChannelRef, req: PushRequest, now: u64) -> Result<PushOutcome> {
         self.tick(now);
         if req.payload.len() > self.cfg.limits.max_payload_bytes {
             return Err(EngineError::new(ErrorCode::PayloadTooLarge, "payload exceeds max_payload_bytes"));
@@ -651,12 +667,12 @@ impl Shard {
             None => self.done.get(&Id::new(id)).map(|d| d.channel_id()),
         };
         if let Some(ch) = known {
-            if ch != req.channel_id {
+            if ch != channel {
                 return Err(id_conflict());
             }
             return Ok(PushOutcome { job_id: id, duplicate: true });
         }
-        self.admit_push(req, id, now)
+        self.admit_push(channel, req, id, now)
     }
 
     /// Push marqué : pour un identifiant automatique (`auto`), un identifiant déjà connu n'est jamais un doublon : aucune
@@ -673,7 +689,7 @@ impl Shard {
         if id == 0 || self.jobs.contains_key(&id) || self.done.contains_key(&Id::new(id)) {
             return Ok(AutoPush::Collision(req));
         }
-        self.admit_push(req, id, now).map(AutoPush::Done)
+        self.admit_push(ChannelRef::legacy(req.channel_id), req, id, now).map(AutoPush::Done)
     }
 
     /// Push d'un job sans identifiant : `next` fournit les identifiants candidats (None = épuisé). Un candidat déjà connu
@@ -690,12 +706,14 @@ impl Shard {
             if id == 0 || self.jobs.contains_key(&id) || self.done.contains_key(&Id::new(id)) {
                 continue;
             }
-            return self.admit_push(req, id, now);
+            return self.admit_push(ChannelRef::legacy(req.channel_id), req, id, now);
         }
         Err(EngineError::new(ErrorCode::Internal, "auto_id_collisions"))
     }
 
-    fn admit_push(&mut self, req: PushRequest, id: u128, now: u64) -> Result<PushOutcome> {
+    fn admit_push(&mut self, channel: ChannelRef, req: PushRequest, id: u128, now: u64) -> Result<PushOutcome> {
+        // Le record Exact (type 8) est plus long de 2 octets : la réservation de capacité reste exacte.
+        let extra = if channel.is_exact() { 2 } else { 0 };
         if !self.can_alloc_birth() {
             return Err(EngineError::new(ErrorCode::Internal, "birth_counter_exhausted"));
         }
@@ -705,12 +723,12 @@ impl Shard {
         if self.logging {
             if let Some(c) = &self.capacity {
                 // Réservation avant toute mutation ; `commit` est infaillible : pas d'annulation à prévoir.
-                if !c.try_reserve(req.payload.len()) {
-                    c.on_refusal(self.id, req.payload.len());
+                if !c.try_reserve(req.payload.len() + extra) {
+                    c.on_refusal(self.id, req.payload.len() + extra);
                     return Err(EngineError::new(ErrorCode::Overloaded, "wal_capacity_exhausted"));
                 }
                 self.tickets.n += 1;
-                self.tickets.bytes += crate::capacity::PUSH_FIXED + req.payload.len() as u64;
+                self.tickets.bytes += crate::capacity::PUSH_FIXED + (req.payload.len() + extra) as u64;
             }
         }
         let max_attempts =
@@ -722,14 +740,10 @@ impl Shard {
         let created_at = now.max(self.purge_hw);
         let due = now.saturating_add(req.delay_ms);
         let scheduled_at = if created_at == now || req.delay_ms == 0 { due } else { due.max(created_at.saturating_add(1)) };
-        self.commit(Record::Push {
-            job_id: id,
-            channel_id: req.channel_id,
-            priority: req.priority,
-            max_attempts,
-            created_at,
-            scheduled_at,
-            payload: req.payload,
+        let priority = req.priority;
+        self.commit(match channel.legacy_id() {
+            Some(channel_id) => Record::Push { job_id: id, channel_id, priority, max_attempts, created_at, scheduled_at, payload: req.payload },
+            None => Record::PushExact { job_id: id, channel, priority, max_attempts, created_at, scheduled_at, payload: req.payload },
         });
         Ok(PushOutcome { job_id: id, duplicate: false })
     }
@@ -740,7 +754,11 @@ impl Shard {
     }
 
     pub fn claim(&mut self, channel_id: u16, lease_ms: u32, now: u64) -> Result<Option<ClaimedJob>> {
-        self.claim_with(channel_id, lease_ms, now, |c, payload| ClaimedJob {
+        self.claim_ref(ChannelRef::legacy(channel_id), lease_ms, now)
+    }
+
+    pub fn claim_ref(&mut self, channel: ChannelRef, lease_ms: u32, now: u64) -> Result<Option<ClaimedJob>> {
+        self.claim_ref_with(channel, lease_ms, now, |c, payload| ClaimedJob {
             job_id: c.job_id,
             reservation_id: c.reservation_id,
             fencing_token: c.fencing_token,
@@ -758,7 +776,17 @@ impl Shard {
         now: u64,
         f: impl FnOnce(&ClaimMeta, &[u8]) -> R,
     ) -> Result<Option<R>> {
-        match self.claim_budgeted(channel_id, lease_ms, now, usize::MAX, f)? {
+        self.claim_ref_with(ChannelRef::legacy(channel_id), lease_ms, now, f)
+    }
+
+    pub fn claim_ref_with<R>(
+        &mut self,
+        channel: ChannelRef,
+        lease_ms: u32,
+        now: u64,
+        f: impl FnOnce(&ClaimMeta, &[u8]) -> R,
+    ) -> Result<Option<R>> {
+        match self.claim_ref_budgeted(channel, lease_ms, now, usize::MAX, f)? {
             ClaimStep::Claimed(r) => Ok(Some(r)),
             ClaimStep::Empty | ClaimStep::OverBudget => Ok(None),
         }
@@ -774,6 +802,17 @@ impl Shard {
         budget: usize,
         f: impl FnOnce(&ClaimMeta, &[u8]) -> R,
     ) -> Result<ClaimStep<R>> {
+        self.claim_ref_budgeted(ChannelRef::legacy(channel_id), lease_ms, now, budget, f)
+    }
+
+    pub fn claim_ref_budgeted<R>(
+        &mut self,
+        channel: ChannelRef,
+        lease_ms: u32,
+        now: u64,
+        budget: usize,
+        f: impl FnOnce(&ClaimMeta, &[u8]) -> R,
+    ) -> Result<ClaimStep<R>> {
         self.require_operational()?;
         self.tick(now);
         let lease_ms = if lease_ms == 0 { self.cfg.jobs.default_lease_ms } else { lease_ms }
@@ -782,7 +821,7 @@ impl Shard {
         if self.next_reservation > RESERVATION_MASK {
             return Err(EngineError::new(ErrorCode::Internal, "reservation_counter_exhausted"));
         }
-        let id = match self.pop_ready_within(channel_id, budget) {
+        let id = match self.pop_ready_within(channel, budget) {
             Popped::Id(id) => id,
             Popped::Empty => return Ok(ClaimStep::Empty),
             Popped::OverBudget => return Ok(ClaimStep::OverBudget),
@@ -836,13 +875,34 @@ impl Shard {
         Ok(deadline)
     }
 
+    /// Vue Legacy. Un job Exact n'est pas représentable (`channel_id` est un u16) : refus explicite, jamais de troncature.
     pub fn get(&mut self, job_id: u128, now: u64) -> Result<JobView> {
+        let v = self.get_ref(job_id, now)?;
+        let channel_id = v.channel.legacy_id().ok_or_else(|| {
+            EngineError::new(ErrorCode::InvalidState, "exact channel job is not addressable through the legacy view")
+        })?;
+        Ok(JobView {
+            job_id: v.job_id,
+            channel_id,
+            state: v.state,
+            priority: v.priority,
+            attempts: v.attempts,
+            max_attempts: v.max_attempts,
+            fencing_token: v.fencing_token,
+            lease_deadline: v.lease_deadline,
+            scheduled_at: v.scheduled_at,
+            created_at: v.created_at,
+            payload_length: v.payload_length,
+        })
+    }
+
+    pub fn get_ref(&mut self, job_id: u128, now: u64) -> Result<JobViewRef> {
         self.tick(now);
         if let Some(d) = self.done.get(&Id::new(job_id)) {
             let (created_at, scheduled_at) = self.done_times(Id::new(job_id), d);
-            return Ok(JobView {
+            return Ok(JobViewRef {
                 job_id,
-                channel_id: d.channel_id(),
+                channel: d.channel_id(),
                 state: d.state,
                 priority: d.priority,
                 attempts: d.attempts,
@@ -855,9 +915,9 @@ impl Shard {
             });
         }
         let j = self.jobs.get(&job_id).ok_or_else(not_found)?;
-        Ok(JobView {
+        Ok(JobViewRef {
             job_id: j.id,
-            channel_id: j.channel_id(),
+            channel: j.channel_id(),
             state: j.state,
             priority: j.priority,
             attempts: j.attempts,
@@ -901,7 +961,7 @@ impl Shard {
         }
         let state = match self.jobs.get(&job_id) {
             Some(j) => {
-                if obs.birth == 0 || j.birth != obs.birth || j.channel_id() != obs.view.channel_id {
+                if obs.birth == 0 || j.birth != obs.birth || j.channel_id() != ChannelRef::legacy(obs.view.channel_id) {
                     return Err(changed("job was recreated or replaced since the observation"));
                 }
                 j.state
@@ -920,6 +980,11 @@ impl Shard {
     }
 
     pub fn stats(&mut self, channel_id: Option<u16>, now: u64) -> Stats {
+        self.stats_ref(channel_id.map(ChannelRef::legacy), now)
+    }
+
+    /// `None` agrège tous les channels, Legacy et Exact.
+    pub fn stats_ref(&mut self, channel_id: Option<ChannelRef>, now: u64) -> Stats {
         self.tick(now);
         let mut s = self.counters;
         let mut add = |c: &[u64; STATES]| {
@@ -939,18 +1004,27 @@ impl Shard {
 
     /// État complet du shard (jobs, réservations actives, fencing tokens, échéances).
     /// Les compteurs cumulatifs de `Stats` ne sont pas persistés.
+    ///
+    /// C2.4-c2 / D88 : un shard sans aucun job Exact produit exactement le format historique (octet pour octet). Dès qu'un job Exact existe
+    /// (actif ou trace terminale), le blob est un format V3 distinct : il commence par `SNAPSHOT_V3_SENTINEL` (octet de poids fort 0xFF, impossible
+    /// pour un `next_reservation` <= 2^48) et chaque référence de channel y est écrite en 4 octets (`ChannelRef::to_wire`).
     pub fn encode_snapshot(&self) -> Vec<u8> {
-        // Taille exacte : 24 octets d'en-tête, puis 92 octets fixes par job (Done ou actif) et les payloads.
+        let v3 = self.has_exact();
+        // Taille exacte : 24 octets d'en-tête (+8 en V3), puis 92 octets fixes par job (+2 en V3) et les payloads.
         let payloads: usize = self.jobs.values().map(|j| j.payload.len()).sum();
-        let expected = 24 + 92 * (self.jobs.len() + self.done.len()) + payloads;
+        let expected = 24 + 8 * v3 as usize + (92 + 2 * v3 as usize) * (self.jobs.len() + self.done.len()) + payloads;
         let mut w = Wr(Vec::with_capacity(expected));
+        if v3 {
+            w.u64(SNAPSHOT_V3_SENTINEL);
+        }
+        let channel = |w: &mut Wr, c: ChannelRef| if v3 { w.u32(c.to_wire()) } else { w.u16(c.legacy_id().expect("non-V3 : aucune référence Exact")) };
         w.u64(self.next_reservation);
         w.u64(self.next_seq);
         w.u64((self.jobs.len() + self.done.len()) as u64);
         for (id, d) in self.done.iter() {
             let (created_at, scheduled_at) = self.done_times(id, d);
             w.u128(id.get());
-            w.u16(d.channel_id());
+            channel(&mut w, d.channel_id());
             w.u8(d.state as u8);
             w.u8(d.priority);
             w.u32(d.attempts);
@@ -967,7 +1041,7 @@ impl Shard {
         }
         for j in self.jobs.values() {
             w.u128(j.id);
-            w.u16(j.channel_id());
+            channel(&mut w, j.channel_id());
             w.u8(j.state as u8);
             w.u8(j.priority);
             w.u32(j.attempts);
@@ -986,9 +1060,30 @@ impl Shard {
         w.0
     }
 
+    /// Vrai si le blob est au format V3 (références de channel sur 4 octets, Exact possible).
+    pub fn snapshot_blob_is_v3(data: &[u8]) -> bool {
+        data.len() >= 8 && u64::from_le_bytes(data[..8].try_into().unwrap()) == SNAPSHOT_V3_SENTINEL
+    }
+
+    /// Vrai si au moins un job (actif ou trace terminale) porte une référence Exact.
+    pub fn has_exact(&self) -> bool {
+        self.counts.iter().any(|(c, n)| c.is_exact() && n.iter().any(|&x| x != 0))
+    }
+
+    /// Références Exact portées par au moins un job, sans doublon, triées.
+    pub fn exact_channels(&self) -> Vec<ChannelRef> {
+        let mut v: Vec<_> = self.counts.iter().filter(|(c, n)| c.is_exact() && n.iter().any(|&x| x != 0)).map(|(c, _)| *c).collect();
+        v.sort();
+        v
+    }
+
     pub fn from_snapshot(id: u16, cfg: Arc<Config>, data: &[u8]) -> std::result::Result<Self, String> {
         let mut shard = Self::new(id, cfg);
         let mut r = Rd(data);
+        let v3 = Self::snapshot_blob_is_v3(data);
+        if v3 {
+            r.u64()?;
+        }
         shard.next_reservation = r.u64()?;
         shard.next_seq = r.u64()?;
         let n = r.u64()?;
@@ -996,7 +1091,11 @@ impl Shard {
         for _ in 0..n {
             let j = Job {
                 id: r.u128()?,
-                channel: ChannelRef::legacy(r.u16()?),
+                channel: if v3 {
+                    ChannelRef::from_wire(r.u32()?).map_err(|e| format!("snapshot v3: {e}"))?
+                } else {
+                    ChannelRef::legacy(r.u16()?)
+                },
                 state: crate::record::state_from(r.u8()?)?,
                 priority: r.u8()?,
                 attempts: r.u32()?,
@@ -1136,8 +1235,8 @@ impl Shard {
 
     /// Retire le prochain job prêt si son coût encodé tient dans `budget`. La tête n'est examinée qu'une
     /// fois : si elle ne tient pas (ou si son coût déborde), elle reste en place, sans effet.
-    fn pop_ready_within(&mut self, channel_id: u16, budget: usize) -> Popped {
-        let Some(queue) = self.queues.get_mut(&channel_id) else { return Popped::Empty };
+    fn pop_ready_within(&mut self, channel: ChannelRef, budget: usize) -> Popped {
+        let Some(queue) = self.queues.get_mut(&channel) else { return Popped::Empty };
         loop {
             let Some(mut entry) = queue.ready.last_entry() else { return Popped::Empty };
             let Some(&(id, seq)) = entry.get().front() else {
@@ -1176,7 +1275,7 @@ impl Shard {
         self.bump(ch, new, 1);
     }
 
-    fn bump(&mut self, ch: u16, state: JobState, delta: i64) {
+    fn bump(&mut self, ch: ChannelRef, state: JobState, delta: i64) {
         let c = &mut self.counts.entry(ch).or_insert([0; STATES])[state as usize];
         *c = c.wrapping_add_signed(delta);
     }
