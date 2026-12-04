@@ -54,6 +54,21 @@ fn same(a: &[Option<JobView>], b: &[Option<JobView>]) -> bool {
         })
 }
 
+/// Mode recul : les états dépendants de l'heure (Scheduled/Ready/Claimed) dépendent de l'historique des ticks, pas de F-R2.
+/// On compare l'identité (job_id, channel, created_at, priorité, taille) (l'absence n'est tolérée que pour une trace terminale).
+fn same_identity(a: &[Option<JobView>], b: &[Option<JobView>]) -> bool {
+    let terminal = |v: &JobView| matches!(v.state, JobState::Completed | JobState::Dead | JobState::Cancelled);
+    a.len() == b.len()
+        && a.iter().zip(b).all(|(x, y)| match (x, y) {
+            (Some(x), Some(y)) => {
+                (x.job_id, x.channel_id, x.created_at, x.priority, x.payload_length)
+                    == (y.job_id, y.channel_id, y.created_at, y.priority, y.payload_length)
+            }
+            (None, None) => true,
+            (Some(t), None) | (None, Some(t)) => terminal(t),
+        })
+}
+
 #[derive(Default)]
 struct Tally {
     reuse_other_channel: u32,
@@ -63,9 +78,10 @@ struct Tally {
     replays: u32,
     snapshot_replays: u32,
     prefix_crashes: u32,
+    regressions: u32,
 }
 
-fn run(seed: u64, tally: &mut Tally) {
+fn run(seed: u64, tally: &mut Tally, regress: bool) {
     let c = cfg();
     let mut rng = Rng(seed.wrapping_mul(0x9E37_79B9_7F4A_7C15) | 1);
     let mut live = Shard::new(0, c.clone());
@@ -78,9 +94,17 @@ fn run(seed: u64, tally: &mut Tally) {
     let snap_at = rng.below(150) as usize;
     let mut snapshot: Option<(Vec<u8>, usize, u64)> = None;
     // Crash simulé après l'étape : (longueur du WAL, vues vivantes, instant).
-    let mut marks: Vec<(usize, Vec<Option<JobView>>, u64)> = Vec::new();
+    let mut marks: Vec<(usize, Vec<Option<JobView>>, u64, u64)> = Vec::new();
+    // Plus grande heure vue : la transition Scheduled -> Ready vient d'un tick et dépend de l'heure maximale, pas de l'heure reculée courante.
+    let mut maxnow = now;
     for step in 0..150 {
-        now += rng.below(120);
+        if regress && rng.below(4) == 0 {
+            // F-R2 : recul de l'horloge murale (jusqu'à 200 ms), y compris sous l'échéance d'une trace déjà purgée.
+            now = now.saturating_sub(rng.below(200));
+            tally.regressions += 1;
+        } else {
+            now += rng.below(120);
+        }
         match rng.below(7) {
             0 | 1 => {
                 let id = 1 + rng.below(IDS) as u128;
@@ -123,6 +147,7 @@ fn run(seed: u64, tally: &mut Tally) {
             _ => live.tick(now),
         }
         log.extend(live.take_log());
+        maxnow = maxnow.max(now);
         if step == snap_at {
             snapshot = Some((live.encode_snapshot(), log.len(), now));
         }
@@ -136,22 +161,22 @@ fn run(seed: u64, tally: &mut Tally) {
         if step % 5 == 0 {
             let v = views(&mut live, now);
             log.extend(live.take_log());
-            marks.push((log.len(), v, now));
+            marks.push((log.len(), v, now, maxnow));
         }
     }
-    live.tick(now + 1000);
+    live.tick(maxnow + 1000);
     log.extend(live.take_log());
-    let end = now + 1000;
+    let end = maxnow + 1000;
     let expected = views(&mut live, end);
 
-    for (len, live_views, at) in &marks {
+    for (len, live_views, at, mx) in &marks {
         let mut p = Shard::new(0, c.clone());
         for r in &log[..*len] {
             p.apply(r).unwrap_or_else(|e| panic!("seed {seed}: rejeu du préfixe {len} refusé : {e}"));
         }
-        p.tick(*at);
+        p.tick(*mx);
         let got = views(&mut p, *at);
-        assert!(same(&got, live_views), "seed {seed}: crash après {len} records à {at} : état rejoué différent\n rejoué {got:?}\n vivant {live_views:?}");
+        assert!((if regress { same_identity(&got, live_views) } else { same(&got, live_views) }), "seed {seed}: crash après {len} records à {at} : état rejoué différent\n rejoué {got:?}\n vivant {live_views:?}");
         tally.prefix_crashes += 1;
     }
 
@@ -180,7 +205,7 @@ fn run(seed: u64, tally: &mut Tally) {
 fn d86_replay_by_job_id_alone_reproduces_the_live_state() {
     let mut t = Tally::default();
     for seed in 1..=2000 {
-        run(seed, &mut t);
+        run(seed, &mut t, false);
     }
     println!(
         "D86 modèle: seeds=2000 rejeux={} rejeux_snapshot={} réutilisations(autre channel)={} réutilisations(même channel)={} réservations périmées refusées={} conflits d'id refusés={} crashs de préfixe={}",
@@ -204,4 +229,18 @@ fn d86_late_record_of_purged_incarnation_would_hit_the_new_one_so_order_is_a_pre
     t.apply(&push(1)).unwrap();
     t.apply(&Record::Cancel { job_id: 9, at: 5001 }).unwrap();
     assert_eq!(t.get(9, 5002).unwrap().channel_id, 1, "le record ne porte aucun channel : il vise l'incarnation courante de l'id");
+}
+
+/// F-R2 : même modèle avec reculs d'horloge aléatoires. Sans la borne `purge_hw`, le rejeu refuse un Push que le vivant a accepté.
+#[test]
+fn d86_model_with_wall_clock_regressions() {
+    let mut t = Tally::default();
+    for seed in 1..=2000 {
+        run(seed, &mut t, true);
+    }
+    println!(
+        "F-R2 modèle: seeds=2000 reculs={} rejeux={} rejeux_snapshot={} réutilisations(autre)={} réutilisations(même)={} crashs de préfixe={}",
+        t.regressions, t.replays, t.snapshot_replays, t.reuse_other_channel, t.reuse_same_channel, t.prefix_crashes
+    );
+    assert!(t.regressions > 5000 && t.reuse_other_channel > 50 && t.reuse_same_channel > 50);
 }

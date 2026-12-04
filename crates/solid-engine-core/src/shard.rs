@@ -166,6 +166,10 @@ pub struct Shard {
     jobs: HashMap<u128, Job>,
     done: DoneTable,
     last_tick: u64,
+    /// F-R2 : plus grande échéance `purge_at` d'une trace terminale purgée PAR CE PROCESSUS (la purge n'est pas journalisée). Un Push créé après
+    /// une purge doit porter `created_at >= purge_hw`, sinon le rejeu (qui garde la trace jusqu'à ce Push) le refuserait. Mémoire locale au
+    /// propriétaire du shard, jamais persistée : un processus neuf n'a purgé aucune trace, donc la valeur initiale 0 est exacte.
+    purge_hw: u64,
     shrink_pending: bool,
     shrink_finished: bool,
     /// Horodatages exacts des rares jobs terminés dont l'écart à `purge_at` ne tient pas dans un u32.
@@ -235,6 +239,7 @@ impl Shard {
             jobs: HashMap::new(),
             done: DoneTable::default(),
             last_tick: 0,
+            purge_hw: 0,
             shrink_pending: false,
             shrink_finished: false,
             wide: HashMap::new(),
@@ -596,6 +601,7 @@ impl Shard {
                 q.pop_front();
                 self.retention_len -= 1;
                 if let Some(d) = self.done.remove(&Id::new(id)) {
+                    self.purge_hw = self.purge_hw.max(d.purge_at);
                     if d.created_off == WIDE {
                         self.wide.remove(&Id::new(id));
                     }
@@ -710,13 +716,19 @@ impl Shard {
         let max_attempts =
             if req.max_attempts == 0 { self.cfg.jobs.default_max_attempts } else { req.max_attempts };
         self.counters.pushed += 1;
+        // F-R2 : seule la date de création est bornée (jamais l'horloge, ni les leases, retries ou rétentions). Sans recul d'horloge
+        // (`created_at == now`) le record est identique à l'ancien. Sinon l'échéance voulue est conservée, sauf pour un délai > 0 qui doit
+        // rester strictement postérieur à `created_at` : l'état Scheduled/Ready est dérivé de `scheduled_at > created_at` au rejeu.
+        let created_at = now.max(self.purge_hw);
+        let due = now.saturating_add(req.delay_ms);
+        let scheduled_at = if created_at == now || req.delay_ms == 0 { due } else { due.max(created_at.saturating_add(1)) };
         self.commit(Record::Push {
             job_id: id,
             channel_id: req.channel_id,
             priority: req.priority,
             max_attempts,
-            created_at: now,
-            scheduled_at: now.saturating_add(req.delay_ms),
+            created_at,
+            scheduled_at,
             payload: req.payload,
         });
         Ok(PushOutcome { job_id: id, duplicate: false })
