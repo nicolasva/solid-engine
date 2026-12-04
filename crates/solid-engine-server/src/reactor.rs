@@ -804,7 +804,8 @@ impl Reactor {
             }
         }
         let t = self.prof.now();
-        if let (Some(d), Ok(req), false) = (&self.direct, &decoded, self.multi) {
+        // Les trames Exact ne sont pas servies par la lecture directe du shard : elles passent par `net::handle` (validation de publication, routage).
+        if let (Some(d), Ok(req), false) = (&self.direct, &decoded, self.multi || matches!(&decoded, Ok(r) if is_exact_request(r))) {
             let mut d = d.borrow_mut();
             let Direct { shard, pending, next_id, failed, waiters, .. } = &mut *d;
             let now = now_ms();
@@ -911,6 +912,13 @@ impl Reactor {
                 Request::Subscribe { .. } | Request::Credit { .. } => {
                     Response::Error(EngineError::new(ErrorCode::BadRequest, "subscriptions are not supported by the epoll reactor"))
                 }
+                // Inatteignable (écarté par la garde ci-dessus) ; refus explicite plutôt que traitement implicite.
+                Request::ResolveChannel { .. }
+                | Request::CreateChannel { .. }
+                | Request::PushJobExact { .. }
+                | Request::PushBatchExact { .. }
+                | Request::ClaimNextJobExact { .. }
+                | Request::ClaimBatchExact { .. } => Response::Error(EngineError::new(ErrorCode::BadRequest, "exact frames are not served by the direct shard path")),
             };
             c.inflight += 1;
             let shared = self.shared.clone();
@@ -1385,6 +1393,19 @@ fn pin_to_core(index: usize) {
     let mut mask = [0u64; 16];
     mask[cpu / 64] = 1 << (cpu % 64);
     unsafe { sched_setaffinity(0, std::mem::size_of_val(&mask), mask.as_ptr()) };
+}
+
+/// Trames Exact (C2.4-c3-e) : traitées par `net::handle`.
+fn is_exact_request(r: &Request) -> bool {
+    matches!(
+        r,
+        Request::ResolveChannel { .. }
+            | Request::CreateChannel { .. }
+            | Request::PushJobExact { .. }
+            | Request::PushBatchExact { .. }
+            | Request::ClaimNextJobExact { .. }
+            | Request::ClaimBatchExact { .. }
+    )
 }
 
 /// Requêtes qui modifient l'état du shard : refusées sans effet quand il est en échec.

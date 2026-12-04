@@ -34,6 +34,15 @@ pub mod msg {
     pub const PUSH_BATCH: u8 = 17;
     /// C2.4-b : lecture pure des capacités annoncées par le serveur pour cette connexion (corps de requête vide).
     pub const GET_CAPABILITIES: u8 = 18;
+    /// C2.4-c3-e (additif, trame v1 inchangée) : résolution d'un nom en lecture seule, ne crée jamais de mapping.
+    pub const RESOLVE_CHANNEL: u8 = 19;
+    /// Création explicite (idempotente) d'un nom ; seule requête qui peut publier une identité Exact.
+    pub const CREATE_CHANNEL: u8 = 20;
+    /// Variantes Exact : le corps porte une `ChannelRef` (u32 de fil, Exact uniquement) à la place du `channel_id` u16.
+    pub const PUSH_JOB_EXACT: u8 = 21;
+    pub const PUSH_BATCH_EXACT: u8 = 22;
+    pub const CLAIM_NEXT_JOB_EXACT: u8 = 23;
+    pub const CLAIM_BATCH_EXACT: u8 = 24;
     pub const RESPONSE_BIT: u8 = 0x80;
     pub const ERROR: u8 = 0xFF;
 }

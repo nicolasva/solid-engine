@@ -174,6 +174,7 @@ enum Cmd {
     PushMany(Vec<(PushRequest, bool)>, Reply<Vec<Result<AutoPush>>>),
     /// C2.4-c3 : push vers une référence Exact (déjà validée publiée par le moteur avant l'envoi). Variante distincte : aucune
     /// modification du chemin Legacy.
+    PushManyRef(solid_engine_core::channel_ref::ChannelRef, Vec<(PushRequest, bool)>, Reply<Vec<Result<AutoPush>>>),
     PushRef(solid_engine_core::channel_ref::ChannelRef, PushRequest, bool, Reply<AutoPush>),
     ClaimManyRef {
         channel: solid_engine_core::channel_ref::ChannelRef,
@@ -595,13 +596,21 @@ impl Engine {
     /// du registre n'est jamais pris par une commande de job. Le retour n'a lieu qu'après la preuve de persistance
     /// (marqueur META, en-tête et enregistrement CHANNELS synchronisés) ; en Memory ou sans registre : refus explicite.
     pub fn resolve_channel(&self, name: &str, create: bool) -> std::result::Result<solid_engine_core::channel_ref::ChannelRef, EngineError> {
+        self.resolve_channel_flag(name, create).map(|(r, _)| r)
+    }
+
+    /// Comme `resolve_channel`, avec l'indication « créé par cet appel ». `create = false` ne crée jamais de mapping. Une erreur
+    /// `Internal` après `create = true` est indéterminée (la persistance a pu aboutir) : la répétition est sans danger car la création
+    /// est idempotente par nom et ne touche aucun job ; le registre se ferme après une telle erreur (aucune réutilisation d'identité).
+    pub fn resolve_channel_flag(&self, name: &str, create: bool) -> std::result::Result<(solid_engine_core::channel_ref::ChannelRef, bool), EngineError> {
         use solid_engine_storage::channels::{ChannelError, Resolved};
         let reg = self.registry.as_ref().ok_or_else(|| EngineError::new(ErrorCode::BadRequest, "channels Exact indisponibles (registre absent)"))?;
         if !create {
-            return reg.lookup(name).ok_or_else(|| EngineError::new(ErrorCode::NotFound, format!("channel {name:?} inconnu")));
+            return reg.lookup(name).map(|r| (r, false)).ok_or_else(|| EngineError::new(ErrorCode::NotFound, format!("channel {name:?} inconnu")));
         }
         match reg.resolve_or_create(name) {
-            Ok(Resolved::Created(r)) | Ok(Resolved::Existing(r)) => Ok(r),
+            Ok(Resolved::Created(r)) => Ok((r, true)),
+            Ok(Resolved::Existing(r)) => Ok((r, false)),
             Err(e @ (ChannelError::QuotaExhausted { .. } | ChannelError::IdSpaceExhausted)) => Err(EngineError::new(ErrorCode::Overloaded, e.to_string())),
             Err(ChannelError::Name(e)) => Err(EngineError::new(ErrorCode::BadRequest, format!("{e:?}"))),
             Err(e) => Err(EngineError::new(ErrorCode::Internal, e.to_string())),
@@ -610,7 +619,7 @@ impl Engine {
 
     /// D174 : validation d'une référence AVANT toute mutation ou envoi de commande. Legacy : toujours acceptée (comportement
     /// historique). Exact : doit être publiée ; une seule lecture atomique, aucun verrou ni allocation.
-    fn check_ref(&self, channel: solid_engine_core::channel_ref::ChannelRef) -> Result<()> {
+    pub(crate) fn check_ref(&self, channel: solid_engine_core::channel_ref::ChannelRef) -> Result<()> {
         use solid_engine_core::channel_ref::ChannelKind;
         match channel.kind() {
             ChannelKind::Legacy(_) => Ok(()),
@@ -630,26 +639,55 @@ impl Engine {
             req.channel_id = id;
             return self.push(req);
         }
-        let mut attempt = 1;
+        let (tx, rx) = std::sync::mpsc::channel();
+        self.arc().push_attempt_ref(channel, req, 1, Box::new(move |r| {
+            let _ = tx.send(r);
+        }));
+        rx.recv().unwrap_or_else(|_| Err(shutting_down()))
+    }
+
+    /// Lot Exact : refus de toute la requête avant mutation si la référence n'est pas publiée ; sinon un résultat par job.
+    pub fn push_many_ref(&self, channel: solid_engine_core::channel_ref::ChannelRef, mut reqs: Vec<PushRequest>) -> Result<Vec<Result<PushOutcome>>> {
+        self.check_ref(channel)?;
+        if let Some(id) = channel.legacy_id() {
+            reqs.iter_mut().for_each(|r| r.channel_id = id);
+            return Ok(self.push_many(reqs));
+        }
+        let (tx, rx) = std::sync::mpsc::channel();
+        self.push_many_async_ref(channel, reqs, move |r| {
+            let _ = tx.send(r);
+        });
+        Ok(rx.recv().unwrap_or_default())
+    }
+
+    /// Réservation d'un job avec attente (`wait_ms`), Exact ou Legacy ; un seul job, soumis au budget de réponse.
+    pub fn claim_ref(&self, channel: solid_engine_core::channel_ref::ChannelRef, lease_ms: u32, wait_ms: u32) -> Result<Option<ClaimedJob>> {
+        if let Some(id) = channel.legacy_id() {
+            self.check_ref(channel)?;
+            return self.claim(id, lease_ms, wait_ms);
+        }
+        Ok(self.claim_batch_wait_ref(channel, lease_ms, 1, wait_ms)?.pop())
+    }
+
+    /// `ClaimBatch` Exact : même boucle d'attente que `claim_batch_wait`, même budget d'octets.
+    pub fn claim_batch_wait_ref(&self, channel: solid_engine_core::channel_ref::ChannelRef, lease_ms: u32, max: usize, wait_ms: u32) -> Result<Vec<ClaimedJob>> {
+        self.check_ref(channel)?;
+        let deadline = Instant::now() + Duration::from_millis(wait_ms as u64);
         loop {
-            let auto = req.job_id == 0;
-            if auto {
-                req.job_id = self.generate_id();
+            let seen = self.notifier.generation();
+            match self.try_claim_many_ref(channel, lease_ms, max, self.claim_budget()) {
+                Ok(jobs) if !jobs.is_empty() => return Ok(jobs),
+                Ok(_) => {}
+                Err(e) if e.code == ErrorCode::Overloaded => std::thread::yield_now(),
+                Err(e) => return Err(e),
             }
-            let key: &[u8] = if req.partition_key.is_empty() { &[] } else { &req.partition_key };
-            let id_bytes = req.job_id.to_le_bytes();
-            let shard = shard_for_ref(channel, if key.is_empty() { &id_bytes } else { key }, self.shards.len());
-            match self.call(shard, |r| Cmd::PushRef(channel, req, auto, r))? {
-                AutoPush::Done(o) => return Ok(o),
-                AutoPush::Collision(mut back) => {
-                    if attempt >= AUTO_ID_ATTEMPTS {
-                        return Err(EngineError::new(ErrorCode::Internal, "auto_id_collisions"));
-                    }
-                    back.job_id = 0;
-                    req = back;
-                    attempt += 1;
-                }
+            if self.is_shutting_down() {
+                return Err(shutting_down());
             }
+            let Some(left) = deadline.checked_duration_since(Instant::now()).filter(|d| !d.is_zero()) else {
+                return Ok(Vec::new());
+            };
+            self.notifier.wait_change(seen, left);
         }
     }
 
@@ -1000,6 +1038,42 @@ impl Engine {
         (shard, auto)
     }
 
+    /// Routage d'un push Exact ; même génération d'identifiant que `push_shard`, placement `shard_for_ref`.
+    pub(crate) fn push_shard_ref(&self, channel: solid_engine_core::channel_ref::ChannelRef, req: &mut PushRequest) -> (usize, bool) {
+        let auto = req.job_id == 0;
+        if auto {
+            req.job_id = self.generate_id();
+        }
+        let id_bytes = req.job_id.to_le_bytes();
+        let key: &[u8] = if req.partition_key.is_empty() { &id_bytes } else { &req.partition_key };
+        (shard_for_ref(channel, key, self.shards.len()), auto)
+    }
+
+    /// Équivalent Exact de `push_attempt` : même règle de réémission (collision d'identifiant automatique seulement, 16 essais).
+    fn push_attempt_ref(
+        self: &Arc<Self>,
+        channel: solid_engine_core::channel_ref::ChannelRef,
+        mut req: PushRequest,
+        attempt: usize,
+        done: Box<dyn FnOnce(Result<PushOutcome>) + Send>,
+    ) -> usize {
+        let (shard, auto) = self.push_shard_ref(channel, &mut req);
+        let engine = self.clone();
+        self.call_async(shard, |r| Cmd::PushRef(channel, req, auto, r), move |res| match res {
+            Ok(AutoPush::Done(o)) => done(Ok(o)),
+            Ok(AutoPush::Collision(mut req)) => {
+                if attempt >= AUTO_ID_ATTEMPTS {
+                    done(Err(EngineError::new(ErrorCode::Internal, "auto_id_collisions")));
+                } else {
+                    req.job_id = 0;
+                    engine.push_attempt_ref(channel, req, attempt + 1, done);
+                }
+            }
+            Err(e) => done(Err(e)),
+        });
+        shard
+    }
+
     /// Un essai de push. Une réémission n'a lieu que sur `AutoPush::Collision` (absence d'effet prouvée par le shard
     /// propriétaire) ; toute autre issue (erreur, refus, arrêt, shard perdu) est rendue telle quelle. 16 essais au plus.
     fn push_attempt(
@@ -1056,6 +1130,26 @@ impl Engine {
         reqs: Vec<PushRequest>,
         done: impl FnOnce(Vec<Result<PushOutcome>>) + Send + 'static,
     ) {
+        self.push_many_core(None, reqs, done)
+    }
+
+    /// Publication groupée Exact : la référence doit être publiée (vérifiée par l'appelant via `check_ref`).
+    pub(crate) fn push_many_async_ref(
+        &self,
+        channel: solid_engine_core::channel_ref::ChannelRef,
+        reqs: Vec<PushRequest>,
+        done: impl FnOnce(Vec<Result<PushOutcome>>) + Send + 'static,
+    ) {
+        self.push_many_core(Some(channel), reqs, done)
+    }
+
+    /// Noyau commun : `None` = Legacy (`channel_id` de chaque requête), `Some` = une référence Exact pour tout le lot.
+    fn push_many_core(
+        &self,
+        channel: Option<solid_engine_core::channel_ref::ChannelRef>,
+        reqs: Vec<PushRequest>,
+        done: impl FnOnce(Vec<Result<PushOutcome>>) + Send + 'static,
+    ) {
         struct Gather {
             results: Vec<Option<Result<PushOutcome>>>,
             remaining: usize,
@@ -1088,7 +1182,10 @@ impl Engine {
         let mut groups: Vec<(Vec<usize>, Vec<(PushRequest, bool)>)> =
             (0..self.shards.len()).map(|_| Default::default()).collect();
         for (i, mut req) in reqs.into_iter().enumerate() {
-            let (shard, auto) = self.push_shard(&mut req);
+            let (shard, auto) = match channel {
+                None => self.push_shard(&mut req),
+                Some(c) => self.push_shard_ref(c, &mut req),
+            };
             groups[shard].0.push(i);
             groups[shard].1.push((req, auto));
         }
@@ -1106,7 +1203,10 @@ impl Engine {
             let engine = self.arc();
             self.call_async(
                 shard,
-                |reply| Cmd::PushMany(rs, reply),
+                |reply| match channel {
+                    None => Cmd::PushMany(rs, reply),
+                    Some(c) => Cmd::PushManyRef(c, rs, reply),
+                },
                 move |res| {
                     let mut sets = Vec::new();
                     let mut retry = Vec::new();
@@ -1133,7 +1233,11 @@ impl Engine {
                     settle(&gather, sets, extra, 1);
                     for (i, req) in retry {
                         let g = gather.clone();
-                        engine.push_attempt(req, 2, Box::new(move |r| settle(&g, vec![(i, r)], 0, 1)));
+                        let cb = Box::new(move |r| settle(&g, vec![(i, r)], 0, 1));
+                        match channel {
+                            None => engine.push_attempt(req, 2, cb),
+                            Some(c) => engine.push_attempt_ref(c, req, 2, cb),
+                        };
                     }
                 },
             );
@@ -3933,6 +4037,10 @@ fn apply_cmd(
             let result = claim_many_in(shard, channel, lease_ms, max, budget, now);
             defer(pending, reply, result)
         }
+        Cmd::PushManyRef(channel, rs, tx) => {
+            let results = rs.into_iter().map(|(r, auto)| shard.push_ref_marked(channel, r, auto, now)).collect();
+            defer(pending, tx, Ok(results))
+        }
         Cmd::PushRef(channel, r, auto, tx) => defer(pending, tx, shard.push_ref_marked(channel, r, auto, now)),
         Cmd::ClaimDispatch {
             channel_id,
@@ -4019,6 +4127,7 @@ fn refuse_cmd(cmd: Cmd, e: &EngineError) -> bool {
         Cmd::ClaimMany { reply, .. } => no(reply, e),
         Cmd::ClaimManyRef { reply, .. } => no(reply, e),
         Cmd::PushRef(_, _, _, tx) => no(tx, e),
+        Cmd::PushManyRef(_, _, tx) => no(tx, e),
         Cmd::ClaimDispatch { reply, .. } => no(reply, e),
         Cmd::AckMany(_, tx) => no(tx, e),
         Cmd::Ack(_, tx) => no(tx, e),
