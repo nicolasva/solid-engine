@@ -696,10 +696,8 @@ impl Reactor {
                 // Waiters du shard local : retirés dans le tour du propriétaire, avant `serve_waiters` ; aucune réservation
                 // n'est jamais faite pour eux après ce point. Les obligations transférées à d'autres shards ne sont pas révoquées ici.
                 if let Some(d) = &self.direct {
-                    let mut d = d.borrow_mut();
-                    let before = d.waiters.len();
-                    d.waiters.retain(|w| w.conn != id);
-                    c.inflight = c.inflight.saturating_sub(before - d.waiters.len());
+                    let retired = retire_waiters(&mut d.borrow_mut().waiters, id);
+                    c.inflight = c.inflight.saturating_sub(retired);
                 }
             }
             Ok(n) => {
@@ -1055,6 +1053,18 @@ impl Reactor {
                     None => engine.try_claim_async(channel_id, lease_ms, done),
                 }
             }
+            // D458 : attentes de réservation hors réacteur, sous la porte d'annulation de la connexion et la capacité bornée.
+            Ok(Request::ClaimBatch { channel_id, lease_ms, max, wait_ms }) if wait_ms > 0 && max > 0 => {
+                let max = max.min(crate::net::MAX_BATCH) as usize;
+                self.gated_wait(c, id, ty, rid, move |e, g| e.claim_batch_wait_gated(channel_id, lease_ms, max, wait_ms, Some(g)).map(Response::ClaimBatch));
+            }
+            Ok(Request::ClaimBatchExact { channel, lease_ms, max, wait_ms }) if wait_ms > 0 && max > 0 => {
+                let max = max.min(crate::net::MAX_BATCH) as usize;
+                self.gated_wait(c, id, ty, rid, move |e, g| e.claim_batch_wait_ref_gated(channel, lease_ms, max, wait_ms, Some(g)).map(Response::ClaimBatch));
+            }
+            Ok(Request::ClaimNextJobExact { channel, lease_ms, wait_ms }) if wait_ms > 0 => {
+                self.gated_wait(c, id, ty, rid, move |e, g| e.claim_ref_gated(channel, lease_ms, wait_ms, Some(g)).map(Response::Claim));
+            }
             Ok(req) => {
                 // Requêtes rares et potentiellement bloquantes : hors du réacteur.
                 c.inflight += 1;
@@ -1065,6 +1075,12 @@ impl Reactor {
             }
         }
         self.prof.add(3, t);
+    }
+
+    fn gated_wait(&self, c: &mut Conn, id: u64, ty: u8, rid: u64, work: impl FnOnce(&Engine, Arc<crate::engine::CancelGate>) -> Result<Response> + Send + 'static) {
+        c.inflight += 1;
+        let (e, shared, gate) = (self.engine.clone(), self.shared.clone(), c.gate.clone());
+        e.spawn_wait(move |e| work(e, gate), move |r| shared.respond(id, to_response(r).to_frame(ty, rid)));
     }
 
     /// ACK groupés en mode multi-shards : ceux du shard local sont appliqués sur place, les autres partent
@@ -1271,6 +1287,14 @@ struct Waiter {
     channel_id: u16,
     lease_ms: Option<u32>,
     deadline: u64,
+}
+
+/// Retire les waiters d'une connexion ; rend leur nombre, qui est exactement l'`inflight` qu'ils portaient (restitué une fois :
+/// un second appel rend 0). Retrait local seulement : ce n'est pas une révocation des obligations transférées à d'autres shards.
+fn retire_waiters(waiters: &mut Vec<Waiter>, conn: u64) -> usize {
+    let before = waiters.len();
+    waiters.retain(|w| w.conn != conn);
+    before - waiters.len()
 }
 
 fn direct_shard(engine: &Arc<Engine>, reactors: usize, index: usize, shared: &Shared) -> Option<std::cell::RefCell<Direct>> {
@@ -1679,6 +1703,15 @@ mod tests {
         assert_eq!((old.credits.load(Ordering::SeqCst), old.unproven.load(Ordering::SeqCst)), (0, 10), "aucune restitution sans preuve");
         assert_eq!((fresh.credits.load(Ordering::SeqCst), fresh.unproven.load(Ordering::SeqCst)), (10, 0), "nouvel abonnement intact");
         assert_eq!(reserved, 3, "les réservations restent portées par le shard (état Claimed, lease)");
+    }
+
+    #[test]
+    fn retire_waiters_returns_each_inflight_once_and_keeps_others_c3() {
+        let w = |conn, rid| Waiter { conn, ty: 1, rid, channel_id: 1, lease_ms: Some(1), deadline: 9 };
+        let mut v = vec![w(1, 10), w(2, 11), w(1, 12), w(3, 13)];
+        assert_eq!(retire_waiters(&mut v, 1), 2);
+        assert_eq!(v.iter().map(|x| (x.conn, x.rid)).collect::<Vec<_>>(), vec![(2, 11), (3, 13)]);
+        assert_eq!(retire_waiters(&mut v, 1), 0, "pas de seconde restitution");
     }
 
     #[test]
