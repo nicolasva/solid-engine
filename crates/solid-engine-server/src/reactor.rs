@@ -1731,6 +1731,51 @@ mod tests {
         assert_eq!(a.load(Ordering::SeqCst), u64::MAX);
     }
 
+    /// C2.5-c / D485 : crédits proches de `u64::MAX` : engagement (256), ajout concurrent (1000), restitution. Le compteur est une
+    /// borne de stockage saturante : « pas de wrap » n'est PAS « conservation exacte ». Les crédits tronqués (T) ne correspondent à
+    /// aucune transition autorisée du client : T = (B0 + demandés − consommés) − MAX, calculé hors du moteur ; la sous-livraison est
+    /// sûre (jamais de sur-réservation : 3 réservations réelles, 3 jobs livrés). Contrat : compteur effectivement illimité (≥ 2^64 − 1).
+    #[test]
+    fn credits_near_max_saturate_without_wrap_and_truncation_is_exactly_accounted_c2() {
+        let b0 = u64::MAX - 3;
+        let mut r = SubRig::new(b0);
+        r.push_s1(3);
+        r.dispatch();
+        let engaged_a = r.st.credits.load(Ordering::SeqCst);
+        assert_eq!(engaged_a, b0 - 256, "engagement de DISPATCH_MAX crédits avant la réponse du shard distant");
+        add_saturating(&r.st.credits, 1000);
+        let accepted_add = r.st.credits.load(Ordering::SeqCst) - engaged_a;
+        assert_eq!(accepted_add, u64::MAX - engaged_a, "ajout accepté jusqu'à la borne : {accepted_add} sur 1000 demandés");
+        r.serve_s1();
+        let (errors, ids) = r.drain();
+        let reserved = (1001..=1003u128).filter(|id| r.s1.get(*id, now_ms()).unwrap().attempts > 0).count() as u128;
+        let a = r.st.credits.load(Ordering::SeqCst);
+        let true_value = b0 as u128 + 1000 - ids.len() as u128;
+        let truncated = true_value - a as u128;
+        println!("C2-SAT B0={b0} engagés=256 demandés=1000 acceptés={accepted_add} consommés={} A={a} U={} tronqués={truncated} réservations={reserved}", ids.len(), r.st.unproven.load(Ordering::SeqCst));
+        assert_eq!((errors, ids.len(), reserved), (vec![], 3, 3));
+        assert_eq!(a, u64::MAX, "saturation, jamais de wrap");
+        assert_eq!(truncated, (b0 as u128 + 1000 - 3) - u64::MAX as u128, "troncature entièrement imputable à la borne de stockage");
+        assert_eq!(r.st.unproven.load(Ordering::SeqCst), 0);
+    }
+
+    /// Variante à effet indéterminé : U est une BORNE des crédits non prouvés (réservations réelles ≤ U ≤ engagés), pas un décompte exact ;
+    /// elle reste vraie quand A est saturé, et les crédits engagés ne sont pas restitués (D420).
+    #[test]
+    fn credits_near_max_with_indeterminate_claim_keeps_unproven_bound_c2() {
+        let mut r = SubRig::new(u64::MAX - 3);
+        r.push_s1(3);
+        r.dispatch();
+        add_saturating(&r.st.credits, 1000);
+        r.serve_s1_unknown();
+        let _ = r.drain();
+        let (a, u) = (r.st.credits.load(Ordering::SeqCst), r.st.unproven.load(Ordering::SeqCst));
+        let reserved = (1001..=1003u128).filter(|id| r.s1.get(*id, now_ms()).unwrap().attempts > 0).count() as u64;
+        println!("C2-SAT-UNK A={a} U={u} réservations={reserved}");
+        assert_eq!(a, u64::MAX);
+        assert!(reserved <= u && u <= 256, "réservations réelles ({reserved}) <= U ({u}) <= engagés (256), indépendamment de la saturation de A");
+    }
+
     /// Contrôle : non-exécution prouvée (S1 saturée) : restitution intégrale, U = 0 (comportement inchangé).
     #[test]
     fn proven_not_executed_remote_claim_still_refunds_c2() {
