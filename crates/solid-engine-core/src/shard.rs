@@ -692,6 +692,23 @@ impl Shard {
         self.admit_push(ChannelRef::legacy(req.channel_id), req, id, now).map(AutoPush::Done)
     }
 
+    /// C2.4-c3 : comme `push_marked`, pour une référence quelconque (`req.channel_id` ignoré). Un identifiant automatique déjà connu
+    /// n'est jamais un doublon : aucune insertion, la requête est rendue (`Collision`).
+    pub fn push_ref_marked(&mut self, channel: ChannelRef, req: PushRequest, auto: bool, now: u64) -> Result<AutoPush> {
+        if !auto {
+            return self.push_ref(channel, req, now).map(AutoPush::Done);
+        }
+        self.tick(now);
+        if req.payload.len() > self.cfg.limits.max_payload_bytes {
+            return Err(EngineError::new(ErrorCode::PayloadTooLarge, "payload exceeds max_payload_bytes"));
+        }
+        let id = req.job_id;
+        if id == 0 || self.jobs.contains_key(&id) || self.done.contains_key(&Id::new(id)) {
+            return Ok(AutoPush::Collision(req));
+        }
+        self.admit_push(channel, req, id, now).map(AutoPush::Done)
+    }
+
     /// Push d'un job sans identifiant : `next` fournit les identifiants candidats (None = épuisé). Un candidat déjà connu
     /// (actif ou terminé) est écarté, jamais déclaré doublon ; au plus `AUTO_ID_ATTEMPTS` candidats sont essayés.
     pub fn push_auto(&mut self, req: PushRequest, now: u64, mut next: impl FnMut() -> Option<u128>) -> Result<PushOutcome> {
