@@ -1,0 +1,361 @@
+//! C2.4-c1 : témoins ciblés du registre CHANNELS et du marqueur META (D68). Les fautes injectées ne qualifient pas le stockage physique.
+
+use super::*;
+use crate::testfault::arm;
+use crate::{lock_data_dir, meta};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::Arc;
+
+static N: AtomicU64 = AtomicU64::new(0);
+
+struct Dir(PathBuf);
+impl Dir {
+    fn new() -> Dir {
+        let p = std::env::temp_dir().join(format!("c24c1-{}-{}", std::process::id(), N.fetch_add(1, Ordering::SeqCst)));
+        let _ = fs::remove_dir_all(&p);
+        Dir(p)
+    }
+    fn path(&self) -> &Path {
+        &self.0
+    }
+}
+impl Drop for Dir {
+    fn drop(&mut self) {
+        arm(None);
+        let _ = fs::remove_dir_all(&self.0);
+    }
+}
+
+const SHARDS: usize = 2;
+
+fn open(d: &Dir) -> Result<ChannelRegistry, ChannelError> {
+    open_q(d, DEFAULT_QUOTA)
+}
+fn open_q(d: &Dir, quota: u32) -> Result<ChannelRegistry, ChannelError> {
+    let lock = lock_data_dir(d.path(), SHARDS)?;
+    ChannelRegistry::open_with(&lock, d.path(), SHARDS, quota)
+}
+fn id_of(r: Resolved) -> u32 {
+    match r.channel().kind() {
+        solid_engine_core::channel_ref::ChannelKind::Exact(i) => i,
+        k => panic!("{k:?}"),
+    }
+}
+fn meta_text(d: &Dir) -> String {
+    fs::read_to_string(d.path().join("META")).unwrap()
+}
+fn chan_bytes(d: &Dir) -> Vec<u8> {
+    fs::read(d.path().join(FILE)).unwrap()
+}
+
+#[test]
+fn legacy_use_writes_nothing() {
+    let d = Dir::new();
+    let reg = open(&d).unwrap();
+    assert!(reg.is_empty());
+    assert_eq!(meta_text(&d), meta::legacy_content(SHARDS));
+    assert!(!d.path().join(FILE).exists());
+    drop(reg);
+    // un lookup ou une résolution invalide n'écrit rien non plus
+    let reg = open(&d).unwrap();
+    assert!(reg.lookup("x").is_none());
+    assert!(reg.resolve_or_create("").is_err());
+    assert!(!d.path().join(FILE).exists());
+    assert_eq!(meta_text(&d), meta::legacy_content(SHARDS));
+}
+
+#[test]
+fn historical_homonyms_get_distinct_identities_and_survive_restart() {
+    let d = Dir::new();
+    {
+        let reg = open(&d).unwrap();
+        let a = reg.resolve_or_create("q222").unwrap();
+        let b = reg.resolve_or_create("q270").unwrap();
+        assert_eq!((id_of(a), id_of(b)), (1, 2));
+        assert_ne!(a.channel(), b.channel());
+        // distinct d'un Legacy de valeur numérique comparable
+        assert_ne!(a.channel(), ChannelRef::legacy(1));
+        assert_eq!(reg.resolve_or_create("q222").unwrap(), Resolved::Existing(a.channel()));
+        assert_eq!(meta_text(&d), meta::exact_content(SHARDS));
+    }
+    let reg = open(&d).unwrap();
+    assert_eq!(reg.len(), 2);
+    assert_eq!(reg.lookup("q222"), Some(ChannelRef::exact(1).unwrap()));
+    assert_eq!(reg.lookup("q270"), Some(ChannelRef::exact(2).unwrap()));
+    assert_eq!(reg.name_of(ChannelRef::exact(2).unwrap()).as_deref(), Some("q270"));
+    assert_eq!(reg.name_of(ChannelRef::legacy(2)), None);
+    assert_eq!(id_of(reg.resolve_or_create("q300").unwrap()), 3);
+}
+
+#[test]
+fn concurrent_creation_same_name_yields_one_identity() {
+    let d = Dir::new();
+    let reg = Arc::new(open(&d).unwrap());
+    let hs: Vec<_> = (0..8).map(|_| { let r = reg.clone(); std::thread::spawn(move || r.resolve_or_create("same").unwrap()) }).collect();
+    let rs: Vec<Resolved> = hs.into_iter().map(|h| h.join().unwrap()).collect();
+    assert_eq!(rs.iter().filter(|r| matches!(r, Resolved::Created(_))).count(), 1);
+    assert!(rs.iter().all(|r| id_of(*r) == 1));
+    assert_eq!(reg.len(), 1);
+    assert_eq!(chan_bytes(&d).len(), HEADER_LEN + encode_record(1, "same").len());
+}
+
+#[test]
+fn concurrent_creation_different_names_yields_contiguous_unique_ids() {
+    let d = Dir::new();
+    let reg = Arc::new(open(&d).unwrap());
+    let hs: Vec<_> = (0..16).map(|i| { let r = reg.clone(); std::thread::spawn(move || id_of(r.resolve_or_create(&format!("n{i}")).unwrap())) }).collect();
+    let mut ids: Vec<u32> = hs.into_iter().map(|h| h.join().unwrap()).collect();
+    ids.sort();
+    assert_eq!(ids, (1..=16).collect::<Vec<_>>());
+    drop(reg);
+    let reg = open(&d).unwrap();
+    assert_eq!(reg.len(), 16);
+    for i in 0..16 {
+        let r = reg.lookup(&format!("n{i}")).unwrap();
+        assert_eq!(reg.name_of(r).unwrap(), format!("n{i}"));
+    }
+}
+
+#[test]
+fn invalid_names_are_refused_before_any_write() {
+    let d = Dir::new();
+    let reg = open(&d).unwrap();
+    for n in ["", "a\u{200D}b", "a\nb", "a\u{2028}", &"a".repeat(256)] {
+        assert!(matches!(reg.resolve_or_create(n), Err(ChannelError::Name(_))), "{n:?}");
+    }
+    assert!(!d.path().join(FILE).exists());
+    assert_eq!(meta_text(&d), meta::legacy_content(SHARDS));
+    assert_eq!(id_of(reg.resolve_or_create(&"a".repeat(255)).unwrap()), 1);
+    // NFC et NFD : deux identités distinctes
+    assert_eq!(id_of(reg.resolve_or_create("é").unwrap()), 2);
+    assert_eq!(id_of(reg.resolve_or_create("e\u{301}").unwrap()), 3);
+    assert_eq!(id_of(reg.resolve_or_create("Q").unwrap()), 4);
+    assert_eq!(id_of(reg.resolve_or_create("q").unwrap()), 5);
+    // un nom publié se résout sans revalidation ni écriture
+    let before = chan_bytes(&d);
+    assert!(matches!(reg.resolve_or_create("é").unwrap(), Resolved::Existing(_)));
+    assert_eq!(chan_bytes(&d), before);
+}
+
+#[test]
+fn quota_is_checked_before_assignment_and_never_shrinks_existing_identities() {
+    let d = Dir::new();
+    {
+        let reg = open_q(&d, 3).unwrap();
+        for n in ["a", "b", "c"] {
+            reg.resolve_or_create(n).unwrap();
+        }
+        let before = chan_bytes(&d);
+        assert!(matches!(reg.resolve_or_create("d"), Err(ChannelError::QuotaExhausted { quota: 3 })));
+        assert_eq!(chan_bytes(&d), before);
+        assert!(matches!(reg.resolve_or_create("a").unwrap(), Resolved::Existing(_)));
+    }
+    let reg = open_q(&d, 2).unwrap(); // quota abaissé : rien n'est supprimé
+    assert_eq!(reg.len(), 3);
+    assert!(reg.resolve_or_create("e").is_err());
+    assert_eq!(ChannelRegistry::in_memory(u32::MAX).quota(), EXACT_MAX);
+}
+
+#[test]
+fn id_space_exhaustion_is_explicit_without_wraparound() {
+    let reg = ChannelRegistry::in_memory(EXACT_MAX);
+    reg.writer.lock().unwrap().next = EXACT_MAX - 1;
+    assert_eq!(id_of(reg.resolve_or_create("a").unwrap()), EXACT_MAX - 1);
+    assert_eq!(id_of(reg.resolve_or_create("b").unwrap()), EXACT_MAX);
+    assert!(matches!(reg.resolve_or_create("c"), Err(ChannelError::IdSpaceExhausted)));
+    assert!(matches!(reg.resolve_or_create("d"), Err(ChannelError::IdSpaceExhausted)));
+    assert_eq!(reg.lookup("a"), Some(ChannelRef::exact(EXACT_MAX - 1).unwrap()));
+    assert_eq!(reg.lookup("c"), None);
+}
+
+#[test]
+fn memory_mode_needs_no_disk_and_ids_are_not_stable_across_instances() {
+    let a = ChannelRegistry::in_memory(10);
+    let b = ChannelRegistry::in_memory(10);
+    assert_eq!(id_of(a.resolve_or_create("x").unwrap()), 1);
+    assert_eq!(id_of(b.resolve_or_create("y").unwrap()), 1);
+    assert!(a.lookup("y").is_none());
+}
+
+#[test]
+fn lookup_does_not_wait_for_a_creation_in_progress() {
+    let reg = Arc::new(ChannelRegistry::in_memory(10));
+    reg.resolve_or_create("known").unwrap();
+    let guard = reg.writer.lock().unwrap(); // simule une création bloquée dans un fsync
+    let r = reg.clone();
+    let h = std::thread::spawn(move || (r.lookup("known"), r.resolve_or_create("known").unwrap()));
+    let (l, res) = h.join().unwrap();
+    assert!(l.is_some() && matches!(res, Resolved::Existing(_)));
+    drop(guard);
+}
+
+/// Toutes les fautes aux frontières de persistance : fermeture, jamais de recyclage, récupération conservatrice.
+#[test]
+fn faults_at_every_persistence_boundary() {
+    let points: [(&str, bool); 11] = [
+        // (point, l'identité 1 est-elle durable après la panne ?)
+        ("meta_write", false),
+        ("meta_sync", false),
+        ("meta_rename", false),
+        ("meta_dirsync", false),
+        ("hdr_write", false),
+        ("hdr_sync", false),
+        ("hdr_rename", false),
+        ("hdr_dirsync", false),
+        ("rec_write", false),
+        ("rec_partial", false),
+        ("after_sync", true),
+    ];
+    for (point, durable) in points {
+        let d = Dir::new();
+        {
+            let reg = open(&d).unwrap();
+            arm(Some(point));
+            let err = reg.resolve_or_create("victim");
+            arm(None);
+            assert!(err.is_err(), "{point}");
+            assert!(reg.lookup("victim").is_none(), "{point}: jamais publiée avant la preuve de persistance");
+            // fermée : aucune réutilisation d'une attribution incertaine dans ce processus
+            assert!(matches!(reg.resolve_or_create("other"), Err(ChannelError::Closed(_))), "{point}");
+            assert!(matches!(reg.resolve_or_create("victim"), Err(ChannelError::Closed(_))), "{point}");
+        }
+        // redémarrage : état déterminé par ce qui est durable seulement
+        let meta_marked = meta_text(&d) == meta::exact_content(SHARDS);
+        let have_file = d.path().join(FILE).exists();
+        let reg = match open(&d) {
+            Ok(r) => r,
+            Err(e) => {
+                // Marqueur persisté sans CHANNELS : refus fail-closed définitif, jamais de mapping inventé ni d'attestation.
+                assert!(meta_marked && !have_file && !durable, "{point}: refus inattendu {e}");
+                assert!(e.to_string().contains("absent"), "{point}");
+                assert!(open(&d).is_err(), "{point}: refus stable");
+                continue;
+            }
+        };
+        match (reg.lookup("victim"), durable) {
+            (Some(r), true) => assert_eq!(r, ChannelRef::exact(1).unwrap(), "{point}: identité durable conservée"),
+            (None, false) => {}
+            other => panic!("{point}: {other:?}"),
+        }
+        let next = id_of(reg.resolve_or_create("fresh").unwrap());
+        assert_eq!(next, if durable { 2 } else { 1 }, "{point}: aucune réutilisation de l'id d'une identité durable, aucun trou");
+    }
+}
+
+#[test]
+fn torn_tail_at_every_cut_keeps_evidence_and_confirmed_identities() {
+    let full = encode_record(3, "third-name");
+    for cut in 1..full.len() {
+        let d = Dir::new();
+        {
+            let reg = open(&d).unwrap();
+            reg.resolve_or_create("first").unwrap();
+            reg.resolve_or_create("second").unwrap();
+        }
+        let good = chan_bytes(&d);
+        let mut f = OpenOptions::new().append(true).open(d.path().join(FILE)).unwrap();
+        f.write_all(&full[..cut]).unwrap();
+        drop(f);
+        let reg = open(&d).unwrap_or_else(|e| panic!("cut {cut}: {e}"));
+        assert_eq!(reg.len(), 2, "cut {cut}");
+        assert_eq!(chan_bytes(&d), good, "cut {cut}: queue supprimée, enregistrements confirmés intacts");
+        let ev: Vec<_> = fs::read_dir(d.path()).unwrap().filter_map(|e| e.ok()).filter(|e| e.file_name().to_string_lossy().starts_with("CHANNELS.evidence-")).collect();
+        assert_eq!(ev.len(), 1, "cut {cut}: preuve conservée");
+        assert_eq!(fs::read(ev[0].path()).unwrap().len(), good.len() + cut);
+        assert_eq!(id_of(reg.resolve_or_create("third-name").unwrap()), 3);
+    }
+}
+
+#[test]
+fn any_single_byte_corruption_is_refused() {
+    let d = Dir::new();
+    {
+        let reg = open(&d).unwrap();
+        for n in ["alpha", "beta", "gamma"] {
+            reg.resolve_or_create(n).unwrap();
+        }
+    }
+    let good = chan_bytes(&d);
+    for i in 0..good.len() {
+        let mut bad = good.clone();
+        bad[i] ^= 0x01;
+        assert!(parse(&bad).is_err(), "octet {i} : corruption non détectée");
+    }
+    assert!(parse(&good).is_ok());
+    assert!(parse(&good[..HEADER_LEN - 1]).is_err() && parse(&[]).is_err());
+}
+
+#[test]
+fn missing_duplicate_and_reordered_records_are_refused() {
+    let hdr = encode_header();
+    let rec = |id, n: &str| encode_record(id, n);
+    let join = |parts: &[Vec<u8>]| { let mut v = hdr.to_vec(); for p in parts { v.extend(p); } v };
+    assert!(parse(&join(&[rec(1, "a"), rec(2, "b")])).is_ok());
+    assert!(parse(&join(&[rec(1, "a"), rec(3, "c")])).is_err(), "enregistrement 2 manquant");
+    assert!(parse(&join(&[rec(2, "b")])).is_err(), "id 1 manquant");
+    assert!(parse(&join(&[rec(1, "a"), rec(2, "a")])).is_err(), "nom attribué deux fois");
+    assert!(parse(&join(&[rec(1, "a"), rec(1, "b")])).is_err(), "id dupliqué");
+    assert!(parse(&join(&[rec(1, "a\u{200D}")])).is_err(), "nom interdit");
+    assert!(parse(&join(&[rec(0, "a")])).is_err());
+}
+
+#[test]
+fn missing_or_orphan_registry_is_refused_not_reconstructed() {
+    // marqueur sans fichier
+    let d = Dir::new();
+    {
+        let reg = open(&d).unwrap();
+        reg.resolve_or_create("a").unwrap();
+    }
+    fs::remove_file(d.path().join(FILE)).unwrap();
+    let e = open(&d).err().expect("refus").to_string();
+    assert!(e.contains("absent"), "{e}");
+    // fichier sans marqueur
+    let d2 = Dir::new();
+    {
+        let reg = open(&d2).unwrap();
+        reg.resolve_or_create("a").unwrap();
+    }
+    fs::write(d2.path().join("META"), meta::legacy_content(SHARDS)).unwrap();
+    assert!(open(&d2).err().expect("refus").to_string().contains("ambigu"));
+    // fichier corrompu : conservé tel quel
+    let d3 = Dir::new();
+    {
+        let reg = open(&d3).unwrap();
+        reg.resolve_or_create("a").unwrap();
+    }
+    let mut b = chan_bytes(&d3);
+    let n = b.len();
+    b[n - 1] ^= 1;
+    fs::write(d3.path().join(FILE), &b).unwrap();
+    assert!(open(&d3).is_err());
+    assert_eq!(chan_bytes(&d3), b, "aucune réparation ni suppression");
+}
+
+#[test]
+fn meta_marker_is_strict_idempotent_and_never_removed() {
+    let d = Dir::new();
+    let lock = lock_data_dir(d.path(), SHARDS).unwrap();
+    assert_eq!(meta::read_state(d.path(), SHARDS).unwrap(), meta::MetaState::Legacy);
+    meta::install_exact_marker(d.path(), SHARDS).unwrap();
+    meta::install_exact_marker(d.path(), SHARDS).unwrap();
+    assert_eq!(meta_text(&d), "format=1\nshards=2\nrequires=channels-exact-1\n");
+    assert!(!d.path().join(meta::TMP).exists());
+    drop(lock);
+    // le moteur accepte son marqueur et refuse tout autre contenu (incomplet, inconnu, mauvais nombre de shards)
+    assert!(lock_data_dir(d.path(), SHARDS).is_ok());
+    for bad in ["format=1\nshards=2\nrequires=channels-exact-2\n", "format=1\nshards=2\nrequires=\n", "format=1\nshards=2\nrequires=channels-exact-1", "format=2\nshards=2\n", "format=1\nshards=3\nrequires=channels-exact-1\n"] {
+        fs::write(d.path().join("META"), bad).unwrap();
+        assert!(lock_data_dir(d.path(), SHARDS).is_err(), "{bad:?}");
+        assert!(meta::read_state(d.path(), SHARDS).is_err(), "{bad:?}");
+    }
+}
+
+#[test]
+fn residual_meta_tmp_is_never_a_proof() {
+    let d = Dir::new();
+    let reg = open(&d).unwrap();
+    fs::write(d.path().join(meta::TMP), "garbage").unwrap();
+    assert_eq!(id_of(reg.resolve_or_create("a").unwrap()), 1);
+    assert_eq!(meta_text(&d), meta::exact_content(SHARDS));
+}
