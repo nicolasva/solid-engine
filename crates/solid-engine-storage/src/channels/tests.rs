@@ -418,3 +418,108 @@ fn d85_failed_sync_prevents_publication_and_closes_creation() {
     assert!(matches!(reg.resolve_or_create("gamma"), Err(ChannelError::Closed(_))));
     assert_eq!(reg.lookup("gamma"), None);
 }
+
+fn exact(n: u32) -> ChannelRef {
+    ChannelRef::exact(n).unwrap()
+}
+
+/// D189/D190 : `is_published(id)` est vrai exactement pour le préfixe 1..=P des identités dont le mapping est publié, y compris après une
+/// erreur de persistance (aucun trou franchi, aucune identité future rendue utilisable, redémarrage compris).
+#[test]
+fn published_counter_is_a_contiguous_prefix_after_persistence_errors() {
+    for point in ["rec_write", "rec_partial", "sync_fail", "after_sync"] {
+        let d = Dir::new();
+        // sync_fail : enregistrement écrit mais non confirmé ; il peut reparaître au redémarrage (jamais réattribué à un autre nom).
+        let durable_after = point == "after_sync" || point == "sync_fail";
+        {
+            let reg = open(&d).unwrap();
+            assert_eq!(id_of(reg.resolve_or_create("a").unwrap()), 1);
+            arm(Some(point));
+            assert!(reg.resolve_or_create("b").is_err(), "{point}");
+            arm(None);
+            assert!(reg.is_published(exact(1)), "{point}");
+            for id in [2, 3, 100, 1 << 30] {
+                assert!(!reg.is_published(exact(id)), "{point}: id {id} jamais publié, fût-il durable");
+            }
+            assert!(!reg.is_published(ChannelRef::legacy(1)), "{point}: Legacy n'est jamais une identité Exact publiée");
+            assert!(matches!(reg.resolve_or_create("c"), Err(ChannelError::Closed(_))), "{point}: pas de création après incertitude");
+            assert!(!reg.is_published(exact(2)), "{point}: la création refusée ne franchit aucun trou");
+            assert_eq!(reg.name_of(exact(1)).as_deref(), Some("a"));
+        }
+        let reg = open(&d).unwrap();
+        let count = if durable_after { 2 } else { 1 };
+        for id in 1..=count {
+            assert!(reg.is_published(exact(id)), "{point}: id {id}");
+            assert!(reg.name_of(exact(id)).is_some(), "{point}: tout id publié porte un mapping");
+        }
+        assert!(!reg.is_published(exact(count + 1)), "{point}");
+    }
+}
+
+/// Pendant une synchronisation bloquée, l'identité en cours n'est ni publiée ni utilisable ; elle l'est dès la confirmation.
+#[test]
+fn published_counter_does_not_move_during_blocked_sync() {
+    let d = Dir::new();
+    let reg = Arc::new(open(&d).unwrap());
+    id_of(reg.resolve_or_create("a").unwrap());
+    let (entered_tx, entered_rx) = std::sync::mpsc::channel::<()>();
+    let (release_tx, release_rx) = std::sync::mpsc::channel::<()>();
+    let r2 = reg.clone();
+    let t = std::thread::spawn(move || {
+        crate::testfault::set_sync_hook(Some(Box::new(move || {
+            entered_tx.send(()).unwrap();
+            release_rx.recv().unwrap();
+        })));
+        let r = r2.resolve_or_create("b");
+        crate::testfault::set_sync_hook(None);
+        r
+    });
+    entered_rx.recv().unwrap();
+    assert!(reg.is_published(exact(1)));
+    assert!(!reg.is_published(exact(2)), "non publiée pendant la sync");
+    release_tx.send(()).unwrap();
+    assert_eq!(t.join().unwrap().unwrap().channel(), exact(2));
+    assert!(reg.is_published(exact(2)));
+}
+
+/// Sous créations concurrentes, tout observateur voit `is_published(id)` ⇒ mapping lisible (nom présent), et P finit égal au nombre créé.
+#[test]
+fn published_implies_mapping_readable_under_concurrent_creation() {
+    let d = Dir::new();
+    let reg = Arc::new(open(&d).unwrap());
+    let stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let obs: Vec<_> = (0..3)
+        .map(|_| {
+            let (r, s) = (reg.clone(), stop.clone());
+            std::thread::spawn(move || {
+                let mut seen = 0u32;
+                while !s.load(Ordering::Relaxed) {
+                    for id in 1..=seen + 2 {
+                        let published = r.is_published(exact(id));
+                        if published {
+                            assert!(r.name_of(exact(id)).is_some(), "id {id} publié sans mapping");
+                            seen = seen.max(id);
+                        } else {
+                            assert!(!r.is_published(exact(id + 1)) || r.is_published(exact(id)), "préfixe rompu");
+                            break;
+                        }
+                    }
+                }
+            })
+        })
+        .collect();
+    let ws: Vec<_> = (0..4)
+        .map(|t| {
+            let r = reg.clone();
+            std::thread::spawn(move || {
+                for i in 0..25 {
+                    r.resolve_or_create(&format!("c{t}-{i}")).unwrap();
+                }
+            })
+        })
+        .collect();
+    ws.into_iter().for_each(|h| h.join().unwrap());
+    stop.store(true, Ordering::Relaxed);
+    obs.into_iter().for_each(|h| h.join().unwrap());
+    assert!(reg.is_published(exact(100)) && !reg.is_published(exact(101)));
+}

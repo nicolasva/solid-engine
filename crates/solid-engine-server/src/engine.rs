@@ -5461,3 +5461,15 @@ mod c23_tests {
         assert_eq!(all.len(), 12_000);
     }
 }
+
+#[cfg(test)]
+mod cmd_size_tests {
+    use super::*;
+    /// D193 : mesuré 112 octets / align 16 avant (c6bb34f) et après c3-c ; les variantes Exact ne doivent pas élargir toutes les commandes
+    /// (la file de la mailbox est un `Vec<Cmd>`).
+    #[test]
+    fn cmd_size_does_not_grow_with_exact_variants() {
+        assert_eq!(std::mem::size_of::<Cmd>(), 112);
+        assert_eq!(std::mem::align_of::<Cmd>(), 16);
+    }
+}
