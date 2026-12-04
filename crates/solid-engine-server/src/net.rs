@@ -1152,3 +1152,7 @@ pub(crate) fn auth_step(expected: &[u8], authed: &mut bool, req: &Request) -> (R
 fn to_response(r: Result<Response>) -> Response {
     r.unwrap_or_else(Response::Error)
 }
+
+#[cfg(test)]
+#[path = "net_c25_witness.rs"]
+mod c25_witness;

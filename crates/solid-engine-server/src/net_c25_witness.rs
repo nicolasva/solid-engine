@@ -1,0 +1,191 @@
+//! C2.5-b : témoins de référence du chemin classique (F-1, F-3). Test uniquement, aucun comportement modifié.
+//! Lecteur et écrivain sont des doublures contrôlées : aucun réseau, ordre des événements fixé par des barrières.
+//! `cargo test --release -p solid-engine-server --lib c25_witness -- --nocapture --test-threads=1`
+use super::*;
+use solid_engine_protocol::{read_frame, write_frame, Request, Response};
+use std::sync::atomic::{AtomicBool, AtomicUsize};
+use std::sync::mpsc::{channel, Receiver, Sender};
+use std::time::Instant;
+
+struct ChanReader {
+    rx: Receiver<Vec<u8>>,
+    buf: Vec<u8>,
+    pos: usize,
+    reads: Arc<AtomicUsize>,
+    blocked: Arc<AtomicBool>,
+    dropped: Arc<AtomicBool>,
+}
+
+impl Read for ChanReader {
+    fn read(&mut self, out: &mut [u8]) -> std::io::Result<usize> {
+        self.reads.fetch_add(1, Ordering::SeqCst);
+        if self.pos >= self.buf.len() {
+            self.blocked.store(true, Ordering::SeqCst);
+            match self.rx.recv() {
+                Ok(v) => {
+                    self.blocked.store(false, Ordering::SeqCst);
+                    self.buf = v;
+                    self.pos = 0;
+                }
+                Err(_) => return Ok(0),
+            }
+        }
+        let n = out.len().min(self.buf.len() - self.pos);
+        out[..n].copy_from_slice(&self.buf[self.pos..self.pos + n]);
+        self.pos += n;
+        Ok(n)
+    }
+}
+
+impl Drop for ChanReader {
+    fn drop(&mut self) {
+        self.dropped.store(true, Ordering::SeqCst);
+    }
+}
+
+#[derive(Default)]
+struct WState {
+    log: Mutex<Vec<u8>>,
+    fail: AtomicBool,
+    attempts: AtomicUsize,
+    dropped: AtomicBool,
+}
+
+struct SinkWriter(Arc<WState>);
+
+impl Write for SinkWriter {
+    fn write(&mut self, b: &[u8]) -> std::io::Result<usize> {
+        self.0.attempts.fetch_add(1, Ordering::SeqCst);
+        if self.0.fail.load(Ordering::SeqCst) {
+            return Err(std::io::Error::new(std::io::ErrorKind::BrokenPipe, "c25 witness: write failure"));
+        }
+        self.0.log.lock().unwrap().extend_from_slice(b);
+        Ok(b.len())
+    }
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
+impl Drop for SinkWriter {
+    fn drop(&mut self) {
+        self.0.dropped.store(true, Ordering::SeqCst);
+    }
+}
+
+fn wait_until(what: &str, f: impl Fn() -> bool) {
+    let t = Instant::now();
+    while !f() {
+        assert!(t.elapsed() < Duration::from_secs(10), "barrière non atteinte : {what}");
+        std::thread::sleep(Duration::from_millis(1));
+    }
+}
+
+fn frame_bytes(req: &Request, rid: u64) -> Vec<u8> {
+    let mut v = Vec::new();
+    write_frame(&mut v, &req.to_frame(rid)).unwrap();
+    v
+}
+
+fn push_req(id: u128) -> Request {
+    Request::PushJob(PushRequest {
+        job_id: id,
+        channel_id: 1,
+        priority: 0,
+        max_attempts: 0,
+        delay_ms: 0,
+        partition_key: vec![],
+        payload: vec![1],
+    })
+}
+
+struct Rig {
+    engine: Arc<Engine>,
+    tx: Option<Sender<Vec<u8>>>,
+    w: Arc<WState>,
+    reads: Arc<AtomicUsize>,
+    blocked: Arc<AtomicBool>,
+    r_dropped: Arc<AtomicBool>,
+    handle: Option<std::thread::JoinHandle<()>>,
+}
+
+fn rig() -> Rig {
+    let mut cfg = Config::default();
+    cfg.engine.shards = 1;
+    let engine = Engine::start(cfg).unwrap();
+    let (tx, rx) = channel();
+    let (reads, blocked, r_dropped) = (Arc::new(AtomicUsize::new(0)), Arc::new(AtomicBool::new(false)), Arc::new(AtomicBool::new(false)));
+    let reader = ChanReader { rx, buf: Vec::new(), pos: 0, reads: reads.clone(), blocked: blocked.clone(), dropped: r_dropped.clone() };
+    let w = Arc::new(WState::default());
+    let writer = SinkWriter(w.clone());
+    let e = engine.clone();
+    let handle = std::thread::spawn(move || serve_connection(e, reader, writer, None));
+    Rig { engine, tx: Some(tx), w, reads, blocked, r_dropped, handle: Some(handle) }
+}
+
+impl Rig {
+    fn feed(&self, req: &Request, rid: u64) {
+        self.tx.as_ref().unwrap().send(frame_bytes(req, rid)).unwrap();
+    }
+    fn wait_reader_blocked_after(&self, reads: usize) {
+        wait_until("lecteur bloqué en lecture", || self.reads.load(Ordering::SeqCst) >= reads && self.blocked.load(Ordering::SeqCst));
+    }
+    fn frames(&self) -> Vec<(u64, Response)> {
+        let log = self.w.log.lock().unwrap().clone();
+        let mut c = std::io::Cursor::new(log);
+        let mut out = Vec::new();
+        while let Ok(f) = read_frame(&mut c, 1 << 20) {
+            out.push((f.request_id, Response::decode(f.msg_type, &f.body).unwrap()));
+        }
+        out
+    }
+}
+
+/// F-3 : le writer échoue pendant que le lecteur est bloqué en lecture ; une commande arrivée ensuite est-elle admise ?
+#[test]
+fn c25_f3_mutation_admitted_after_writer_termination() {
+    let rig = rig();
+    // Le lecteur a passé `wait_room` et bloque en lecture : la claim d'attente ne répond pas tant qu'aucun job n'existe.
+    rig.feed(&Request::ClaimNextJob { channel_id: 1, lease_ms: 60_000, wait_ms: 20_000 }, 1);
+    rig.wait_reader_blocked_after(2);
+    // Échec contrôlé du writer : la seule écriture à venir est la réponse de la claim, déclenchée hors du lecteur.
+    rig.w.fail.store(true, Ordering::SeqCst);
+    rig.engine.push(PushRequest { job_id: 1, channel_id: 1, priority: 0, max_attempts: 0, delay_ms: 0, partition_key: vec![], payload: vec![1] }).unwrap();
+    wait_until("writer terminé (doublure détruite)", || rig.w.dropped.load(Ordering::SeqCst));
+    let reader_still_waiting = !rig.r_dropped.load(Ordering::SeqCst);
+    // Nouvelle mutation, admise par le lecteur seul après la terminaison du writer.
+    rig.feed(&push_req(2), 2);
+    wait_until("lecteur terminé", || rig.r_dropped.load(Ordering::SeqCst));
+    let executed = rig.engine.get(2).is_ok();
+    let claimed_1 = rig.engine.get(1).map(|v| v.state as u8).ok();
+    println!("C25-F3 reader_blocked_when_writer_died={reader_still_waiting} mutation2_executed_after_writer_end={executed} job1_state={claimed_1:?} write_attempts={} frames_delivered={}", rig.w.attempts.load(Ordering::SeqCst), rig.frames().len());
+    assert!(reader_still_waiting, "précondition : lecteur bloqué quand le writer est mort");
+    assert!(executed, "F-3 non manifesté : la mutation après terminaison du writer n'a pas été exécutée");
+    drop(rig.tx.as_ref());
+    rig.engine.shutdown();
+}
+
+/// F-1 : la déconnexion est entièrement traitée (le gestionnaire de connexion est retourné) avant le push ;
+/// le job est-il quand même réservé par l'attente restée vivante, et sa réponse écrite vers la connexion morte ?
+#[test]
+fn c25_f1_wait_survives_connection_handler() {
+    let mut rig = rig();
+    rig.feed(&Request::ClaimNextJob { channel_id: 1, lease_ms: 300, wait_ms: 20_000 }, 7);
+    rig.wait_reader_blocked_after(2);
+    rig.tx.take(); // EOF côté client
+    rig.handle.take().unwrap().join().unwrap(); // barrière : gestionnaire de connexion terminé
+    assert!(rig.r_dropped.load(Ordering::SeqCst));
+    let writer_alive = !rig.w.dropped.load(Ordering::SeqCst);
+    rig.engine.push(PushRequest { job_id: 41, channel_id: 1, priority: 0, max_attempts: 0, delay_ms: 0, partition_key: vec![], payload: vec![1] }).unwrap();
+    wait_until("réponse de claim écrite vers la connexion morte", || !rig.frames().is_empty());
+    let state_after = rig.engine.get(41).map(|v| v.state as u8).ok();
+    let frames = rig.frames();
+    let is_claim = matches!(&frames[0], (7, Response::Claim(Some(j))) if j.job_id == 41);
+    println!("C25-F1 writer_alive_after_handler_end={writer_alive} job41_state_after_push={state_after:?}(1=Claimed) claim_response_written_to_dead_connection={is_claim}");
+    assert!(writer_alive);
+    assert!(is_claim);
+    // Récupération uniquement par expiration du lease (aucune restitution sur déconnexion).
+    wait_until("job redevenu Ready par expiration du lease", || rig.engine.get(41).map(|v| v.state as u8) == Ok(0));
+    println!("C25-F1 recovered_only_by_lease_expiry=true");
+    rig.engine.shutdown();
+}
