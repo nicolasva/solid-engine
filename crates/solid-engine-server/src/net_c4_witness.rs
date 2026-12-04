@@ -41,3 +41,37 @@ fn c4_sizes() {
     );
     assert_eq!(std::mem::size_of::<OutCarrier>(), std::mem::size_of::<OutMsg>(), "le porteur ne grossit pas le message");
 }
+
+/// D521 déterministe : canal fermé (receveur détruit) -> `push` échoue, le porteur est abandonné exactement une fois, la profondeur
+/// est restituée ; canal ouvert -> le porteur arrive intact et clôturable une seule fois. Aucun abandon sur le chemin nominal.
+#[test]
+fn c4_push_on_closed_channel_disposes_carrier_once_and_restores_depth() {
+    use std::sync::atomic::AtomicUsize;
+    let queue = Arc::new(OutQueue {
+        depth: AtomicUsize::new(0),
+        closed: std::sync::atomic::AtomicBool::new(false),
+        limit: 8,
+        mu: Mutex::new(()),
+        cv: Condvar::new(),
+    });
+    let (tx, rx) = std::sync::mpsc::channel::<OutCarrier>();
+    let out = Out(tx, queue.clone());
+    let before = OUT_ABANDONED_QUEUED.load(Ordering::SeqCst);
+    assert!(out.send(Response::Pong.to_frame(0, 1)).is_ok());
+    assert_eq!(OUT_ABANDONED_QUEUED.load(Ordering::SeqCst), before, "transfert nominal : pas d'abandon");
+    assert_eq!(queue.depth.load(Ordering::SeqCst), 1);
+    let c = rx.recv().unwrap();
+    let _f = c.into_frame();
+    drop(rx);
+    assert!(out.send(Response::Pong.to_frame(0, 2)).is_err());
+    assert_eq!(OUT_ABANDONED_QUEUED.load(Ordering::SeqCst), before + 1, "canal fermé : une disposition d'abandon");
+    assert_eq!(queue.depth.load(Ordering::SeqCst), 1, "profondeur restituée pour l'envoi refusé");
+    // mêmes dispositions pour des porteurs encore en file quand le receveur est détruit
+    let (tx, rx) = std::sync::mpsc::channel::<OutCarrier>();
+    let out = Out(tx, queue.clone());
+    for i in 0..3 {
+        out.send(Response::Pong.to_frame(0, 10 + i)).unwrap();
+    }
+    drop(rx);
+    assert_eq!(OUT_ABANDONED_QUEUED.load(Ordering::SeqCst), before + 4, "3 porteurs en file détruits avec le canal : 3 abandons");
+}

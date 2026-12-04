@@ -6027,6 +6027,43 @@ mod c25c_lost_response_tests {
         assert_ne!(err.code, ErrorCode::Internal);
     }
 
+    /// D416 : perte de réponse après admission d'une commande à effet. L'appelant reçoit `Internal` indéterminé alors que l'effet
+    /// EXISTE (oracle indépendant : `get`) : le classement « indéterminé » est donc nécessaire, « non exécuté » serait faux.
+    /// Contrôle de non-admission : moteur arrêté avant le transfert -> `ShuttingDown` non exécuté ET effet absent après redémarrage
+    /// sur le même répertoire (durabilité strict). Les compteurs de callbacks ne servent pas d'oracle.
+    #[test]
+    fn d416_lost_response_after_admission_effect_exists_and_non_admission_effect_absent() {
+        let dir = std::env::temp_dir().join(format!("d416_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let mut cfg = solid_engine_core::config::Config::default();
+        cfg.engine.shards = 1;
+        cfg.storage.durability = solid_engine_core::config::Durability::Strict;
+        cfg.storage.data_dir = Some(dir.to_string_lossy().into_owned());
+        let req = |id: u128| PushRequest { job_id: id, channel_id: 1, priority: 0, max_attempts: 3, delay_ms: 0, partition_key: vec![], payload: vec![1] };
+        let e = Engine::start(cfg.clone()).unwrap();
+        let r: Result<AutoPush> = e.call(0, |reply| {
+            drop(reply);
+            Cmd::Push(req(11), false, Reply::new(|_| {}))
+        });
+        let Err(err) = r else { panic!("réponse perdue attendue") };
+        assert_eq!((err.code, err.is_not_executed()), (ErrorCode::Internal, false));
+        let t = Instant::now();
+        while e.get(11).is_err() && t.elapsed() < Duration::from_secs(5) {
+            std::thread::sleep(Duration::from_millis(2));
+        }
+        assert!(e.get(11).is_ok(), "l'effet existe malgré l'erreur indéterminée");
+        e.shutdown();
+        let err = e.push(req(12)).expect_err("moteur arrêté");
+        assert_eq!(err.code, ErrorCode::ShuttingDown);
+        assert!(err.is_not_executed());
+        drop(e);
+        let e2 = Engine::start(cfg).unwrap();
+        assert!(e2.get(11).is_ok(), "effet admis durable après redémarrage");
+        assert!(matches!(e2.get(12), Err(ref x) if x.code == ErrorCode::NotFound), "non-admission : effet absent démontré");
+        e2.shutdown();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
     // ---- C3 : annulation arbitrée par le shard, attentes bornées ----
 
     static C3_SERIAL: Mutex<()> = Mutex::new(());
