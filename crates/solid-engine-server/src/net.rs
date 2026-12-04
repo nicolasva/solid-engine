@@ -703,6 +703,21 @@ fn serve_connection<R: Read, W: Write + Send + 'static>(
                     let _ = out.send(resp.to_frame(ty, id));
                 });
             }
+            // D458 : attentes qui bloquaient le thread de lecture (EOF inobservable) ; désormais sous la porte d'annulation.
+            Ok(Request::ClaimBatch { channel_id, lease_ms, max, wait_ms }) if wait_ms > 0 && max > 0 => {
+                let max = max.min(MAX_BATCH) as usize;
+                let g = gate.clone();
+                spawn_gated_wait(&engine, &out, &in_flight, ty, id, move |e| e.claim_batch_wait_gated(channel_id, lease_ms, max, wait_ms, Some(g)).map(Response::ClaimBatch));
+            }
+            Ok(Request::ClaimBatchExact { channel, lease_ms, max, wait_ms }) if wait_ms > 0 && max > 0 => {
+                let max = max.min(MAX_BATCH) as usize;
+                let g = gate.clone();
+                spawn_gated_wait(&engine, &out, &in_flight, ty, id, move |e| e.claim_batch_wait_ref_gated(channel, lease_ms, max, wait_ms, Some(g)).map(Response::ClaimBatch));
+            }
+            Ok(Request::ClaimNextJobExact { channel, lease_ms, wait_ms }) if wait_ms > 0 => {
+                let g = gate.clone();
+                spawn_gated_wait(&engine, &out, &in_flight, ty, id, move |e| e.claim_ref_gated(channel, lease_ms, wait_ms, Some(g)).map(Response::Claim));
+            }
             Ok(req) => {
                 let _ = out.send(to_response(handle(&engine, req)).to_frame(ty, id));
             }
@@ -1149,6 +1164,22 @@ pub(crate) fn auth_step(expected: &[u8], authed: &mut bool, req: &Request) -> (R
             true,
         ),
     }
+}
+
+fn spawn_gated_wait(
+    engine: &Arc<Engine>,
+    out: &Out,
+    in_flight: &Arc<InFlight>,
+    ty: u8,
+    id: u64,
+    work: impl FnOnce(&Engine) -> Result<Response> + Send + 'static,
+) {
+    in_flight.acquire();
+    let (out, in_flight) = (out.clone(), in_flight.clone());
+    engine.spawn_wait(work, move |r| {
+        let _ = out.send(to_response(r).to_frame(ty, id));
+        in_flight.release();
+    });
 }
 
 fn to_response(r: Result<Response>) -> Response {

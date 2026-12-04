@@ -32,6 +32,16 @@ fn thread_census() -> String {
 
 #[test]
 fn c25_f1_disconnected_waiter_tcp() {
+    run(false);
+}
+
+/// D458 : attente `ClaimBatch` exécutée par le thread de la connexion classique (chemin `net::handle`).
+#[test]
+fn c25_f1_disconnected_batch_waiter_tcp() {
+    run(true);
+}
+
+fn run(batch: bool) {
     let mut cfg = Config::default();
     cfg.server.tcp_addr = Some("127.0.0.1:0".into());
     if let Some(n) = std::env::var("C25_SHARDS").ok().and_then(|v| v.parse().ok()) {
@@ -43,11 +53,17 @@ fn c25_f1_disconnected_waiter_tcp() {
     let server = Server::start(cfg).unwrap();
     let addr = server.tcp_addr().unwrap().to_string();
     let mut gone = TcpStream::connect(&addr).unwrap();
-    write_frame(&mut gone, &Request::ClaimNextJob { channel_id: 1, lease_ms: 400, wait_ms: 20_000 }.to_frame(1)).unwrap();
-    write_frame(&mut gone, &Request::Ping.to_frame(2)).unwrap();
-    gone.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
-    let f = read_frame(&mut gone, 1 << 20).unwrap();
-    assert_eq!(Response::decode(f.msg_type, &f.body).unwrap(), Response::Pong);
+    if batch {
+        write_frame(&mut gone, &Request::ClaimBatch { channel_id: 1, lease_ms: 400, max: 4, wait_ms: 20_000 }.to_frame(1)).unwrap();
+        // Pas de barrière Ping : un chemin synchrone ne répondrait pas avant la fin de l'attente.
+        std::thread::sleep(Duration::from_millis(300));
+    } else {
+        write_frame(&mut gone, &Request::ClaimNextJob { channel_id: 1, lease_ms: 400, wait_ms: 20_000 }.to_frame(1)).unwrap();
+        write_frame(&mut gone, &Request::Ping.to_frame(2)).unwrap();
+        gone.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+        let f = read_frame(&mut gone, 1 << 20).unwrap();
+        assert_eq!(Response::decode(f.msg_type, &f.body).unwrap(), Response::Pong);
+    }
     let census_before = thread_census();
     drop(gone);
     std::thread::sleep(Duration::from_millis(500));
@@ -64,7 +80,7 @@ fn c25_f1_disconnected_waiter_tcp() {
     }
     println!("C25-F1-CENSUS before_close={census_before} after_push={}", thread_census());
     println!(
-        "C25-F1-TCP shards={} reactors={:?} direct={} ghost_reservation_after_disconnect={ghost}",
+        "C25-F1-TCP batch={batch} shards={} reactors={:?} direct={} ghost_reservation_after_disconnect={ghost}",
         shards,
         std::env::var("SOLID_ENGINE_REACTORS").ok(),
         std::env::var("SOLID_ENGINE_REACTOR_DIRECT").is_ok()

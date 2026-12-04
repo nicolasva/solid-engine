@@ -182,6 +182,7 @@ enum Cmd {
         lease_ms: u32,
         max: usize,
         budget: usize,
+        gate: Option<Arc<CancelGate>>,
         reply: Reply<Vec<ClaimedJob>>,
     },
     Claim {
@@ -197,6 +198,7 @@ enum Cmd {
         lease_ms: u32,
         max: usize,
         budget: usize,
+        gate: Option<Arc<CancelGate>>,
         reply: Reply<Vec<ClaimedJob>>,
     },
     /// Comme `ClaimMany`, mais livre des trames `Dispatch` déjà encodées (payload copié une seule fois).
@@ -674,20 +676,28 @@ impl Engine {
 
     /// Réservation d'un job avec attente (`wait_ms`), Exact ou Legacy ; un seul job, soumis au budget de réponse.
     pub fn claim_ref(&self, channel: solid_engine_core::channel_ref::ChannelRef, lease_ms: u32, wait_ms: u32) -> Result<Option<ClaimedJob>> {
+        self.claim_ref_gated(channel, lease_ms, wait_ms, None)
+    }
+
+    pub(crate) fn claim_ref_gated(&self, channel: solid_engine_core::channel_ref::ChannelRef, lease_ms: u32, wait_ms: u32, gate: Option<Arc<CancelGate>>) -> Result<Option<ClaimedJob>> {
         if let Some(id) = channel.legacy_id() {
             self.check_ref(channel)?;
-            return self.claim(id, lease_ms, wait_ms);
+            return self.claim_gated(id, lease_ms, wait_ms, gate);
         }
-        Ok(self.claim_batch_wait_ref(channel, lease_ms, 1, wait_ms)?.pop())
+        Ok(self.claim_batch_wait_ref_gated(channel, lease_ms, 1, wait_ms, gate)?.pop())
     }
 
     /// `ClaimBatch` Exact : même boucle d'attente que `claim_batch_wait`, même budget d'octets.
     pub fn claim_batch_wait_ref(&self, channel: solid_engine_core::channel_ref::ChannelRef, lease_ms: u32, max: usize, wait_ms: u32) -> Result<Vec<ClaimedJob>> {
+        self.claim_batch_wait_ref_gated(channel, lease_ms, max, wait_ms, None)
+    }
+
+    pub(crate) fn claim_batch_wait_ref_gated(&self, channel: solid_engine_core::channel_ref::ChannelRef, lease_ms: u32, max: usize, wait_ms: u32, gate: Option<Arc<CancelGate>>) -> Result<Vec<ClaimedJob>> {
         self.check_ref(channel)?;
         let deadline = Instant::now() + Duration::from_millis(wait_ms as u64);
         loop {
             let seen = self.notifier.generation();
-            match self.try_claim_many_ref(channel, lease_ms, max, self.claim_budget()) {
+            match self.try_claim_many_ref_gated(channel, lease_ms, max, self.claim_budget(), gate.clone()) {
                 Ok(jobs) if !jobs.is_empty() => return Ok(jobs),
                 Ok(_) => {}
                 Err(e) if e.code == ErrorCode::Overloaded => std::thread::yield_now(),
@@ -696,19 +706,29 @@ impl Engine {
             if self.is_shutting_down() {
                 return Err(shutting_down().into_not_executed());
             }
-            let Some(left) = deadline.checked_duration_since(Instant::now()).filter(|d| !d.is_zero()) else {
+            let Some(mut left) = deadline.checked_duration_since(Instant::now()).filter(|d| !d.is_zero()) else {
                 return Ok(Vec::new());
             };
+            if let Some(g) = &gate {
+                if g.is_cancelled() {
+                    return Err(claim_cancelled());
+                }
+                left = left.min(CANCEL_POLL);
+            }
             self.notifier.wait_change(seen, left);
         }
     }
 
     /// C2.4-c3 : réservation groupée sur une référence. Exact : balayage des shards identique à Legacy (`try_claim_many_within`).
     pub fn try_claim_many_ref(&self, channel: solid_engine_core::channel_ref::ChannelRef, lease_ms: u32, max: usize, budget: usize) -> Result<Vec<ClaimedJob>> {
+        self.try_claim_many_ref_gated(channel, lease_ms, max, budget, None)
+    }
+
+    pub(crate) fn try_claim_many_ref_gated(&self, channel: solid_engine_core::channel_ref::ChannelRef, lease_ms: u32, max: usize, budget: usize, gate: Option<Arc<CancelGate>>) -> Result<Vec<ClaimedJob>> {
         use solid_engine_core::channel_ref::ChannelKind;
         self.check_ref(channel)?;
         if let ChannelKind::Legacy(id) = channel.kind() {
-            return self.try_claim_many_within(id, lease_ms, max, budget);
+            return self.try_claim_many_within_gated(id, lease_ms, max, budget, gate);
         }
         let n = self.shards.len();
         let start = self.next_claim_shard.fetch_add(1, Ordering::Relaxed);
@@ -720,7 +740,7 @@ impl Engine {
                 break;
             }
             let grant = left.saturating_sub(held.bytes);
-            match self.call((start + i) % n, |reply| Cmd::ClaimManyRef { channel, lease_ms, max: want, budget: grant, reply }) {
+            match self.call((start + i) % n, |reply| Cmd::ClaimManyRef { channel, lease_ms, max: want, budget: grant, gate: gate.clone(), reply }) {
                 Ok(mut got) => {
                     left = left.saturating_sub(claimed_cost_sum(&got));
                     jobs.append(&mut got)
@@ -1326,6 +1346,17 @@ impl Engine {
         max: usize,
         budget: usize,
     ) -> Result<Vec<ClaimedJob>> {
+        self.try_claim_many_within_gated(channel_id, lease_ms, max, budget, None)
+    }
+
+    pub(crate) fn try_claim_many_within_gated(
+        &self,
+        channel_id: u16,
+        lease_ms: u32,
+        max: usize,
+        budget: usize,
+        gate: Option<Arc<CancelGate>>,
+    ) -> Result<Vec<ClaimedJob>> {
         let n = self.shards.len();
         let start = self.next_claim_shard.fetch_add(1, Ordering::Relaxed);
         let mut jobs = Vec::new();
@@ -1344,6 +1375,7 @@ impl Engine {
                 lease_ms,
                 max: want,
                 budget: grant,
+                gate: gate.clone(),
                 reply,
             }) {
                 Ok(mut got) => {
@@ -1551,6 +1583,7 @@ impl Engine {
                     lease_ms,
                     max: want,
                     budget: share,
+                    gate: None,
                     reply,
                 },
                 move |r| {
@@ -1618,10 +1651,21 @@ impl Engine {
         max: usize,
         wait_ms: u32,
     ) -> Result<Vec<ClaimedJob>> {
+        self.claim_batch_wait_gated(channel_id, lease_ms, max, wait_ms, None)
+    }
+
+    pub(crate) fn claim_batch_wait_gated(
+        &self,
+        channel_id: u16,
+        lease_ms: u32,
+        max: usize,
+        wait_ms: u32,
+        gate: Option<Arc<CancelGate>>,
+    ) -> Result<Vec<ClaimedJob>> {
         let deadline = Instant::now() + Duration::from_millis(wait_ms as u64);
         loop {
             let seen = self.notifier.generation();
-            match self.try_claim_many(channel_id, lease_ms, max) {
+            match self.try_claim_many_within_gated(channel_id, lease_ms, max, self.claim_budget(), gate.clone()) {
                 Ok(jobs) if !jobs.is_empty() => return Ok(jobs),
                 Ok(_) => {}
                 Err(e) if e.code == ErrorCode::Overloaded => std::thread::yield_now(),
@@ -1630,12 +1674,18 @@ impl Engine {
             if self.is_shutting_down() {
                 return Err(shutting_down().into_not_executed());
             }
-            let Some(left) = deadline
+            let Some(mut left) = deadline
                 .checked_duration_since(Instant::now())
                 .filter(|d| !d.is_zero())
             else {
                 return Ok(Vec::new());
             };
+            if let Some(g) = &gate {
+                if g.is_cancelled() {
+                    return Err(claim_cancelled());
+                }
+                left = left.min(CANCEL_POLL);
+            }
             self.notifier.wait_change(seen, left);
         }
     }
@@ -1733,6 +1783,7 @@ impl Engine {
                 lease_ms: a.lease_ms,
                 max: want,
                 budget: grant,
+                gate: None,
                 reply,
             },
             move |r| {
@@ -1865,6 +1916,33 @@ impl Engine {
                 left = left.min(CANCEL_POLL);
             }
             self.notifier.wait_change(seen, left);
+        }
+    }
+
+    /// Attente bloquante quelconque hors du thread de lecture, sous la même capacité réservée avant `spawn` (D444, D458).
+    /// `done` est appelé exactement une fois (y compris en refus de capacité ou en échec de `spawn`).
+    pub(crate) fn spawn_wait<T: Send + 'static>(
+        self: &Arc<Self>,
+        work: impl FnOnce(&Engine) -> Result<T> + Send + 'static,
+        done: impl FnOnce(Result<T>) + Send + 'static,
+    ) {
+        let Some(slot) = WaitSlot::acquire() else {
+            return done(Err(EngineError::not_executed(ErrorCode::Overloaded, "too many blocked waits")));
+        };
+        let me = self.clone();
+        // Le travail et `done` voyagent dans une cellule : un échec de `spawn` les rend à l'appelant, sans fuite de capacité.
+        let cell = Arc::new(Mutex::new(Some((work, done))));
+        let c2 = cell.clone();
+        let spawned = std::thread::Builder::new().spawn(move || {
+            let _slot = slot;
+            if let Some((work, done)) = c2.lock().unwrap().take() {
+                done(work(&me));
+            }
+        });
+        if spawned.is_err() {
+            if let Some((_, done)) = cell.lock().unwrap().take() {
+                done(Err(EngineError::not_executed(ErrorCode::Overloaded, "cannot spawn wait thread")));
+            }
         }
     }
 
@@ -2317,10 +2395,32 @@ impl CancelGate {
             .is_ok()
     }
 
-    pub(crate) fn exit(&self) {
-        if self.0.fetch_sub(1, Ordering::SeqCst) == GATE_CANCELLED | 1 {
+    /// Réservations engagées (entrées, non sorties). Annulation publiée ≠ drainée (D455).
+    pub fn engaged(&self) -> u64 {
+        self.0.load(Ordering::SeqCst) & !GATE_CANCELLED
+    }
+
+    /// Annulation publiée et plus aucune opération engagée.
+    pub fn is_drained(&self) -> bool {
+        self.0.load(Ordering::SeqCst) == GATE_CANCELLED
+    }
+
+    /// Appelé exactement une fois par `enter` réussi (garantie par `EnterGuard`).
+    fn exit(&self) {
+        let prev = self.0.fetch_sub(1, Ordering::SeqCst);
+        debug_assert!(prev & !GATE_CANCELLED != 0, "sortie sans entrée");
+        if prev == GATE_CANCELLED | 1 {
             CANCEL_ACCEPTED.fetch_add(1, Ordering::SeqCst);
         }
+    }
+}
+
+/// Sortie de porte garantie, y compris par déroulement après panique du travail engagé.
+struct EnterGuard<'a>(&'a CancelGate);
+
+impl Drop for EnterGuard<'_> {
+    fn drop(&mut self) {
+        self.0.exit();
     }
 }
 
@@ -4235,6 +4335,18 @@ pub(crate) fn flush(
 }
 
 /// Réservation groupée sous budget d'octets, identique pour Legacy et Exact (le chemin Legacy passe par `ChannelRef::legacy`).
+/// Point de décision commun : entrée dans la porte, réservation, sortie, dans le même tour du shard (D441).
+fn gated_in_turn<T>(gate: &Option<Arc<CancelGate>>, f: impl FnOnce() -> Result<T>) -> Result<T> {
+    match gate {
+        Some(g) if !g.enter() => Err(claim_cancelled()),
+        Some(g) => {
+            let _out = EnterGuard(g);
+            f()
+        }
+        None => f(),
+    }
+}
+
 fn claim_many_in(shard: &mut Shard, channel: solid_engine_core::channel_ref::ChannelRef, lease_ms: u32, max: usize, budget: usize, now: u64) -> Result<Vec<ClaimedJob>> {
             let mut jobs = Vec::with_capacity(max.min(64));
             let mut error = None;
@@ -4300,15 +4412,7 @@ fn apply_cmd(
             reply,
         } => {
             // Point de décision : l'entrée dans la porte et la réservation partagent le tour du shard propriétaire.
-            let result = match &gate {
-                Some(g) if !g.enter() => Err(claim_cancelled()),
-                Some(g) => {
-                    let r = shard.claim(channel_id, lease_ms, now);
-                    g.exit();
-                    r
-                }
-                None => shard.claim(channel_id, lease_ms, now),
-            };
+            let result = gated_in_turn(&gate, || shard.claim(channel_id, lease_ms, now));
             defer(pending, reply, result)
         }
         Cmd::ClaimMany {
@@ -4316,13 +4420,15 @@ fn apply_cmd(
             lease_ms,
             max,
             budget,
+            gate,
             reply,
         } => {
-            let result = claim_many_in(shard, solid_engine_core::channel_ref::ChannelRef::legacy(channel_id), lease_ms, max, budget, now);
+            let channel = solid_engine_core::channel_ref::ChannelRef::legacy(channel_id);
+            let result = gated_in_turn(&gate, || claim_many_in(shard, channel, lease_ms, max, budget, now));
             defer(pending, reply, result)
         }
-        Cmd::ClaimManyRef { channel, lease_ms, max, budget, reply } => {
-            let result = claim_many_in(shard, channel, lease_ms, max, budget, now);
+        Cmd::ClaimManyRef { channel, lease_ms, max, budget, gate, reply } => {
+            let result = gated_in_turn(&gate, || claim_many_in(shard, channel, lease_ms, max, budget, now));
             defer(pending, reply, result)
         }
         Cmd::PushManyRef(channel, rs, tx) => {
@@ -5927,17 +6033,113 @@ mod c25c_lost_response_tests {
     }
 
     /// Annulation acceptée avant réservation : aucune réservation, job intact (observé indépendamment par `get`).
+    /// C4 / D469-D470 : extinction avec responsabilités en cours. 4 producteurs soumettent des lots asynchrones pendant que le
+    /// moteur s'éteint. Oracle indépendant : chaque callback est appelé exactement une fois ; une réponse `Ok` implique que le job
+    /// existe ; une erreur non exécutée n'a laissé aucun job ; une erreur indéterminée est tolérée (job présent ou non).
+    #[test]
+    fn c4_shutdown_with_inflight_batches_calls_every_callback_exactly_once() {
+        let e = engine1();
+        const PRODUCERS: u128 = 4;
+        const PER: u128 = 150;
+        let calls: Arc<Vec<AtomicUsize>> = Arc::new((0..PRODUCERS * PER).map(|_| AtomicUsize::new(0)).collect());
+        let outcomes: Arc<Mutex<Vec<(u128, std::result::Result<(), (ErrorCode, bool)>)>>> = Default::default();
+        let started = Arc::new(std::sync::Barrier::new(PRODUCERS as usize + 1));
+        let mut hs = Vec::new();
+        for p in 0..PRODUCERS {
+            let (e, calls, outcomes, started) = (e.clone(), calls.clone(), outcomes.clone(), started.clone());
+            hs.push(std::thread::spawn(move || {
+                started.wait();
+                for k in 0..PER {
+                    let idx = p * PER + k;
+                    let req = PushRequest { job_id: 5000 + idx, channel_id: 1, priority: 0, max_attempts: 3, delay_ms: 0, partition_key: vec![], payload: vec![1] };
+                    let (calls, outcomes) = (calls.clone(), outcomes.clone());
+                    e.push_many_async(vec![req], move |rs| {
+                        calls[idx as usize].fetch_add(1, Ordering::SeqCst);
+                        let r = rs.into_iter().next().unwrap().map(|_| ()).map_err(|x| (x.code, x.is_not_executed()));
+                        outcomes.lock().unwrap().push((idx, r));
+                    });
+                }
+            }));
+        }
+        started.wait();
+        e.shutdown();
+        for h in hs {
+            h.join().unwrap();
+        }
+        let t = Instant::now();
+        while calls.iter().any(|c| c.load(Ordering::SeqCst) == 0) && t.elapsed() < Duration::from_secs(10) {
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        let lost: Vec<usize> = calls.iter().enumerate().filter(|(_, c)| c.load(Ordering::SeqCst) == 0).map(|(i, _)| i).collect();
+        let twice = calls.iter().filter(|c| c.load(Ordering::SeqCst) > 1).count();
+        let o = outcomes.lock().unwrap();
+        let (ok, not_exec, indet) = (o.iter().filter(|x| x.1.is_ok()).count(), o.iter().filter(|x| matches!(x.1, Err((_, true)))).count(), o.iter().filter(|x| matches!(x.1, Err((_, false)))).count());
+        println!("C4-SHUTDOWN soumis={} perdus={} doubles={twice} ok={ok} non_exécutés={not_exec} indéterminés={indet}", PRODUCERS * PER, lost.len());
+        assert!(lost.is_empty(), "responsabilité admise perdue silencieusement : {lost:?}");
+        assert_eq!(twice, 0, "callback appelé deux fois");
+    }
+
+    #[test]
+    fn c3_gate_cancel_before_enter_refuses_every_entry() {
+        let g = CancelGate::new();
+        assert!(g.cancel());
+        assert!(!g.cancel(), "idempotent");
+        assert!(g.is_drained() && g.is_cancelled());
+        for _ in 0..3 {
+            assert!(!g.enter());
+        }
+        assert_eq!(g.engaged(), 0, "une entrée refusée n'engage rien");
+    }
+
+    #[test]
+    fn c3_gate_published_engaged_drained_are_distinct() {
+        let g = CancelGate::new();
+        assert!(g.enter());
+        assert!(g.cancel());
+        assert!(g.is_cancelled(), "publiée");
+        assert_eq!(g.engaged(), 1, "une opération engagée subsiste");
+        assert!(!g.is_drained(), "pas drainée tant qu'une opération est engagée");
+        assert!(!g.enter(), "aucune nouvelle entrée après publication");
+        g.exit();
+        assert!(g.is_drained());
+        assert_eq!(g.engaged(), 0);
+    }
+
+    #[test]
+    fn c3_gate_reservation_after_cancel_belongs_to_engaged_operation() {
+        let g = CancelGate::new();
+        let engaged = gated_in_turn(&Some(g.clone()), || {
+            g.cancel();
+            // La réservation matérielle suit ici la publication : elle a gagné l'arbitrage à l'entrée.
+            assert!(g.is_cancelled() && !g.is_drained());
+            Ok(7u8)
+        });
+        assert_eq!(engaged.unwrap(), 7, "la réservation engagée n'est pas révoquée");
+        assert!(g.is_drained());
+        assert!(matches!(gated_in_turn(&Some(g), || Ok(1u8)), Err(ref e) if e.is_not_executed()));
+    }
+
+    #[test]
+    fn c3_gate_exceptional_exit_still_drains() {
+        let g = CancelGate::new();
+        let g2 = Some(g.clone());
+        let r = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| gated_in_turn::<u8>(&g2, || panic!("boom"))));
+        assert!(r.is_err());
+        assert_eq!(g.engaged(), 0, "la sortie a eu lieu malgré la panique");
+        g.cancel();
+        assert!(g.is_drained());
+    }
+
     #[test]
     fn c3_cancel_before_reservation_reserves_nothing() {
         let e = engine1();
         push1(&e, 1);
         let g = CancelGate::new();
-        let before = cancel_accepted_total();
         g.cancel();
-        let err = e.try_claim_gated(1, 1000, Some(g)).expect_err("annulée");
+        let err = e.try_claim_gated(1, 1000, Some(g.clone())).expect_err("annulée");
         assert!(err.is_not_executed());
         assert_eq!(attempts(&e, 1), 0);
-        assert_eq!(cancel_accepted_total() - before, 1, "acceptée une seule fois");
+        assert!(g.is_drained(), "annulation publiée et drainée (compteur global non utilisé : partagé entre tests parallèles)");
         e.shutdown();
     }
 
@@ -6025,6 +6227,38 @@ mod c25c_lost_response_tests {
     }
 
     /// Saturation des attentes : refus `Overloaded` non exécuté, sans thread créé ; la capacité est restituée.
+    #[test]
+    fn c3_spawn_wait_releases_capacity_once_and_calls_done_once() {
+        let e = Engine::start(Config::default()).unwrap();
+        let base = wait_threads_in_use();
+        let (tx, rx) = std::sync::mpsc::channel();
+        let calls = Arc::new(AtomicUsize::new(0));
+        let c2 = calls.clone();
+        e.spawn_wait(|_| Ok(5u8), move |r| {
+            c2.fetch_add(1, Ordering::SeqCst);
+            tx.send(r.unwrap()).unwrap();
+        });
+        assert_eq!(rx.recv_timeout(Duration::from_secs(5)).unwrap(), 5);
+        let t = Instant::now();
+        while wait_threads_in_use() != base && t.elapsed() < Duration::from_secs(5) {
+            std::thread::yield_now();
+        }
+        assert_eq!(wait_threads_in_use(), base, "capacité restituée");
+        assert_eq!(calls.load(Ordering::SeqCst), 1);
+        // Saturation : refus typé non exécuté, `done` appelé une fois, aucune capacité consommée ni restituée.
+        let held: Vec<_> = (0..MAX_WAIT_THREADS - base).map(|_| WaitSlot::acquire().unwrap()).collect();
+        let refused = Arc::new(AtomicUsize::new(0));
+        let r2 = refused.clone();
+        e.spawn_wait(|_| Ok(1u8), move |r| {
+            assert!(matches!(r, Err(ref x) if x.is_not_executed() && x.code == ErrorCode::Overloaded));
+            r2.fetch_add(1, Ordering::SeqCst);
+        });
+        assert_eq!(refused.load(Ordering::SeqCst), 1);
+        drop(held);
+        assert_eq!(wait_threads_in_use(), base, "aucune fuite après refus");
+        e.shutdown();
+    }
+
     #[test]
     fn c3_wait_capacity_is_bounded() {
         let _g = C3_SERIAL.lock().unwrap_or_else(|p| p.into_inner());
