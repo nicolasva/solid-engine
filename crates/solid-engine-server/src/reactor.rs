@@ -120,6 +120,12 @@ impl Prof {
     }
 }
 
+/// Addition de crédits sans repli silencieux : capacité maximale représentable `u64::MAX`, saturante (comme le chemin portable).
+/// Le compteur est une borne de stockage ; U ne dépasse jamais les crédits engagés (`min(unproven, rwant − consumed)`).
+fn add_saturating(a: &AtomicU64, n: u64) {
+    let _ = a.fetch_update(Ordering::AcqRel, Ordering::Acquire, |v| Some(v.saturating_add(n)));
+}
+
 struct Conn {
     stream: Stream,
     inbuf: Vec<u8>,
@@ -131,6 +137,8 @@ struct Conn {
     closing: bool,
     last_push_shard: Option<usize>,
     claims: u32,
+    /// Porte d'annulation des attentes de réservation, annulée dans `close` (C3).
+    gate: Arc<crate::engine::CancelGate>,
     authed: bool,
     /// Liaison Exact de la connexion (R12-1) : état local, jamais partagé.
     bound: bool,
@@ -647,6 +655,7 @@ impl Reactor {
                     closing: false,
                     last_push_shard: None,
                     claims: 0,
+                    gate: crate::engine::CancelGate::new(),
                     authed: !needs_auth,
                     bound: false,
                     sub: None,
@@ -657,6 +666,7 @@ impl Reactor {
 
     fn close(&mut self, id: u64) {
         if let Some(c) = self.conns.remove(&id) {
+            c.gate.cancel();
             unsafe { epoll_ctl(self.ep, CTL_DEL, c.stream.as_raw_fd(), std::ptr::null_mut()) };
             self.live.fetch_sub(1, Ordering::SeqCst);
             if let Some(d) = &self.direct {
@@ -681,6 +691,16 @@ impl Reactor {
             Ok(0) => {
                 c.closing = true;
                 c.pos = c.inbuf.len();
+                // Fermeture observée : demande d'annulation interne immédiate, sans attendre `inflight == 0` (C3, D440).
+                c.gate.cancel();
+                // Waiters du shard local : retirés dans le tour du propriétaire, avant `serve_waiters` ; aucune réservation
+                // n'est jamais faite pour eux après ce point. Les obligations transférées à d'autres shards ne sont pas révoquées ici.
+                if let Some(d) = &self.direct {
+                    let mut d = d.borrow_mut();
+                    let before = d.waiters.len();
+                    d.waiters.retain(|w| w.conn != id);
+                    c.inflight = c.inflight.saturating_sub(before - d.waiters.len());
+                }
             }
             Ok(n) => {
                 self.prof.cnt(3, n as u64);
@@ -806,7 +826,7 @@ impl Reactor {
                 Request::Credit { credits } => {
                     match &c.sub {
                         Some(s) => {
-                            s.st.credits.fetch_add(*credits as u64, Ordering::AcqRel);
+                            add_saturating(&s.st.credits, *credits as u64);
                         }
                         None => {
                             let e = EngineError::new(ErrorCode::BadRequest, "not subscribed");
@@ -1020,12 +1040,12 @@ impl Reactor {
                 }
                 c.inflight += 1;
                 let (e, shared) = (engine.clone(), shared.clone());
+                let gate = c.gate.clone();
                 let hint = c.last_push_shard.filter(|_| self.affinity && c.claims % 8 != 0);
                 let done = move |result: Result<Option<_>>| match result {
                     Ok(None) if wait_ms > 0 => {
-                        std::thread::spawn(move || {
-                            let resp = to_response(e.claim(channel_id, lease_ms, wait_ms).map(Response::Claim));
-                            shared.respond(id, resp.to_frame(ty, rid));
+                        e.spawn_claim_wait(channel_id, lease_ms, wait_ms, gate, move |r| {
+                            shared.respond(id, to_response(r.map(Response::Claim)).to_frame(ty, rid));
                         });
                     }
                     other => shared.respond(id, to_response(other.map(Response::Claim)).to_frame(ty, rid)),
@@ -1380,8 +1400,8 @@ fn dispatch_subs(
             // prouvé (U) restent engagés pour la durée de l'abonnement et ne sont jamais réattribués (D420, D421).
             let consumed = jobs.len() as u64;
             let unproven = (unproven as u64).min(rwant.saturating_sub(consumed));
-            st.credits.fetch_add(rwant - consumed - unproven, Ordering::AcqRel);
-            st.unproven.fetch_add(unproven, Ordering::AcqRel);
+            add_saturating(&st.credits, rwant - consumed - unproven);
+            add_saturating(&st.unproven, unproven);
             st.remote_empty.store(jobs.is_empty(), Ordering::Release);
             let delay = if error.is_some() { 1000 } else { REMOTE_RETRY_MS };
             st.retry_at.store(now_ms() + delay, Ordering::Release);
@@ -1523,6 +1543,7 @@ mod tests {
                 closing: false,
                 last_push_shard: None,
                 claims: 0,
+                gate: crate::engine::CancelGate::new(),
                 authed: true,
                 bound: false,
                 sub: Some(Sub { channel_id: 1, lease_ms: 60_000, rid: 7, st: st.clone() }),
@@ -1631,6 +1652,42 @@ mod tests {
         assert_eq!(a + u + ids.len() as u64, 10, "B = A + E + C + U (E = 0 en fin de balayage)");
         assert!(a + reserved <= 10 - u + reserved && a <= 10 - reserved, "crédits restitués {a} + réservations {reserved} ne peuvent excéder 10");
         assert!(!r.st.remote_busy.load(Ordering::SeqCst));
+    }
+
+    /// D438 : l'abonnement est fermé alors qu'une réservation distante est en vol ; sa complétion tardive, indéterminée,
+    /// n'affecte ni ne crédite un nouvel abonnement. Les 3 réservations survivent à la destruction du compteur local.
+    #[test]
+    fn late_indeterminate_completion_after_subscription_close_is_isolated_c2() {
+        let mut r = SubRig::new(10);
+        r.push_s1(3);
+        r.dispatch();
+        let old = r.st.clone();
+        assert_eq!(old.credits.load(Ordering::SeqCst), 0, "E = 10 engagés avant la fermeture");
+        r.conns.remove(&1);
+        r.subs.clear();
+        let fresh = Arc::new(SubState {
+            credits: AtomicU64::new(10),
+            unproven: AtomicU64::new(0),
+            remote_busy: AtomicBool::new(false),
+            remote_empty: AtomicBool::new(false),
+            remote_gen: AtomicU64::new(0),
+            retry_at: AtomicU64::new(0),
+        });
+        r.serve_s1_unknown();
+        let reserved = (1001..=1003u128).filter(|id| r.s1.get(*id, now_ms()).unwrap().attempts > 0).count();
+        println!("C2-CLOSE ancien A={} U={} ; nouveau A={} U={} ; réservations survivantes={reserved}", old.credits.load(Ordering::SeqCst), old.unproven.load(Ordering::SeqCst), fresh.credits.load(Ordering::SeqCst), fresh.unproven.load(Ordering::SeqCst));
+        assert_eq!((old.credits.load(Ordering::SeqCst), old.unproven.load(Ordering::SeqCst)), (0, 10), "aucune restitution sans preuve");
+        assert_eq!((fresh.credits.load(Ordering::SeqCst), fresh.unproven.load(Ordering::SeqCst)), (10, 0), "nouvel abonnement intact");
+        assert_eq!(reserved, 3, "les réservations restent portées par le shard (état Claimed, lease)");
+    }
+
+    #[test]
+    fn credit_additions_saturate_without_wrap_c2() {
+        let a = AtomicU64::new(u64::MAX - 1);
+        add_saturating(&a, 5);
+        assert_eq!(a.load(Ordering::SeqCst), u64::MAX);
+        add_saturating(&a, 1);
+        assert_eq!(a.load(Ordering::SeqCst), u64::MAX);
     }
 
     /// Contrôle : non-exécution prouvée (S1 saturée) : restitution intégrale, U = 0 (comportement inchangé).
