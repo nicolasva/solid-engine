@@ -126,6 +126,15 @@ fn add_saturating(a: &AtomicU64, n: u64) {
     let _ = a.fetch_update(Ordering::AcqRel, Ordering::Acquire, |v| Some(v.saturating_add(n)));
 }
 
+/// Règlement des crédits d'une réservation distante terminée (ledger B = A + E + C + U + T) : `rwant` crédits engagés, `consumed`
+/// jobs livrés, `unproven` bornés par `rwant − consumed` (garde défensive : précondition établie par `claim_many_step`).
+/// Seule la non-consommation démontrée est restituée à A ; U est conservé, jamais réattribué (D420, D421).
+fn settle_credits(st: &SubState, rwant: u64, consumed: u64, unproven: usize) {
+    let unproven = (unproven as u64).min(rwant.saturating_sub(consumed));
+    add_saturating(&st.credits, rwant - consumed - unproven);
+    add_saturating(&st.unproven, unproven);
+}
+
 struct Conn {
     stream: Stream,
     inbuf: Vec<u8>,
@@ -1368,6 +1377,7 @@ fn dispatch_subs(
             continue;
         }
         let (st, channel_id, lease_ms, rid) = (sub.st.clone(), sub.channel_id, sub.lease_ms, sub.rid);
+        let gate = c.gate.clone();
         let credits = st.credits.load(Ordering::Acquire);
         if credits == 0 {
             continue;
@@ -1423,7 +1433,7 @@ fn dispatch_subs(
         hungry.store(true, Ordering::Release);
         st.credits.fetch_sub(rwant, Ordering::AcqRel);
         let (shared, st) = (shared.clone(), st.clone());
-        engine.claim_many_async(channel_id, lease_ms, rwant as usize, index, move |res, unproven| {
+        engine.claim_many_async_gated(channel_id, lease_ms, rwant as usize, index, Some(gate), move |res, unproven| {
             let (jobs, error) = match res {
                 Ok(jobs) => (jobs, None),
                 Err(e) => (Vec::new(), Some(e)),
@@ -1431,9 +1441,7 @@ fn dispatch_subs(
             // Ledger B = A + E + C + U : seule la non-consommation démontrée est restituée. Les crédits dont l'effet n'est pas
             // prouvé (U) restent engagés pour la durée de l'abonnement et ne sont jamais réattribués (D420, D421).
             let consumed = jobs.len() as u64;
-            let unproven = (unproven as u64).min(rwant.saturating_sub(consumed));
-            add_saturating(&st.credits, rwant - consumed - unproven);
-            add_saturating(&st.unproven, unproven);
+            settle_credits(&st, rwant, consumed, unproven);
             st.remote_empty.store(jobs.is_empty(), Ordering::Release);
             let delay = if error.is_some() { 1000 } else { REMOTE_RETRY_MS };
             st.retry_at.store(now_ms() + delay, Ordering::Release);
@@ -1720,6 +1728,93 @@ mod tests {
         assert_eq!(retire_waiters(&mut v, 1), 2);
         assert_eq!(v.iter().map(|x| (x.conn, x.rid)).collect::<Vec<_>>(), vec![(2, 11), (3, 13)]);
         assert_eq!(retire_waiters(&mut v, 1), 0, "pas de seconde restitution");
+    }
+
+    fn fresh_state(a: u64) -> SubState {
+        SubState {
+            credits: AtomicU64::new(a),
+            unproven: AtomicU64::new(0),
+            remote_busy: AtomicBool::new(false),
+            remote_empty: AtomicBool::new(false),
+            remote_gen: AtomicU64::new(0),
+            retry_at: AtomicU64::new(0),
+        }
+    }
+
+    /// D550/D551 : contrat. `u64::MAX` borne chacun des compteurs de STOCKAGE (A, U) séparément, pas la capacité totale B, qui n'existe
+    /// que comme grandeur de preuve (u128). T = crédits acceptés puis définitivement retirés par saturation à la restitution ; les crédits
+    /// refusés à l'octroi (A saturé) ne sont jamais acceptés donc hors de B. Oracle en u128, T prédit par la formule max(0, avant + x − MAX)
+    /// calculée AVANT l'opération (jamais déduit de l'état final) ; identité B = A + E + C + U + T vérifiée à chaque pas.
+    /// Les crédits non prouvés > `rwant − consumed` (hors précondition) exercent la garde R3 sans voie de production artificielle.
+    #[test]
+    fn credit_ledger_identity_with_saturation_truncation_u128_model_c25d() {
+        let max = u64::MAX as u128;
+        let st = fresh_state(u64::MAX - 1000);
+        let (mut b, mut e, mut c, mut t, mut refused) = (max - 1000, 0u128, 0u128, 0u128, 0u128);
+        let mut outstanding: Vec<u64> = Vec::new();
+        let mut x = 0x9E37_79B9_7F4A_7C15u64;
+        let mut next = move || {
+            x ^= x << 13;
+            x ^= x >> 7;
+            x ^= x << 17;
+            x
+        };
+        let (mut trunc_events, mut refused_events, mut guard_events) = (0u32, 0u32, 0u32);
+        for _ in 0..50_000 {
+            let a0 = st.credits.load(Ordering::SeqCst) as u128;
+            let u0 = st.unproven.load(Ordering::SeqCst) as u128;
+            match next() % 3 {
+                0 => {
+                    let n = next() % 5000;
+                    let accepted = (max - a0).min(n as u128);
+                    add_saturating(&st.credits, n);
+                    b += accepted;
+                    refused += n as u128 - accepted;
+                    refused_events += (accepted < n as u128) as u32;
+                }
+                1 => {
+                    let rwant = (a0.min(256)) as u64;
+                    if rwant > 0 {
+                        st.credits.fetch_sub(rwant, Ordering::AcqRel);
+                        e += rwant as u128;
+                        outstanding.push(rwant);
+                    }
+                }
+                _ => {
+                    let Some(rwant) = outstanding.pop() else { continue };
+                    let consumed = next() % (rwant + 1);
+                    let slack = rwant - consumed;
+                    let guarded = next() % 8 == 0;
+                    let unproven_in = if guarded { slack + 1 + next() % 300 } else { next() % (slack + 1) };
+                    let u_eff = (unproven_in as u128).min(slack as u128);
+                    guard_events += (unproven_in as u128 > slack as u128) as u32;
+                    let returned = rwant as u128 - consumed as u128 - u_eff;
+                    let t_a = (a0 + returned).saturating_sub(max);
+                    let t_u = (u0 + u_eff).saturating_sub(max);
+                    settle_credits(&st, rwant, consumed, unproven_in as usize);
+                    e -= rwant as u128;
+                    c += consumed as u128;
+                    t += t_a + t_u;
+                    trunc_events += (t_a + t_u > 0) as u32;
+                }
+            }
+            let (a, u) = (st.credits.load(Ordering::SeqCst) as u128, st.unproven.load(Ordering::SeqCst) as u128);
+            assert_eq!(b, a + e + c + u + t, "B = A + E + C + U + T rompu (B={b} A={a} E={e} C={c} U={u} T={t})");
+        }
+        println!("C25D-LEDGER pas=50000 B={b} T={t} refusés_à_l_octroi={refused} troncatures={trunc_events} octrois_saturés={refused_events} garde_R3_exercée={guard_events}");
+        assert!(trunc_events > 0 && refused_events > 0 && guard_events > 0, "les trois frontières doivent être activées");
+    }
+
+    /// D552 : témoin ciblé de la garde R3 sur la fonction de règlement : un `unproven` hors précondition est borné à `rwant − consumed`,
+    /// sans sous-débordement de la restitution ni dépassement de U au-delà des crédits engagés.
+    #[test]
+    fn settle_credits_clamps_excessive_unproven_without_underflow_c25d() {
+        let st = fresh_state(0);
+        settle_credits(&st, 10, 3, 1_000_000);
+        assert_eq!((st.credits.load(Ordering::SeqCst), st.unproven.load(Ordering::SeqCst)), (0, 7));
+        let st = fresh_state(0);
+        settle_credits(&st, 10, 3, 2);
+        assert_eq!((st.credits.load(Ordering::SeqCst), st.unproven.load(Ordering::SeqCst)), (5, 2));
     }
 
     #[test]

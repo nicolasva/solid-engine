@@ -139,6 +139,8 @@ fn o() -> O {
 /// Invariants communs, vérifiés après l'arrêt complet du moteur.
 fn clean(b: O, tag: &str) {
     let a = o();
+    // Activation observable (C2.5-d, D546) : un témoin à transferred=0 ne qualifie pas la récupération.
+    println!("ACT {tag} transferred={} recovered={} unowned={} transfer_failed={}", a.transferred - b.transferred, a.recovered - b.recovered, a.unowned - b.unowned, a.transfer_failed - b.transfer_failed);
     assert_eq!(a.from_drop - b.from_drop, 0, "{tag}: callback depuis Drop");
     assert_eq!(a.while_panicking - b.while_panicking, 0, "{tag}: callback pendant unwind");
     assert_eq!(a.orphans_lost - b.orphans_lost, 0, "{tag}: Orphans perdu");
