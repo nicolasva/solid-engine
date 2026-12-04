@@ -350,7 +350,7 @@ impl ChannelRegistry {
         fault("rec_write")?;
         f.write_all(&rec)?;
         fault("rec_sync")?;
-        f.sync_all()?;
+        crate::testfault::sync_record(f)?;
         fault("after_sync")?;
         Ok(())
     }
