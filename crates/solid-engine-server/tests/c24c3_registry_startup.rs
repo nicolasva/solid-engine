@@ -78,3 +78,35 @@ fn legacy_directory_keeps_working_without_registry_marker() {
     e.shutdown();
     let _ = std::fs::remove_dir_all(&root);
 }
+
+#[test]
+fn resolve_channel_is_durable_bijective_and_survives_restart() {
+    let root = tmp("resolve");
+    let e = Engine::start(cfg(&root)).unwrap();
+    assert!(e.resolve_channel("billing", false).is_err(), "résolution seule : jamais de création");
+    let a = e.resolve_channel("billing", true).unwrap();
+    let b = e.resolve_channel("emails", true).unwrap();
+    assert_ne!(a, b);
+    assert_eq!(e.resolve_channel("billing", true).unwrap(), a, "idempotent");
+    assert_eq!(e.resolve_channel("billing", false).unwrap(), a);
+    assert!(e.resolve_channel("", true).is_err(), "nom invalide refusé");
+    e.shutdown();
+    drop(e);
+    let e2 = Engine::start(cfg(&root)).unwrap();
+    assert_eq!(e2.resolve_channel("billing", false).unwrap(), a);
+    assert_eq!(e2.resolve_channel("emails", false).unwrap(), b);
+    let c = e2.resolve_channel("third", true).unwrap();
+    assert!(c != a && c != b, "aucun identifiant réutilisé");
+    e2.shutdown();
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+#[test]
+fn resolve_channel_is_refused_in_memory_mode() {
+    let mut c = Config::default();
+    c.engine.shards = 1;
+    c.storage.durability = Durability::Memory;
+    let e = Engine::start(c).unwrap();
+    assert!(e.resolve_channel("x", true).is_err() && e.channel_registry().is_none());
+    e.shutdown();
+}

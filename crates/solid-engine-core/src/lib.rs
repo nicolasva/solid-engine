@@ -314,6 +314,23 @@ pub fn shard_for(channel_id: u16, partition_key: &[u8], shard_count: usize) -> u
     (stable_hash(channel_id, partition_key) % shard_count as u64) as usize
 }
 
+/// C2.4-c3 / D130 : routage par référence. Legacy : strictement `shard_for` (placement historique inchangé). Exact : hash FNV-1a
+/// séparé par domaine (octet de tag, identifiant 31 bits, clé) ; deux identités distinctes peuvent partager un shard (collision de
+/// placement) sans jamais fusionner : l'identité reste portée par la `ChannelRef` stockée avec le job, pas par le shard.
+pub fn shard_for_ref(channel: channel_ref::ChannelRef, partition_key: &[u8], shard_count: usize) -> usize {
+    match channel.kind() {
+        channel_ref::ChannelKind::Legacy(id) => shard_for(id, partition_key, shard_count),
+        channel_ref::ChannelKind::Exact(id) => {
+            let mut h: u64 = 0xcbf29ce484222325;
+            for b in [0xE1u8].iter().chain(id.to_le_bytes().iter()).chain(partition_key) {
+                h ^= *b as u64;
+                h = h.wrapping_mul(0x100000001b3);
+            }
+            (h % shard_count as u64) as usize
+        }
+    }
+}
+
 /// Nombre maximal de shards adressables (`shard_id` tient dans un `u16`).
 pub const MAX_SHARDS: usize = 1 << 16;
 

@@ -581,6 +581,23 @@ impl Engine {
         self.registry.as_ref()
     }
 
+    /// C2.4-c3 / D131 : résolution ou création durable d'un nom de channel Exact. Chemin froid, hors Push/Claim/Ack : le verrou
+    /// du registre n'est jamais pris par une commande de job. Le retour n'a lieu qu'après la preuve de persistance
+    /// (marqueur META, en-tête et enregistrement CHANNELS synchronisés) ; en Memory ou sans registre : refus explicite.
+    pub fn resolve_channel(&self, name: &str, create: bool) -> std::result::Result<solid_engine_core::channel_ref::ChannelRef, EngineError> {
+        use solid_engine_storage::channels::{ChannelError, Resolved};
+        let reg = self.registry.as_ref().ok_or_else(|| EngineError::new(ErrorCode::BadRequest, "channels Exact indisponibles (pas de stockage durable)"))?;
+        if !create {
+            return reg.lookup(name).ok_or_else(|| EngineError::new(ErrorCode::NotFound, format!("channel {name:?} inconnu")));
+        }
+        match reg.resolve_or_create(name) {
+            Ok(Resolved::Created(r)) | Ok(Resolved::Existing(r)) => Ok(r),
+            Err(e @ (ChannelError::QuotaExhausted { .. } | ChannelError::IdSpaceExhausted)) => Err(EngineError::new(ErrorCode::Overloaded, e.to_string())),
+            Err(ChannelError::Name(e)) => Err(EngineError::new(ErrorCode::BadRequest, format!("{e:?}"))),
+            Err(e) => Err(EngineError::new(ErrorCode::Internal, e.to_string())),
+        }
+    }
+
     pub fn start(cfg: Config) -> std::result::Result<Arc<Self>, String> {
         let cap = std::env::var("SOLID_ENGINE_WAL_CAPACITY_BYTES").ok().and_then(|v| v.parse::<u64>().ok());
         Self::start_with_capacity(cfg, cap)
