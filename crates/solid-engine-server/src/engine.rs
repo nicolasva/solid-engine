@@ -6248,6 +6248,93 @@ mod c25c_lost_response_tests {
         e.shutdown();
     }
 
+    fn engine2_with_jobs() -> Arc<Engine> {
+        let mut cfg = solid_engine_core::config::Config::default();
+        cfg.engine.shards = 2;
+        let e = Engine::start(cfg).unwrap();
+        for id in 1..=64u128 {
+            push1(&e, id);
+        }
+        e
+    }
+
+    fn claim_cmd(g: &Arc<CancelGate>) -> (Cmd, std::sync::mpsc::Receiver<Result<Option<ClaimedJob>>>) {
+        let (tx, rx) = std::sync::mpsc::channel();
+        let reply = Reply::new(move |r| {
+            let _ = tx.send(r);
+        });
+        (Cmd::Claim { channel_id: 1, lease_ms: 60_000, gate: Some(g.clone()), reply }, rx)
+    }
+
+    fn total_attempts(e: &Engine) -> u32 {
+        (1..=64u128).map(|id| attempts(e, id)).sum()
+    }
+
+    /// D482 : même porte sur deux shards. S0 : engagement avant publication -> réservation préservée. S1 : commande TRANSFÉRÉE
+    /// (try_send accepté, donc admission causalement antérieure à l'annulation) mais exécutée après publication -> entrée refusée, aucune
+    /// réservation. Oracle indépendant : somme des tentatives (`get`) = 1 ; pas de révocation rétroactive de S0.
+    #[test]
+    fn c3_multishard_transferred_before_cancel_engaged_after_publication_is_refused() {
+        let _s = C3_SERIAL.lock().unwrap_or_else(|p| p.into_inner());
+        let e = engine2_with_jobs();
+        let g = CancelGate::new();
+        let (c0, rx0) = claim_cmd(&g);
+        assert!(e.shards[0].try_send(c0).is_ok());
+        let j0 = rx0.recv_timeout(Duration::from_secs(5)).unwrap().unwrap().expect("S0 réserve avant publication");
+        let stall = e.stall_shard(1);
+        stall.wait_started();
+        let (c1, rx1) = claim_cmd(&g);
+        assert!(e.shards[1].try_send(c1).is_ok(), "transfert accepté avant l'annulation");
+        assert!(g.cancel(), "publication après le transfert");
+        assert_eq!(g.engaged(), 0);
+        stall.release();
+        let r1 = rx1.recv_timeout(Duration::from_secs(5)).expect("réponse unique");
+        assert!(r1.expect_err("entrée refusée après publication").is_not_executed());
+        assert_eq!(attempts(&e, j0.job_id), 1, "la réservation engagée avant publication n'est pas révoquée");
+        assert_eq!(total_attempts(&e), 1, "aucune réservation sur S1");
+        assert!(g.is_drained());
+        e.shutdown();
+    }
+
+    /// D483 : l'annulation est un `fetch_or` indépendant des files : publiable quand la file d'un shard est saturée (`Overloaded`).
+    /// Les obligations déjà transférées dans la file saturée sont refusées à l'exécution ; la commande refusée à l'admission reste
+    /// non exécutée ; aucune capacité d'attente n'est consommée. Hypothèse de progression : le shard finit par se débloquer.
+    #[test]
+    fn c3_cancel_publishable_while_shard_queue_saturated() {
+        let _s = C3_SERIAL.lock().unwrap_or_else(|p| p.into_inner());
+        let e = engine2_with_jobs();
+        let g = CancelGate::new();
+        let stall = e.stall_shard(1);
+        stall.wait_started();
+        let mut queued = Vec::new();
+        loop {
+            let (c, rx) = claim_cmd(&g);
+            match e.shards[1].try_send(c) {
+                Ok(()) => queued.push(rx),
+                Err(TrySendError::Full(c)) => {
+                    let err = EngineError::not_executed(ErrorCode::Overloaded, "shard mailbox is full");
+                    refuse_cmd(c, &err);
+                    break;
+                }
+                Err(_) => panic!("file déconnectée"),
+            }
+            assert!(queued.len() < 1_000_000, "saturation non atteinte");
+        }
+        let n = queued.len();
+        assert!(g.cancel(), "publication possible file saturée");
+        assert!(g.is_cancelled() && g.is_drained());
+        let sat = e.try_claim_gated(1, 60_000, Some(g.clone())).expect_err("annulée : refus d'entrée");
+        assert!(sat.is_not_executed());
+        assert_eq!(wait_threads_in_use(), 0, "aucune capacité d'attente consommée");
+        stall.release();
+        for rx in queued {
+            let r = rx.recv_timeout(Duration::from_secs(10)).expect("une réponse par obligation transférée");
+            assert!(r.expect_err("refusée à l'exécution").is_not_executed());
+        }
+        assert_eq!(total_attempts(&e), 0, "aucune réservation malgré {n} obligations transférées");
+        e.shutdown();
+    }
+
     /// F-1 sans réseau : une attente bloquée est libérée par l'annulation, puis un job poussé ensuite n'est jamais réservé.
     #[test]
     fn c3_blocked_wait_released_and_no_ghost_reservation() {
