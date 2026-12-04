@@ -24,9 +24,12 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Instant;
 
+pub mod channels;
 pub mod dirsync;
 pub mod engine_gen;
 pub mod incarnation;
+pub mod meta;
+pub(crate) mod testfault;
 use dirsync::DirSyncClock;
 use solid_engine_core::capacity::SyncProof;
 
@@ -187,7 +190,7 @@ pub fn lock_data_dir(dir: &Path, shard_count: usize) -> Result<DataDirLock, Stor
     let meta = dir.join("META");
     let expected = format!("format={FORMAT_VERSION}\nshards={shard_count}\n");
     match fs::read_to_string(&meta) {
-        Ok(found) if found == expected => {}
+        Ok(found) if meta::classify(&found, shard_count).is_some() => {}
         Ok(found) => {
             return corrupt(format!(
                 "META mismatch (found {:?}, expected {:?}): changing the shard count requires a migration",
