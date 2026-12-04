@@ -1,0 +1,80 @@
+//! C2.4-c3 / D128 : le serveur branche le registre CHANNELS validé sur la recovery de chaque shard.
+//! Témoins de logique sur répertoires de test ; aucune qualification physique.
+use solid_engine_core::channel_ref::ChannelRef;
+use solid_engine_core::config::{Config, Durability};
+use solid_engine_core::*;
+use solid_engine_server::Engine;
+use solid_engine_storage::channels::{ChannelRegistry, Resolved};
+use solid_engine_storage::{lock_data_dir, recover_shard_durable_exact, ExactValidator};
+use std::path::PathBuf;
+use std::sync::Arc;
+
+fn tmp(tag: &str) -> PathBuf {
+    let p = std::env::temp_dir().join(format!("se-c3reg-{tag}-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&p);
+    std::fs::create_dir_all(&p).unwrap();
+    p
+}
+
+fn cfg(root: &PathBuf) -> Config {
+    let mut c = Config::default();
+    c.engine.shards = 1;
+    c.storage.durability = Durability::Strict;
+    c.storage.data_dir = Some(root.to_string_lossy().into());
+    c
+}
+
+fn req(id: u128) -> PushRequest {
+    PushRequest { job_id: id, channel_id: 0, priority: 0, max_attempts: 2, delay_ms: 0, partition_key: b"k".to_vec(), payload: vec![1; 5] }
+}
+
+/// Écrit un WAL shard-0 contenant des PushExact vers les canaux 1 et `extra`, avec un registre publiant `published` noms.
+fn build(root: &PathBuf, published: &[&str], extra: u32) {
+    let lock = lock_data_dir(root, 1).unwrap();
+    let reg = Arc::new(ChannelRegistry::open(&lock, root, 1, 100).unwrap());
+    let mut first = None;
+    for n in published {
+        if let Resolved::Created(r) | Resolved::Existing(r) = reg.resolve_or_create(n).unwrap() {
+            first.get_or_insert(r);
+        }
+    }
+    let ids = [1u32, extra];
+    let v: ExactValidator = Arc::new(move |c| ids.iter().any(|&i| ChannelRef::exact(i).unwrap() == c));
+    let (mut s, mut w) = recover_shard_durable_exact(&root.join("shard-0"), 0, Arc::new(cfg(root)), v).unwrap();
+    s.set_logging(true);
+    s.push_ref(first.unwrap(), req(1), now_ms()).unwrap();
+    s.push_ref(ChannelRef::exact(extra).unwrap(), req(2), now_ms()).unwrap();
+    let recs = s.take_log();
+    w.append(&recs).unwrap();
+    w.sync().unwrap();
+    drop(w);
+    solid_engine_storage::engine_gen::publish(root, 1).unwrap();
+}
+
+#[test]
+fn server_recovers_exact_wal_when_every_reference_is_published() {
+    let root = tmp("ok");
+    build(&root, &["a", "b"], 2);
+    let e = Engine::start(cfg(&root)).expect("toutes les références sont publiées : démarrage accepté");
+    assert_eq!(e.channel_registry().unwrap().len(), 2);
+    e.shutdown();
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+#[test]
+fn server_refuses_wal_referencing_an_unpublished_channel() {
+    let root = tmp("unpub");
+    build(&root, &["a"], 2);
+    let err = Engine::start(cfg(&root)).err().expect("référence Exact 2 non publiée : refus");
+    assert!(err.contains("absente du registre CHANNELS"), "{err}");
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+#[test]
+fn legacy_directory_keeps_working_without_registry_marker() {
+    let root = tmp("legacy");
+    let e = Engine::start(cfg(&root)).expect("usage legacy inchangé");
+    assert_eq!(e.channel_registry().unwrap().len(), 0);
+    e.shutdown();
+    let _ = std::fs::remove_dir_all(&root);
+}

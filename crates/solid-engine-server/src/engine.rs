@@ -556,6 +556,8 @@ pub struct Engine {
     direct: Mutex<Vec<Option<(Shard, Option<Durable>, Arc<Mailbox>)>>>,
     /// C1 expérimental (Push-only) : None par défaut.
     capacity: Option<Arc<CapacityController>>,
+    /// C2.4-c3 : registre CHANNELS validé au démarrage (None en Memory ou sans répertoire de données).
+    registry: Option<Arc<solid_engine_storage::channels::ChannelRegistry>>,
 }
 
 pub(crate) fn direct_enabled() -> bool {
@@ -574,6 +576,11 @@ fn wake_result(r: std::result::Result<(), TrySendError<Cmd>>) -> solid_engine_co
 impl Engine {
     /// `SOLID_ENGINE_WAL_CAPACITY_BYTES=<limite>` active le contrôle expérimental de l'admission des Push (désactivé
     /// sinon). Ce n'est PAS un plafond WAL global : les autres écritures ne sont pas financées.
+    /// Registre CHANNELS validé (lecture seule ; aucune création n'est exposée avant c3-opérations).
+    pub fn channel_registry(&self) -> Option<&Arc<solid_engine_storage::channels::ChannelRegistry>> {
+        self.registry.as_ref()
+    }
+
     pub fn start(cfg: Config) -> std::result::Result<Arc<Self>, String> {
         let cap = std::env::var("SOLID_ENGINE_WAL_CAPACITY_BYTES").ok().and_then(|v| v.parse::<u64>().ok());
         Self::start_with_capacity(cfg, cap)
@@ -605,6 +612,8 @@ impl Engine {
         // C2.1 / ENGINE_GEN : pré-contrôle en lecture seule, admissions fermées ; `publish_gen` = ENGINE_GEN à publier une
         // fois tous les INCARNATION établis.
         let mut publish_gen = false;
+        let mut validator: Option<solid_engine_storage::ExactValidator> = None;
+        let mut registry: Option<Arc<solid_engine_storage::channels::ChannelRegistry>> = None;
         let lock = match (&cfg.storage.durability, &cfg.storage.data_dir) {
             (Durability::Memory, _) | (_, None) => None,
             (_, Some(dir)) => {
@@ -612,13 +621,19 @@ impl Engine {
                 publish_gen = solid_engine_storage::engine_gen::precheck(Path::new(dir), cfg.engine.shards)
                     .map_err(|e| e.to_string())?;
                 // C2.4-c1 : validation de CHANNELS avant toute admission. Sans marqueur META : aucun accès (usage legacy inchangé).
-                solid_engine_storage::channels::ChannelRegistry::open(
-                    &l,
-                    Path::new(dir),
-                    cfg.engine.shards,
-                    solid_engine_storage::channels::DEFAULT_QUOTA,
-                )
-                .map_err(|e| e.to_string())?;
+                let reg = Arc::new(
+                    solid_engine_storage::channels::ChannelRegistry::open(
+                        &l,
+                        Path::new(dir),
+                        cfg.engine.shards,
+                        solid_engine_storage::channels::DEFAULT_QUOTA,
+                    )
+                    .map_err(|e| e.to_string())?,
+                );
+                // C2.4-c3 : le registre validé gouverne la recovery (références Exact des WAL/snapshots).
+                let r = reg.clone();
+                validator = Some(Arc::new(move |c| r.is_published(c)) as solid_engine_storage::ExactValidator);
+                registry = Some(reg);
                 Some(l)
             }
         };
@@ -628,7 +643,7 @@ impl Engine {
         let mut direct = Vec::new();
         let spawned = if direct_enabled() {
             for id in 0..cfg.engine.shards {
-                let (shard, durable) = open_shard(id, &cfg, capacity.clone())?;
+                let (shard, durable) = open_shard(id, &cfg, capacity.clone(), validator.clone())?;
                 let mailbox = Arc::new(Mailbox::new_unopened(cfg.engine.mailbox_capacity));
                 senders.push(ShardTx::Mailbox(mailbox.clone()));
                 if let Some(c) = capacity.as_ref() {
@@ -643,10 +658,10 @@ impl Engine {
         };
         for id in 0..spawned {
             let (tx, rx) = sync_channel(cfg.engine.mailbox_capacity);
-            let (n, c, r, cap) = (notifier.clone(), cfg.clone(), ready_tx.clone(), capacity.clone());
+            let (n, c, r, cap, val) = (notifier.clone(), cfg.clone(), ready_tx.clone(), capacity.clone(), validator.clone());
             let t = std::thread::Builder::new()
                 .name(format!("shard-{id}"))
-                .spawn(move || shard_thread(id, c, rx, n, r, cap))
+                .spawn(move || shard_thread(id, c, rx, n, r, cap, val))
                 .map_err(|e| e.to_string())?;
             senders.push(ShardTx::Channel(tx.clone()));
             if let Some(c) = capacity.as_ref() {
@@ -679,6 +694,7 @@ impl Engine {
             id_counter: AtomicU64::new(1),
             shutting_down: AtomicBool::new(false),
             lock: Mutex::new(lock),
+            registry,
             direct: Mutex::new(direct),
             capacity,
         }))
@@ -3311,6 +3327,7 @@ fn open_shard(
     id: usize,
     cfg: &Arc<Config>,
     capacity: Option<Arc<CapacityController>>,
+    validator: Option<solid_engine_storage::ExactValidator>,
 ) -> std::result::Result<(Shard, Option<Durable>), String> {
     let storage = &cfg.storage;
     if storage.durability == Durability::Memory {
@@ -3324,8 +3341,11 @@ fn open_shard(
     }
     let dir = Path::new(storage.data_dir.as_deref().unwrap()).join(format!("shard-{id}"));
     let started = Instant::now();
-    let (mut shard, mut wal) =
-        solid_engine_storage::recover_shard_durable(&dir, id as u16, cfg.clone()).map_err(|e| format!("shard {id}: {e}"))?;
+    let recovered = match validator {
+        Some(v) => solid_engine_storage::recover_shard_durable_exact(&dir, id as u16, cfg.clone(), v),
+        None => solid_engine_storage::recover_shard_durable(&dir, id as u16, cfg.clone()),
+    };
+    let (mut shard, mut wal) = recovered.map_err(|e| format!("shard {id}: {e}"))?;
     let mut ledger = None;
     if let Some(c) = capacity {
         // Octets déjà présents après recovery, comptés avant toute admission ; jamais tronqués. Le registre part des
@@ -3932,9 +3952,10 @@ fn shard_thread(
     notifier: Arc<Notifier>,
     ready: std::sync::mpsc::Sender<std::result::Result<(), String>>,
     capacity: Option<Arc<CapacityController>>,
+    validator: Option<solid_engine_storage::ExactValidator>,
 ) {
     pin_shard_thread(id);
-    let (mut shard, mut durable) = match open_shard(id, &cfg, capacity) {
+    let (mut shard, mut durable) = match open_shard(id, &cfg, capacity, validator) {
         Ok(v) => {
             let _ = ready.send(Ok(()));
             v
