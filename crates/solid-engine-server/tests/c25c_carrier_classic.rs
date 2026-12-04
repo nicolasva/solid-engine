@@ -107,3 +107,16 @@ fn c4_abandon_after_partial_write_is_recorded_once_and_effects_remain() {
     assert_eq!(jobs, 3);
 }
 
+
+/// D521 : échec de transfert (le writer a terminé : canal fermé). 200 requêtes, aucune réponse écrite. Le lecteur cesse de lire dès
+/// que le writer est clos : seules les commandes déjà admises répondent. Conservation : chaque commande admise (= effet métier
+/// présent) a exactement une disposition (zero + queued + partial = jobs), sans perte ni double compte. La répartition queued/zero
+/// n'est pas déterministe (0 à 191 queued observés) : le chemin « canal fermé » est qualifié de façon déterministe en unitaire.
+#[test]
+fn c4_transfer_failure_closed_channel_has_exactly_one_disposition_each() {
+    let (bytes, (q, z, p), jobs) = run(Some(0), 200);
+    println!("C4 transfert-échec : octets={bytes} queued={q} zero={z} partial={p} jobs={jobs}");
+    assert_eq!(bytes, 0);
+    assert_eq!(p, 0);
+    assert!(jobs >= 1 && q + z == jobs as u64, "queued={q} zero={z} jobs={jobs}");
+}
