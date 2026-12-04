@@ -172,6 +172,16 @@ enum Cmd {
     /// Le booléen marque un identifiant généré par le moteur (jamais un doublon explicite).
     Push(PushRequest, bool, Reply<AutoPush>),
     PushMany(Vec<(PushRequest, bool)>, Reply<Vec<Result<AutoPush>>>),
+    /// C2.4-c3 : push vers une référence Exact (déjà validée publiée par le moteur avant l'envoi). Variante distincte : aucune
+    /// modification du chemin Legacy.
+    PushRef(solid_engine_core::channel_ref::ChannelRef, PushRequest, bool, Reply<AutoPush>),
+    ClaimManyRef {
+        channel: solid_engine_core::channel_ref::ChannelRef,
+        lease_ms: u32,
+        max: usize,
+        budget: usize,
+        reply: Reply<Vec<ClaimedJob>>,
+    },
     Claim {
         channel_id: u16,
         lease_ms: u32,
@@ -595,6 +605,82 @@ impl Engine {
             Err(e @ (ChannelError::QuotaExhausted { .. } | ChannelError::IdSpaceExhausted)) => Err(EngineError::new(ErrorCode::Overloaded, e.to_string())),
             Err(ChannelError::Name(e)) => Err(EngineError::new(ErrorCode::BadRequest, format!("{e:?}"))),
             Err(e) => Err(EngineError::new(ErrorCode::Internal, e.to_string())),
+        }
+    }
+
+    /// D174 : validation d'une référence AVANT toute mutation ou envoi de commande. Legacy : toujours acceptée (comportement
+    /// historique). Exact : doit être publiée ; une seule lecture atomique, aucun verrou ni allocation.
+    fn check_ref(&self, channel: solid_engine_core::channel_ref::ChannelRef) -> Result<()> {
+        use solid_engine_core::channel_ref::ChannelKind;
+        match channel.kind() {
+            ChannelKind::Legacy(_) => Ok(()),
+            ChannelKind::Exact(_) => match &self.registry {
+                Some(r) if r.is_published(channel) => Ok(()),
+                _ => Err(EngineError::new(ErrorCode::BadRequest, "channel Exact non publié")),
+            },
+        }
+    }
+
+    /// C2.4-c3 : push vers une référence Legacy ou Exact. Legacy : strictement le chemin historique (`push`). Exact : routage
+    /// `shard_for_ref`, aucun effet si la référence n'est pas publiée ; l'identité est portée par la commande jusqu'au shard.
+    pub fn push_ref(&self, channel: solid_engine_core::channel_ref::ChannelRef, mut req: PushRequest) -> Result<PushOutcome> {
+        use solid_engine_core::channel_ref::ChannelKind;
+        self.check_ref(channel)?;
+        if let ChannelKind::Legacy(id) = channel.kind() {
+            req.channel_id = id;
+            return self.push(req);
+        }
+        let mut attempt = 1;
+        loop {
+            let auto = req.job_id == 0;
+            if auto {
+                req.job_id = self.generate_id();
+            }
+            let key: &[u8] = if req.partition_key.is_empty() { &[] } else { &req.partition_key };
+            let id_bytes = req.job_id.to_le_bytes();
+            let shard = shard_for_ref(channel, if key.is_empty() { &id_bytes } else { key }, self.shards.len());
+            match self.call(shard, |r| Cmd::PushRef(channel, req, auto, r))? {
+                AutoPush::Done(o) => return Ok(o),
+                AutoPush::Collision(mut back) => {
+                    if attempt >= AUTO_ID_ATTEMPTS {
+                        return Err(EngineError::new(ErrorCode::Internal, "auto_id_collisions"));
+                    }
+                    back.job_id = 0;
+                    req = back;
+                    attempt += 1;
+                }
+            }
+        }
+    }
+
+    /// C2.4-c3 : réservation groupée sur une référence. Exact : balayage des shards identique à Legacy (`try_claim_many_within`).
+    pub fn try_claim_many_ref(&self, channel: solid_engine_core::channel_ref::ChannelRef, lease_ms: u32, max: usize, budget: usize) -> Result<Vec<ClaimedJob>> {
+        use solid_engine_core::channel_ref::ChannelKind;
+        self.check_ref(channel)?;
+        if let ChannelKind::Legacy(id) = channel.kind() {
+            return self.try_claim_many_within(id, lease_ms, max, budget);
+        }
+        let n = self.shards.len();
+        let start = self.next_claim_shard.fetch_add(1, Ordering::Relaxed);
+        let (mut jobs, mut left, mut first_err) = (Vec::new(), budget, None);
+        for i in 0..n {
+            if jobs.len() >= max {
+                break;
+            }
+            match self.call((start + i) % n, |reply| Cmd::ClaimManyRef { channel, lease_ms, max: max - jobs.len(), budget: left, reply }) {
+                Ok(mut got) => {
+                    left = left.saturating_sub(claimed_cost_sum(&got));
+                    jobs.append(&mut got)
+                }
+                Err(e) if e.code == ErrorCode::Overloaded => note_sweep_error(&mut first_err, e),
+                Err(_) if !jobs.is_empty() => break,
+                Err(e) if e.code == ErrorCode::Internal || is_claim_too_large(&e) => note_sweep_error(&mut first_err, e),
+                Err(e) => return Err(merge_terminal(first_err.take(), e)),
+            }
+        }
+        match first_err {
+            Some(e) if jobs.is_empty() => Err(e),
+            _ => Ok(jobs),
         }
     }
 
@@ -3769,40 +3855,13 @@ pub(crate) fn flush(
     }
 }
 
-/// Applique une commande au shard ; renvoie vrai pour `Shutdown`.
-fn apply_cmd(
-    shard: &mut Shard,
-    pending: &mut Pending,
-    failed: &Option<EngineError>,
-    cmd: Cmd,
-    now: u64,
-) -> bool {
-    if let Some(e) = failed {
-        return refuse_cmd(cmd, e);
-    }
-    match cmd {
-        Cmd::Push(r, auto, tx) => defer(pending, tx, shard.push_marked(r, auto, now)),
-        Cmd::PushMany(rs, tx) => {
-            let results = rs.into_iter().map(|(r, auto)| shard.push_marked(r, auto, now)).collect();
-            defer(pending, tx, Ok(results))
-        }
-        Cmd::Claim {
-            channel_id,
-            lease_ms,
-            reply,
-        } => defer(pending, reply, shard.claim(channel_id, lease_ms, now)),
-        Cmd::ClaimMany {
-            channel_id,
-            lease_ms,
-            max,
-            budget,
-            reply,
-        } => {
+/// Réservation groupée sous budget d'octets, identique pour Legacy et Exact (le chemin Legacy passe par `ChannelRef::legacy`).
+fn claim_many_in(shard: &mut Shard, channel: solid_engine_core::channel_ref::ChannelRef, lease_ms: u32, max: usize, budget: usize, now: u64) -> Result<Vec<ClaimedJob>> {
             let mut jobs = Vec::with_capacity(max.min(64));
             let mut error = None;
             let mut left = budget;
             while jobs.len() < max {
-                let step = shard.claim_budgeted(channel_id, lease_ms, now, left, |c, payload| ClaimedJob {
+                let step = shard.claim_ref_budgeted(channel, lease_ms, now, left, |c, payload| ClaimedJob {
                     job_id: c.job_id,
                     reservation_id: c.reservation_id,
                     fencing_token: c.fencing_token,
@@ -3832,12 +3891,49 @@ fn apply_cmd(
                 }
             }
             // Les jobs déjà réservés sont rendus même si la suite échoue.
-            let result = match error {
-                Some(e) if jobs.is_empty() => Err(e),
-                _ => Ok(jobs),
-            };
+    match error {
+        Some(e) if jobs.is_empty() => Err(e),
+        _ => Ok(jobs),
+    }
+}
+
+/// Applique une commande au shard ; renvoie vrai pour `Shutdown`.
+fn apply_cmd(
+    shard: &mut Shard,
+    pending: &mut Pending,
+    failed: &Option<EngineError>,
+    cmd: Cmd,
+    now: u64,
+) -> bool {
+    if let Some(e) = failed {
+        return refuse_cmd(cmd, e);
+    }
+    match cmd {
+        Cmd::Push(r, auto, tx) => defer(pending, tx, shard.push_marked(r, auto, now)),
+        Cmd::PushMany(rs, tx) => {
+            let results = rs.into_iter().map(|(r, auto)| shard.push_marked(r, auto, now)).collect();
+            defer(pending, tx, Ok(results))
+        }
+        Cmd::Claim {
+            channel_id,
+            lease_ms,
+            reply,
+        } => defer(pending, reply, shard.claim(channel_id, lease_ms, now)),
+        Cmd::ClaimMany {
+            channel_id,
+            lease_ms,
+            max,
+            budget,
+            reply,
+        } => {
+            let result = claim_many_in(shard, solid_engine_core::channel_ref::ChannelRef::legacy(channel_id), lease_ms, max, budget, now);
             defer(pending, reply, result)
         }
+        Cmd::ClaimManyRef { channel, lease_ms, max, budget, reply } => {
+            let result = claim_many_in(shard, channel, lease_ms, max, budget, now);
+            defer(pending, reply, result)
+        }
+        Cmd::PushRef(channel, r, auto, tx) => defer(pending, tx, shard.push_ref_marked(channel, r, auto, now)),
         Cmd::ClaimDispatch {
             channel_id,
             lease_ms,
@@ -3921,6 +4017,8 @@ fn refuse_cmd(cmd: Cmd, e: &EngineError) -> bool {
         Cmd::PushMany(_, tx) => no(tx, e),
         Cmd::Claim { reply, .. } => no(reply, e),
         Cmd::ClaimMany { reply, .. } => no(reply, e),
+        Cmd::ClaimManyRef { reply, .. } => no(reply, e),
+        Cmd::PushRef(_, _, _, tx) => no(tx, e),
         Cmd::ClaimDispatch { reply, .. } => no(reply, e),
         Cmd::AckMany(_, tx) => no(tx, e),
         Cmd::Ack(_, tx) => no(tx, e),
