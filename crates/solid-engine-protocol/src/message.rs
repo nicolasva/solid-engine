@@ -659,7 +659,7 @@ impl Response {
             raw_codes.push(raw);
             let code = ErrorCode::from_u16(raw);
             let message = String::from_utf8_lossy(&r.bytes()?).into_owned();
-            Self::Error(EngineError { code, message })
+            Self::Error(EngineError::new(code, message))
         } else {
             match msg_type & !msg::RESPONSE_BIT {
                 msg::PING => Self::Pong,
@@ -776,7 +776,7 @@ impl Response {
                             raw_codes.push(raw);
                             let code = ErrorCode::from_u16(raw);
                             let message = String::from_utf8_lossy(&r.bytes()?).into_owned();
-                            Err(EngineError { code, message })
+                            Err(EngineError::new(code, message))
                         });
                     }
                     Self::PushBatch(results)
@@ -795,7 +795,7 @@ impl Response {
                             raw_codes.push(raw);
                             let code = ErrorCode::from_u16(raw);
                             let message = String::from_utf8_lossy(&r.bytes()?).into_owned();
-                            Some(EngineError { code, message })
+                            Some(EngineError::new(code, message))
                         });
                     }
                     Self::AckBatch(results)

@@ -280,7 +280,7 @@ impl Shard {
 
     fn require_operational(&self) -> Result<()> {
         if self.recovered_only {
-            return Err(EngineError::new(ErrorCode::Internal, "shard_not_operational"));
+            return Err(EngineError::not_executed(ErrorCode::Internal, "shard_not_operational"));
         }
         Ok(())
     }
@@ -836,7 +836,7 @@ impl Shard {
             .min(self.cfg.jobs.max_lease_ms);
         // Refus avant tout effet : le compteur de réservation ne wrappe jamais.
         if self.next_reservation > RESERVATION_MASK {
-            return Err(EngineError::new(ErrorCode::Internal, "reservation_counter_exhausted"));
+            return Err(EngineError::not_executed(ErrorCode::Internal, "reservation_counter_exhausted"));
         }
         let id = match self.pop_ready_within(channel, budget) {
             Popped::Id(id) => id,
@@ -847,7 +847,7 @@ impl Shard {
         let Ok(fencing_token) = next_fence(self.jobs[&id].fencing_token, self.incarnation) else {
             // Le job redevient prêt sans record ni changement d'état : aucune réservation n'est créée.
             self.make_ready(id);
-            return Err(EngineError::new(ErrorCode::Internal, "fencing_epoch_exhausted"));
+            return Err(EngineError::not_executed(ErrorCode::Internal, "fencing_epoch_exhausted"));
         };
         let reservation_id = ((self.id as u64) << 48) | self.next_reservation;
         let lease_deadline = now + lease_ms as u64;
