@@ -152,6 +152,14 @@ pub struct Observation {
     pub birth: u64,
 }
 
+/// Observation d'un job dans le périmètre d'une identité de channel Exact (même rôle que `Observation`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ObservationRef {
+    pub view: JobViewRef,
+    pub incarnation: u32,
+    pub birth: u64,
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct PushRequest {
     /// 0 = identifiant à générer par le moteur.

@@ -916,6 +916,9 @@ pub(crate) fn handle(engine: &Engine, req: Request) -> Result<Response> {
             }
             Response::ClaimBatch(engine.claim_batch_wait_ref(channel, lease_ms, max, wait_ms)?)
         }
+        Request::GetJobExact { channel, job_id } => Response::JobExact(engine.get_ref(channel, job_id)?),
+        Request::CancelJobExact { channel, job_id } => engine.cancel_ref(channel, job_id).map(|_| Response::Cancel)?,
+        Request::GetQueueStatsExact { channel } => Response::Stats(engine.stats_ref(channel)?),
         Request::Subscribe { .. } | Request::Credit { .. } => {
             return Err(EngineError::new(
                 ErrorCode::BadRequest,

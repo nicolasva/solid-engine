@@ -918,7 +918,10 @@ impl Reactor {
                 | Request::PushJobExact { .. }
                 | Request::PushBatchExact { .. }
                 | Request::ClaimNextJobExact { .. }
-                | Request::ClaimBatchExact { .. } => Response::Error(EngineError::new(ErrorCode::BadRequest, "exact frames are not served by the direct shard path")),
+                | Request::ClaimBatchExact { .. }
+                | Request::GetJobExact { .. }
+                | Request::CancelJobExact { .. }
+                | Request::GetQueueStatsExact { .. } => Response::Error(EngineError::new(ErrorCode::BadRequest, "exact frames are not served by the direct shard path")),
             };
             c.inflight += 1;
             let shared = self.shared.clone();
@@ -1405,6 +1408,9 @@ fn is_exact_request(r: &Request) -> bool {
             | Request::PushBatchExact { .. }
             | Request::ClaimNextJobExact { .. }
             | Request::ClaimBatchExact { .. }
+            | Request::GetJobExact { .. }
+            | Request::CancelJobExact { .. }
+            | Request::GetQueueStatsExact { .. }
     )
 }
 

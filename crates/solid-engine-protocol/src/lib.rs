@@ -43,6 +43,9 @@ pub mod msg {
     pub const PUSH_BATCH_EXACT: u8 = 22;
     pub const CLAIM_NEXT_JOB_EXACT: u8 = 23;
     pub const CLAIM_BATCH_EXACT: u8 = 24;
+    pub const GET_JOB_EXACT: u8 = 25;
+    pub const CANCEL_JOB_EXACT: u8 = 26;
+    pub const GET_QUEUE_STATS_EXACT: u8 = 27;
     pub const RESPONSE_BIT: u8 = 0x80;
     pub const ERROR: u8 = 0xFF;
 }

@@ -970,22 +970,39 @@ impl Shard {
     /// Annulation conditionnée à l'identité observée : comparaison et mutation dans le même tour du shard. Un jeton
     /// obsolète (autre incarnation, autre naissance, autre channel, job disparu) ne mute jamais.
     pub fn cancel_if(&mut self, obs: &Observation, now: u64) -> Result<()> {
+        self.cancel_if_inner(obs.view.job_id, obs.incarnation, obs.birth, ChannelRef::legacy(obs.view.channel_id), now)
+    }
+
+    /// Lecture du job dans le périmètre `(channel, job_id)` : un job d'un autre channel est traité comme absent de ce périmètre.
+    pub fn observe_ref(&mut self, channel: ChannelRef, job_id: u128, now: u64) -> Result<ObservationRef> {
+        let view = self.get_ref(job_id, now)?;
+        if view.channel != channel {
+            return Err(not_found());
+        }
+        let birth = if self.done.contains_key(&Id::new(job_id)) { 0 } else { self.jobs.get(&job_id).map_or(0, |j| j.birth) };
+        Ok(ObservationRef { view, incarnation: self.incarnation, birth })
+    }
+
+    pub fn cancel_if_ref(&mut self, obs: &ObservationRef, now: u64) -> Result<()> {
+        self.cancel_if_inner(obs.view.job_id, obs.incarnation, obs.birth, obs.view.channel, now)
+    }
+
+    fn cancel_if_inner(&mut self, job_id: u128, incarnation: u32, birth: u64, channel: ChannelRef, now: u64) -> Result<()> {
         self.tick(now);
-        let job_id = obs.view.job_id;
         let changed = |why: &str| IdentityError::IdentityChanged.into_engine_error(why);
-        if obs.incarnation != self.incarnation {
+        if incarnation != self.incarnation {
             return Err(changed("shard incarnation differs from the observation"));
         }
         let state = match self.jobs.get(&job_id) {
             Some(j) => {
-                if obs.birth == 0 || j.birth != obs.birth || j.channel_id() != ChannelRef::legacy(obs.view.channel_id) {
+                if birth == 0 || j.birth != birth || j.channel_id() != channel {
                     return Err(changed("job was recreated or replaced since the observation"));
                 }
                 j.state
             }
             None => match self.done.get(&Id::new(job_id)) {
                 Some(d) => d.state,
-                None if obs.birth == 0 => return Err(not_found()),
+                None if birth == 0 => return Err(not_found()),
                 None => return Err(changed("observed job no longer exists")),
             },
         };
