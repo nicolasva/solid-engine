@@ -14,6 +14,7 @@
 //! - toute autre anomalie (CRC faux suivi de données, trou de séquence, segment ancien corrompu,
 //!   snapshot invalide sans alternative) est une erreur explicite `Corrupt`.
 
+use solid_engine_core::channel_ref::ChannelRef;
 use solid_engine_core::config::Config;
 use solid_engine_core::record::{Record, RECORD_VERSION};
 use solid_engine_core::shard::Shard;
@@ -723,7 +724,16 @@ impl SnapshotJob {
     }
 }
 
+/// C2.4-c2 / D119 : prédicat « cette référence Exact est publiée dans CHANNELS ». Sans validateur, toute référence Exact est refusée
+/// (aucune reconstruction implicite du registre).
+pub type ExactValidator = Arc<dyn Fn(ChannelRef) -> bool + Send + Sync>;
+
+fn exact_refused(c: ChannelRef) -> String {
+    format!("référence channel Exact {:#010x} absente du registre CHANNELS (ou aucun registre fourni) : refus", c.to_wire())
+}
+
 pub struct Wal {
+    exact_validator: Option<ExactValidator>,
     dir: PathBuf,
     shard_id: u16,
     file: File,
@@ -1167,6 +1177,13 @@ impl Wal {
     /// Ajoute un lot d'enregistrements en une seule écriture (group commit).
     pub fn append(&mut self, records: &[Record]) -> io::Result<()> {
         injected()?;
+        for rec in records {
+            if let Record::PushExact { channel, .. } = rec {
+                if !self.exact_validator.as_ref().is_some_and(|v| v(*channel)) {
+                    return Err(io::Error::new(io::ErrorKind::InvalidInput, exact_refused(*channel)));
+                }
+            }
+        }
         let mut timer = AppendTimer::start();
         let mut buf = Vec::new();
         let first_seq = self.next_seq;
@@ -1920,7 +1937,25 @@ pub(crate) fn recover_shard_with(
     decode_fallback: bool,
     skip_unneeded: bool,
 ) -> Result<(Shard, Wal), StorageError> {
-    recover_shard_impl(dir, shard_id, cfg, now, decode_fallback, skip_unneeded, false)
+    recover_shard_impl(dir, shard_id, cfg, now, decode_fallback, skip_unneeded, false, None)
+}
+
+/// Comme `recover_shard_at`, avec un validateur de références Exact (registre CHANNELS déjà ouvert).
+pub fn recover_shard_exact_at(
+    dir: &Path,
+    shard_id: u16,
+    cfg: Arc<Config>,
+    now: u64,
+    validator: ExactValidator,
+) -> Result<(Shard, Wal), StorageError> {
+    let two_generations = retain_generations_from_env()? >= 2;
+    recover_shard_impl(dir, shard_id, cfg, now, two_generations, two_generations && !test_skip_disabled(), false, Some(validator))
+}
+
+/// Comme `recover_shard_durable`, avec un validateur de références Exact.
+pub fn recover_shard_durable_exact(dir: &Path, shard_id: u16, cfg: Arc<Config>, validator: ExactValidator) -> Result<(Shard, Wal), StorageError> {
+    let two_generations = retain_generations_from_env()? >= 2;
+    recover_shard_impl(dir, shard_id, cfg, solid_engine_core::now_ms(), two_generations, two_generations && !test_skip_disabled(), true, Some(validator))
 }
 
 /// Chemin du moteur (AD-5) : comme `recover_shard`, mais établit durablement l'incarnation du shard (fichier
@@ -1928,7 +1963,7 @@ pub(crate) fn recover_shard_with(
 /// incarnation >= 1 ; toute erreur laisse le shard fermé.
 pub fn recover_shard_durable(dir: &Path, shard_id: u16, cfg: Arc<Config>) -> Result<(Shard, Wal), StorageError> {
     let two_generations = retain_generations_from_env()? >= 2;
-    recover_shard_impl(dir, shard_id, cfg, solid_engine_core::now_ms(), two_generations, two_generations && !test_skip_disabled(), true)
+    recover_shard_impl(dir, shard_id, cfg, solid_engine_core::now_ms(), two_generations, two_generations && !test_skip_disabled(), true, None)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1940,6 +1975,7 @@ fn recover_shard_impl(
     decode_fallback: bool,
     skip_unneeded: bool,
     establish_incarnation: bool,
+    exact_validator: Option<ExactValidator>,
 ) -> Result<(Shard, Wal), StorageError> {
     fs::create_dir_all(dir)?;
     let max_payload = cfg.limits.max_payload_bytes + 4096;
@@ -1967,6 +2003,12 @@ fn recover_shard_impl(
         Some((_, sh)) => sh,
         None => Shard::new(shard_id, cfg.clone()),
     };
+    // Références Exact du snapshot (jobs actifs et traces terminales) : chacune doit être publiée dans CHANNELS.
+    for c in shard.exact_channels() {
+        if !exact_validator.as_ref().is_some_and(|v| v(c)) {
+            return corrupt(format!("snapshot: {}", exact_refused(c)));
+        }
+    }
 
     let segments = list(dir, "wal-", ".log")?;
     let mut expected = snapshot_seq + 1;
@@ -2002,6 +2044,11 @@ fn recover_shard_impl(
             }
             if *seq != expected {
                 return corrupt(format!("{name}: sequence gap (expected {expected}, found {seq}){skipped}"));
+            }
+            if let Record::PushExact { channel, .. } = rec {
+                if !exact_validator.as_ref().is_some_and(|v| v(*channel)) {
+                    return corrupt(format!("{name}: sequence {seq}: {}", exact_refused(*channel)));
+                }
             }
             // Incohérence nécessaire : ouverture refusée, WAL et snapshot intacts (aucune réparation destructive).
             if let Err(e) = shard.apply(rec) {
@@ -2072,6 +2119,7 @@ fn recover_shard_impl(
     let (rotate_bytes, hard_bytes) = rotation_from_env();
     let retain_generations = retain_generations_from_env()?;
     let mut wal = Wal {
+        exact_validator,
         dir: dir.to_path_buf(),
         shard_id,
         file,
