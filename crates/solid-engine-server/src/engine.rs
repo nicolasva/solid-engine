@@ -586,7 +586,7 @@ impl Engine {
     /// (marqueur META, en-tête et enregistrement CHANNELS synchronisés) ; en Memory ou sans registre : refus explicite.
     pub fn resolve_channel(&self, name: &str, create: bool) -> std::result::Result<solid_engine_core::channel_ref::ChannelRef, EngineError> {
         use solid_engine_storage::channels::{ChannelError, Resolved};
-        let reg = self.registry.as_ref().ok_or_else(|| EngineError::new(ErrorCode::BadRequest, "channels Exact indisponibles (pas de stockage durable)"))?;
+        let reg = self.registry.as_ref().ok_or_else(|| EngineError::new(ErrorCode::BadRequest, "channels Exact indisponibles (registre absent)"))?;
         if !create {
             return reg.lookup(name).ok_or_else(|| EngineError::new(ErrorCode::NotFound, format!("channel {name:?} inconnu")));
         }
@@ -632,7 +632,11 @@ impl Engine {
         let mut validator: Option<solid_engine_storage::ExactValidator> = None;
         let mut registry: Option<Arc<solid_engine_storage::channels::ChannelRegistry>> = None;
         let lock = match (&cfg.storage.durability, &cfg.storage.data_dir) {
-            (Durability::Memory, _) | (_, None) => None,
+            // D176 : registre volatile (bijection, quota, non-réutilisation pendant la session), aucun fichier META/CHANNELS.
+            (Durability::Memory, _) | (_, None) => {
+                registry = Some(Arc::new(solid_engine_storage::channels::ChannelRegistry::in_memory(solid_engine_storage::channels::DEFAULT_QUOTA)));
+                None
+            }
             (_, Some(dir)) => {
                 let l = lock_data_dir(Path::new(dir), cfg.engine.shards).map_err(|e| e.to_string())?;
                 publish_gen = solid_engine_storage::engine_gen::precheck(Path::new(dir), cfg.engine.shards)
