@@ -110,7 +110,14 @@ fn exact_is_announced_with_its_session_contract() {
     let get = |id| caps.entries.iter().find(|e| e.id == id).unwrap();
     assert_eq!(get(solid_engine_protocol::cap::CHANNEL_IDENTITY_MODES).value, 0b11);
     assert_eq!((get(solid_engine_protocol::cap::EXACT_SESSION_BIND).status, get(solid_engine_protocol::cap::EXACT_SESSION_BIND).value), (solid_engine_protocol::cap::STATUS_SUPPORTED, 1));
-    assert_eq!(get(solid_engine_protocol::cap::DISPATCH).value, 1, "Subscribe/Dispatch Exact servis sur ce chemin");
     assert_ne!(caps.instance, 0);
+    // Cohérence D235 : DISPATCH annoncé <=> SubscribeExact servi sur ce chemin (les réacteurs Linux n'annoncent pas DISPATCH).
+    let (ch, _) = create(&mut c, "cap");
+    let r = c.call(&Request::SubscribeExact { channel: ch, lease_ms: 1000, credits: 1 }).unwrap();
+    if get(solid_engine_protocol::cap::DISPATCH).value == 1 {
+        assert_eq!(r, Response::Subscribed);
+    } else {
+        assert_eq!(err(r), ErrorCode::BadRequest);
+    }
     server.shutdown();
 }
