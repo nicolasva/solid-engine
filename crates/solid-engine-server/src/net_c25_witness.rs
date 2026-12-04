@@ -249,13 +249,13 @@ mod dispatch_refund {
         INJECT_IO_ERROR.store(false, Ordering::SeqCst);
         HOLD_SYNC.store(1, Ordering::SeqCst);
         let (tx, rx) = channel();
-        e.claim_many_async(1, 600_000, 3, 1, move |r| {
-            let _ = tx.send(r);
+        e.claim_many_async(1, 600_000, 3, 1, move |r, unproven| {
+            let _ = tx.send((r, unproven));
         });
         wait_until("fsync shard 0 retenu", || SYNC_BLOCKED.load(Ordering::SeqCst) & 1 != 0);
         INJECT_IO_ERROR.store(true, Ordering::SeqCst);
         HOLD_SYNC.store(0, Ordering::SeqCst);
-        let r = rx.recv_timeout(std::time::Duration::from_secs(10)).unwrap();
+        let (r, unproven) = rx.recv_timeout(std::time::Duration::from_secs(10)).unwrap();
         INJECT_IO_ERROR.store(false, Ordering::SeqCst);
         let (jobs, is_err) = match &r {
             Ok(j) => (j.len(), false),
@@ -264,8 +264,11 @@ mod dispatch_refund {
         let rwant = 3usize;
         e.shutdown();
         let reserved = attempts_after_restart(&d, 2, &[1, 2, 3]);
-        println!("C25-F6-D1 result_is_err={is_err} jobs_returned={jobs} formule_moteur_restitution(rwant-jobs.len())={} reservations_journalisees={reserved}", rwant - jobs);
-        assert!(is_err && reserved > 0 && rwant - jobs > 0);
+        // Après C2.5-c2 : restitution = rwant - jobs - non prouvés ; E = 0 à la fin du balayage.
+        let refund = rwant - jobs - unproven;
+        println!("C25-F6-D1 result_is_err={is_err} jobs_returned={jobs} non_prouves={unproven} restitution_c2={refund} ancienne_formule={} reservations_journalisees={reserved}", rwant - jobs);
+        assert!(is_err && reserved > 0);
+        assert!(refund + reserved <= rwant, "restitution injustifiée : crédits restitués {refund} + réservations réelles {reserved} > engagés {rwant}");
         let _ = std::fs::remove_dir_all(&d);
     }
 
@@ -282,8 +285,8 @@ mod dispatch_refund {
         INJECT_IO_ERROR.store(false, Ordering::SeqCst);
         HOLD_SYNC.store(0b11, Ordering::SeqCst);
         let (tx, rx) = channel();
-        e.claim_many_async(1, 600_000, 10, 2, move |r| {
-            let _ = tx.send(r);
+        e.claim_many_async(1, 600_000, 10, 2, move |r, unproven| {
+            let _ = tx.send((r, unproven));
         });
         wait_until("premier shard retenu", || SYNC_BLOCKED.load(Ordering::SeqCst) & 0b11 != 0);
         let first = (SYNC_BLOCKED.load(Ordering::SeqCst) & 0b11).trailing_zeros() as usize;
@@ -292,7 +295,7 @@ mod dispatch_refund {
         wait_until("second shard retenu", || SYNC_BLOCKED.load(Ordering::SeqCst) & (1 << second) != 0);
         INJECT_IO_ERROR.store(true, Ordering::SeqCst);
         HOLD_SYNC.store(0, Ordering::SeqCst);
-        let r = rx.recv_timeout(std::time::Duration::from_secs(10)).unwrap();
+        let (r, unproven) = rx.recv_timeout(std::time::Duration::from_secs(10)).unwrap();
         INJECT_IO_ERROR.store(false, Ordering::SeqCst);
         let (jobs, is_err) = match &r {
             Ok(j) => (j.len(), false),
@@ -302,8 +305,10 @@ mod dispatch_refund {
         e.shutdown();
         let all: Vec<u128> = (1..=4).chain(11..=16).collect();
         let reserved = attempts_after_restart(&d, 3, &all);
-        println!("C25-F6-D2 first_shard={first} result_is_err={is_err} jobs_returned={jobs} formule_moteur_restitution(rwant-jobs.len())={} reservations_journalisees={reserved}", rwant - jobs);
-        assert!(!is_err && reserved > jobs);
+        let refund = rwant - jobs - unproven;
+        println!("C25-F6-D2 first_shard={first} result_is_err={is_err} jobs_returned={jobs} non_prouves={unproven} restitution_c2={refund} ancienne_formule={} reservations_journalisees={reserved}", rwant - jobs);
+        assert!(!is_err && reserved > jobs, "témoin : des réservations masquées existent");
+        assert!(refund + reserved <= rwant, "restitution injustifiée : crédits restitués {refund} + réservations réelles {reserved} > engagés {rwant}");
         let _ = std::fs::remove_dir_all(&d);
     }
 }

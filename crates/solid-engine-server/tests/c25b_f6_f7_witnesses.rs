@@ -85,6 +85,8 @@ fn c25_f6_internal_is_ambiguous_single_shard() {
     HOLD_SYNC.store(0, SeqCst);
     let unknown = h.join().unwrap().expect_err("claim concerné par l'échec fsync");
     INJECT_IO_ERROR.store(false, SeqCst);
+    // La réponse T1 est libérée par le writer avant que le shard ait publié son échec : lecture (sans mutation) comme barrière.
+    wait_until("échec fail-stop publié par le shard", || e.get(1).is_err());
     // Shard désormais en échec : une nouvelle claim est refusée sans exécution.
     let refused = e.try_claim_many(1, 600_000, 1).expect_err("shard en échec");
     println!("C25-F6-T1 unknown: code={:?} msg={:?}", unknown.code, unknown.message);
