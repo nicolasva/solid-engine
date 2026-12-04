@@ -538,6 +538,9 @@ fn serve_connection<R: Read, W: Write + Send + 'static>(
     let mut authed = auth.is_none();
     let mut sub: Option<Arc<Subscription>> = None;
     let mut bound = false;
+    // Annule les attentes de réservation de cette connexion à sa disparition (arbitrage par le shard, C3).
+    let gate = crate::engine::CancelGate::new();
+    let _cancel_waits = crate::engine::CancelOnDrop(gate.clone());
     let _stop_sub = StopOnDrop(&mut sub as *mut _);
     loop {
         if !out.wait_room() {
@@ -640,6 +643,7 @@ fn serve_connection<R: Read, W: Write + Send + 'static>(
             }) => {
                 in_flight.acquire();
                 let (e, out, in_flight) = (engine.clone(), out.clone(), in_flight.clone());
+                let gate = gate.clone();
                 let engine = engine.clone();
                 // Une claim sur huit repart du balayage tournant, pour ne pas affamer les autres shards.
                 claims = claims.wrapping_add(1);
@@ -647,10 +651,8 @@ fn serve_connection<R: Read, W: Write + Send + 'static>(
                 let done = move |result: Result<Option<_>>| match result {
                     // Rien de disponible : l'attente se fait hors des threads du moteur.
                     Ok(None) if wait_ms > 0 => {
-                        std::thread::spawn(move || {
-                            let resp = to_response(
-                                e.claim(channel_id, lease_ms, wait_ms).map(Response::Claim),
-                            );
+                        e.spawn_claim_wait(channel_id, lease_ms, wait_ms, gate, move |r| {
+                            let resp = to_response(r.map(Response::Claim));
                             let _ = out.send(resp.to_frame(ty, id));
                             in_flight.release();
                         });

@@ -187,6 +187,8 @@ enum Cmd {
     Claim {
         channel_id: u16,
         lease_ms: u32,
+        /// Porte d'annulation de la connexion demandeuse : arbitrée dans le tour du shard, avant la réservation.
+        gate: Option<Arc<CancelGate>>,
         reply: Reply<Option<ClaimedJob>>,
     },
     /// `budget` : octets encodés disponibles pour les jobs de cette réponse (`claimed_job_cost`).
@@ -1273,6 +1275,11 @@ impl Engine {
 
     /// Un essai de réservation sur tous les shards, en commençant par un shard tournant.
     pub fn try_claim(&self, channel_id: u16, lease_ms: u32) -> Result<Option<ClaimedJob>> {
+        self.try_claim_gated(channel_id, lease_ms, None)
+    }
+
+    /// Comme `try_claim`, avec une porte d'annulation arbitrée par chaque shard dans le tour de la réservation (C3, D441).
+    pub(crate) fn try_claim_gated(&self, channel_id: u16, lease_ms: u32, gate: Option<Arc<CancelGate>>) -> Result<Option<ClaimedJob>> {
         let n = self.shards.len();
         let start = self.next_claim_shard.fetch_add(1, Ordering::Relaxed);
         let mut first_err = None;
@@ -1281,6 +1288,7 @@ impl Engine {
             match self.call(shard, |reply| Cmd::Claim {
                 channel_id,
                 lease_ms,
+                gate: gate.clone(),
                 reply,
             }) {
                 Ok(Some(job)) => return Ok(Some(job)),
@@ -1800,6 +1808,7 @@ impl Engine {
             |reply| Cmd::Claim {
                 channel_id,
                 lease_ms,
+                gate: None,
                 reply,
             },
             move |r| match r {
@@ -1822,23 +1831,61 @@ impl Engine {
         lease_ms: u32,
         wait_ms: u32,
     ) -> Result<Option<ClaimedJob>> {
+        self.claim_gated(channel_id, lease_ms, wait_ms, None)
+    }
+
+    /// Réservation bloquante annulable : la décision d'annulation est arbitrée par le shard (`CancelGate`), le test
+    /// de `is_cancelled` ci-dessous ne sert qu'à libérer le thread d'attente.
+    pub(crate) fn claim_gated(
+        &self,
+        channel_id: u16,
+        lease_ms: u32,
+        wait_ms: u32,
+        gate: Option<Arc<CancelGate>>,
+    ) -> Result<Option<ClaimedJob>> {
         let deadline = Instant::now() + Duration::from_millis(wait_ms as u64);
         loop {
             let seen = self.notifier.generation();
-            if let Some(job) = self.try_claim(channel_id, lease_ms)? {
+            if let Some(job) = self.try_claim_gated(channel_id, lease_ms, gate.clone())? {
                 return Ok(Some(job));
             }
             if self.is_shutting_down() {
                 return Err(shutting_down().into_not_executed());
             }
-            let Some(left) = deadline
+            let Some(mut left) = deadline
                 .checked_duration_since(Instant::now())
                 .filter(|d| !d.is_zero())
             else {
                 return Ok(None);
             };
+            if let Some(g) = &gate {
+                if g.is_cancelled() {
+                    return Err(claim_cancelled());
+                }
+                left = left.min(CANCEL_POLL);
+            }
             self.notifier.wait_change(seen, left);
         }
+    }
+
+    /// Attente de réservation hors des threads du moteur, sous une capacité réservée avant la création du thread (D444).
+    /// `done` est appelé une seule fois ; sans capacité, l'attente est refusée (`Overloaded`, non exécutée).
+    pub(crate) fn spawn_claim_wait(
+        self: &Arc<Self>,
+        channel_id: u16,
+        lease_ms: u32,
+        wait_ms: u32,
+        gate: Arc<CancelGate>,
+        done: impl FnOnce(Result<Option<ClaimedJob>>) + Send + 'static,
+    ) {
+        let Some(slot) = WaitSlot::acquire() else {
+            return done(Err(EngineError::not_executed(ErrorCode::Overloaded, "too many blocked waits")));
+        };
+        let me = self.clone();
+        std::thread::spawn(move || {
+            let _slot = slot;
+            done(me.claim_gated(channel_id, lease_ms, wait_ms, Some(gate)));
+        });
     }
 
     /// Attend qu'un job soit disponible sur le canal, sans le réserver.
@@ -2222,6 +2269,94 @@ fn merge_claim_terminal(first: Option<EngineError>, e: EngineError) -> EngineErr
     match first {
         Some(prev) if claim_rank(&prev) >= claim_rank(&e) => prev,
         _ => e,
+    }
+}
+
+/// Annulation acceptée avant réservation : preuve de non-exécution, jamais projetée au client (la connexion a disparu).
+fn claim_cancelled() -> EngineError {
+    EngineError::not_executed(ErrorCode::InvalidState, "claim cancelled before reservation")
+}
+
+const GATE_CANCELLED: u64 = 1 << 63;
+const CANCEL_POLL: Duration = Duration::from_millis(100);
+static CANCEL_ACCEPTED: AtomicU64 = AtomicU64::new(0);
+
+/// Annulations acceptées (une par porte), pour l'observation des témoins.
+pub fn cancel_accepted_total() -> u64 {
+    CANCEL_ACCEPTED.load(Ordering::SeqCst)
+}
+
+/// Arbitrage atomique annulation / réservation (C3, D441). Un seul mot : bit 63 = annulation demandée, bits bas =
+/// réservations en cours dans un tour de shard. `enter` (shard) et `cancel` (demandeur) sont ordonnés par ce mot :
+/// une réservation qui est entrée avant `cancel` précède l'annulation ; après `cancel`, `enter` échoue et aucune
+/// réservation n'a lieu. L'annulation n'est « acceptée » (compteur) que lorsque plus aucune réservation n'est en cours.
+#[derive(Default)]
+pub struct CancelGate(AtomicU64);
+
+impl CancelGate {
+    pub fn new() -> Arc<Self> {
+        Arc::new(Self::default())
+    }
+
+    pub fn is_cancelled(&self) -> bool {
+        self.0.load(Ordering::SeqCst) & GATE_CANCELLED != 0
+    }
+
+    /// Demande d'annulation, idempotente. Rend vrai si cet appel a fait basculer la porte.
+    pub fn cancel(&self) -> bool {
+        let prev = self.0.fetch_or(GATE_CANCELLED, Ordering::SeqCst);
+        if prev == 0 {
+            CANCEL_ACCEPTED.fetch_add(1, Ordering::SeqCst);
+        }
+        prev & GATE_CANCELLED == 0
+    }
+
+    pub(crate) fn enter(&self) -> bool {
+        self.0
+            .fetch_update(Ordering::SeqCst, Ordering::SeqCst, |v| (v & GATE_CANCELLED == 0).then(|| v + 1))
+            .is_ok()
+    }
+
+    pub(crate) fn exit(&self) {
+        if self.0.fetch_sub(1, Ordering::SeqCst) == GATE_CANCELLED | 1 {
+            CANCEL_ACCEPTED.fetch_add(1, Ordering::SeqCst);
+        }
+    }
+}
+
+/// Annule la porte à la disparition de la connexion.
+pub struct CancelOnDrop(pub Arc<CancelGate>);
+
+impl Drop for CancelOnDrop {
+    fn drop(&mut self) {
+        self.0.cancel();
+    }
+}
+
+/// Capacité agrégée des attentes bloquantes hors moteur (un thread par attente) : réservée avant le `spawn`.
+pub(crate) const MAX_WAIT_THREADS: usize = 1024;
+static WAIT_THREADS: AtomicUsize = AtomicUsize::new(0);
+
+pub fn wait_threads_in_use() -> usize {
+    WAIT_THREADS.load(Ordering::SeqCst)
+}
+
+pub(crate) struct WaitSlot(bool);
+
+impl WaitSlot {
+    pub(crate) fn acquire() -> Option<Self> {
+        WAIT_THREADS
+            .fetch_update(Ordering::SeqCst, Ordering::SeqCst, |n| (n < MAX_WAIT_THREADS).then(|| n + 1))
+            .ok()
+            .map(|_| Self(true))
+    }
+}
+
+impl Drop for WaitSlot {
+    fn drop(&mut self) {
+        if self.0 {
+            WAIT_THREADS.fetch_sub(1, Ordering::SeqCst);
+        }
     }
 }
 
@@ -4161,8 +4296,21 @@ fn apply_cmd(
         Cmd::Claim {
             channel_id,
             lease_ms,
+            gate,
             reply,
-        } => defer(pending, reply, shard.claim(channel_id, lease_ms, now)),
+        } => {
+            // Point de décision : l'entrée dans la porte et la réservation partagent le tour du shard propriétaire.
+            let result = match &gate {
+                Some(g) if !g.enter() => Err(claim_cancelled()),
+                Some(g) => {
+                    let r = shard.claim(channel_id, lease_ms, now);
+                    g.exit();
+                    r
+                }
+                None => shard.claim(channel_id, lease_ms, now),
+            };
+            defer(pending, reply, result)
+        }
         Cmd::ClaimMany {
             channel_id,
             lease_ms,
@@ -5764,5 +5912,134 @@ mod c25c_lost_response_tests {
         e.shutdown();
         let err = e.try_claim_many(1, 1000, 1).expect_err("moteur arrêté");
         assert_ne!(err.code, ErrorCode::Internal);
+    }
+
+    // ---- C3 : annulation arbitrée par le shard, attentes bornées ----
+
+    static C3_SERIAL: Mutex<()> = Mutex::new(());
+
+    fn push1(e: &Engine, id: u128) {
+        e.push(PushRequest { job_id: id, channel_id: 1, priority: 0, max_attempts: 3, delay_ms: 0, partition_key: vec![], payload: vec![1] }).unwrap();
+    }
+
+    fn attempts(e: &Engine, id: u128) -> u32 {
+        e.get(id).unwrap().attempts
+    }
+
+    /// Annulation acceptée avant réservation : aucune réservation, job intact (observé indépendamment par `get`).
+    #[test]
+    fn c3_cancel_before_reservation_reserves_nothing() {
+        let e = engine1();
+        push1(&e, 1);
+        let g = CancelGate::new();
+        let before = cancel_accepted_total();
+        g.cancel();
+        let err = e.try_claim_gated(1, 1000, Some(g)).expect_err("annulée");
+        assert!(err.is_not_executed());
+        assert_eq!(attempts(&e, 1), 0);
+        assert_eq!(cancel_accepted_total() - before, 1, "acceptée une seule fois");
+        e.shutdown();
+    }
+
+    /// Réservation avant annulation : la réservation réalisée est préservée ; l'annulation ne la révoque pas (D441).
+    #[test]
+    fn c3_reservation_before_cancel_is_preserved() {
+        let e = engine1();
+        push1(&e, 1);
+        let g = CancelGate::new();
+        let job = e.try_claim_gated(1, 1000, Some(g.clone())).unwrap().expect("réservé");
+        assert!(g.cancel());
+        assert_eq!(attempts(&e, job.job_id), 1);
+        assert!(!g.cancel(), "idempotente");
+        e.shutdown();
+    }
+
+    /// Course concurrente : issue exclusive (Ok réservé XOR Err non exécutée, jamais les deux) et, si l'annulation a
+    /// retourné avant le début de la tentative, la tentative échoue toujours.
+    #[test]
+    fn c3_cancel_race_is_exclusive() {
+        let e = engine1();
+        let (mut won, mut lost) = (0, 0);
+        for i in 1..=300u128 {
+            push1(&e, i);
+            let g = CancelGate::new();
+            let (e2, g2) = (e.clone(), g.clone());
+            let bar = Arc::new(std::sync::Barrier::new(2));
+            let b2 = bar.clone();
+            let t = std::thread::spawn(move || {
+                b2.wait();
+                e2.try_claim_gated(1, 60_000, Some(g2))
+            });
+            bar.wait();
+            let spin = Instant::now() + Duration::from_micros((i as u64 % 40) * 3);
+            while Instant::now() < spin {
+                std::hint::spin_loop();
+            }
+            g.cancel();
+            match t.join().unwrap() {
+                Ok(Some(job)) => {
+                    won += 1;
+                    assert_eq!(attempts(&e, job.job_id), 1);
+                    e.ack(Reservation { job_id: job.job_id, reservation_id: job.reservation_id, fencing_token: job.fencing_token }).unwrap();
+                }
+                Err(err) => {
+                    lost += 1;
+                    assert!(err.is_not_executed());
+                    assert_eq!(attempts(&e, i), 0, "annulation gagnante : aucune réservation");
+                    let j = e.try_claim(1, 60_000).unwrap().expect("job intact");
+                    e.ack(Reservation { job_id: j.job_id, reservation_id: j.reservation_id, fencing_token: j.fencing_token }).unwrap();
+                }
+                other => panic!("issue inattendue : {other:?}"),
+            }
+            let late = CancelGate::new();
+            late.cancel();
+            push1(&e, 10_000 + i);
+            assert!(e.try_claim_gated(1, 60_000, Some(late)).is_err(), "après annulation : jamais de réservation");
+            let j = e.try_claim(1, 60_000).unwrap().unwrap();
+            e.ack(Reservation { job_id: j.job_id, reservation_id: j.reservation_id, fencing_token: j.fencing_token }).unwrap();
+        }
+        println!("C3-RACE réservation_gagnante={won} annulation_gagnante={lost}");
+        e.shutdown();
+    }
+
+    /// F-1 sans réseau : une attente bloquée est libérée par l'annulation, puis un job poussé ensuite n'est jamais réservé.
+    #[test]
+    fn c3_blocked_wait_released_and_no_ghost_reservation() {
+        let _g = C3_SERIAL.lock().unwrap_or_else(|p| p.into_inner());
+        let e = engine1();
+        let gate = CancelGate::new();
+        let (tx, rx) = std::sync::mpsc::channel();
+        e.spawn_claim_wait(1, 60_000, 30_000, gate.clone(), move |r| {
+            let _ = tx.send(r);
+        });
+        std::thread::sleep(Duration::from_millis(150));
+        assert_eq!(wait_threads_in_use(), 1);
+        gate.cancel();
+        let r = rx.recv_timeout(Duration::from_secs(5)).expect("thread d'attente libéré");
+        assert!(r.expect_err("annulée").is_not_executed());
+        push1(&e, 1);
+        std::thread::sleep(Duration::from_millis(300));
+        assert_eq!(attempts(&e, 1), 0, "aucune réservation fantôme");
+        assert_eq!(wait_threads_in_use(), 0);
+        e.shutdown();
+    }
+
+    /// Saturation des attentes : refus `Overloaded` non exécuté, sans thread créé ; la capacité est restituée.
+    #[test]
+    fn c3_wait_capacity_is_bounded() {
+        let _g = C3_SERIAL.lock().unwrap_or_else(|p| p.into_inner());
+        let e = engine1();
+        let held: Vec<_> = (0..MAX_WAIT_THREADS).map(|_| WaitSlot::acquire().expect("capacité")).collect();
+        assert!(WaitSlot::acquire().is_none());
+        let (tx, rx) = std::sync::mpsc::channel();
+        e.spawn_claim_wait(1, 1000, 1000, CancelGate::new(), move |r| {
+            let _ = tx.send(r);
+        });
+        let err = rx.recv_timeout(Duration::from_secs(1)).unwrap().expect_err("refusée");
+        assert_eq!(err.code, ErrorCode::Overloaded);
+        assert!(err.is_not_executed());
+        drop(held);
+        assert_eq!(wait_threads_in_use(), 0);
+        e.shutdown();
     }
 }

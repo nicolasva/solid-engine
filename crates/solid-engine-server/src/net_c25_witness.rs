@@ -172,21 +172,23 @@ fn c25_f1_wait_survives_connection_handler() {
     let mut rig = rig();
     rig.feed(&Request::ClaimNextJob { channel_id: 1, lease_ms: 300, wait_ms: 20_000 }, 7);
     rig.wait_reader_blocked_after(2);
+    let accepted_before = solid_engine_server_cancel_total();
     rig.tx.take(); // EOF côté client
     rig.handle.take().unwrap().join().unwrap(); // barrière : gestionnaire de connexion terminé
     assert!(rig.r_dropped.load(Ordering::SeqCst));
     let writer_alive = !rig.w.dropped.load(Ordering::SeqCst);
+    // C3 : la fermeture a été observée (handler joint) et l'annulation est arbitrée par le shard avant toute réservation.
     rig.engine.push(PushRequest { job_id: 41, channel_id: 1, priority: 0, max_attempts: 0, delay_ms: 0, partition_key: vec![], payload: vec![1] }).unwrap();
-    wait_until("réponse de claim écrite vers la connexion morte", || !rig.frames().is_empty());
+    // Le thread d'attente se libère sur l'annulation (poll ≤ 100 ms) : on attend la libération de sa capacité, pas un délai.
+    wait_until("attente annulée libérée", || crate::engine::wait_threads_in_use() == 0);
     let state_after = rig.engine.get(41).map(|v| v.state as u8).ok();
-    let frames = rig.frames();
-    let is_claim = matches!(&frames[0], (7, Response::Claim(Some(j))) if j.job_id == 41);
-    println!("C25-F1 writer_alive_after_handler_end={writer_alive} job41_state_after_push={state_after:?}(1=Claimed) claim_response_written_to_dead_connection={is_claim}");
+    let attempts = rig.engine.get(41).map(|v| v.attempts).unwrap();
+    println!("C25-F1-C3 writer_alive_after_handler_end={writer_alive} job41_state_after_push={state_after:?}(0=Ready) attempts={attempts} frames_written={} cancel_accepted_delta={}", rig.frames().len(), solid_engine_server_cancel_total() - accepted_before);
     assert!(writer_alive);
-    assert!(is_claim);
-    // Récupération uniquement par expiration du lease (aucune restitution sur déconnexion).
-    wait_until("job redevenu Ready par expiration du lease", || rig.engine.get(41).map(|v| v.state as u8) == Ok(0));
-    println!("C25-F1 recovered_only_by_lease_expiry=true");
+    assert_eq!(attempts, 0, "aucune réservation après acceptation de l'annulation");
+    assert_eq!(state_after, Some(0));
+    assert!(rig.frames().iter().all(|(_, r)| !matches!(r, Response::Claim(Some(_)))), "aucun job livré vers la connexion morte");
+    assert_eq!(solid_engine_server_cancel_total() - accepted_before, 1, "une annulation acceptée");
     rig.engine.shutdown();
 }
 
@@ -311,4 +313,8 @@ mod dispatch_refund {
         assert!(refund + reserved <= rwant, "restitution injustifiée : crédits restitués {refund} + réservations réelles {reserved} > engagés {rwant}");
         let _ = std::fs::remove_dir_all(&d);
     }
+}
+
+fn solid_engine_server_cancel_total() -> u64 {
+    crate::engine::cancel_accepted_total()
 }
