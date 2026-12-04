@@ -256,6 +256,50 @@ const MAX_IN_FLIGHT: usize = 256;
 
 /// Réponse en file pour le writer : encodée par le thread writer (défaut), ce qui décharge les shards, ou, avec
 /// `SOLID_ENGINE_WRITER_ENCODE=0`, par le callback qui la libère (ancien comportement).
+/// Dispositions terminales d'une responsabilité de sortie qui n'a pas été close par une écriture complète (C4). Le porteur
+/// (`OutCarrier`, non clonable) n'ajoute ni allocation ni atomique sur le chemin nominal : seules les sorties anormales comptent.
+/// Un abandon ne dit rien de l'exécution métier de l'opération, et une écriture complète côté serveur n'est pas un ACK applicatif.
+pub static OUT_ABANDONED_QUEUED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+/// Écriture tentée, échec sans aucun octet accepté (lot entier non écrit).
+pub static OUT_ABANDONED_ZERO: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+/// Écriture tentée, échec après acceptation d'au moins un octet du lot (borne supérieure : des trames du lot ont pu partir en entier).
+pub static OUT_ABANDONED_PARTIAL: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+pub(crate) fn out_abandon(counter: &std::sync::atomic::AtomicU64, n: u64) {
+    if n > 0 {
+        counter.fetch_add(n, std::sync::atomic::Ordering::SeqCst);
+    }
+}
+
+/// Porteur exclusif d'une réponse en file. Sa clôture est `take` (le writer en devient responsable) ; détruit sans `take` (canal
+/// détruit avec des messages, writer terminé), il enregistre l'abandon : jamais de disparition silencieuse.
+struct OutCarrier(Option<OutMsg>);
+
+impl OutCarrier {
+    fn into_frame(mut self) -> Frame {
+        self.0.take().expect("porteur déjà clos").into_frame()
+    }
+}
+
+impl Drop for OutCarrier {
+    fn drop(&mut self) {
+        if self.0.is_some() {
+            out_abandon(&OUT_ABANDONED_QUEUED, 1);
+        }
+    }
+}
+
+/// Trame retirée du canal mais non écrite (tampon plein) : abandonnée si le writer se termine avant de l'écrire.
+struct Carry(Option<Frame>);
+
+impl Drop for Carry {
+    fn drop(&mut self) {
+        if self.0.is_some() {
+            out_abandon(&OUT_ABANDONED_QUEUED, 1);
+        }
+    }
+}
+
 enum OutMsg {
     Frame(Frame),
     Resp(Response, u8, u64),
@@ -325,14 +369,14 @@ impl Drop for CloseOnDrop {
 }
 
 #[derive(Clone)]
-struct Out(std::sync::mpsc::Sender<OutMsg>, Arc<OutQueue>);
+struct Out(std::sync::mpsc::Sender<OutCarrier>, Arc<OutQueue>);
 
 impl Out {
     fn push(&self, msg: OutMsg) -> std::result::Result<(), ()> {
         use std::sync::atomic::Ordering::{Relaxed, SeqCst};
         let depth = self.1.depth.fetch_add(1, SeqCst) + 1;
         OUT_PEAK.fetch_max(depth, Relaxed);
-        self.0.send(msg).map_err(|_| {
+        self.0.send(OutCarrier(Some(msg))).map_err(|_| {
             self.1.depth.fetch_sub(1, SeqCst);
         })
     }
@@ -388,6 +432,20 @@ impl InFlight {
     }
 }
 
+/// `write_all` qui rapporte les octets effectivement acceptés par le système (offset d'écriture), y compris en cas d'échec.
+fn write_all_counted<W: Write>(w: &mut W, buf: &[u8]) -> (bool, usize) {
+    let mut off = 0;
+    while off < buf.len() {
+        match w.write(&buf[off..]) {
+            Ok(0) => return (true, off),
+            Ok(n) => off += n,
+            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => {}
+            Err(_) => return (true, off),
+        }
+    }
+    (false, off)
+}
+
 /// Les réponses passent par un canal et un thread d'écriture dédié par connexion : les threads
 /// du moteur (shards, writer WAL) ne touchent jamais la socket, et les réponses d'une même
 /// connexion peuvent sortir dans le désordre (corrélées par `request_id`).
@@ -397,7 +455,7 @@ fn serve_connection<R: Read, W: Write + Send + 'static>(
     mut writer: W,
     auth: Option<Arc<Vec<u8>>>,
 ) {
-    let (tx, out_rx) = std::sync::mpsc::channel::<OutMsg>();
+    let (tx, out_rx) = std::sync::mpsc::channel::<OutCarrier>();
     let queue = Arc::new(OutQueue {
         depth: std::sync::atomic::AtomicUsize::new(0),
         closed: std::sync::atomic::AtomicBool::new(false),
@@ -419,18 +477,18 @@ fn serve_connection<R: Read, W: Write + Send + 'static>(
             let linger_us = crate::engine::writer_linger_us();
             let mut linger_gate = crate::engine::SpinGate::default();
             // Trame déjà retirée du canal mais non écrite parce que le tampon était plein.
-            let mut carry: Option<Frame> = None;
+            let mut carry = Carry(None);
             loop {
                 // Courte attente active avant de dormir : évite un réveil (appel système) par réponse.
                 let budget = gate.budget(crate::engine::writer_spin_us());
                 let spin_until =
                     std::time::Instant::now() + std::time::Duration::from_micros(budget);
                 let spinning = budget > 0;
-                let first = if let Some(f) = carry.take() {
+                let first = if let Some(f) = carry.0.take() {
                     f
                 } else {
                     loop {
-                        match out_rx.try_recv().map(OutMsg::into_frame) {
+                        match out_rx.try_recv().map(OutCarrier::into_frame) {
                             Ok(f) => {
                                 if spinning {
                                     gate.record(true);
@@ -444,7 +502,7 @@ fn serve_connection<R: Read, W: Write + Send + 'static>(
                             Err(_) => match {
                                 tally.add(crate::stats::C::NetWriterBlockWaits, 1);
                                 tally.flush();
-                                out_rx.recv().map(OutMsg::into_frame)
+                                out_rx.recv().map(OutCarrier::into_frame)
                             } {
                                 Ok(f) => {
                                     tally.add(crate::stats::C::NetWriterWakeups, 1);
@@ -473,12 +531,12 @@ fn serve_connection<R: Read, W: Write + Send + 'static>(
                     }
                     solid_engine_protocol::append_frame(&mut buf, &frame);
                     tally.add(crate::stats::C::NetWriterFrames, 1);
-                    let mut r = out_rx.try_recv().map(OutMsg::into_frame);
+                    let mut r = out_rx.try_recv().map(OutCarrier::into_frame);
                     if r.is_err() && !yielded && (yield_once || linger_us > 0) {
                         yielded = true;
                         if yield_once {
                             std::thread::yield_now();
-                            r = out_rx.try_recv().map(OutMsg::into_frame);
+                            r = out_rx.try_recv().map(OutCarrier::into_frame);
                         } else {
                             // Attente bornée d'une trame de plus, seulement si la porte adaptative l'autorise.
                             let budget = linger_gate.budget(linger_us);
@@ -487,7 +545,7 @@ fn serve_connection<R: Read, W: Write + Send + 'static>(
                                     + std::time::Duration::from_micros(budget);
                                 while r.is_err() && std::time::Instant::now() < until {
                                     std::hint::spin_loop();
-                                    r = out_rx.try_recv().map(OutMsg::into_frame);
+                                    r = out_rx.try_recv().map(OutCarrier::into_frame);
                                 }
                                 linger_gate.record(r.is_ok());
                             }
@@ -496,7 +554,7 @@ fn serve_connection<R: Read, W: Write + Send + 'static>(
                     match r {
                         Ok(next) if buf.len() < 64 * 1024 => frame = next,
                         Ok(next) => {
-                            carry = Some(next);
+                            carry.0 = Some(next);
                             break;
                         }
                         Err(_) => break,
@@ -510,10 +568,14 @@ fn serve_connection<R: Read, W: Write + Send + 'static>(
                 } else {
                     0
                 };
-                let failed = match &big {
-                    Some(f) => solid_engine_protocol::write_pending_and_frame(&mut writer, &buf, f).is_err(),
-                    None => writer.write_all(&buf).is_err(),
+                let (failed, accepted) = match &big {
+                    Some(f) => (solid_engine_protocol::write_pending_and_frame(&mut writer, &buf, f).is_err(), usize::MAX),
+                    None => write_all_counted(&mut writer, &buf),
                 };
+                if failed {
+                    // `accepted == 0` : rien de parti ; sinon (y compris grande trame, inobservable) départ possible d'une partie du lot.
+                    out_abandon(if accepted == 0 { &OUT_ABANDONED_ZERO } else { &OUT_ABANDONED_PARTIAL }, written as u64);
+                }
                 if tally.is_on() {
                     tally.add(
                         crate::stats::C::CpuWriteSysNs,
@@ -1189,3 +1251,7 @@ fn to_response(r: Result<Response>) -> Response {
 #[cfg(test)]
 #[path = "net_c25_witness.rs"]
 mod c25_witness;
+
+#[cfg(test)]
+#[path = "net_c4_witness.rs"]
+mod c4_witness;

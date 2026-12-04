@@ -449,6 +449,9 @@ impl Reactor {
                         if touched.last() != Some(&cid) {
                             touched.push(cid);
                         }
+                    } else {
+                        // Connexion déjà close : réponse abandonnée, enregistrée (l'opération métier n'est pas défaite).
+                        crate::net::out_abandon(&crate::net::OUT_ABANDONED_QUEUED, 1);
                     }
                 }
                 self.prof.cnt(5, 1);
@@ -667,6 +670,11 @@ impl Reactor {
     fn close(&mut self, id: u64) {
         if let Some(c) = self.conns.remove(&id) {
             c.gate.cancel();
+            if c.out_pos < c.out.len() {
+                // Octets déjà acceptés par la socket (`out_pos`) distinguent l'abandon partiel de l'abandon avant écriture.
+                let kind = if c.out_pos > 0 { &crate::net::OUT_ABANDONED_PARTIAL } else { &crate::net::OUT_ABANDONED_ZERO };
+                crate::net::out_abandon(kind, 1);
+            }
             unsafe { epoll_ctl(self.ep, CTL_DEL, c.stream.as_raw_fd(), std::ptr::null_mut()) };
             self.live.fetch_sub(1, Ordering::SeqCst);
             if let Some(d) = &self.direct {
