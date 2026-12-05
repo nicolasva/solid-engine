@@ -12,6 +12,7 @@ readme = "README.md"
 [dependencies]
 serde.workspace = true
 toml.workspace = true
+crc32fast.workspace = true
 
 [features]
 default = ["split-done"]
@@ -21,6 +22,8 @@ test-hooks = []
 slot64 = []
 # Validation uniquement (désactivée par défaut, jamais en build ordinaire) : expose `Shard::set_incarnation` et `IncarnationGrant::for_test`.
 test-support = []
+# Validation uniquement : hooks de panne SOLID_ENGINE_TEST_INC_FAULT de l'établissement d'incarnation (jamais en production).
+snapshot-fault-injection = []
 split-done = ["dense-done"]
 
 [dev-dependencies]

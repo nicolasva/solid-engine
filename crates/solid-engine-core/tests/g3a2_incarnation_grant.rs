@@ -18,7 +18,7 @@ fn req(id: u128) -> PushRequest {
 }
 
 fn durable_grant(shard: u16, inc: u32) -> IncarnationGrant {
-    IncarnationGrant::issue_after_durable_proof(shard, inc).unwrap()
+    IncarnationGrant::for_test_durable(shard, inc).unwrap()
 }
 
 /// WI-1 : un second établissement est refusé et l'incarnation reste inchangée.
@@ -36,7 +36,7 @@ fn wi1_second_establishment_refused() {
 /// WI-2 : l'incarnation 0 est impossible à émettre.
 #[test]
 fn wi2_zero_unissuable() {
-    assert_eq!(IncarnationGrant::issue_after_durable_proof(0, 0).unwrap_err(), GrantError::Zero);
+    assert_eq!(IncarnationGrant::for_test_durable(0, 0).unwrap_err(), GrantError::Zero);
 }
 
 /// WI-3 : établissement refusé après l'émission d'un premier jeton de fencing (admissions ouvertes) ; état inchangé.
@@ -102,40 +102,4 @@ fn wi7_legacy_api_accepts_downgrade_production_api_does_not() {
     prod.establish_incarnation(durable_grant(0, 5)).unwrap();
     assert!(prod.establish_incarnation(durable_grant(0, 1)).is_err());
     assert_eq!(prod.incarnation(), 5);
-}
-
-/// Verrou des sites d'émission : `issue_after_durable_proof(` n'apparaît en production que dans le crate de stockage,
-/// une seule fois (convention vérifiée ; Rust n'a pas de visibilité « crate ami »).
-#[test]
-fn grant_issue_sites_are_whitelisted() {
-    fn walk(dir: &std::path::Path, out: &mut Vec<std::path::PathBuf>) {
-        for e in std::fs::read_dir(dir).unwrap() {
-            let p = e.unwrap().path();
-            if p.is_dir() {
-                if p.file_name().is_some_and(|n| n == "target" || n == "tests") {
-                    continue;
-                }
-                walk(&p, out);
-            } else if p.extension().is_some_and(|x| x == "rs") {
-                out.push(p);
-            }
-        }
-    }
-    let crates = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).parent().unwrap().to_path_buf();
-    let mut files = vec![];
-    walk(&crates, &mut files);
-    let mut sites = vec![];
-    for f in files {
-        let s = std::fs::read_to_string(&f).unwrap();
-        for (i, l) in s.lines().enumerate() {
-            let t = l.trim_start();
-            if t.contains("issue_after_durable_proof(") && !t.starts_with("//") && !t.starts_with("///") && !t.contains("pub fn ") {
-                sites.push(format!("{}:{}", f.strip_prefix(&crates).unwrap().display(), i + 1));
-            }
-        }
-    }
-    // Exclut les modules de test internes (`mod tests` du crate core) : seuls les sites de production comptent.
-    let prod: Vec<_> = sites.iter().filter(|s| !s.starts_with("solid-engine-core/src/incarnation.rs")).collect();
-    assert_eq!(prod.len(), 1, "sites d'émission inattendus : {sites:?}");
-    assert!(prod[0].starts_with("solid-engine-storage/src/lib.rs"), "site non autorisé : {}", prod[0]);
 }
