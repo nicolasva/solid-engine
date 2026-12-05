@@ -342,6 +342,79 @@ pub mod fault {
 }
 
 /// Porte de blocage d'un shard (infrastructure de test, feature `snapshot-fault-injection`).
+/// G3-b2-R1 (qualification uniquement, feature `spsc-test-hooks`) : suspension déterministe entre la prise de l'instantané des
+/// lanes et la lecture de la mailbox, et journal borné des applications métier (Push / Cancel) avec leur source.
+/// Absent de tout build ordinaire : aucune instruction n'est émise sur le chemin chaud sans la feature.
+#[cfg(feature = "spsc-test-hooks")]
+pub mod spsc_hooks {
+    use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+    use std::sync::Mutex;
+    use std::time::{Duration, Instant};
+
+    pub const JOURNAL_CAP: usize = 4096;
+    pub const SRC_MAILBOX: u8 = 0;
+    pub const SRC_LANE: u8 = 1;
+    pub const KIND_PUSH: u8 = 1;
+    pub const KIND_CANCEL: u8 = 2;
+
+    static ARMED: AtomicBool = AtomicBool::new(false);
+    static REACHED: AtomicBool = AtomicBool::new(false);
+    static RELEASED: AtomicBool = AtomicBool::new(false);
+    pub static OVERFLOW: AtomicU64 = AtomicU64::new(0);
+    static JOURNAL: Mutex<Vec<(u8, u8, u128)>> = Mutex::new(Vec::new());
+
+    /// Arme une seule suspension et vide le journal.
+    pub fn arm() {
+        JOURNAL.lock().unwrap().clear();
+        OVERFLOW.store(0, Ordering::SeqCst);
+        REACHED.store(false, Ordering::SeqCst);
+        RELEASED.store(false, Ordering::SeqCst);
+        ARMED.store(true, Ordering::SeqCst);
+    }
+
+    pub fn wait_reached() {
+        let t = Instant::now();
+        while !REACHED.load(Ordering::SeqCst) {
+            assert!(t.elapsed() < Duration::from_secs(10), "le shard n'a pas atteint la fenêtre");
+            std::thread::sleep(Duration::from_millis(1));
+        }
+    }
+
+    pub fn release() {
+        RELEASED.store(true, Ordering::SeqCst);
+    }
+
+    /// (source, genre, job_id) dans l'ordre d'application réelle sur le thread du shard.
+    pub fn journal() -> Vec<(u8, u8, u128)> {
+        JOURNAL.lock().unwrap().clone()
+    }
+
+    pub(crate) fn point() {
+        if ARMED.swap(false, Ordering::SeqCst) {
+            REACHED.store(true, Ordering::SeqCst);
+            let t = Instant::now();
+            while !RELEASED.load(Ordering::SeqCst) {
+                assert!(t.elapsed() < Duration::from_secs(30), "fenêtre jamais libérée");
+                std::thread::sleep(Duration::from_micros(200));
+            }
+        }
+    }
+
+    pub(crate) fn applied(src: u8, cmd: &super::Cmd) {
+        let (kind, id) = match cmd {
+            super::Cmd::Push(r, _, _) => (KIND_PUSH, r.job_id),
+            super::Cmd::Cancel(id, _) => (KIND_CANCEL, *id),
+            _ => return,
+        };
+        let mut j = JOURNAL.lock().unwrap();
+        if j.len() < JOURNAL_CAP {
+            j.push((src, kind, id));
+        } else {
+            OVERFLOW.fetch_add(1, Ordering::SeqCst);
+        }
+    }
+}
+
 #[cfg(feature = "snapshot-fault-injection")]
 #[derive(Default)]
 pub struct StallGate {
@@ -5365,6 +5438,8 @@ fn shard_loop(id: usize, cfg: &Config, rx: &Receiver<Cmd>, lanes: &mut Option<sp
             l.gate.after_mailbox_read_of(matches!(first, Some(Cmd::LaneWake)));
             #[cfg(not(feature = "mut_spsc_late_snapshot"))]
             l.snapshot();
+            #[cfg(all(feature = "spsc-test-hooks", not(feature = "mut_spsc_late_snapshot")))]
+            spsc_hooks::point();
             first.or_else(|| rx.try_recv().ok())
         } else {
             first
@@ -5384,10 +5459,16 @@ fn shard_loop(id: usize, cfg: &Config, rx: &Receiver<Cmd>, lanes: &mut Option<sp
         let mut exhausted = next.is_none();
         while let Some(cmd) = next {
             let s = match (cmd, lanes.as_mut()) {
-                (Cmd::Barrier { lane, epoch, frontier }, Some(l)) => {
-                    l.barrier(lane, epoch, frontier, |c| apply_cmd(shard, pending, &failed, c, now_ms()))
+                (Cmd::Barrier { lane, epoch, frontier }, Some(l)) => l.barrier(lane, epoch, frontier, |c| {
+                    #[cfg(feature = "spsc-test-hooks")]
+                    spsc_hooks::applied(spsc_hooks::SRC_LANE, &c);
+                    apply_cmd(shard, pending, &failed, c, now_ms())
+                }),
+                (cmd, _) => {
+                    #[cfg(feature = "spsc-test-hooks")]
+                    spsc_hooks::applied(spsc_hooks::SRC_MAILBOX, &cmd);
+                    apply_cmd(shard, pending, &failed, cmd, now_ms())
                 }
-                (cmd, _) => apply_cmd(shard, pending, &failed, cmd, now_ms()),
             };
             if s {
                 stop = true;
@@ -5409,10 +5490,16 @@ fn shard_loop(id: usize, cfg: &Config, rx: &Receiver<Cmd>, lanes: &mut Option<sp
         if let Some(l) = lanes.as_mut() {
             l.gate.after_mailbox_read_of(false);
             // MUTANT (contrôle négatif) : instantané pris APRÈS la lecture de la mailbox (ordre MPSC -> SPSC rompu).
+            #[cfg(all(feature = "spsc-test-hooks", feature = "mut_spsc_late_snapshot"))]
+            spsc_hooks::point();
             #[cfg(feature = "mut_spsc_late_snapshot")]
             l.snapshot();
             l.note_mailbox(handled);
-            if !stop && l.release_due(exhausted) && l.apply_buffered(|c| apply_cmd(shard, pending, &failed, c, now_ms())) {
+            if !stop && l.release_due(exhausted) && l.apply_buffered(|c| {
+                #[cfg(feature = "spsc-test-hooks")]
+                spsc_hooks::applied(spsc_hooks::SRC_LANE, &c);
+                apply_cmd(shard, pending, &failed, c, now_ms())
+            }) {
                 stop = true;
             }
         }
