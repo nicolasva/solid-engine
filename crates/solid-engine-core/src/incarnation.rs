@@ -63,6 +63,10 @@ pub enum GrantError {
 /// - `issue_after_durable_proof` : appelé par le seul crate de stockage, APRÈS la publication durable de la preuve.
 ///   Rust n'a pas de visibilité « crate ami » : ce constructeur est public mais caché ; les sites d'appel autorisés sont
 ///   verrouillés par le test `grant_issue_sites_are_whitelisted` (convention vérifiée, non preuve de type).
+/// Compteur de témoin (WI-5) : nombre d'autorités durables émises dans ce processus. Absent des builds ordinaires.
+#[cfg(any(test, feature = "test-support"))]
+pub static DURABLE_GRANTS_ISSUED: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+
 #[derive(Debug)]
 pub struct IncarnationGrant {
     shard: u16,
@@ -93,6 +97,8 @@ impl IncarnationGrant {
         if inc == 0 {
             return Err(GrantError::Zero);
         }
+        #[cfg(any(test, feature = "test-support"))]
+        DURABLE_GRANTS_ISSUED.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
         Ok(Self { shard, inc, durable: true })
     }
 
