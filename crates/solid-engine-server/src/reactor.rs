@@ -2080,6 +2080,24 @@ mod tests {
         assert_eq!(r.st.unproven.load(Ordering::SeqCst), 0);
     }
 
+    /// P4-c2 / D881 : vérification INDÉPENDANTE de l'engagement de `credits_near_max_…` : calculé à partir de littéraux du contrat
+    /// (sortie 32 Mio = 33 554 432 ; payload max 1 Mio = 1 048 576 ; 48 octets de job ; trame Dispatch = 20 + 4 + 4 octets),
+    /// et non des constantes du code. 33 554 432 / (1 048 576 + 48 + 28) = 31,99 -> 31 jobs engagés (< DISPATCH_MAX = 256).
+    #[test]
+    fn credits_near_max_engagement_matches_independent_literal_formula_p4c2() {
+        if std::env::var("SOLID_ENGINE_OUT_BYTES").is_ok() {
+            return;
+        }
+        let b0 = u64::MAX - 3;
+        let mut r = SubRig::new(b0);
+        r.push_s1(3);
+        r.dispatch();
+        let engaged = b0 - r.st.credits.load(Ordering::SeqCst);
+        let per_job: u64 = 1_048_576 + 48 + (20 + 4 + 4);
+        assert_eq!(engaged, (33_554_432u64 / per_job).min(256));
+        assert_eq!(engaged, 31, "littéral : 33 554 432 / 1 048 652 = 31 (arrondi par défaut)");
+    }
+
     /// Variante à effet indéterminé : U est une BORNE des crédits non prouvés (réservations réelles ≤ U ≤ engagés), pas un décompte exact ;
     /// elle reste vraie quand A est saturé, et les crédits engagés ne sont pas restitués (D420).
     #[test]
