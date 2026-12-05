@@ -344,6 +344,30 @@ struct OutQueue {
     cv: Condvar,
 }
 
+/// P4-c2 / D904 (témoins uniquement) : capacité de sortie effectivement détenue par la connexion AU MOMENT où une requête à
+/// grosse réponse est admise, juste avant toute mutation métier. Observe l'état de la file (octets détenus), pas la formule.
+#[cfg(feature = "snapshot-fault-injection")]
+pub mod wd6_probe {
+    use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering::SeqCst};
+    static COUNT: AtomicU64 = AtomicU64::new(0);
+    static MIN_HELD: AtomicUsize = AtomicUsize::new(usize::MAX);
+    static MIN_TOTAL: AtomicUsize = AtomicUsize::new(usize::MAX);
+    pub fn reset() {
+        COUNT.store(0, SeqCst);
+        MIN_HELD.store(usize::MAX, SeqCst);
+        MIN_TOTAL.store(usize::MAX, SeqCst);
+    }
+    pub(crate) fn record(held: usize, total: usize) {
+        COUNT.fetch_add(1, SeqCst);
+        MIN_HELD.fetch_min(held, SeqCst);
+        MIN_TOTAL.fetch_min(total, SeqCst);
+    }
+    /// (admissions observées, plus petite capacité détenue pour une requête, plus petit total détenu par la connexion).
+    pub fn snapshot() -> (u64, usize, usize) {
+        (COUNT.load(SeqCst), MIN_HELD.load(SeqCst), MIN_TOTAL.load(SeqCst))
+    }
+}
+
 static OUT_PEAK: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
 
 /// Plus grande profondeur de file writer observée dans ce processus (diagnostic et tests).
@@ -946,6 +970,14 @@ fn serve_connection<R: Read, W: Write + Send + 'static>(
             },
             _ => None,
         };
+        #[cfg(feature = "snapshot-fault-injection")]
+        if let Ok(r) = &decoded {
+            if (bound || !requires_binding(r))
+                && matches!(r, Request::ClaimNextJob { .. } | Request::ClaimNextJobExact { .. } | Request::ClaimBatch { .. } | Request::ClaimBatchExact { .. })
+            {
+                wd6_probe::record(resv.as_ref().map_or(0, |x| x.n), out.1.bytes.load(std::sync::atomic::Ordering::SeqCst));
+            }
+        }
         match decoded {
             Err(e) => {
                 let resp = Response::Error(EngineError::new(ErrorCode::BadRequest, e.to_string()));
