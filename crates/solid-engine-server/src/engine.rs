@@ -1092,15 +1092,21 @@ impl Engine {
         drop(ready_tx);
         // La récupération des shards est parallèle ; aucune connexion n'est acceptée avant la fin.
         for _ in 0..spawned {
-            match ready_rx.recv() {
-                Ok(Ok(())) => {}
-                Ok(Err(e)) => return Err(e),
-                Err(_) => return Err("a shard thread terminated during recovery".into()),
-            }
+            let failed = match ready_rx.recv() {
+                Ok(Ok(())) => continue,
+                Ok(Err(e)) => e,
+                Err(_) => "a shard thread terminated during recovery".to_string(),
+            };
+            // G3-b2-R1 : le verrou du stockage ne doit pas survivre à des threads qui pourraient encore écrire : on les arrête et on les joint.
+            abort_start(&senders, &notifier, std::mem::take(&mut threads));
+            return Err(failed);
         }
         if publish_gen {
             if let Some(dir) = cfg.storage.data_dir.as_deref() {
-                solid_engine_storage::engine_gen::publish(Path::new(dir), cfg.engine.shards).map_err(|e| e.to_string())?;
+                if let Err(e) = solid_engine_storage::engine_gen::publish(Path::new(dir), cfg.engine.shards) {
+                    abort_start(&senders, &notifier, std::mem::take(&mut threads));
+                    return Err(e.to_string());
+                }
                 eprintln!("ENGINE_GEN publié durablement ({} shard(s))", cfg.engine.shards);
             }
         }
@@ -4548,6 +4554,18 @@ pub(crate) struct Durable {
     mode: Durability,
     since_snapshot: u64,
     single_flight: bool,
+}
+
+/// Échec de démarrage après création des threads de shard : arrêt demandé puis jointure, pour que l'autorité du stockage
+/// (portée par chaque thread) ne soit libérée qu'une fois plus aucun thread susceptible d'écrire n'est actif.
+fn abort_start(senders: &[ShardTx], notifier: &Notifier, threads: Vec<std::thread::JoinHandle<()>>) {
+    for s in senders {
+        let _ = s.try_send(Cmd::Shutdown);
+    }
+    notifier.notify();
+    for t in threads {
+        let _ = t.join();
+    }
 }
 
 fn open_shard(

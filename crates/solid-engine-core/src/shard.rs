@@ -354,6 +354,16 @@ impl Shard {
         if self.recovered_only {
             return Err(EngineError::not_executed(ErrorCode::Internal, "shard_not_operational"));
         }
+        self.require_established()
+    }
+
+    /// G3-b2-R1 : refuse toute commande métier externe (push, claim, ack, nack, extend, cancel) sur un shard durable dont
+    /// l'incarnation n'est pas établie. Ne couvre pas les opérations internes de récupération (`apply`, `finish_recovery`, `tick`),
+    /// qui n'émettent ni jeton de fencing ni admission nouvelle.
+    fn require_established(&self) -> Result<()> {
+        if self.durable_unestablished {
+            return Err(EngineError::not_executed(ErrorCode::Internal, "shard_not_established"));
+        }
         Ok(())
     }
 
@@ -801,9 +811,7 @@ impl Shard {
     }
 
     fn admit_push(&mut self, channel: ChannelRef, req: PushRequest, id: u128, now: u64) -> Result<PushOutcome> {
-        if self.durable_unestablished {
-            return Err(EngineError::not_executed(ErrorCode::Internal, "shard_not_established"));
-        }
+        self.require_established()?;
         // Le record Exact (type 8) est plus long de 2 octets : la réservation de capacité reste exacte.
         let extra = if channel.is_exact() { 2 } else { 0 };
         if !self.can_alloc_birth() {
@@ -1028,6 +1036,7 @@ impl Shard {
     }
 
     pub fn cancel(&mut self, job_id: u128, now: u64) -> Result<()> {
+        self.require_established()?;
         self.tick(now);
         let state = match self.jobs.get(&job_id) {
             Some(j) => j.state,
@@ -1068,6 +1077,7 @@ impl Shard {
     }
 
     fn cancel_if_inner(&mut self, job_id: u128, incarnation: u32, birth: u64, channel: ChannelRef, now: u64) -> Result<()> {
+        self.require_established()?;
         self.tick(now);
         let changed = |why: &str| IdentityError::IdentityChanged.into_engine_error(why);
         if incarnation != self.incarnation {
