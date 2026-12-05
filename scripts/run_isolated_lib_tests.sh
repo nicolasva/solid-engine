@@ -9,5 +9,10 @@ tests=(
 )
 for t in "${tests[@]}"; do
   echo "== $t (processus isolé)"
-  env -u SOLID_ENGINE_REACTOR_DIRECT cargo test -p solid-engine-server "$@" --lib -- --ignored --exact "$t" --test-threads=1
+  if ! out=$(env -u SOLID_ENGINE_REACTOR_DIRECT cargo test -p solid-engine-server "$@" --lib -- --ignored --exact "$t" --test-threads=1 2>&1); then
+    echo "$out"; echo "ÉCHEC : $t"; exit 1
+  fi
+  echo "$out"
+  # `--exact` sur un nom absent réussit avec « 0 passed » : un test disparu doit faire échouer la campagne (D1288).
+  echo "$out" | grep -q "test result: ok. 1 passed; 0 failed" || { echo "ÉCHEC : $t non exécuté (0 passed)"; exit 1; }
 done
