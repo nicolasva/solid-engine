@@ -2024,6 +2024,13 @@ fn recover_shard_impl(
         Some((_, sh)) => sh,
         None => Shard::new(shard_id, cfg.clone()),
     };
+    // G3-b2-R1 : lie le shard au répertoire et à l'autorité de CETTE récupération avant tout rejeu.
+    if let Some(auth) = authority {
+        incarnation::bind_recovery(auth, dir, &mut shard).map_err(|e| match e {
+            incarnation::EstablishError::Io(e) => StorageError::Io(e),
+            incarnation::EstablishError::Corrupt(m) => StorageError::Corrupt(m),
+        })?;
+    }
     // Références Exact du snapshot (jobs actifs et traces terminales) : chacune doit être publiée dans CHANNELS.
     for c in shard.exact_channels() {
         if !exact_validator.as_ref().is_some_and(|v| v(c)) {

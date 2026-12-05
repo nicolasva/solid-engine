@@ -194,6 +194,9 @@ pub struct Shard {
     /// G3-b2-R1 : vrai pour un shard configuré Balanced ou Strict tant qu'aucune incarnation n'est établie : les admissions
     /// (push) sont refusées. Distinct de `recovered_only` pour ne pas changer le comportement des shards « état reconstruit ».
     durable_unestablished: bool,
+    /// G3-b2-R1 : identité de cet objet (jamais 0) et contexte de récupération (autorité, répertoire canonique) auquel il est lié.
+    instance: u64,
+    recovery_ctx: Option<Box<(u64, std::path::PathBuf)>>,
     /// Vrai dès qu'un jeton de fencing a été émis : l'incarnation ne peut plus être établie (G3-a2).
     fence_issued: bool,
     rng: u64,
@@ -231,6 +234,9 @@ enum Popped {
     OverBudget,
 }
 
+/// Identités d'objets `Shard` : compteur de processus incrémenté à la construction (jamais sur le chemin des commandes).
+static NEXT_SHARD_INSTANCE: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+
 impl Shard {
     pub fn id(&self) -> u16 {
         self.id
@@ -261,6 +267,8 @@ impl Shard {
             incarnation: 0,
             recovered_only: false,
             durable_unestablished,
+            instance: NEXT_SHARD_INSTANCE.fetch_add(1, std::sync::atomic::Ordering::Relaxed),
+            recovery_ctx: None,
             fence_issued: false,
             rng: 0x9E37_79B9_7F4A_7C15 ^ ((id as u64 + 1) << 32) ^ now_ms(),
             counters: Stats::default(),
@@ -273,6 +281,23 @@ impl Shard {
         }
     }
 
+    pub(crate) fn instance(&self) -> u64 {
+        self.instance
+    }
+
+    pub(crate) fn recovery_context(&self) -> Option<(u64, &std::path::Path)> {
+        self.recovery_ctx.as_deref().map(|(a, p)| (*a, p.as_path()))
+    }
+
+    /// Liaison unique au contexte de récupération (voir `incarnation::file::bind_recovery`).
+    pub(crate) fn bind_recovery_context(&mut self, authority: u64, canon: std::path::PathBuf) -> std::result::Result<(), crate::incarnation::file::EstablishError> {
+        if self.recovery_ctx.is_some() {
+            return Err(crate::incarnation::file::EstablishError::Corrupt(format!("shard {}: contexte de récupération déjà lié", self.id)));
+        }
+        self.recovery_ctx = Some(Box::new((authority, canon)));
+        Ok(())
+    }
+
     /// AD-5 (G3-a2) : établit l'incarnation en consommant un `IncarnationGrant` lié à ce shard. Transition unique 0 → n :
     /// refusée si le shard a déjà une incarnation ou si un jeton de fencing a déjà été émis (admissions ouvertes).
     pub fn establish_incarnation(&mut self, grant: crate::incarnation::IncarnationGrant) -> std::result::Result<(), crate::incarnation::GrantError> {
@@ -282,6 +307,16 @@ impl Shard {
         }
         if grant.incarnation() == 0 {
             return Err(GrantError::Zero);
+        }
+        // G3-b2-R1 : un grant durable n'est accepté que par l'objet Shard dont l'état a été observé et que par l'autorité
+        // à laquelle il a été lié ; le grant de test (instance 0) n'existe que sous `test`/`test-support`.
+        if grant.is_durable() && !(cfg!(any(test, feature = "test-support")) && grant.instance() == 0) {
+            if grant.instance() != self.instance {
+                return Err(GrantError::ForeignShardInstance);
+            }
+            if self.recovery_ctx.as_deref().map(|c| c.0) != Some(grant.authority()) {
+                return Err(GrantError::ForeignAuthority);
+            }
         }
         if !grant.is_durable() && self.cfg.storage.durability != crate::config::Durability::Memory {
             return Err(GrantError::NotDurable);
