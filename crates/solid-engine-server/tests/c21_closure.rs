@@ -243,29 +243,12 @@ fn c21x_b_migration_matrix() {
         out(&w, "file_recreated_by_refusal", file_after_refusal);
         std::env::set_var("SOLID_ENGINE_INCARNATION_MIGRATE", "1");
         let r_env = start(&d, Durability::Balanced, ret);
+        // G3 (D1345) : la migration attestée est refusée ; ancienne version archivée dans g3b2_r1_qual/tests_src.
         match r_env {
             Err(e) => out(&w, "deleted_file.env1", format!("REFUS {}", e.chars().take(110).collect::<String>())),
             Ok(s) => {
-                let inc_new = read_inc(&d);
-                out(&w, "deleted_file.env1", format!("ACCEPTÉ inc={inc_new:?}"));
-                let mut c = conn(&s);
-                let dup = push(&mut c, pr(7, b"gen2")).duplicate;
-                let t2 = claim(&mut c);
-                out(&w, "repush_id7.dup", dup);
-                if let (Some(a), Some(b)) = (&t1, &t2) {
-                    let same = (a.reservation_id, a.fencing_token) == (b.reservation_id, b.fencing_token);
-                    out(&w, "T1_equals_T2", same);
-                    out(&w, "old_T1_ack_result", ack(&mut c, a));
-                } else {
-                    out(&w, "T2", t2.as_ref().map(|t| (t.reservation_id, t.fencing_token)));
-                }
-                drop(c);
                 s.shutdown();
-                // réutilisation du réglage : le fichier existe, incarnation strictement croissante
-                let before = read_inc(&d);
-                let s = start(&d, Durability::Balanced, ret).unwrap();
-                s.shutdown();
-                out(&w, "env_reused_with_file(inc before, after)", (before, read_inc(&d)));
+                panic!("G3 (D1345) : MIGRATE=1 ne doit plus permettre la migration INCARNATION");
             }
         }
         std::env::remove_var("SOLID_ENGINE_INCARNATION_MIGRATE");

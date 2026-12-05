@@ -1835,6 +1835,10 @@ fn read_snapshot(path: &Path, shard_id: u16) -> Result<(u64, Vec<u8>), StorageEr
 /// `ack`, `nack` et `extend_lease` sont refusés (`Internal`, `shard_not_operational`) avant tout effet, jusqu'à une
 /// transition explicite `Shard::set_incarnation(>= 1)`. Le moteur passe par `recover_shard_durable`, qui établit
 /// durablement l'incarnation.
+///
+/// G3 (rupture de compatibilité volontaire, `docs/INCARNATION.md`) : en mode durable (`balanced`, `strict`), ce shard de récupération
+/// refuse aussi `push` et `cancel` (`shard_not_established`) avant tout effet ; seul un shard établi par `recover_shard_durable` admet des
+/// mutations métier. En mode `memory`, `push` et `cancel` restent acceptés (`claim`, `ack`, `nack`, `extend_lease` restent refusés).
 pub fn recover_shard(dir: &Path, shard_id: u16, cfg: Arc<Config>) -> Result<(Shard, Wal), StorageError> {
     recover_shard_at(dir, shard_id, cfg, solid_engine_core::now_ms())
 }

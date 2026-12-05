@@ -150,17 +150,18 @@ fn c21f_engine_gen_matrix() {
     let r = start(&d, 3);
     std::env::remove_var(MIGRATE);
     // le shard 1 a un état non vide sans token visible, éventuellement des tokens d'incarnation 1 : refus ou migration
+    // G3 (D1345/D1367) : MIGRATE=1 ne contourne plus le refus INCARNATION d'un shard historique : refus attendu, rien recréé.
     match r {
         Ok(s) => {
             s.shutdown();
-            assert!(gen_valid(&d, 3));
-            let after: Vec<_> = [0usize, 2].iter().map(|s| read_inc(&d, *s).unwrap()).collect();
-            assert!(before.iter().zip(&after).all(|(b, a)| a > b), "présents jamais réinitialisés");
-            out("m5", "reprise", "acceptée");
+            panic!("G3 : migration d'un shard historique sans INCARNATION acceptée via MIGRATE=1");
         }
         Err(e) => {
             out("m5", "reprise", format!("refus {}", e.chars().take(100).collect::<String>()));
             assert!(!gen_path(&d).exists(), "pas d'ENGINE_GEN après un refus");
+            assert!(!inc_path(&d, 1).exists(), "INCARNATION du shard 1 non fabriqué");
+            let after: Vec<_> = [0usize, 2].iter().map(|s| read_inc(&d, *s).unwrap()).collect();
+            assert!(before.iter().zip(&after).all(|(b, a)| a >= b), "présents jamais diminués");
         }
     }
 
