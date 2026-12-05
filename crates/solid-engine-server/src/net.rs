@@ -58,6 +58,7 @@ impl Server {
         let server_cfg = cfg.server.clone();
         let token = resolve_token(&server_cfg)?;
         let direct_shards = crate::engine::direct_enabled().then_some(cfg.engine.shards);
+        validate_out_budget(&cfg).map_err(std::io::Error::other)?;
         let engine = Engine::start(cfg).map_err(std::io::Error::other)?;
         let conns = Arc::new(AtomicUsize::new(0));
         let mut accept_threads = Vec::new();
@@ -278,11 +279,14 @@ pub(crate) fn out_abandon(counter: &std::sync::atomic::AtomicU64, n: u64) {
 
 /// Porteur exclusif d'une réponse en file. Sa clôture est `take` (le writer en devient responsable) ; détruit sans `take` (canal
 /// détruit avec des messages, writer terminé), il enregistre l'abandon : jamais de disparition silencieuse.
+/// P4-c : la charge d'octets du porteur (`OutMsg::cost`, déterministe) est imputée à `push` et restituée une seule fois par le writer.
 struct OutCarrier(Option<OutMsg>);
 
 impl OutCarrier {
-    fn into_frame(mut self) -> Frame {
-        self.0.take().expect("porteur déjà clos").into_frame()
+    fn into_parts(mut self) -> (Frame, usize) {
+        let m = self.0.take().expect("porteur déjà clos");
+        let cost = m.cost();
+        (m.into_frame(), cost)
     }
 }
 
@@ -295,7 +299,7 @@ impl Drop for OutCarrier {
 }
 
 /// Trame retirée du canal mais non écrite (tampon plein) : abandonnée si le writer se termine avant de l'écrire.
-struct Carry(Option<Frame>);
+struct Carry(Option<(Frame, usize)>);
 
 impl Drop for Carry {
     fn drop(&mut self) {
@@ -311,6 +315,13 @@ enum OutMsg {
 }
 
 impl OutMsg {
+    fn cost(&self) -> usize {
+        match self {
+            Self::Frame(f) => frame_cost(f),
+            Self::Resp(r, _, _) => resp_cost(r),
+        }
+    }
+
     fn into_frame(self) -> Frame {
         match self {
             Self::Frame(f) => f,
@@ -324,6 +335,9 @@ impl OutMsg {
 /// shards ne bloquent jamais (seul le thread lecteur de cette connexion attend).
 struct OutQueue {
     depth: std::sync::atomic::AtomicUsize,
+    /// Octets estimés des réponses en file ou engagées (réservations comprises) ; borne `byte_limit` (P4-c).
+    bytes: std::sync::atomic::AtomicUsize,
+    byte_limit: usize,
     closed: std::sync::atomic::AtomicBool,
     limit: usize,
     mu: Mutex<()>,
@@ -348,11 +362,119 @@ fn out_limit() -> usize {
     })
 }
 
+/// Marge de la limite d'octets : en-têtes, trames de contrôle et réponses non réservées individuellement.
+pub(crate) const OUT_SLACK: usize = 64 * 1024;
+const OUT_BYTES_DEFAULT: usize = 32 * 1024 * 1024;
+
+/// Budget d'octets de sortie par connexion (`SOLID_ENGINE_OUT_BYTES`, défaut 32 Mio).
+pub(crate) fn out_bytes_limit() -> usize {
+    static LIMIT: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+    *LIMIT.get_or_init(|| {
+        std::env::var("SOLID_ENGINE_OUT_BYTES").ok().and_then(|v| v.parse().ok()).filter(|n| *n > 0).unwrap_or(OUT_BYTES_DEFAULT)
+    })
+}
+
+/// Refuse une configuration où une réponse maximale ne pourrait jamais être admise (progression impossible).
+pub fn validate_out_budget(cfg: &solid_engine_core::config::Config) -> std::result::Result<(), String> {
+    validate_out_budget_with(cfg, out_bytes_limit())
+}
+
+pub(crate) fn validate_out_budget_with(cfg: &solid_engine_core::config::Config, limit: usize) -> std::result::Result<(), String> {
+    let need = cfg.limits.claim_response_max_bytes.saturating_add(OUT_SLACK);
+    if limit < need {
+        return Err(format!("SOLID_ENGINE_OUT_BYTES ({limit}) must be >= limits.claim_response_max_bytes + {OUT_SLACK} ({need})"));
+    }
+    Ok(())
+}
+
+/// Octets estimés d'une trame encodée.
+pub(crate) fn frame_cost(f: &Frame) -> usize {
+    solid_engine_protocol::HEADER_LEN + f.body.len() + 4
+}
+
+/// Octets estimés d'une réponse une fois encodée : exact pour les grandes réponses (claims), majorant constant ailleurs.
+pub(crate) fn resp_cost(r: &Response) -> usize {
+    use solid_engine_core::claimed_job_cost;
+    let jobs = |v: &[ClaimedJob]| solid_engine_core::CLAIM_BODY_HEADER_BYTES + v.iter().map(|j| claimed_job_cost(j.payload.len()).unwrap_or(0)).sum::<usize>();
+    solid_engine_protocol::HEADER_LEN
+        + 4
+        + match r {
+            Response::Claim(Some(j)) => claimed_job_cost(j.payload.len()).unwrap_or(0) + 1,
+            Response::ClaimBatch(v) | Response::Dispatch(v) => jobs(v),
+            Response::PushBatch(v) => 32 * v.len(),
+            Response::AckBatch(v) => 16 * v.len(),
+            Response::Error(e) => 64 + e.message.len(),
+            _ => 128,
+        }
+}
+
+/// Octets à réserver avant d'exécuter `req` ; 0 si la réponse est petite (bornée par `MAX_IN_FLIGHT`).
+pub(crate) fn claim_reserve(cfg: &solid_engine_core::config::Config, req: &Request) -> usize {
+    use solid_engine_core::claimed_job_cost;
+    let frame = solid_engine_protocol::HEADER_LEN + 4;
+    let one = claimed_job_cost(cfg.limits.max_payload_bytes).unwrap_or(usize::MAX);
+    let cap = cfg.limits.claim_response_max_bytes;
+    match req {
+        Request::ClaimNextJob { .. } | Request::ClaimNextJobExact { .. } => one.min(cap).saturating_add(frame + 1),
+        Request::ClaimBatch { max, .. } | Request::ClaimBatchExact { max, .. } => {
+            let n = (*max).min(MAX_BATCH) as usize;
+            if n == 0 {
+                0
+            } else {
+                one.saturating_mul(n).saturating_add(solid_engine_core::CLAIM_BODY_HEADER_BYTES).min(cap).saturating_add(frame)
+            }
+        }
+        _ => 0,
+    }
+}
+
+/// Capacité d'octets réservée avant une opération qui la consommera. Un seul propriétaire (non clonable) : consommée par
+/// `Out::send_reserved`, sinon restituée à la destruction (annulation, panique, callback perdu).
+struct Resv {
+    q: Arc<OutQueue>,
+    n: usize,
+}
+
+impl Drop for Resv {
+    fn drop(&mut self) {
+        self.q.release(self.n);
+    }
+}
+
 impl OutQueue {
-    fn done(&self, n: usize) {
+    /// Restitue `n` octets ; réveille les attentes de capacité si la limite était atteinte.
+    fn release(&self, n: usize) {
+        use std::sync::atomic::Ordering::SeqCst;
+        if n == 0 {
+            return;
+        }
+        let before = self.bytes.fetch_sub(n, SeqCst);
+        if before + OUT_SLACK >= self.byte_limit {
+            let _g = self.mu.lock().unwrap();
+            self.cv.notify_all();
+        }
+    }
+
+    /// Réserve `n` octets si la place existe (sans attente).
+    fn try_reserve(&self, n: usize) -> bool {
+        use std::sync::atomic::Ordering::SeqCst;
+        let mut cur = self.bytes.load(SeqCst);
+        loop {
+            if cur.saturating_add(n) > self.byte_limit {
+                return false;
+            }
+            match self.bytes.compare_exchange_weak(cur, cur + n, SeqCst, SeqCst) {
+                Ok(_) => return true,
+                Err(c) => cur = c,
+            }
+        }
+    }
+
+    fn done(&self, n: usize, bytes: usize) {
         use std::sync::atomic::Ordering::SeqCst;
         let before = self.depth.fetch_sub(n, SeqCst);
-        if before >= self.limit {
+        let before_bytes = if bytes > 0 { self.bytes.fetch_sub(bytes, SeqCst) } else { self.bytes.load(SeqCst) };
+        if before >= self.limit || before_bytes + OUT_SLACK >= self.byte_limit {
             let _g = self.mu.lock().unwrap();
             self.cv.notify_all();
         }
@@ -377,17 +499,87 @@ impl Drop for CloseOnDrop {
 struct Out(std::sync::mpsc::Sender<OutCarrier>, Arc<OutQueue>);
 
 impl Out {
-    fn push(&self, msg: OutMsg) -> std::result::Result<(), ()> {
+    /// `charge` : octets déjà imputés (réservation transférée) ; sinon l'estimation de `msg` est imputée ici.
+    fn push_charged(&self, msg: OutMsg, charge: Option<usize>) -> std::result::Result<(), ()> {
         use std::sync::atomic::Ordering::{Relaxed, SeqCst};
+        let cost = msg.cost();
+        let charged = match charge {
+            None => {
+                self.1.bytes.fetch_add(cost, SeqCst);
+                cost
+            }
+            Some(have) if have >= cost => {
+                self.1.release(have - cost);
+                cost
+            }
+            Some(have) => {
+                self.1.bytes.fetch_add(cost - have, SeqCst);
+                cost
+            }
+        };
         let depth = self.1.depth.fetch_add(1, SeqCst) + 1;
         OUT_PEAK.fetch_max(depth, Relaxed);
         self.0.send(OutCarrier(Some(msg))).map_err(|_| {
             self.1.depth.fetch_sub(1, SeqCst);
+            self.1.bytes.fetch_sub(charged, SeqCst);
         })
+    }
+
+    fn push(&self, msg: OutMsg) -> std::result::Result<(), ()> {
+        self.push_charged(msg, None)
     }
 
     fn send(&self, f: Frame) -> std::result::Result<(), ()> {
         self.push(OutMsg::Frame(f))
+    }
+
+    /// Réserve entre `lo` et `hi` octets selon la place disponible ; `None` si moins de `lo` est libre.
+    fn try_reserve_up_to(&self, lo: usize, hi: usize) -> Option<Resv> {
+        use std::sync::atomic::Ordering::SeqCst;
+        let q = &self.1;
+        let mut cur = q.bytes.load(SeqCst);
+        loop {
+            let free = q.byte_limit.saturating_sub(cur);
+            let n = free.min(hi);
+            if n < lo {
+                return None;
+            }
+            match q.bytes.compare_exchange_weak(cur, cur + n, SeqCst, SeqCst) {
+                Ok(_) => return Some(Resv { q: q.clone(), n }),
+                Err(c) => cur = c,
+            }
+        }
+    }
+
+    /// Attente de capacité sans activité (tranche bornée à 50 ms, pour observer l'arrêt de l'appelant).
+    fn nap(&self) {
+        let q = &self.1;
+        let g = q.mu.lock().unwrap();
+        if !q.closed.load(std::sync::atomic::Ordering::SeqCst) {
+            let _ = q.cv.wait_timeout(g, std::time::Duration::from_millis(50)).unwrap();
+        }
+    }
+
+    fn is_closed(&self) -> bool {
+        self.1.closed.load(std::sync::atomic::Ordering::SeqCst)
+    }
+
+    /// Réserve `n` octets ; attend la place (par tranches de 50 ms, sans activité). `None` si le writer s'est arrêté.
+    fn wait_reserve(&self, n: usize) -> Option<Resv> {
+        use std::sync::atomic::Ordering::SeqCst;
+        let q = &self.1;
+        loop {
+            if q.closed.load(SeqCst) {
+                return None;
+            }
+            if q.try_reserve(n) {
+                return Some(Resv { q: q.clone(), n });
+            }
+            let g = q.mu.lock().unwrap();
+            if q.bytes.load(SeqCst).saturating_add(n) > q.byte_limit && !q.closed.load(SeqCst) {
+                let _ = q.cv.wait_timeout(g, std::time::Duration::from_millis(50)).unwrap();
+            }
+        }
     }
 
     fn send_resp(&self, r: Response, ty: u8, id: u64) {
@@ -406,11 +598,12 @@ impl Out {
     fn wait_room(&self) -> bool {
         use std::sync::atomic::Ordering::SeqCst;
         let q = &self.1;
-        if q.depth.load(SeqCst) < q.limit {
+        let full = || q.depth.load(SeqCst) >= q.limit || q.bytes.load(SeqCst) >= q.byte_limit;
+        if !full() {
             return !q.closed.load(SeqCst);
         }
         let mut g = q.mu.lock().unwrap();
-        while q.depth.load(SeqCst) >= q.limit && !q.closed.load(SeqCst) {
+        while full() && !q.closed.load(SeqCst) {
             g = q.cv.wait_timeout(g, std::time::Duration::from_millis(50)).unwrap().0;
         }
         !q.closed.load(SeqCst)
@@ -551,6 +744,8 @@ fn serve_connection<R: Read, W: Write + Send + 'static>(
     let (tx, out_rx) = std::sync::mpsc::channel::<OutCarrier>();
     let queue = Arc::new(OutQueue {
         depth: std::sync::atomic::AtomicUsize::new(0),
+        bytes: std::sync::atomic::AtomicUsize::new(0),
+        byte_limit: out_bytes_limit(),
         closed: std::sync::atomic::AtomicBool::new(false),
         limit: out_limit(),
         mu: Mutex::new(()),
@@ -581,7 +776,7 @@ fn serve_connection<R: Read, W: Write + Send + 'static>(
                     f
                 } else {
                     loop {
-                        match out_rx.try_recv().map(OutCarrier::into_frame) {
+                        match out_rx.try_recv().map(OutCarrier::into_parts) {
                             Ok(f) => {
                                 if spinning {
                                     gate.record(true);
@@ -595,7 +790,7 @@ fn serve_connection<R: Read, W: Write + Send + 'static>(
                             Err(_) => match {
                                 tally.add(crate::stats::C::NetWriterBlockWaits, 1);
                                 tally.flush();
-                                out_rx.recv().map(OutCarrier::into_frame)
+                                out_rx.recv().map(OutCarrier::into_parts)
                             } {
                                 Ok(f) => {
                                     tally.add(crate::stats::C::NetWriterWakeups, 1);
@@ -611,12 +806,14 @@ fn serve_connection<R: Read, W: Write + Send + 'static>(
                 };
                 buf.clear();
                 let mut written = 0usize;
+                let mut charged = 0usize;
                 let mut yielded = false;
-                let mut frame = first;
+                let (mut frame, mut charge) = first;
                 // Grosse trame : écrite avec `buf` en un `writev`, sans recopier son corps.
                 let mut big: Option<Frame> = None;
                 loop {
                     written += 1;
+                    charged += charge;
                     if frame.body.len() >= BIG_FRAME_BYTES {
                         tally.add(crate::stats::C::NetWriterFrames, 1);
                         big = Some(frame);
@@ -624,12 +821,12 @@ fn serve_connection<R: Read, W: Write + Send + 'static>(
                     }
                     solid_engine_protocol::append_frame(&mut buf, &frame);
                     tally.add(crate::stats::C::NetWriterFrames, 1);
-                    let mut r = out_rx.try_recv().map(OutCarrier::into_frame);
+                    let mut r = out_rx.try_recv().map(OutCarrier::into_parts);
                     if r.is_err() && !yielded && (yield_once || linger_us > 0) {
                         yielded = true;
                         if yield_once {
                             std::thread::yield_now();
-                            r = out_rx.try_recv().map(OutCarrier::into_frame);
+                            r = out_rx.try_recv().map(OutCarrier::into_parts);
                         } else {
                             // Attente bornée d'une trame de plus, seulement si la porte adaptative l'autorise.
                             let budget = linger_gate.budget(linger_us);
@@ -638,14 +835,14 @@ fn serve_connection<R: Read, W: Write + Send + 'static>(
                                     + std::time::Duration::from_micros(budget);
                                 while r.is_err() && std::time::Instant::now() < until {
                                     std::hint::spin_loop();
-                                    r = out_rx.try_recv().map(OutCarrier::into_frame);
+                                    r = out_rx.try_recv().map(OutCarrier::into_parts);
                                 }
                                 linger_gate.record(r.is_ok());
                             }
                         }
                     }
                     match r {
-                        Ok(next) if buf.len() < 64 * 1024 => frame = next,
+                        Ok(next) if buf.len() < 64 * 1024 => (frame, charge) = next,
                         Ok(next) => {
                             carry.0 = Some(next);
                             break;
@@ -675,7 +872,7 @@ fn serve_connection<R: Read, W: Write + Send + 'static>(
                         crate::stats::thread_cpu_ns().saturating_sub(t0),
                     );
                 }
-                queue.done(written);
+                queue.done(written, charged);
                 if failed {
                     break;
                 }
@@ -735,6 +932,18 @@ fn serve_connection<R: Read, W: Write + Send + 'static>(
             }
             continue;
         }
+        // P4-c : la capacité de la réponse est réservée avant d'engager toute réservation métier (D789) ; la réservation
+        // est libérée après l'envoi (le cadre est alors chargé séparément : surcomptage transitoire, jamais de sous-comptage).
+        let mut resv = match &decoded {
+            Ok(r) if bound || !requires_binding(r) => match claim_reserve(engine.config(), r) {
+                0 => None,
+                n => match out.wait_reserve(n) {
+                    Some(r) => Some(r),
+                    None => return,
+                },
+            },
+            _ => None,
+        };
         match decoded {
             Err(e) => {
                 let resp = Response::Error(EngineError::new(ErrorCode::BadRequest, e.to_string()));
@@ -805,17 +1014,20 @@ fn serve_connection<R: Read, W: Write + Send + 'static>(
                 // Une claim sur huit repart du balayage tournant, pour ne pas affamer les autres shards.
                 claims = claims.wrapping_add(1);
                 let hint = last_push_shard.filter(|_| affinity && claims % 8 != 0);
+                let resv = resv.take();
                 let done = move |result: Result<Option<_>>| match result {
                     // Rien de disponible : l'attente se fait hors des threads du moteur.
                     Ok(None) if wait_ms > 0 => {
                         e.spawn_claim_wait(channel_id, lease_ms, wait_ms, gate, move |r| {
                             let resp = to_response(r.map(Response::Claim));
                             let _ = out.send(resp.to_frame(ty, id));
+                            drop(resv);
                             in_flight.release();
                         });
                     }
                     other => {
                         let _ = out.send(to_response(other.map(Response::Claim)).to_frame(ty, id));
+                        drop(resv);
                         in_flight.release();
                     }
                 };
@@ -864,16 +1076,16 @@ fn serve_connection<R: Read, W: Write + Send + 'static>(
             Ok(Request::ClaimBatch { channel_id, lease_ms, max, wait_ms }) if wait_ms > 0 && max > 0 => {
                 let max = max.min(MAX_BATCH) as usize;
                 let g = gate.clone();
-                spawn_gated_wait(&engine, &out, &in_flight, ty, id, move |e| e.claim_batch_wait_gated(channel_id, lease_ms, max, wait_ms, Some(g)).map(Response::ClaimBatch));
+                spawn_gated_wait(&engine, &out, &in_flight, resv.take(), ty, id, move |e| e.claim_batch_wait_gated(channel_id, lease_ms, max, wait_ms, Some(g)).map(Response::ClaimBatch));
             }
             Ok(Request::ClaimBatchExact { channel, lease_ms, max, wait_ms }) if wait_ms > 0 && max > 0 => {
                 let max = max.min(MAX_BATCH) as usize;
                 let g = gate.clone();
-                spawn_gated_wait(&engine, &out, &in_flight, ty, id, move |e| e.claim_batch_wait_ref_gated(channel, lease_ms, max, wait_ms, Some(g)).map(Response::ClaimBatch));
+                spawn_gated_wait(&engine, &out, &in_flight, resv.take(), ty, id, move |e| e.claim_batch_wait_ref_gated(channel, lease_ms, max, wait_ms, Some(g)).map(Response::ClaimBatch));
             }
             Ok(Request::ClaimNextJobExact { channel, lease_ms, wait_ms }) if wait_ms > 0 => {
                 let g = gate.clone();
-                spawn_gated_wait(&engine, &out, &in_flight, ty, id, move |e| e.claim_ref_gated(channel, lease_ms, wait_ms, Some(g)).map(Response::Claim));
+                spawn_gated_wait(&engine, &out, &in_flight, resv.take(), ty, id, move |e| e.claim_ref_gated(channel, lease_ms, wait_ms, Some(g)).map(Response::Claim));
             }
             Ok(req) => {
                 let _ = out.send(to_response(handle(&engine, req)).to_frame(ty, id));
@@ -955,6 +1167,8 @@ const DISPATCH_MAX: u64 = 256;
 /// Au-delà, le writer n'ajoute pas le corps de la trame à son tampon.
 const BIG_FRAME_BYTES: usize = 16 * 1024;
 pub(crate) const DISPATCH_MAX_BYTES: usize = 256 * 1024;
+/// En-tête, CRC et compteur d'une trame `Dispatch`.
+const DISPATCH_FRAME_BYTES: usize = solid_engine_protocol::HEADER_LEN + 4 + 4;
 
 fn spawn_dispatcher(
     engine: Arc<Engine>,
@@ -1010,12 +1224,30 @@ fn spawn_dispatcher(
                 if sub.stop.load(Ordering::Acquire) {
                     break;
                 }
+                // P4-c : capacité de sortie réservée AVANT d'engager des réservations métier (D789, D792). Le crédit n'est qu'une
+                // autorisation logique ; la ronde est bornée par la place libre (au moins un job de taille maximale).
+                let cfg = engine.config();
+                let per_job = solid_engine_core::claimed_job_cost(cfg.limits.max_payload_bytes).unwrap_or(usize::MAX).saturating_add(DISPATCH_FRAME_BYTES);
+                let lo = per_job.saturating_add(DISPATCH_FRAME_BYTES * 2);
+                let hi = per_job.saturating_mul(want).max(lo).min(out_bytes_limit() / 2).max(lo);
+                let resv = loop {
+                    if sub.stop.load(Ordering::Acquire) || out.is_closed() {
+                        break None;
+                    }
+                    if let Some(r) = out.try_reserve_up_to(lo, hi) {
+                        break Some(r);
+                    }
+                    out.nap();
+                };
+                let Some(resv) = resv else { break };
+                let want = want.min(resv.n / per_job.max(1)).max(1);
+                let round = resv.n.saturating_sub(DISPATCH_FRAME_BYTES * (resv.n / DISPATCH_MAX_BYTES + 2));
                 let t1 = std::time::Instant::now();
                 t_credit += (t1 - t0).as_nanos() as u64;
                 // Exact : même chemin AD4 que `ClaimBatch` Exact (réponse différée jusqu'à la synchronisation du WAL).
                 let claimed = match target {
                     Target::Legacy(channel_id) => engine
-                        .claim_dispatch_stream_gated(channel_id, lease_ms, want, DISPATCH_POLL_MS, Some(sub.gate.clone()))
+                        .claim_dispatch_stream_gated(channel_id, lease_ms, want, round, DISPATCH_POLL_MS, Some(sub.gate.clone()))
                         .map(|b| (b.iter().map(|x| x.count()).sum::<usize>(), b.into_iter().map(|x| x.into_frame(id)).collect::<Vec<_>>())),
                     Target::Exact(channel) => engine
                         .claim_batch_wait_ref_gated(channel, lease_ms, want, DISPATCH_POLL_MS, Some(sub.gate.clone()))
@@ -1331,6 +1563,7 @@ fn spawn_gated_wait(
     engine: &Arc<Engine>,
     out: &Out,
     in_flight: &Arc<InFlight>,
+    resv: Option<Resv>,
     ty: u8,
     id: u64,
     work: impl FnOnce(&Engine) -> Result<Response> + Send + 'static,
@@ -1339,6 +1572,7 @@ fn spawn_gated_wait(
     let (out, in_flight) = (out.clone(), in_flight.clone());
     engine.spawn_wait(work, move |r| {
         let _ = out.send(to_response(r).to_frame(ty, id));
+        drop(resv);
         in_flight.release();
     });
 }

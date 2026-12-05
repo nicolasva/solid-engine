@@ -206,6 +206,8 @@ enum Cmd {
         channel_id: u16,
         lease_ms: u32,
         max: usize,
+        /// Octets de corps maximaux de toute la ronde (P4-c) : `usize::MAX` = non borné (appels internes sans sortie réseau).
+        budget: usize,
         sent: Instant,
         gate: Option<Arc<CancelGate>>,
         reply: Reply<Vec<solid_engine_protocol::DispatchBody>>,
@@ -1443,7 +1445,7 @@ impl Engine {
         lease_ms: u32,
         max: usize,
     ) -> Result<Vec<solid_engine_protocol::DispatchBody>> {
-        self.try_claim_dispatch_gated(channel_id, lease_ms, max, None)
+        self.try_claim_dispatch_gated(channel_id, lease_ms, max, usize::MAX, None)
     }
 
     /// Variante arbitrée par une porte d'annulation (C2.5-d, HG-1) : l'entrée dans la porte et la réservation ont lieu dans le même tour du shard.
@@ -1452,6 +1454,7 @@ impl Engine {
         channel_id: u16,
         lease_ms: u32,
         max: usize,
+        budget: usize,
         gate: Option<Arc<CancelGate>>,
     ) -> Result<Vec<solid_engine_protocol::DispatchBody>> {
         let n = self.shards.len();
@@ -1463,13 +1466,15 @@ impl Engine {
         for i in 0..n {
             // Crédits d'un shard indéterminé : charge potentielle conservée, jamais réattribuée (D383, D420).
             let want = max.saturating_sub((got as usize).saturating_add(held.count));
-            if want == 0 {
+            let room = budget.saturating_sub(bodies.iter().map(|b| b.len()).sum::<usize>());
+            if want == 0 || room == 0 {
                 break;
             }
             match self.claim_call((start + i) % n, |reply| Cmd::ClaimDispatch {
                 channel_id,
                 lease_ms,
                 max: want,
+                budget: room,
                 sent: Instant::now(),
                 gate: gate.clone(),
                 reply,
@@ -1504,7 +1509,7 @@ impl Engine {
         lease_ms: u32,
         max: usize,
     ) -> Result<Vec<solid_engine_protocol::DispatchBody>> {
-        self.try_claim_dispatch_fanout_gated(channel_id, lease_ms, max, None)
+        self.try_claim_dispatch_fanout_gated(channel_id, lease_ms, max, usize::MAX, None)
     }
 
     pub(crate) fn try_claim_dispatch_fanout_gated(
@@ -1512,11 +1517,13 @@ impl Engine {
         channel_id: u16,
         lease_ms: u32,
         max: usize,
+        budget: usize,
         gate: Option<Arc<CancelGate>>,
     ) -> Result<Vec<solid_engine_protocol::DispatchBody>> {
         let n = self.shards.len();
-        if n == 1 || max < n * 2 {
-            return self.try_claim_dispatch_gated(channel_id, lease_ms, max, gate);
+        // Un budget d'octets se consomme en séquence (somme <= budget) ; le parallèle n'est que pour l'usage non borné.
+        if n == 1 || max < n * 2 || budget != usize::MAX {
+            return self.try_claim_dispatch_gated(channel_id, lease_ms, max, budget, gate);
         }
         let quota = max.div_ceil(n);
         let start = self.next_claim_shard.fetch_add(1, Ordering::Relaxed);
@@ -1534,6 +1541,7 @@ impl Engine {
                     channel_id,
                     lease_ms,
                     max: want,
+                    budget: usize::MAX,
                     sent: Instant::now(),
                     gate,
                     reply,
@@ -1567,7 +1575,7 @@ impl Engine {
         }
         let open = max.saturating_sub(got.saturating_add(held.count));
         if full && open > 0 {
-            if let Ok(more) = self.try_claim_dispatch_gated(channel_id, lease_ms, open, gate.clone()) {
+            if let Ok(more) = self.try_claim_dispatch_gated(channel_id, lease_ms, open, usize::MAX, gate.clone()) {
                 bodies.extend(more);
             }
         }
@@ -1582,7 +1590,7 @@ impl Engine {
         max: usize,
         wait_ms: u32,
     ) -> Result<Vec<solid_engine_protocol::DispatchBody>> {
-        self.claim_dispatch_stream_gated(channel_id, lease_ms, max, wait_ms, None)
+        self.claim_dispatch_stream_gated(channel_id, lease_ms, max, usize::MAX, wait_ms, None)
     }
 
     pub(crate) fn claim_dispatch_stream_gated(
@@ -1590,6 +1598,7 @@ impl Engine {
         channel_id: u16,
         lease_ms: u32,
         max: usize,
+        budget: usize,
         wait_ms: u32,
         gate: Option<Arc<CancelGate>>,
     ) -> Result<Vec<solid_engine_protocol::DispatchBody>> {
@@ -1599,9 +1608,9 @@ impl Engine {
             static FANOUT: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
             let fanout = *FANOUT.get_or_init(|| std::env::var_os("SOLID_ENGINE_CLAIM_FANOUT").is_some());
             let claimed = if fanout {
-                self.try_claim_dispatch_fanout_gated(channel_id, lease_ms, max, gate.clone())
+                self.try_claim_dispatch_fanout_gated(channel_id, lease_ms, max, budget, gate.clone())
             } else {
-                self.try_claim_dispatch_gated(channel_id, lease_ms, max, gate.clone())
+                self.try_claim_dispatch_gated(channel_id, lease_ms, max, budget, gate.clone())
             };
             match claimed {
                 Ok(b) if !b.is_empty() => return Ok(b),
@@ -4544,24 +4553,36 @@ fn apply_cmd(
             channel_id,
             lease_ms,
             max,
+            budget,
             sent,
             gate,
             reply,
         } => {
             let result = gated_in_turn(&gate, || {
             let t_start = Instant::now();
+            let mut spent = 0usize;
             let mut bodies = Vec::new();
             let mut body = solid_engine_protocol::DispatchBody::new();
             let mut got = 0;
             let mut error = None;
             let cap = shard.claim_response_max_bytes();
             while got < max {
-                let left = cap.saturating_sub(body.len());
+                let room = budget.saturating_sub(spent);
+                let left = cap.saturating_sub(body.len()).min(room.saturating_sub(body.len()));
                 match shard.claim_budgeted(channel_id, lease_ms, now, left, |m, p| body.push(m, p)) {
                     Ok(ClaimStep::Claimed(())) => got += 1,
                     Ok(ClaimStep::Empty) => break,
+                    // Budget de ronde épuisé (P4-c) : arrêt sans erreur, rien n'est réservé au-delà.
+                    Ok(ClaimStep::OverBudget) if room < cap => {
+                        if !body.is_empty() {
+                            spent += body.len();
+                            bodies.push(std::mem::take(&mut body));
+                        }
+                        break;
+                    }
                     // Le job suivant ne tient pas dans la trame courante : on la clôt et on réessaie sur une trame vide.
                     Ok(ClaimStep::OverBudget) if !body.is_empty() => {
+                        spent += body.len();
                         bodies.push(std::mem::take(&mut body));
                         continue;
                     }
@@ -4576,6 +4597,7 @@ fn apply_cmd(
                     }
                 }
                 if body.len() >= crate::net::DISPATCH_MAX_BYTES {
+                    spent += body.len();
                     bodies.push(std::mem::take(&mut body));
                 }
             }
@@ -6453,7 +6475,7 @@ mod c25c_lost_response_tests {
         let reply = Reply::new(move |r| {
             let _ = tx.send(r);
         });
-        (Cmd::ClaimDispatch { channel_id: 1, lease_ms: 60_000, max: 4, sent: Instant::now(), gate: Some(g.clone()), reply }, rx)
+        (Cmd::ClaimDispatch { channel_id: 1, lease_ms: 60_000, max: 4, budget: usize::MAX, sent: Instant::now(), gate: Some(g.clone()), reply }, rx)
     }
 
     /// HG-1 (C2.5-d) : le dispatcher Hyperlane classique est arbitré par la porte de son abonnement. Ordre 1 : engagement avant publication
@@ -6513,7 +6535,7 @@ mod c25c_lost_response_tests {
         let e = engine1();
         let g = CancelGate::new();
         let (e2, g2) = (e.clone(), g.clone());
-        let t = std::thread::spawn(move || e2.claim_dispatch_stream_gated(1, 60_000, 4, 30_000, Some(g2)));
+        let t = std::thread::spawn(move || e2.claim_dispatch_stream_gated(1, 60_000, 4, usize::MAX, 30_000, Some(g2)));
         std::thread::sleep(Duration::from_millis(150));
         assert!(g.cancel());
         push1(&e, 1);

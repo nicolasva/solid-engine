@@ -57,7 +57,8 @@ pub fn reactor_count() -> usize {
 
 struct Shared {
     efd: i32,
-    responses: Mutex<Vec<(u64, Frame)>>,
+    /// (connexion, trame, charge d'octets réservée libérée à l'arrivée ; trame absente = libération seule) (P4-c).
+    responses: Mutex<Vec<(u64, Option<Frame>, usize)>>,
     new_conns: Mutex<Vec<(u64, Stream, bool)>>,
     /// Posé (sous le verrou de `new_conns`) à la sortie définitive du réacteur : plus aucune connexion n'y est adoptée (P3-c, R-P3-6).
     dead: AtomicBool,
@@ -70,9 +71,13 @@ impl Shared {
     }
 
     fn respond(&self, conn: u64, frame: Frame) {
+        self.respond_charged(conn, Some(frame), 0);
+    }
+
+    fn respond_charged(&self, conn: u64, frame: Option<Frame>, charge: usize) {
         let mut q = self.responses.lock().unwrap();
         let was_empty = q.is_empty();
-        q.push((conn, frame));
+        q.push((conn, frame, charge));
         drop(q);
         if was_empty && IN_REACTOR_FLUSH.with(|f| f.get()) != self as *const Shared as usize {
             self.wake();
@@ -155,6 +160,34 @@ struct Conn {
     /// Liaison Exact de la connexion (R12-1) : état local, jamais partagé.
     bound: bool,
     sub: Option<Sub>,
+    /// P4-c : requêtes à grosse réponse admises, (request_id, octets réservés) ; borné par `MAX_IN_FLIGHT`.
+    resv: Vec<(u64, usize)>,
+    /// Octets engagés pas encore dans `out` (réservations de requêtes + trames Dispatch en transit) ; local au réacteur.
+    out_reserved: usize,
+    /// Octets que demande la requête à grosse réponse qui attend de la place (0 = aucune) : sa trame reste dans `inbuf`, lecture coupée.
+    parked: usize,
+}
+
+impl Conn {
+    fn live(&self) -> usize {
+        self.out.len() - self.out_pos
+    }
+
+    /// Place de sortie restante (octets vivants + engagés déjà déduits).
+    fn out_room(&self) -> usize {
+        crate::net::out_bytes_limit().saturating_sub(self.live().saturating_add(self.out_reserved))
+    }
+
+    /// Met une réponse en sortie ; la réservation de sa requête est libérée (la trame est alors comptée dans `out`).
+    fn put_resp(&mut self, f: &Frame) {
+        if !self.resv.is_empty() && f.msg_type & 0x7f != msg::DISPATCH {
+            if let Some(i) = self.resv.iter().position(|(rid, _)| *rid == f.request_id) {
+                let (_, n) = self.resv.swap_remove(i);
+                self.out_reserved = self.out_reserved.saturating_sub(n);
+            }
+        }
+        let _ = write_frame(&mut self.out, f);
+    }
 }
 
 /// Abonnement Hyperlane d'une connexion : le réacteur pousse des jobs dans la limite des crédits.
@@ -177,6 +210,8 @@ struct SubState {
 }
 
 const DISPATCH_MAX: u64 = 256;
+/// En-tête, CRC et compteur d'une trame `Dispatch`.
+const DISPATCH_FRAME_BYTES: usize = HEADER_LEN + CRC_LEN + 4;
 const DISPATCH_MAX_BYTES: usize = 256 * 1024;
 const REMOTE_RETRY_MS: u64 = 50;
 
@@ -505,16 +540,19 @@ impl Reactor {
                 let batch = std::mem::take(&mut *self.shared.responses.lock().unwrap());
                 touched.clear();
                 self.prof.cnt(6, batch.len() as u64);
-                for (cid, frame) in batch {
+                for (cid, frame, charge) in batch {
                     if let Some(c) = self.conns.get_mut(&cid) {
-                        let _ = write_frame(&mut c.out, &frame);
-                        if frame.msg_type != msg::DISPATCH {
-                            c.inflight = c.inflight.saturating_sub(1);
+                        c.out_reserved = c.out_reserved.saturating_sub(charge);
+                        if let Some(frame) = frame {
+                            c.put_resp(&frame);
+                            if frame.msg_type != msg::DISPATCH {
+                                c.inflight = c.inflight.saturating_sub(1);
+                            }
                         }
                         if touched.last() != Some(&cid) {
                             touched.push(cid);
                         }
-                    } else {
+                    } else if frame.is_some() {
                         // Connexion déjà close : réponse abandonnée, enregistrée (l'opération métier n'est pas défaite).
                         crate::net::out_abandon(&crate::net::OUT_ABANDONED_QUEUED, 1);
                     }
@@ -727,6 +765,9 @@ impl Reactor {
                     authed: !needs_auth,
                     bound: false,
                     sub: None,
+                    resv: Vec::new(),
+                    out_reserved: 0,
+                    parked: 0,
                 },
             );
         }
@@ -792,6 +833,7 @@ impl Reactor {
     /// Décode les trames complètes tant que la fenêtre de requêtes en vol n'est pas pleine.
     fn process_input(&mut self, id: u64) {
         let Some(mut c) = self.conns.remove(&id) else { return };
+        c.parked = 0;
         while !c.closing && c.inflight < MAX_IN_FLIGHT {
             let avail = &c.inbuf[c.pos..];
             if avail.len() < HEADER_LEN {
@@ -817,6 +859,21 @@ impl Reactor {
             };
             self.prof.add(2, t);
             self.prof.cnt(4, 1);
+            // P4-c : une requête à grosse réponse n'est admise que si sa capacité de sortie est réservable ; sinon elle reste
+            // dans `inbuf` (non consommée) et la lecture est coupée jusqu'à ce que l'écriture libère de la place.
+            if matches!(frame.msg_type, msg::CLAIM_NEXT_JOB | msg::CLAIM_BATCH | msg::CLAIM_NEXT_JOB_EXACT | msg::CLAIM_BATCH_EXACT) {
+                if let Ok(req) = Request::decode(frame.msg_type, &frame.body) {
+                    let need = crate::net::claim_reserve(self.engine.config(), &req);
+                    if need > c.out_room() {
+                        c.parked = need;
+                        break;
+                    }
+                    if need > 0 {
+                        c.resv.push((frame.request_id, need));
+                        c.out_reserved += need;
+                    }
+                }
+            }
             c.pos += total;
             self.dispatch(id, &mut c, frame);
         }
@@ -853,23 +910,23 @@ impl Reactor {
         self.prof.add(2, t);
         if let (false, Some(expected), Ok(req)) = (c.authed, &self.auth, &decoded) {
             let (resp, close) = crate::net::auth_step(expected, &mut c.authed, req);
-            let _ = write_frame(&mut c.out, &resp.to_frame(ty, rid));
+            c.put_resp(&resp.to_frame(ty, rid));
             c.closing |= close;
             return;
         }
         if let Ok(Request::BindExactInstance { instance }) = &decoded {
             let resp = crate::net::bind_step(engine.instance(), *instance, &mut c.bound);
-            let _ = write_frame(&mut c.out, &resp.to_frame(ty, rid));
+            c.put_resp(&resp.to_frame(ty, rid));
             return;
         }
         if matches!(&decoded, Ok(r) if crate::net::requires_binding(r)) && !c.bound {
-            let _ = write_frame(&mut c.out, &crate::net::unbound_response().to_frame(ty, rid));
+            c.put_resp(&crate::net::unbound_response().to_frame(ty, rid));
             return;
         }
         if let Ok(Request::GetCapabilities) = &decoded {
             // Lecture pure, répondue sans passer par un shard ; ce chemin n'a pas de Subscribe/Dispatch.
             let resp = crate::net::capabilities_response(engine.config(), self.max_body, false, engine.instance(), engine.channel_registry().is_some());
-            let _ = write_frame(&mut c.out, &resp.to_frame(ty, rid));
+            c.put_resp(&resp.to_frame(ty, rid));
             return;
         }
         if let (Some(_), Ok(req)) = (&self.direct, &decoded) {
@@ -894,7 +951,7 @@ impl Reactor {
                         self.subs.borrow_mut().push(id);
                         Response::Subscribed
                     };
-                    let _ = write_frame(&mut c.out, &resp.to_frame(ty, rid));
+                    c.put_resp(&resp.to_frame(ty, rid));
                     return;
                 }
                 Request::Credit { credits } => {
@@ -904,7 +961,7 @@ impl Reactor {
                         }
                         None => {
                             let e = EngineError::new(ErrorCode::BadRequest, "not subscribed");
-                            let _ = write_frame(&mut c.out, &Response::Error(e).to_frame(ty, rid));
+                            c.put_resp(&Response::Error(e).to_frame(ty, rid));
                         }
                     }
                     return;
@@ -1049,7 +1106,7 @@ impl Reactor {
         match decoded {
             Err(e) => {
                 let resp = Response::Error(EngineError::new(ErrorCode::BadRequest, e.to_string()));
-                let _ = write_frame(&mut c.out, &resp.to_frame(ty, rid));
+                c.put_resp(&resp.to_frame(ty, rid));
             }
             Ok(Request::PushJob(mut p)) if self.direct.is_some() => {
                 let (shard, auto) = engine.push_shard(&mut p);
@@ -1163,7 +1220,7 @@ impl Reactor {
     /// en une commande par shard ; une seule réponse, une fois chaque partie durable.
     fn ack_batch(&self, c: &mut Conn, id: u64, ty: u8, rid: u64, rs: Vec<Reservation>) {
         if let Some(e) = crate::net::ack_batch_too_large(rs.len()) {
-            let _ = write_frame(&mut c.out, &Response::Error(e).to_frame(ty, rid));
+            c.put_resp(&Response::Error(e).to_frame(ty, rid));
             return;
         }
         let n = rs.len();
@@ -1313,7 +1370,10 @@ impl Reactor {
             return;
         }
         let mut want = 0;
-        if !c.closing && c.inflight < MAX_IN_FLIGHT {
+        // P4-c : plus de lecture tant que la sortie (vivante + engagée) a atteint son budget, ou qu'une requête attend de la place.
+        let full = c.parked > 0 || c.live() + c.out_reserved >= crate::net::out_bytes_limit();
+        let resume = c.parked > 0 && c.parked <= c.out_room();
+        if !c.closing && c.inflight < MAX_IN_FLIGHT && !full {
             want |= EPOLLIN;
         }
         if !c.closing {
@@ -1329,6 +1389,10 @@ impl Reactor {
             unsafe { epoll_ctl(self.ep, CTL_MOD, c.stream.as_raw_fd(), &mut ev) };
             self.prof.add(6, t);
             self.prof.cnt(9, 1);
+        }
+        if resume {
+            self.process_input(id);
+            self.service(id);
         }
     }
 }
@@ -1403,16 +1467,19 @@ thread_local! {
 }
 
 /// Envoie une trame `Dispatch` déjà encodée ; elle part après la durabilité.
-fn queue_frame(body: solid_engine_protocol::DispatchBody, conn: u64, rid: u64, pending: &mut crate::engine::Pending, shared: &Arc<Shared>) {
+/// Renvoie les octets engagés pour cette trame : le réacteur les ajoute à `Conn.out_reserved` et la réponse les libère à son arrivée.
+fn queue_frame(body: solid_engine_protocol::DispatchBody, conn: u64, rid: u64, pending: &mut crate::engine::Pending, shared: &Arc<Shared>) -> usize {
     let frame = body.into_frame(rid);
+    let cost = crate::net::frame_cost(&frame);
     let shared = shared.clone();
     pending.push(Box::new(move |failure| {
         let frame = match failure {
             Some(e) => Response::Error(e.clone()).to_frame(msg::DISPATCH, rid),
             None => frame,
         };
-        shared.respond(conn, frame);
+        shared.respond_charged(conn, Some(frame), cost);
     }));
+    cost
 }
 
 /// Fusion : à chaque tour, chaque abonné reçoit des jobs du shard local (un seul passage par lot) ; si le
@@ -1450,7 +1517,12 @@ fn dispatch_subs(
             c.closing = true;
             continue;
         }
-        let want = credits.min(DISPATCH_MAX) as usize;
+        // P4-c : la capacité de sortie conditionne l'engagement de réservations métier (le crédit n'est qu'une autorisation logique).
+        let per_job = solid_engine_core::claimed_job_cost(engine.config().limits.max_payload_bytes).unwrap_or(usize::MAX).saturating_add(DISPATCH_FRAME_BYTES);
+        if c.out_room() < per_job.saturating_add(DISPATCH_FRAME_BYTES * 2) {
+            continue;
+        }
+        let want = (credits.min(DISPATCH_MAX) as usize).min(c.out_room() / per_job.max(1)).max(1);
         let mut got = 0u64;
         let mut body = solid_engine_protocol::DispatchBody::new();
         let cap = shard.claim_response_max_bytes();
@@ -1459,7 +1531,7 @@ fn dispatch_subs(
                 Ok(ClaimStep::Claimed(())) => got += 1,
                 // Le job suivant ne tient pas dans la trame courante : clôture puis nouvel essai sur trame vide.
                 Ok(ClaimStep::OverBudget) if !body.is_empty() => {
-                    queue_frame(std::mem::take(&mut body), id, rid, pending, shared);
+                    c.out_reserved += queue_frame(std::mem::take(&mut body), id, rid, pending, shared);
                     continue;
                 }
                 // Tête de file trop volumineuse : rien n'est réservé ; le refus est compté (diagnostic).
@@ -1470,13 +1542,13 @@ fn dispatch_subs(
                 Ok(ClaimStep::Empty) | Err(_) => break,
             }
             if body.len() >= DISPATCH_MAX_BYTES {
-                queue_frame(std::mem::take(&mut body), id, rid, pending, shared);
+                c.out_reserved += queue_frame(std::mem::take(&mut body), id, rid, pending, shared);
             }
         }
         if got > 0 {
             st.credits.fetch_sub(got, Ordering::AcqRel);
             if !body.is_empty() {
-                queue_frame(body, id, rid, pending, shared);
+                c.out_reserved += queue_frame(body, id, rid, pending, shared);
             }
         }
         let left = credits - got;
@@ -1488,7 +1560,13 @@ fn dispatch_subs(
         if !retry {
             continue;
         }
-        let rwant = left.min(DISPATCH_MAX);
+        // Les réservations distantes sont bornées par la place restante : charge = rwant × taille maximale d'un job.
+        let rwant = left.min(DISPATCH_MAX).min((c.out_room() / per_job.max(1)) as u64);
+        if rwant == 0 {
+            continue;
+        }
+        let rres = rwant as usize * per_job;
+        c.out_reserved += rres;
         st.remote_busy.store(true, Ordering::Release);
         st.remote_gen.store(gen, Ordering::Release);
         // Armé avant la requête : un job prêt pendant la réservation réveille ce réacteur.
@@ -1510,16 +1588,24 @@ fn dispatch_subs(
             if let Some(e) = error {
                 shared.respond(id, Response::Error(e).to_frame(msg::DISPATCH, rid));
             }
+            // Les charges des trames somment `rres` : les premières libèrent leur coût, la dernière le reliquat (ou libération seule).
             let mut chunk = Vec::new();
             let mut bytes = 0usize;
+            let mut left_charge = rres;
             let mut jobs = jobs.into_iter().peekable();
             while let Some(job) = jobs.next() {
                 bytes += job.payload.len() + 64;
                 chunk.push(job);
                 if bytes >= DISPATCH_MAX_BYTES || jobs.peek().is_none() {
-                    shared.respond(id, Response::Dispatch(std::mem::take(&mut chunk)).to_frame(msg::DISPATCH, rid));
+                    let frame = Response::Dispatch(std::mem::take(&mut chunk)).to_frame(msg::DISPATCH, rid);
+                    let charge = if jobs.peek().is_none() { left_charge } else { crate::net::frame_cost(&frame).min(left_charge) };
+                    left_charge -= charge;
+                    shared.respond_charged(id, Some(frame), charge);
                     bytes = 0;
                 }
+            }
+            if left_charge > 0 && chunk.is_empty() && bytes == 0 && rres == left_charge {
+                shared.respond_charged(id, None, left_charge);
             }
             st.remote_busy.store(false, Ordering::Release);
             shared.wake();
@@ -1649,6 +1735,9 @@ mod tests {
                 authed: true,
                 bound: false,
                 sub: Some(Sub { channel_id: 1, lease_ms: 60_000, rid: 7, st: st.clone() }),
+                resv: Vec::new(),
+                out_reserved: 0,
+                parked: 0,
             };
             Self { e, s0, s1, mb1, shared, conns: HashMap::from([(1, conn)]), subs: vec![1], st, rr: 0, hungry: Arc::new(AtomicBool::new(false)), _peer: peer }
         }
@@ -1691,7 +1780,8 @@ mod tests {
         /// Trames DISPATCH relevées : (erreurs, ids de jobs livrés).
         fn drain(&self) -> (Vec<ErrorCode>, Vec<u128>) {
             let (mut errors, mut ids) = (Vec::new(), Vec::new());
-            for (_, f) in self.shared.responses.lock().unwrap().drain(..) {
+            for (_, f, _) in self.shared.responses.lock().unwrap().drain(..) {
+                let Some(f) = f else { continue };
                 match Response::decode(f.msg_type, &f.body).unwrap() {
                     Response::Error(e) => errors.push(e.code),
                     Response::Dispatch(jobs) => ids.extend(jobs.iter().map(|j| j.job_id)),
@@ -1814,6 +1904,9 @@ mod tests {
                 authed: true,
                 bound: false,
                 sub: Some(Sub { channel_id: 1, lease_ms: 60_000, rid: 8, st: fresh.clone() }),
+                resv: Vec::new(),
+                out_reserved: 0,
+                parked: 0,
             },
         );
         r.subs.push(2);
@@ -1964,7 +2057,11 @@ mod tests {
         r.push_s1(3);
         r.dispatch();
         let engaged_a = r.st.credits.load(Ordering::SeqCst);
-        assert_eq!(engaged_a, b0 - 256, "engagement de DISPATCH_MAX crédits avant la réponse du shard distant");
+        // P4-c : l'engagement distant est borné par la place de sortie (limite / coût maximal d'un job), au plus DISPATCH_MAX.
+        let per_job = solid_engine_core::claimed_job_cost(r.e.config().limits.max_payload_bytes).unwrap() + DISPATCH_FRAME_BYTES;
+        let engaged = (DISPATCH_MAX as usize).min(crate::net::out_bytes_limit() / per_job) as u64;
+        assert!(engaged > 3 && engaged <= DISPATCH_MAX);
+        assert_eq!(engaged_a, b0 - engaged, "engagement borné par la capacité de sortie avant la réponse du shard distant");
         add_saturating(&r.st.credits, 1000);
         let accepted_add = r.st.credits.load(Ordering::SeqCst) - engaged_a;
         assert_eq!(accepted_add, u64::MAX - engaged_a, "ajout accepté jusqu'à la borne : {accepted_add} sur 1000 demandés");
@@ -1974,7 +2071,7 @@ mod tests {
         let a = r.st.credits.load(Ordering::SeqCst);
         let true_value = b0 as u128 + 1000 - ids.len() as u128;
         let truncated = true_value - a as u128;
-        println!("C2-SAT B0={b0} engagés=256 demandés=1000 acceptés={accepted_add} consommés={} A={a} U={} tronqués={truncated} réservations={reserved}", ids.len(), r.st.unproven.load(Ordering::SeqCst));
+        println!("C2-SAT B0={b0} engagés={engaged} demandés=1000 acceptés={accepted_add} consommés={} A={a} U={} tronqués={truncated} réservations={reserved}", ids.len(), r.st.unproven.load(Ordering::SeqCst));
         assert_eq!((errors, ids.len(), reserved), (vec![], 3, 3));
         assert_eq!(a, u64::MAX, "saturation, jamais de wrap");
         assert_eq!(truncated, (b0 as u128 + 1000 - 3) - u64::MAX as u128, "troncature entièrement imputable à la borne de stockage");
