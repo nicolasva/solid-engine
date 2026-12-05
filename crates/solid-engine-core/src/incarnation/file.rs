@@ -105,6 +105,7 @@ fn dir_has_state(dir: &Path) -> io::Result<bool> {
 pub enum Origin {
     FirstInit,
     Reopen,
+    /// Plus produite depuis G3 (D1345) : la migration attestée d'un état historique sans INCARNATION est refusée.
     Migration,
 }
 
@@ -191,12 +192,12 @@ pub fn establish(auth: &DirAuthority, dir: &Path, shard_state: &Shard) -> Result
             }
             if !ev.had_state {
                 (0, Origin::FirstInit)
-            } else if std::env::var(MIGRATE_ENV).is_ok_and(|v| v == "1") {
-                eprintln!("shard {shard}: migration historique attestée ({MIGRATE_ENV}=1), incarnation établie au-dessus des tokens historiques");
-                (0, Origin::Migration)
             } else {
+                // G3 (D1345/D1346) : un état historique sans INCARNATION n'a pas de preuve exploitable de la plus grande incarnation
+                // déjà utilisée (jetons purgés, compactés ou absents du Shard présenté). L'attestation opérateur ne la remplace pas :
+                // refus AVANT toute écriture. `MIGRATE_ENV` n'a aucun effet sur INCARNATION.
                 return fail(format!(
-                    "{FILE} du shard {shard} absent sur un état non vide sans token d'incarnation : migration non attestée ({MIGRATE_ENV}=1 requis), shard fermé"
+                    "{FILE} du shard {shard} absent sur un état non vide : provenance et continuité de l'incarnation non démontrables, shard fermé ({MIGRATE_ENV} n'autorise pas cette migration ; procédure hors ligne à définir)"
                 ));
             }
         }
