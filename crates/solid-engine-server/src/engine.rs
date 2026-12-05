@@ -274,6 +274,8 @@ pub mod fault {
     /// R1-A : le reactor de ce shard panique au prochain `direct_flush` (avant `apply`) ; usage unique (`usize::MAX` = aucun).
     pub static REACTOR_PANIC_SHARD: AtomicUsize = AtomicUsize::new(usize::MAX);
     /// R1-A : si vrai, la panique n'a lieu que lorsque la mailbox contient au moins une commande.
+    /// P4-c2 / D926 : le reactor NON direct d'indice donné panique à son prochain tour de boucle ; usage unique (`usize::MAX` = aucun).
+    pub static REACTOR_NONDIRECT_PANIC: AtomicUsize = AtomicUsize::new(usize::MAX);
     pub static REACTOR_PANIC_NEEDS_CMD: AtomicBool = AtomicBool::new(true);
     /// C-2.3 Linux : le reactor panique pendant `apply`, avant la commande d'indice k du lot ; valeur = (shard << 32) | k, usize::MAX = aucun.
     pub static REACTOR_APPLY_PANIC: AtomicUsize = AtomicUsize::new(usize::MAX);
