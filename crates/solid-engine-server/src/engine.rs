@@ -228,6 +228,10 @@ enum Cmd {
     /// V3-B2 : réveille le thread d'un shard donneur pour qu'il observe `Wanted` au `flush` qui suit. Sans réponse, sans
     /// effet sur le shard, aucun record WAL ; `epoch` identifie le cycle demandé (un réveil ancien est sans effet).
     PressureWake(u64),
+    /// SPSC expérimental : jeton de réveil du shard (aucune réponse, aucun effet métier).
+    LaneWake,
+    /// SPSC expérimental (D2) : le shard applique la lane `lane` (cycle `epoch`) jusqu'à `frontier` publications avant la suite.
+    Barrier { lane: u32, epoch: u64, frontier: u64 },
     /// Validation uniquement : bloque le thread du shard jusqu'à la libération de la porte.
     #[cfg(feature = "snapshot-fault-injection")]
     TestStall(Arc<StallGate>),
@@ -544,6 +548,14 @@ impl Mailbox {
     }
 }
 
+mod spsc;
+pub use spsc::SpscOpts;
+#[cfg(feature = "spsc-stats")]
+pub use spsc::stats as spsc_stats;
+
+/// Drainage conservateur borné lorsque l'époque d'une lane ne correspond pas à celle de la frontière (cycle de vie).
+const SPSC_STALE_EPOCH_BOUND: usize = 1024;
+
 enum ShardTx {
     /// Le second champ est l'estampille de début de lot du thread du shard (ms monotones, 0 = au repos) : lue seulement
     /// avant admission par les balayages de réservation (P3-c, R-P3-1).
@@ -555,6 +567,15 @@ impl ShardTx {
     fn try_send(&self, cmd: Cmd) -> std::result::Result<(), TrySendError<Cmd>> {
         match self {
             ShardTx::Channel(tx, _) => tx.try_send(cmd),
+            ShardTx::Mailbox(m) => m.push(cmd),
+        }
+    }
+
+    /// Envoi d'une commande de travail (`call`, `call_async`) : passe par la lane SPSC du thread courant si elle existe.
+    /// Sans lanes installées sur le thread (défaut) : strictement `try_send`.
+    fn send_routed(&self, shard: usize, cmd: Cmd) -> std::result::Result<(), TrySendError<Cmd>> {
+        match self {
+            ShardTx::Channel(tx, _) => spsc::send(shard, tx, cmd),
             ShardTx::Mailbox(m) => m.push(cmd),
         }
     }
@@ -619,6 +640,8 @@ pub struct Engine {
     /// Prototype Zero-Dispatch : shard 0 (et son WAL) confié au réacteur.
     #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
     direct: Mutex<Vec<Option<(Shard, Option<Durable>, Arc<Mailbox>)>>>,
+    /// SPSC expérimental : lanes des producteurs (réacteurs) non encore installées ; vide par défaut.
+    lane_prods: Mutex<Vec<Option<spsc::ProducerSide>>>,
     /// C1 expérimental (Push-only) : None par défaut.
     capacity: Option<Arc<CapacityController>>,
     /// C2.4-c3 : registre CHANNELS validé au démarrage (None en Memory ou sans répertoire de données).
@@ -627,6 +650,29 @@ pub struct Engine {
 
 pub(crate) fn direct_enabled() -> bool {
     std::env::var("SOLID_ENGINE_REACTOR_DIRECT").is_ok()
+}
+
+/// Activation SPSC depuis l'environnement (démarrage uniquement). Défaut : désactivée. Hors Linux : MPSC maintenu.
+fn spsc_opts_from_env() -> std::result::Result<Option<SpscOpts>, String> {
+    if std::env::var("SOLID_ENGINE_SPSC").as_deref() != Ok("1") {
+        return Ok(None);
+    }
+    if !cfg!(target_os = "linux") {
+        eprintln!("SOLID_ENGINE_SPSC=1 ignoré : réacteurs Linux uniquement, chemin MPSC maintenu");
+        return Ok(None);
+    }
+    if direct_enabled() {
+        return Err("SOLID_ENGINE_SPSC=1 incompatible avec SOLID_ENGINE_REACTOR_DIRECT".into());
+    }
+    let producers = std::env::var("SOLID_ENGINE_REACTORS").ok().and_then(|v| v.parse::<usize>().ok()).unwrap_or(0);
+    if producers == 0 {
+        return Err("SOLID_ENGINE_SPSC=1 requiert SOLID_ENGINE_REACTORS>0 (le réacteur est le producteur exclusif)".into());
+    }
+    let slots = match std::env::var("SOLID_ENGINE_SPSC_SLOTS") {
+        Ok(v) => v.parse::<usize>().map_err(|_| format!("SOLID_ENGINE_SPSC_SLOTS invalide: {v}"))?,
+        Err(_) => solid_engine_spsc::capacity::DEFAULT_SLOTS,
+    };
+    Ok(Some(SpscOpts { producers, slots }))
 }
 
 fn wake_result(r: std::result::Result<(), TrySendError<Cmd>>) -> solid_engine_core::capacity::WakeResult {
@@ -812,6 +858,66 @@ impl Engine {
 
     /// Comme `start`, avec la limite fournie par l'appelant. Sans effet en mode Memory (aucun WAL).
     pub fn start_with_capacity(cfg: Config, capacity: Option<u64>) -> std::result::Result<Arc<Self>, String> {
+        let spsc = spsc_opts_from_env()?;
+        Self::start_inner(cfg, capacity, spsc)
+    }
+
+    /// Activation expérimentale explicite des lanes SPSC (G3-b2), fixée pour toute la vie du moteur. Réservé aux
+    /// qualifications : le chemin par défaut (`start`) n'active rien sans `SOLID_ENGINE_SPSC=1`.
+    #[doc(hidden)]
+    pub fn start_experimental_spsc(cfg: Config, opts: SpscOpts) -> std::result::Result<Arc<Self>, String> {
+        if direct_enabled() {
+            return Err("SPSC: incompatible avec SOLID_ENGINE_REACTOR_DIRECT".into());
+        }
+        Self::start_inner(cfg, None, Some(opts))
+    }
+
+    /// Installe sur le thread courant les lanes du producteur `index` (réacteur). Une seule fois par producteur.
+    #[doc(hidden)]
+    pub fn install_lane_producers(&self, index: usize) -> bool {
+        match self.lane_prods.lock().unwrap().get_mut(index).and_then(|s| s.take()) {
+            Some(side) => {
+                spsc::install(side);
+                true
+            }
+            None => false,
+        }
+    }
+
+    /// Retire les lanes du thread courant (le producteur est détruit : la lane reste consommée jusqu'à son vidage).
+    #[doc(hidden)]
+    pub fn uninstall_lane_producers(&self) {
+        spsc::uninstall();
+    }
+
+    /// Qualification uniquement : commande MPSC non éligible (Cancel) soumise sans attente, depuis le thread courant.
+    #[cfg(feature = "spsc-test-hooks")]
+    #[doc(hidden)]
+    pub fn test_cancel_async(&self, shard: usize, job_id: u128, done: impl FnOnce(Result<()>) + Send + 'static) {
+        self.call_async(shard, |r| Cmd::Cancel(job_id, r), done);
+    }
+
+    /// Qualification uniquement : taille planifiée (en-têtes + slots) des lanes, et taille de `Cmd`.
+    #[cfg(feature = "spsc-test-hooks")]
+    #[doc(hidden)]
+    pub fn spsc_plan_bytes(producers: usize, shards: usize, slots: usize) -> std::result::Result<(usize, usize), String> {
+        solid_engine_spsc::capacity::plan::<Cmd>(producers, shards, slots).map(|b| (b, std::mem::size_of::<Cmd>())).map_err(|e| format!("{e:?}"))
+    }
+
+    /// Couvre les publications SPSC du thread courant avant une requête multi-shard ou un thread temporaire (D2).
+    /// Refus = non-admission de la requête (aucune responsabilité engagée). Sans lanes : sans effet.
+    #[doc(hidden)]
+    pub fn lane_fence(&self) -> Result<()> {
+        spsc::fence_all().map_err(|e| match e {
+            TrySendError::Full(()) => EngineError::not_executed(ErrorCode::Overloaded, "shard mailbox is full"),
+            TrySendError::Disconnected(()) => self.shard_gone(),
+        })
+    }
+
+    fn start_inner(cfg: Config, capacity: Option<u64>, spsc_opts: Option<SpscOpts>) -> std::result::Result<Arc<Self>, String> {
+        if spsc_opts.is_some() && direct_enabled() {
+            return Err("SPSC: incompatible avec SOLID_ENGINE_REACTOR_DIRECT".into());
+        }
         cfg.validate()?;
         let capacity = capacity.filter(|_| cfg.storage.durability != Durability::Memory).map(CapacityController::new);
         if let Some(c) = capacity.as_ref().filter(|c| c.pressure_enabled()) {
@@ -884,13 +990,23 @@ impl Engine {
         } else {
             cfg.engine.shards
         };
-        for id in 0..spawned {
-            let (tx, rx) = sync_channel(cfg.engine.mailbox_capacity);
+        // SPSC : lanes créées avant tout thread de shard ; capacité refusée avant admission. Les mailboxes sont créées ici
+        // pour que les producteurs portent le même `SyncSender` que `ShardTx::Channel`.
+        let mut chans: Vec<(SyncSender<Cmd>, Receiver<Cmd>)> = (0..spawned).map(|_| sync_channel(cfg.engine.mailbox_capacity)).collect();
+        let mut lane_sets: Vec<Option<spsc::LaneSet>> = (0..spawned).map(|_| None).collect();
+        let mut lane_prods = Vec::new();
+        if let Some(o) = spsc_opts {
+            let txs: Vec<SyncSender<Cmd>> = chans.iter().map(|(tx, _)| tx.clone()).collect();
+            let (sets, sides) = spsc::build(o, &txs, cfg.engine.mailbox_capacity)?;
+            lane_sets = sets.into_iter().map(Some).collect();
+            lane_prods = sides.into_iter().map(Some).collect();
+        }
+        for (id, ((tx, rx), lanes)) in chans.drain(..).zip(lane_sets.into_iter()).enumerate() {
             let busy = Arc::new(AtomicU64::new(0));
             let (n, c, r, cap, val, b) = (notifier.clone(), cfg.clone(), ready_tx.clone(), capacity.clone(), validator.clone(), busy.clone());
             let t = std::thread::Builder::new()
                 .name(format!("shard-{id}"))
-                .spawn(move || shard_thread(id, c, rx, n, r, cap, val, b))
+                .spawn(move || shard_thread(id, c, rx, lanes, n, r, cap, val, b))
                 .map_err(|e| e.to_string())?;
             senders.push(ShardTx::Channel(tx.clone(), busy));
             if let Some(c) = capacity.as_ref() {
@@ -926,6 +1042,7 @@ impl Engine {
             lock: Mutex::new(lock),
             registry,
             direct: Mutex::new(direct),
+            lane_prods: Mutex::new(lane_prods),
             capacity,
         }))
     }
@@ -1032,7 +1149,7 @@ impl Engine {
         let reply = Reply::new(move |r| {
             let _ = tx.send(r);
         });
-        match self.shards[shard].try_send(make(reply)) {
+        match self.shards[shard].send_routed(shard, make(reply)) {
             Ok(()) => {}
             // Refus = non-admission : la commande rendue est défusée (réponse d'erreur à l'appelant), jamais détruite armée.
             Err(TrySendError::Full(c)) => {
@@ -1065,7 +1182,7 @@ impl Engine {
                 done(r);
             }
         });
-        let (cmd, error) = match self.shards[shard].try_send(make(reply)) {
+        let (cmd, error) = match self.shards[shard].send_routed(shard, make(reply)) {
             Ok(()) => return,
             Err(TrySendError::Full(c)) => (c, EngineError::not_executed(ErrorCode::Overloaded, "shard mailbox is full")),
             Err(TrySendError::Disconnected(c)) => (c, self.shard_gone()),
@@ -4970,6 +5087,8 @@ fn apply_cmd(
                 c.on_wake_applied(p, epoch);
             }
         }
+        // Jetons de l'intégration SPSC : sans effet sur le shard. `Barrier` est traité par la boucle du shard avant `apply_cmd`.
+        Cmd::LaneWake | Cmd::Barrier { .. } => {}
         #[cfg(feature = "snapshot-fault-injection")]
         Cmd::TestStall(gate) => gate.hold(),
         Cmd::Shutdown => return true,
@@ -5005,7 +5124,7 @@ fn refuse_cmd(cmd: Cmd, e: &EngineError) -> bool {
         Cmd::StatsRef(_, tx) => no(tx, e),
         Cmd::CancelIf(_, tx) => no(tx, e),
         Cmd::Stats(_, tx) => no(tx, e),
-        Cmd::PressureWake(_) => {}
+        Cmd::PressureWake(_) | Cmd::LaneWake | Cmd::Barrier { .. } => {}
         #[cfg(feature = "snapshot-fault-injection")]
         Cmd::TestStall(gate) => gate.release(),
         Cmd::Shutdown => return true,
@@ -5044,6 +5163,7 @@ fn shard_thread(
     id: usize,
     cfg: Arc<Config>,
     rx: Receiver<Cmd>,
+    mut lanes: Option<spsc::LaneSet>,
     notifier: Arc<Notifier>,
     ready: std::sync::mpsc::Sender<std::result::Result<(), String>>,
     capacity: Option<Arc<CapacityController>>,
@@ -5067,11 +5187,16 @@ fn shard_thread(
     // `shard` et `durable` (donc le writer et `Orphans`) appartiennent à ce cadre, hors de la frontière de panique : ils survivent
     // à un unwind de `shard_loop`. Le catch ne prouve pas la cohérence de l'état métier : le shard défaillant ne reprend jamais.
     let mut pending = Pending::new();
-    let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| shard_loop(id, &cfg, rx.as_ref().expect("rx"), &notifier, &mut shard, &mut durable, &mut pending, &busy)));
+    let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| shard_loop(id, &cfg, rx.as_ref().expect("rx"), &mut lanes, &notifier, &mut shard, &mut durable, &mut pending, &busy)));
     // Propriétaire sorti (arrêt ou panique) : l'estampille ne doit pas survivre, sinon un shard mort passerait pour « occupé »
     // et masquerait l'erreur terminale `shard_gone` aux balayages.
     busy.store(0, Ordering::Relaxed);
     let panicked = outcome.is_err();
+    // Lanes SPSC : scellées puis refusées par valeur (non-exécution prouvée) avant le vidage de la mailbox, arrêt normal ou panique.
+    if let Some(l) = lanes.as_mut() {
+        let e = if panicked { shard_unavailable() } else { shutting_down().into_not_executed() };
+        l.close_and_refuse(&e);
+    }
     if let Err(payload) = outcome {
         // Commandes déjà en file : refusées, chacune isolée. Puis fermeture des admissions (plus de consommateur : `shard_gone`).
         // Résiduel : une commande enfilée entre ce vidage et `drop(rx)` est détruite sans réponse (mailbox mpsc sans scellé).
@@ -5118,7 +5243,7 @@ fn shard_thread(
     disarm_recovery(&io_failure("shard", "stopped; outcome unknown (command accepted before shard end, effect not proven)"));
 }
 
-fn shard_loop(id: usize, cfg: &Config, rx: &Receiver<Cmd>, notifier: &Notifier, shard: &mut Shard, durable: &mut Option<Durable>, pending: &mut Pending, busy: &AtomicU64) {
+fn shard_loop(id: usize, cfg: &Config, rx: &Receiver<Cmd>, lanes: &mut Option<spsc::LaneSet>, notifier: &Notifier, shard: &mut Shard, durable: &mut Option<Durable>, pending: &mut Pending, busy: &AtomicU64) {
     let mut gate = SpinGate::default();
     let mut failed: Option<EngineError> = None;
     let mem_stats = std::env::var("SOLID_ENGINE_MEM_STATS").is_ok();
@@ -5175,6 +5300,9 @@ fn shard_loop(id: usize, cfg: &Config, rx: &Receiver<Cmd>, notifier: &Notifier, 
         let spin_until = Instant::now() + Duration::from_micros(budget);
         let mut spun = None;
         while Instant::now() < spin_until {
+            if lanes.as_ref().is_some_and(|l| l.has_work()) {
+                break;
+            }
             match rx.try_recv() {
                 Ok(c) => {
                     spun = Some(c);
@@ -5190,18 +5318,31 @@ fn shard_loop(id: usize, cfg: &Config, rx: &Receiver<Cmd>, notifier: &Notifier, 
         let first = match (spun, wait) {
             (Some(c), _) => Some(c),
             (None, wait) => {
+                // SPSC : annonce du sommeil puis revérification des lanes ; travail trouvé = pas de blocage.
+                let lane_work = lanes.as_ref().is_some_and(|l| {
+                    l.gate.prepare_sleep();
+                    let w = l.has_work();
+                    if w {
+                        l.gate.cancel_sleep();
+                    }
+                    w
+                });
                 tally.add(crate::stats::C::ShardBlockWaits, 1);
                 tally.flush();
-                let got = match wait {
-                    Some(w) => match rx.recv_timeout(w) {
-                        Ok(c) => Some(c),
-                        Err(RecvTimeoutError::Timeout) => None,
-                        Err(RecvTimeoutError::Disconnected) => return,
-                    },
-                    None => match rx.recv() {
-                        Ok(c) => Some(c),
-                        Err(_) => return,
-                    },
+                let got = if lane_work {
+                    None
+                } else {
+                    match wait {
+                        Some(w) => match rx.recv_timeout(w) {
+                            Ok(c) => Some(c),
+                            Err(RecvTimeoutError::Timeout) => None,
+                            Err(RecvTimeoutError::Disconnected) => return,
+                        },
+                        None => match rx.recv() {
+                            Ok(c) => Some(c),
+                            Err(_) => return,
+                        },
+                    }
                 };
                 if got.is_some() {
                     tally.add(crate::stats::C::ShardWakeups, 1);
@@ -5210,7 +5351,19 @@ fn shard_loop(id: usize, cfg: &Config, rx: &Receiver<Cmd>, notifier: &Notifier, 
             }
         };
 
-        if first.is_some() {
+        // Après toute lecture de la mailbox, `pending` est rendu par le consommateur seul ; l'instantané des lanes est pris
+        // AVANT la suite de la lecture de la mailbox (MPSC -> SPSC), puis la mailbox est lue au moins une fois.
+        let first = if let Some(l) = lanes.as_mut() {
+            l.gate.after_mailbox_read_of(matches!(first, Some(Cmd::LaneWake)));
+            #[cfg(not(feature = "mut_spsc_late_snapshot"))]
+            l.snapshot();
+            first.or_else(|| rx.try_recv().ok())
+        } else {
+            first
+        };
+        let lane_turn = lanes.as_ref().is_some_and(|l| l.has_work());
+
+        if first.is_some() || lane_turn {
             busy.store(mono_ms(), Ordering::Relaxed);
         }
         let t_apply = shard_phase::on().then(Instant::now);
@@ -5220,17 +5373,40 @@ fn shard_loop(id: usize, cfg: &Config, rx: &Receiver<Cmd>, notifier: &Notifier, 
         let mut stop = false;
         let mut next = first;
         let mut handled = 0;
+        let mut exhausted = next.is_none();
         while let Some(cmd) = next {
-            if apply_cmd(shard, pending, &failed, cmd, now_ms()) {
+            let s = match (cmd, lanes.as_mut()) {
+                (Cmd::Barrier { lane, epoch, frontier }, Some(l)) => {
+                    l.barrier(lane, epoch, frontier, |c| apply_cmd(shard, pending, &failed, c, now_ms()))
+                }
+                (cmd, _) => apply_cmd(shard, pending, &failed, cmd, now_ms()),
+            };
+            if s {
                 stop = true;
                 break;
             }
             handled += 1;
             next = if handled < MAX_BATCH {
-                rx.try_recv().ok()
+                match rx.try_recv() {
+                    Ok(c) => Some(c),
+                    Err(_) => {
+                        exhausted = true;
+                        None
+                    }
+                }
             } else {
                 None
             };
+        }
+        if let Some(l) = lanes.as_mut() {
+            l.gate.after_mailbox_read_of(false);
+            // MUTANT (contrôle négatif) : instantané pris APRÈS la lecture de la mailbox (ordre MPSC -> SPSC rompu).
+            #[cfg(feature = "mut_spsc_late_snapshot")]
+            l.snapshot();
+            l.note_mailbox(handled);
+            if !stop && l.release_due(exhausted) && l.apply_buffered(|c| apply_cmd(shard, pending, &failed, c, now_ms())) {
+                stop = true;
+            }
         }
         if handled > 0 {
             tally.add(crate::stats::C::ShardCommands, handled as u64);

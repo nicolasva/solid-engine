@@ -5,6 +5,7 @@ members = [
     "crates/solid-engine-protocol",
     "crates/solid-engine-storage",
     "crates/solid-engine-server",
+    "crates/solid-engine-spsc",
 ]
 
 [workspace.package]

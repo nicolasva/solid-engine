@@ -283,6 +283,7 @@ checksum = "3244542535d5de959d90ec55d1b5ff0fd2bb7b1310223907d5f11932847f7b59"
 name = "solid-engine-core"
 version = "1.1.1"
 dependencies = [
+ "crc32fast",
  "serde",
  "solid-engine-core",
  "toml",
@@ -305,7 +306,15 @@ dependencies = [
  "libc",
  "solid-engine-core",
  "solid-engine-protocol",
+ "solid-engine-spsc",
  "solid-engine-storage",
+]
+
+[[package]]
+name = "solid-engine-spsc"
+version = "1.1.1"
+dependencies = [
+ "loom",
 ]
 
 [[package]]

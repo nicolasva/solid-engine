@@ -21,6 +21,7 @@ core_affinity = "0.8.3"
 solid-engine-core = { path = "../solid-engine-core", version = "1.1.1", default-features = false }
 solid-engine-protocol = { path = "../solid-engine-protocol", version = "1.1.1" }
 solid-engine-storage = { path = "../solid-engine-storage", version = "1.1.1" }
+solid-engine-spsc = { path = "../solid-engine-spsc", version = "1.1.1" }
 
 [features]
 default = ["split-done"]
@@ -32,6 +33,14 @@ levelc-fault = ["solid-engine-storage/levelc-fault"]
 snapshot-fault-injection = ["solid-engine-storage/snapshot-fault-injection", "solid-engine-core/test-hooks"]
 wal-diagnostics = ["solid-engine-storage/wal-diagnostics"]
 diag-publish = ["solid-engine-storage/diag-publish"]
+# Compteurs de qualification SPSC (G3-b2, D1193) : absents des builds ordinaires.
+spsc-stats = []
+spsc-test-hooks = ["spsc-stats"]
+# Mutants de qualification SPSC (D1192) : jamais activés hors des contrôles négatifs.
+mut_spsc_no_barrier = ["spsc-stats"]
+mut_spsc_late_snapshot = ["spsc-stats"]
+mut_spsc_producer_returns_pending = ["spsc-stats", "solid-engine-spsc/mut_producer_returns_pending"]
+mut_spsc_no_fence = ["spsc-stats", "solid-engine-spsc/mut_no_fence"]
 
 [[test]]
 name = "snapshot_worker_faults"
@@ -128,3 +137,7 @@ required-features = ["levelc-fault"]
 [[test]]
 name = "levelc_c25"
 required-features = ["levelc-fault", "snapshot-fault-injection"]
+
+[[test]]
+name = "g3b2_spsc"
+required-features = ["spsc-test-hooks", "snapshot-fault-injection"]
