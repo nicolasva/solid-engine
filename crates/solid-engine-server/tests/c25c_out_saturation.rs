@@ -38,7 +38,9 @@ impl Drop for Blocked {
 
 #[test]
 fn c4_out_saturation_stops_admission_then_closes_with_carriers_present() {
-    std::env::set_var("SOLID_ENGINE_OUT_LIMIT", "4");
+    // D573 : la limite peut être imposée de l'extérieur pour vérifier la borne `peak <= limite + MAX_IN_FLIGHT + 1` (défaut : 4).
+    let limit: usize = std::env::var("SOLID_ENGINE_OUT_LIMIT").ok().and_then(|v| v.parse().ok()).unwrap_or(4);
+    std::env::set_var("SOLID_ENGINE_OUT_LIMIT", limit.to_string());
     let n: u128 = 1000;
     let engine = Engine::start({
         let mut c = Config::default();
@@ -68,7 +70,10 @@ fn c4_out_saturation_stops_admission_then_closes_with_carriers_present() {
         last = c;
     };
     let peak = out_queue_peak();
-    println!("C4 saturation : admis_pendant_blocage={admitted_blocked}/{n} peak_file={peak} limite=4 octets={}", accepted.load(Ordering::SeqCst));
+    println!("C4 saturation : admis_pendant_blocage={admitted_blocked}/{n} peak_file={peak} limite={limit} octets={}", accepted.load(Ordering::SeqCst));
+    // Borne dérivée : à la dernière vérification de `wait_room` la file porte < limite réponses, au plus 256 requêtes (MAX_IN_FLIGHT) sont
+    // admises mais non terminées, et le lecteur en admet au plus une de plus avant de revérifier.
+    assert!(peak <= limit + 256 + 1, "responsabilités de sortie admises {peak} > limite {limit} + MAX_IN_FLIGHT 256 + 1");
     assert!(!h.is_finished(), "lecteur suspendu par la contre-pression");
     assert!(admitted_blocked < n as usize, "la saturation a stoppé l'admission");
     let before = (OUT_ABANDONED_QUEUED.load(Ordering::SeqCst), OUT_ABANDONED_ZERO.load(Ordering::SeqCst), OUT_ABANDONED_PARTIAL.load(Ordering::SeqCst));
