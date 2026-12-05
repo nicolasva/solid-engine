@@ -1967,7 +1967,7 @@ impl Engine {
             },
             move |r| match r {
                 Ok(None) => me.claim_step(channel_id, lease_ms, start, i + 1, first_err, done),
-                Err(e) if matches!(e.code, ErrorCode::Internal | ErrorCode::Overloaded) => {
+                Err(e) if matches!(e.code, ErrorCode::Internal | ErrorCode::Overloaded) || is_claim_too_large(&e) => {
                     let mut first_err = first_err;
                     note_sweep_error(&mut first_err, e);
                     me.claim_step(channel_id, lease_ms, start, i + 1, first_err, done)
@@ -2409,11 +2409,11 @@ fn sweep_rank(e: &EngineError) -> u8 {
 
 /// Refus de réservation parce que le prochain job ne tient pas dans la réponse : preuve d'absence d'effet.
 fn claim_too_large() -> EngineError {
-    EngineError::not_executed(ErrorCode::PayloadTooLarge, "claim_response_too_large")
+    EngineError::not_executed(ErrorCode::PayloadTooLarge, solid_engine_core::CLAIM_TOO_LARGE_MSG)
 }
 
 fn is_claim_too_large(e: &EngineError) -> bool {
-    e.code == ErrorCode::PayloadTooLarge && e.message == "claim_response_too_large"
+    e.code == ErrorCode::PayloadTooLarge && e.message == solid_engine_core::CLAIM_TOO_LARGE_MSG
 }
 
 static CLAIM_REFUSALS: AtomicU64 = AtomicU64::new(0);

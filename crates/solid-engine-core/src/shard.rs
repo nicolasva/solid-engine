@@ -803,9 +803,13 @@ impl Shard {
         now: u64,
         f: impl FnOnce(&ClaimMeta, &[u8]) -> R,
     ) -> Result<Option<R>> {
-        match self.claim_ref_budgeted(channel, lease_ms, now, usize::MAX, f)? {
+        // P4-c2 (D866/D867) : même plafond que ClaimBatch, vérifié avant toute mutation, dans le tour du propriétaire.
+        // Un job qui ne peut pas être représenté reste intact (refus non exécuté), jamais un faux vide.
+        let budget = self.cfg.limits.claim_response_max_bytes.saturating_sub(crate::CLAIM_BODY_HEADER_BYTES);
+        match self.claim_ref_budgeted(channel, lease_ms, now, budget, f)? {
             ClaimStep::Claimed(r) => Ok(Some(r)),
-            ClaimStep::Empty | ClaimStep::OverBudget => Ok(None),
+            ClaimStep::Empty => Ok(None),
+            ClaimStep::OverBudget => Err(EngineError::not_executed(ErrorCode::PayloadTooLarge, CLAIM_TOO_LARGE_MSG)),
         }
     }
 
@@ -1099,16 +1103,16 @@ impl Shard {
         data.len() >= 8 && u64::from_le_bytes(data[..8].try_into().unwrap()) == SNAPSHOT_V3_SENTINEL
     }
 
-    /// Vrai si au moins un job (actif ou trace terminale) porte une référence Exact.
-    pub fn has_exact(&self) -> bool {
-        self.counts.iter().any(|(c, n)| c.is_exact() && n.iter().any(|&x| x != 0))
-    }
     /// Plus gros payload retenu par un job actif (Ready, Scheduled, Claimed) : `(job_id, octets)`.
     /// Sert à vérifier la compatibilité d'un état récupéré avec les limites courantes (aucun contenu exposé).
     pub fn largest_job_payload(&self) -> Option<(u128, usize)> {
         self.jobs.iter().map(|(id, j)| (*id, j.payload.len())).max_by_key(|(id, n)| (*n, std::cmp::Reverse(*id)))
     }
 
+    /// Vrai si au moins un job (actif ou trace terminale) porte une référence Exact.
+    pub fn has_exact(&self) -> bool {
+        self.counts.iter().any(|(c, n)| c.is_exact() && n.iter().any(|&x| x != 0))
+    }
 
     /// Références Exact portées par au moins un job, sans doublon, triées.
     pub fn exact_channels(&self) -> Vec<ChannelRef> {
