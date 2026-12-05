@@ -6774,6 +6774,7 @@ mod c25c_lost_response_tests {
     /// Contrôle de non-admission : moteur arrêté avant le transfert -> `ShuttingDown` non exécuté ET effet absent après redémarrage
     /// sur le même répertoire (durabilité strict). Les compteurs de callbacks ne servent pas d'oracle.
     #[test]
+    #[ignore = "environnement du processus (SOLID_ENGINE_REACTOR_DIRECT) : exécuter seul via scripts/run_isolated_lib_tests.sh (G3-b2-R1, D1244)"]
     fn d416_lost_response_after_admission_effect_exists_and_non_admission_effect_absent() {
         let dir = std::env::temp_dir().join(format!("d416_{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
