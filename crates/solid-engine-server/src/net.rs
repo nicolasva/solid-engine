@@ -751,6 +751,8 @@ fn serve_connection<R: Read, W: Write + Send + 'static>(
         mu: Mutex::new(()),
         cv: Condvar::new(),
     });
+    #[cfg(test)]
+    p4c2_observe::record(&queue);
     let out = Out(tx, queue.clone());
     let _ = std::thread::Builder::new()
         .name("se-writer".into())
@@ -1588,3 +1590,23 @@ mod c25_witness;
 #[cfg(test)]
 #[path = "net_c4_witness.rs"]
 mod c4_witness;
+
+#[cfg(test)]
+pub(crate) mod p4c2_observe {
+    use super::OutQueue;
+    use std::sync::{Arc, Mutex};
+    static LAST: Mutex<Option<Arc<OutQueue>>> = Mutex::new(None);
+    pub(crate) fn record(q: &Arc<OutQueue>) {
+        *LAST.lock().unwrap_or_else(|e| e.into_inner()) = Some(q.clone());
+    }
+    pub(crate) fn reset() {
+        *LAST.lock().unwrap_or_else(|e| e.into_inner()) = None;
+    }
+    pub(crate) fn last() -> Option<Arc<OutQueue>> {
+        LAST.lock().unwrap_or_else(|e| e.into_inner()).clone()
+    }
+}
+
+#[cfg(test)]
+#[path = "net_p4c2_witness.rs"]
+mod p4c2_witness;
