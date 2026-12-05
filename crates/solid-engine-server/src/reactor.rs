@@ -435,9 +435,16 @@ impl Drop for SealOnDrop {
     }
 }
 
+#[cfg(feature = "snapshot-fault-injection")]
+thread_local! {
+    static REACTOR_INDEX: std::cell::Cell<usize> = const { std::cell::Cell::new(usize::MAX) };
+}
+
 /// Frontière de panic du réacteur : quelle que soit la sortie, la mailbox est fermée et ses commandes sont finalisées
 /// hors du unwind initial.
 fn run_guarded(mut r: Reactor, index: usize, ready: std::sync::mpsc::Sender<()>) {
+    #[cfg(feature = "snapshot-fault-injection")]
+    REACTOR_INDEX.with(|c| c.set(index));
     let _gone = ReactorGone { shared: r.shared.clone(), live: r.live.clone() };
     let Some(mailbox) = r.direct.as_ref().map(|d| d.borrow().mailbox.clone()) else {
         let _ = ready.send(());
@@ -489,6 +496,13 @@ impl Reactor {
         let mut events = vec![EpollEvent { events: 0, data: 0 }; 256];
         let mut touched: Vec<u64> = Vec::new();
         while !self.engine.is_shutting_down() {
+            #[cfg(feature = "snapshot-fault-injection")]
+            if self.direct.is_none() {
+                let idx = REACTOR_INDEX.with(|c| c.get());
+                if crate::engine::fault::REACTOR_NONDIRECT_PANIC.compare_exchange(idx, usize::MAX, Ordering::SeqCst, Ordering::SeqCst).is_ok() {
+                    panic!("P4-c2 injected non-direct reactor panic (reactor {idx})");
+                }
+            }
             let t = self.prof.now();
             let timeout = self.direct_timeout_ms();
             let n = unsafe { epoll_wait(self.ep, events.as_mut_ptr(), events.len() as i32, timeout) };
