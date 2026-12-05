@@ -6794,6 +6794,7 @@ mod c25c_lost_response_tests {
     /// retour à l'état antérieur après un refus local puis un refus global.
     #[cfg(feature = "snapshot-fault-injection")]
     #[test]
+    #[ignore = "modifie des plafonds globaux : exécuter seul avec --ignored --test-threads=1"]
     fn p4c2_local_quota_is_observed_directly() {
         let _g = C3_SERIAL.lock().unwrap_or_else(|p| p.into_inner());
         let _r = LimitsReset;
@@ -6825,6 +6826,7 @@ mod c25c_lost_response_tests {
     /// une fois les capacités locale et globale et n'exécute pas le travail.
     #[cfg(feature = "snapshot-fault-injection")]
     #[test]
+    #[ignore = "modifie des plafonds globaux : exécuter seul avec --ignored --test-threads=1"]
     fn p4c2_acquisition_precedes_spawn_and_spawn_failure_restores_both() {
         let _g = C3_SERIAL.lock().unwrap_or_else(|p| p.into_inner());
         let _r = LimitsReset;
@@ -6849,7 +6851,7 @@ mod c25c_lost_response_tests {
         // Échec de création : les deux capacités sont restituées une fois, le travail n'est pas exécuté.
         drop(release);
         let t = Instant::now();
-        while gate.temp_threads() != 0 && t.elapsed() < Duration::from_secs(5) {
+        while (gate.temp_threads() != 0 || wait_threads_in_use() != base) && t.elapsed() < Duration::from_secs(5) {
             std::thread::yield_now();
         }
         assert_eq!((gate.temp_threads(), wait_threads_in_use()), (0, base));
@@ -6873,6 +6875,7 @@ mod c25c_lost_response_tests {
     /// dans cette fenêtre, de nouvelles admissions sont accordées et les threads vivants dépassent le plafond de capacités.
     #[cfg(feature = "snapshot-fault-injection")]
     #[test]
+    #[ignore = "modifie des plafonds globaux : exécuter seul avec --ignored --test-threads=1"]
     fn p4c2_termination_window_is_not_bounded_by_capacities() {
         let _g = C3_SERIAL.lock().unwrap_or_else(|p| p.into_inner());
         let _r = LimitsReset;
@@ -6898,7 +6901,7 @@ mod c25c_lost_response_tests {
                 peak_caps = peak_caps.max(gate.temp_threads()).max(wait_threads_in_use() - base);
             }
             let t = Instant::now();
-            while (ok.load(Ordering::SeqCst) < CAP || gate.temp_threads() != 0) && t.elapsed() < Duration::from_secs(5) {
+            while (ok.load(Ordering::SeqCst) < CAP || gate.temp_threads() != 0 || wait_threads_in_use() != base) && t.elapsed() < Duration::from_secs(5) {
                 std::thread::yield_now();
             }
             assert_eq!(ok.load(Ordering::SeqCst), CAP, "round {round} : admissions accordées");
