@@ -168,14 +168,6 @@ struct Conn {
     parked: usize,
 }
 
-/// La disparition de la connexion (fermeture ou destruction du réacteur, panique comprise) annule sa porte : aucune
-/// attente survivante ne peut engager une nouvelle réservation pour un destinataire disparu (P4-c2 / D964).
-impl Drop for Conn {
-    fn drop(&mut self) {
-        self.gate.cancel();
-    }
-}
-
 impl Conn {
     /// P4-c2 : longueur physique de `out`. Le tampon n'est vidé (`clear`) qu'une fois entièrement écrit ; compter seulement
     /// `out.len() - out_pos` laissait la `Vec` croître sans borne sous un lecteur lent mais continu.
@@ -426,7 +418,12 @@ impl Drop for ReactorGone {
 
 impl Drop for Reactor {
     /// Les connexions encore possédées à la destruction sont fermées avec le réacteur : capacité restituée une fois chacune.
+    /// Leur porte d'annulation est annulée (panique comprise) : aucune attente survivante ne peut engager une nouvelle réservation
+    /// pour un destinataire disparu ; une réservation déjà engagée est préservée (P4-c2 / D964).
     fn drop(&mut self) {
+        for c in self.conns.values() {
+            c.gate.cancel();
+        }
         self.live.fetch_sub(self.conns.len(), Ordering::SeqCst);
     }
 }
