@@ -281,6 +281,8 @@ pub mod fault {
     pub static CONN_WAIT_LIMIT_OVERRIDE: AtomicUsize = AtomicUsize::new(usize::MAX);
     /// Le prochain thread temporaire panique dans son travail (usage unique).
     pub static TEMP_THREAD_PANIC: AtomicBool = AtomicBool::new(false);
+    /// D1029 : panique unique du collecteur (le collecteur reste ensuite mort pour le processus).
+    pub static REAPER_PANIC: AtomicBool = AtomicBool::new(false);
     /// Acquisitions et restitutions de la capacité d'un thread temporaire (une paire locale + globale) : égales au repos.
     pub static TEMP_ACQUIRED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
     pub static TEMP_RELEASED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
@@ -2046,7 +2048,7 @@ impl Engine {
         done: impl FnOnce(Result<T>) + Send + 'static,
     ) {
         // Le collecteur est vérifié avant toute acquisition : sans lui, aucune capacité ne pourrait être restituée après terminaison.
-        let Some(reaper) = reaper() else {
+        let Some(reaper) = reaper().filter(|_| !REAPER_DEAD.load(Ordering::SeqCst)) else {
             return done(Err(EngineError::not_executed(ErrorCode::Overloaded, "cannot start thread collector")));
         };
         let slot = match TempSlot::acquire(conn) {
@@ -2102,9 +2104,16 @@ impl Engine {
         match spawned {
             // Thread créé : les capacités et le handle passent ensemble au collecteur, qui ne les restitue qu'après `join`.
             Ok(handle) => {
-                if let Err(std::sync::mpsc::SendError(ReaperMsg::Submit(p))) = reaper.send(ReaperMsg::Submit(TermCarrier { handle, slot })) {
-                    // Collecteur disparu : échec fermé, la capacité reste engagée plutôt que réattribuée à un thread possiblement vivant.
-                    std::mem::forget(p.slot);
+                let msg = ReaperMsg::Submit(TermCarrier { handle, slot });
+                #[cfg(any(test, feature = "snapshot-fault-injection"))]
+                let sent = if FAIL_TRANSFER.with(|f| f.get()) { Err(std::sync::mpsc::SendError(msg)) } else { reaper.send(msg) };
+                #[cfg(not(any(test, feature = "snapshot-fault-injection")))]
+                let sent = reaper.send(msg);
+                if let Err(std::sync::mpsc::SendError(ReaperMsg::Submit(p))) = sent {
+                    // Collecteur disparu : dette de terminaison. Le `TempSlot` (capacités globale et locale, et l'`Arc<CancelGate>` qu'il
+                    // retient) est oublié : jamais restitué ni réattribué, au plus un par capacité globale (≤ plafond) ; le `JoinHandle`
+                    // est détaché (le thread n'est plus observé). Ce n'est pas une résolution de responsabilité : la dette est comptée.
+                    forget_debt(p);
                 }
             }
             // Aucun thread n'existe : restitution immédiate et unique, aucune mutation métier.
@@ -2623,6 +2632,8 @@ static WAIT_THREADS: AtomicUsize = AtomicUsize::new(0);
 thread_local! {
     /// Local au thread appelant : n'affecte pas les tests parallèles.
     pub static FAIL_WAIT_SPAWN: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    /// D1029 : l'envoi du porteur au collecteur échoue (transfert impossible), pour le thread appelant.
+    pub static FAIL_TRANSFER: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
     /// D991 : (tentatives de `spawn`, tentatives faites alors que la connexion ne détenait aucune capacité locale), pour le thread appelant.
     pub static SPAWN_TRACE: (std::cell::Cell<u64>, std::cell::Cell<u64>) = const { (std::cell::Cell::new(0), std::cell::Cell::new(0)) };
 }
@@ -2687,11 +2698,41 @@ fn reaper() -> Option<std::sync::mpsc::Sender<ReaperMsg>> {
         .clone()
 }
 
+/// Dette de terminaison : porteurs dont la restitution ne sera jamais faite (collecteur mort ou transfert impossible).
+/// Bornée par le plafond global (chaque porteur détient une capacité globale) ; observable ; jamais remise à zéro.
+static TEMP_DEBT: AtomicUsize = AtomicUsize::new(0);
+/// Le collecteur s'est arrêté : plus aucune admission de thread temporaire (aucune nouvelle dette).
+static REAPER_DEAD: AtomicBool = AtomicBool::new(false);
+
+/// Nombre de capacités globales définitivement conservées faute de terminaison observable (diagnostic de R-TJ-2).
+pub fn temp_termination_debt() -> usize {
+    TEMP_DEBT.load(Ordering::SeqCst)
+}
+
+fn forget_debt(c: TermCarrier) {
+    TEMP_DEBT.fetch_add(1, Ordering::SeqCst);
+    std::mem::forget(c.slot);
+    // `c.handle` est détaché au `Drop`.
+}
+
+/// Porteurs détenus par le collecteur. Si le collecteur s'arrête (panique comprise), ils ne sont PAS restitués : leurs threads
+/// peuvent être vivants. Échec fermé : dette comptée, nouvelles admissions refusées.
+struct LiveSet(Vec<TermCarrier>);
+
+impl Drop for LiveSet {
+    fn drop(&mut self) {
+        REAPER_DEAD.store(true, Ordering::SeqCst);
+        for c in self.0.drain(..) {
+            forget_debt(c);
+        }
+    }
+}
+
 fn reaper_loop(rx: std::sync::mpsc::Receiver<ReaperMsg>) {
-    let mut live: Vec<TermCarrier> = Vec::new();
+    let mut live = LiveSet(Vec::new());
     let (mut hints, mut reaped) = (0u64, 0u64);
     loop {
-        let first = if live.is_empty() && hints <= reaped {
+        let first = if live.0.is_empty() && hints <= reaped {
             match rx.recv() {
                 Ok(m) => Some(m),
                 Err(_) => return,
@@ -2707,14 +2748,18 @@ fn reaper_loop(rx: std::sync::mpsc::Receiver<ReaperMsg>) {
         };
         for m in first.into_iter().chain(std::iter::from_fn(|| rx.try_recv().ok())) {
             match m {
-                ReaperMsg::Submit(p) => live.push(p),
+                ReaperMsg::Submit(p) => live.0.push(p),
                 ReaperMsg::Hint => hints += 1,
             }
         }
+        #[cfg(feature = "snapshot-fault-injection")]
+        if fault::REAPER_PANIC.swap(false, Ordering::SeqCst) {
+            panic!("injected collector panic");
+        }
         let mut i = 0;
-        while i < live.len() {
-            if live[i].handle.is_finished() {
-                let TermCarrier { handle, slot } = live.swap_remove(i);
+        while i < live.0.len() {
+            if live.0[i].handle.is_finished() {
+                let TermCarrier { handle, slot } = live.0.swap_remove(i);
                 // `join` : preuve de terminaison du thread (panique comprise) ; la capacité n'est restituée qu'ensuite.
                 let _ = handle.join();
                 #[cfg(feature = "snapshot-fault-injection")]
@@ -2734,14 +2779,18 @@ fn reaper_loop(rx: std::sync::mpsc::Receiver<ReaperMsg>) {
 pub static TLS_HOLD: AtomicBool = AtomicBool::new(false);
 #[cfg(any(test, feature = "snapshot-fault-injection"))]
 pub static TLS_ALIVE: AtomicUsize = AtomicUsize::new(0);
+/// D1026 : retient un seul thread (le prochain armé) dans ses destructeurs TLS : 1 = demandé, 2 = retenu, 3 = libéré.
+#[cfg(any(test, feature = "snapshot-fault-injection"))]
+pub static TLS_ONE: AtomicUsize = AtomicUsize::new(0);
 
 #[cfg(any(test, feature = "snapshot-fault-injection"))]
-struct TlsHold;
+struct TlsHold(std::cell::Cell<bool>);
 
 #[cfg(any(test, feature = "snapshot-fault-injection"))]
 impl TlsHold {
     fn arm() {
-        TLS_HOLD_GUARD.with(|_| ());
+        let one = TLS_ONE.compare_exchange(1, 2, Ordering::SeqCst, Ordering::SeqCst).is_ok();
+        TLS_HOLD_GUARD.with(|g| g.0.set(one));
         TLS_ALIVE.fetch_add(1, Ordering::SeqCst);
     }
 }
@@ -2750,7 +2799,7 @@ impl TlsHold {
 impl Drop for TlsHold {
     fn drop(&mut self) {
         if TLS_ALIVE.load(Ordering::SeqCst) > 0 {
-            while TLS_HOLD.load(Ordering::SeqCst) {
+            while TLS_HOLD.load(Ordering::SeqCst) || (self.0.get() && TLS_ONE.load(Ordering::SeqCst) == 2) {
                 std::thread::sleep(Duration::from_millis(1));
             }
             TLS_ALIVE.fetch_sub(1, Ordering::SeqCst);
@@ -2760,7 +2809,7 @@ impl Drop for TlsHold {
 
 #[cfg(any(test, feature = "snapshot-fault-injection"))]
 thread_local! {
-    static TLS_HOLD_GUARD: TlsHold = const { TlsHold };
+    static TLS_HOLD_GUARD: TlsHold = const { TlsHold(std::cell::Cell::new(false)) };
 }
 
 pub fn wait_threads_in_use() -> usize {
@@ -6916,6 +6965,7 @@ mod c25c_lost_response_tests {
             fault::CONN_WAIT_LIMIT_OVERRIDE.store(usize::MAX, Ordering::SeqCst);
             TAIL_HOLD.store(false, Ordering::SeqCst);
             TLS_HOLD.store(false, Ordering::SeqCst);
+            TLS_ONE.store(3, Ordering::SeqCst);
         }
     }
 
@@ -7084,6 +7134,129 @@ mod c25c_lost_response_tests {
     #[ignore = "modifie des plafonds globaux : exécuter seul avec --ignored --test-threads=1"]
     fn p4c2_join_termination_window_tls_hold() {
         termination_case(true);
+    }
+
+    /// D1026 (R-TJ-1) : un thread retenu dans ses destructeurs TLS (fermeture finie, `is_finished` vrai, `join` bloquant) est
+    /// collecté en premier ; deux autres threads sont effectivement terminés. Observé et documenté : sa capacité reste engagée (sûreté),
+    /// les restitutions des autres sont retardées derrière le `join` bloqué (limite de progression, non exigée), les chemins
+    /// indépendants (admission sans saturation, opérations du moteur) progressent ; reprise complète après libération.
+    #[cfg(feature = "snapshot-fault-injection")]
+    #[test]
+    #[ignore = "modifie des plafonds globaux : exécuter seul avec --ignored --test-threads=1"]
+    fn p4c2_join_blocked_collector_isolation() {
+        let _g = C3_SERIAL.lock().unwrap_or_else(|p| p.into_inner());
+        let _r = LimitsReset;
+        let e = engine1();
+        e.spawn_wait(&CancelGate::new(), |_| Ok(0u8), |_| {});
+        wait_until("échauffement", 5, || wait_threads_in_use() == 0);
+        let base = wait_threads_in_use();
+        fault::CONN_WAIT_LIMIT_OVERRIDE.store(4, Ordering::SeqCst);
+        fault::WAIT_LIMIT_OVERRIDE.store(base + 4, Ordering::SeqCst);
+        let (a, b, c) = (CancelGate::new(), CancelGate::new(), CancelGate::new());
+        let (acq0, rel0, join0) = (fault::TEMP_ACQUIRED.load(Ordering::SeqCst), fault::TEMP_RELEASED.load(Ordering::SeqCst), fault::TEMP_JOINED.load(Ordering::SeqCst));
+        let os0 = os_threads();
+        let delivered = Arc::new(AtomicUsize::new(0));
+        let go = |g: &Arc<CancelGate>| {
+            let d = delivered.clone();
+            e.spawn_wait(g, |_| Ok(1u8), move |r| {
+                if r.is_ok() {
+                    d.fetch_add(1, Ordering::SeqCst);
+                }
+            });
+        };
+        TLS_ONE.store(1, Ordering::SeqCst);
+        go(&a);
+        wait_until("thread retenu armé", 5, || TLS_ONE.load(Ordering::SeqCst) == 2);
+        go(&b);
+        go(&b);
+        wait_until("réponses", 5, || delivered.load(Ordering::SeqCst) == 3);
+        std::thread::sleep(Duration::from_millis(300));
+        let (la, lb, g) = (a.temp_threads(), b.temp_threads(), wait_threads_in_use() - base);
+        let os_delta = os_threads().zip(os0).map(|(x, y)| x as i64 - y as i64);
+        println!("COLLECTEUR-BLOQUÉ retenu(A)={la} terminés_non_restitués(B)={lb} global_engagé={g} threads_os_delta={os_delta:?} joins={}", fault::TEMP_JOINED.load(Ordering::SeqCst) - join0);
+        assert_eq!(la, 1, "la capacité du thread retenu n'est jamais restituée avant sa terminaison");
+        assert!(os_delta.is_none_or(|d| d <= 1), "seul le thread retenu est vivant");
+        // Chemins indépendants : admission d'une nouvelle attente (plafond non saturé) et opération du moteur.
+        go(&c);
+        wait_until("nouvelle attente servie pendant le blocage", 5, || delivered.load(Ordering::SeqCst) == 4);
+        // Le mode direct n'autorise pas cet appel depuis un thread de test (famille des échecs directs historiques) : couvert par TB1/TB2.
+        assert!(std::env::var_os("SOLID_ENGINE_REACTOR_DIRECT").is_some() || e.stats(None).is_ok(), "opération sans thread servie");
+        assert_eq!(wait_threads_in_use() - base, g + 1);
+        TLS_ONE.store(3, Ordering::SeqCst);
+        wait_until("reprise après libération", 5, || wait_threads_in_use() == base && a.temp_threads() + b.temp_threads() + c.temp_threads() == 0);
+        assert_eq!(fault::TEMP_JOINED.load(Ordering::SeqCst) - join0, 4);
+        assert_eq!((fault::TEMP_ACQUIRED.load(Ordering::SeqCst) - acq0, fault::TEMP_RELEASED.load(Ordering::SeqCst) - rel0), (4, 4));
+        TLS_ONE.store(0, Ordering::SeqCst);
+        e.shutdown();
+    }
+
+    /// D1029 (R-TJ-2) : à lancer SEUL (le collecteur reste mort pour le processus). (1) transfert impossible (injection) puis
+    /// (2) panique réelle du collecteur avec deux porteurs vivants : dette bornée et comptée, capacités jamais restituées ni
+    /// réattribuées, aucune nouvelle création, opérations indépendantes servies, arrêt du moteur sans interblocage.
+    #[cfg(feature = "snapshot-fault-injection")]
+    #[test]
+    #[ignore = "tue le collecteur du processus : exécuter seul (tjfinal_)"]
+    fn tjfinal_transfer_failure_and_dead_collector_debt() {
+        let _g = C3_SERIAL.lock().unwrap_or_else(|p| p.into_inner());
+        let _r = LimitsReset;
+        let e = engine1();
+        e.spawn_wait(&CancelGate::new(), |_| Ok(0u8), |_| {});
+        wait_until("échauffement", 5, || wait_threads_in_use() == 0);
+        let base = wait_threads_in_use();
+        assert_eq!(temp_termination_debt(), 0);
+        fault::CONN_WAIT_LIMIT_OVERRIDE.store(4, Ordering::SeqCst);
+        fault::WAIT_LIMIT_OVERRIDE.store(base + 4, Ordering::SeqCst);
+        let g = CancelGate::new();
+        let delivered = Arc::new(AtomicUsize::new(0));
+        let go = |g: &Arc<CancelGate>| {
+            let d = delivered.clone();
+            e.spawn_wait(g, |_| Ok(1u8), move |r| {
+                if r.is_ok() {
+                    d.fetch_add(1, Ordering::SeqCst);
+                }
+            });
+        };
+        let (acq0, rel0, join0) = (fault::TEMP_ACQUIRED.load(Ordering::SeqCst), fault::TEMP_RELEASED.load(Ordering::SeqCst), fault::TEMP_JOINED.load(Ordering::SeqCst));
+        // (1) Transfert impossible : thread créé et retenu vivant, porteur oublié et compté.
+        TAIL_HOLD.store(true, Ordering::SeqCst);
+        FAIL_TRANSFER.with(|f| f.set(true));
+        go(&g);
+        FAIL_TRANSFER.with(|f| f.set(false));
+        wait_until("réponse sans collecteur", 5, || delivered.load(Ordering::SeqCst) == 1);
+        assert_eq!((temp_termination_debt(), g.temp_threads(), wait_threads_in_use() - base), (1, 1, 1));
+        // (2) Deux porteurs vivants chez le collecteur, puis panique réelle du collecteur.
+        go(&g);
+        go(&g);
+        wait_until("porteurs transférés", 5, || delivered.load(Ordering::SeqCst) == 3);
+        std::thread::sleep(Duration::from_millis(150));
+        fault::REAPER_PANIC.store(true, Ordering::SeqCst);
+        go(&g); // réveille le collecteur (indice de fin ou soumission)
+        wait_until("dette après panique", 5, || temp_termination_debt() >= 3);
+        wait_until("quatrième réponse", 5, || delivered.load(Ordering::SeqCst) == 4);
+        TAIL_HOLD.store(false, Ordering::SeqCst);
+        std::thread::sleep(Duration::from_millis(300));
+        let debt = temp_termination_debt();
+        println!("DETTE-TERMINAISON dette={debt} global_engagé={} local={} acq={} rest={} joins={} collecteur_mort={}", wait_threads_in_use() - base, g.temp_threads(), fault::TEMP_ACQUIRED.load(Ordering::SeqCst) - acq0, fault::TEMP_RELEASED.load(Ordering::SeqCst) - rel0, fault::TEMP_JOINED.load(Ordering::SeqCst) - join0, REAPER_DEAD.load(Ordering::SeqCst));
+        assert!(REAPER_DEAD.load(Ordering::SeqCst));
+        // Même après la terminaison des threads : jamais restitué ni réattribué, compté exactement.
+        assert_eq!((g.temp_threads(), wait_threads_in_use() - base), (debt, debt), "capacités conservées = dette");
+        assert_eq!(fault::TEMP_RELEASED.load(Ordering::SeqCst), rel0, "aucune restitution");
+        // Plus aucune admission ni création : refus explicite, non exécuté ; la dette ne croît plus.
+        let t0 = SPAWN_TRACE.with(|t| t.0.get());
+        // Plafonds élargis : seul le contrôle de vivacité du collecteur peut refuser (témoin discriminant).
+        fault::CONN_WAIT_LIMIT_OVERRIDE.store(64, Ordering::SeqCst);
+        fault::WAIT_LIMIT_OVERRIDE.store(base + 64, Ordering::SeqCst);
+        let refused = Arc::new(Mutex::new(None::<String>));
+        let r2 = refused.clone();
+        e.spawn_wait(&CancelGate::new(), |_| Ok(1u8), move |r| *r2.lock().unwrap() = Some(r.err().map(|x| x.to_string()).unwrap_or_default()));
+        assert!(refused.lock().unwrap().as_deref().is_some_and(|m| m.contains("thread collector")), "refus par collecteur mort, synchrone");
+        assert_eq!((SPAWN_TRACE.with(|t| t.0.get()), temp_termination_debt()), (t0, debt));
+        // Le mode direct n'autorise pas cet appel depuis un thread de test (famille des échecs directs historiques) : couvert par TB1/TB2.
+        assert!(std::env::var_os("SOLID_ENGINE_REACTOR_DIRECT").is_some() || e.stats(None).is_ok(), "opération sans thread servie");
+        e.shutdown();
+        assert_eq!(wait_threads_in_use() - base, debt, "l'arrêt du moteur ne restitue pas la dette");
+        // Nettoyage de test uniquement : la dette est un état définitif du processus, ramené ici pour ne pas fausser les autres témoins.
+        WAIT_THREADS.fetch_sub(debt, Ordering::SeqCst);
     }
 
     /// D1014 : panique du thread (capacité restituée après `join`, réponse indéterminée), puis disparition de la connexion et arrêt
