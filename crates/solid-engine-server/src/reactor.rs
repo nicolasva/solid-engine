@@ -168,6 +168,14 @@ struct Conn {
     parked: usize,
 }
 
+/// La disparition de la connexion (fermeture ou destruction du réacteur, panique comprise) annule sa porte : aucune
+/// attente survivante ne peut engager une nouvelle réservation pour un destinataire disparu (P4-c2 / D964).
+impl Drop for Conn {
+    fn drop(&mut self) {
+        self.gate.cancel();
+    }
+}
+
 impl Conn {
     /// P4-c2 : longueur physique de `out`. Le tampon n'est vidé (`clear`) qu'une fois entièrement écrit ; compter seulement
     /// `out.len() - out_pos` laissait la `Vec` croître sans borne sous un lecteur lent mais continu.
@@ -1218,13 +1226,17 @@ impl Reactor {
             Ok(Request::ClaimNextJobExact { channel, lease_ms, wait_ms }) if wait_ms > 0 => {
                 self.gated_wait(c, id, ty, rid, move |e, g| e.claim_ref_gated(channel, lease_ms, wait_ms, Some(g)).map(Response::Claim));
             }
+            Ok(Request::WaitForJob { channel_id, timeout_ms }) if timeout_ms > 0 => {
+                self.gated_wait(c, id, ty, rid, move |e, g| e.wait_for_job_gated(channel_id, timeout_ms, Some(g)).map(|a| Response::Wait { available: a }));
+            }
+            // Requêtes pures, sans accès au moteur : servies sur place, sans thread ni capacité.
+            Ok(req @ (Request::Ping | Request::Auth(_) | Request::Subscribe { .. } | Request::SubscribeExact { .. } | Request::Credit { .. })) => {
+                c.put_resp(&to_response(crate::net::handle(engine, req)).to_frame(ty, rid));
+            }
             Ok(req) => {
-                // Requêtes rares et potentiellement bloquantes : hors du réacteur.
-                c.inflight += 1;
-                let (e, shared) = (engine.clone(), shared.clone());
-                std::thread::spawn(move || {
-                    shared.respond(id, to_response(crate::net::handle(&e, req)).to_frame(ty, rid));
-                });
+                // Requêtes rares et potentiellement bloquantes : hors du réacteur, sous le quota local et le plafond global
+                // (acquis avant le `spawn`) ; refus `Overloaded` non exécuté sans capacité.
+                self.gated_wait(c, id, ty, rid, move |e, _| crate::net::handle(e, req));
             }
         }
         self.prof.add(3, t);
@@ -1233,7 +1245,7 @@ impl Reactor {
     fn gated_wait(&self, c: &mut Conn, id: u64, ty: u8, rid: u64, work: impl FnOnce(&Engine, Arc<crate::engine::CancelGate>) -> Result<Response> + Send + 'static) {
         c.inflight += 1;
         let (e, shared, gate) = (self.engine.clone(), self.shared.clone(), c.gate.clone());
-        e.spawn_wait(move |e| work(e, gate), move |r| shared.respond(id, to_response(r).to_frame(ty, rid)));
+        e.spawn_wait(&gate.clone(), move |e| work(e, gate), move |r| shared.respond(id, to_response(r).to_frame(ty, rid)));
     }
 
     /// ACK groupés en mode multi-shards : ceux du shard local sont appliqués sur place, les autres partent
