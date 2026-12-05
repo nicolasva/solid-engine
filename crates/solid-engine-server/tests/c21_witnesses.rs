@@ -292,7 +292,8 @@ fn c21_incarnation_file_anomalies() {
     let e = start_err(&d, mode);
     std::env::remove_var("SOLID_ENGINE_INCARNATION_MIGRATE");
     out("ANOM", "migration_attested", (&e, read_inc(&d)));
-    assert!(e.is_none() && read_inc(&d) == Some(1));
+    // G3 (D1345) : l'attestation opérateur ne permet plus de migrer un état historique sans INCARNATION : refus, rien écrit.
+    assert!(e.is_some() && !inc_path(&d).exists());
     // tmp résiduel : remplacé, jamais pris pour une preuve
     let d = dir("anom5");
     seed(&d, mode);
