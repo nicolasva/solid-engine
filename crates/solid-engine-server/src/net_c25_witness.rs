@@ -121,7 +121,7 @@ fn rig() -> Rig {
     let w = Arc::new(WState::default());
     let writer = SinkWriter(w.clone());
     let e = engine.clone();
-    let handle = std::thread::spawn(move || serve_connection(e, reader, writer, None));
+    let handle = std::thread::spawn(move || serve_connection(e, reader, writer, None, None));
     Rig { engine, tx: Some(tx), w, reads, blocked, r_dropped, handle: Some(handle) }
 }
 
