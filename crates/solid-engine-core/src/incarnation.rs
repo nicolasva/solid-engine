@@ -6,6 +6,7 @@
 use std::fs::{self, File, OpenOptions};
 use std::io::Read;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 
 pub mod file;
 
@@ -63,7 +64,14 @@ pub enum GrantError {
     NotDurable,
     /// L'incarnation du grant n'est pas strictement supérieure aux tokens déjà présents dans l'état du shard (G3-b2-R1, provenance).
     NotAboveState,
+    /// Le grant a été émis pour un autre objet `Shard` que celui qui le présente (même numéro de shard, autre contexte de stockage).
+    ForeignShardInstance,
+    /// Le grant provient d'une autre autorité de stockage que celle à laquelle ce shard a été lié pour sa récupération.
+    ForeignAuthority,
 }
+
+/// Identifiants d'autorité : compteur de processus incrémenté à `acquire` (démarrage, hors chemin métier ; ce n'est ni un registre ni un verrou).
+static NEXT_AUTHORITY: AtomicU64 = AtomicU64::new(1);
 
 /// Capacité d'exclusivité sur un répertoire de données (G3-b2-R1) : détient le verrou `LOCK` tant qu'elle vit.
 /// Seule `acquire` la construit ; elle ne se clone pas. `file::establish` l'exige : établir une incarnation durable suppose
@@ -71,6 +79,7 @@ pub enum GrantError {
 /// Ce n'est pas une barrière contre un acteur disposant déjà d'un accès en écriture au système de fichiers.
 #[derive(Debug)]
 pub struct DirAuthority {
+    id: u64,
     root: PathBuf,
     _lock: File,
 }
@@ -81,11 +90,16 @@ impl DirAuthority {
         let file = OpenOptions::new().create(true).truncate(false).write(true).open(root.join("LOCK"))?;
         file.try_lock()
             .map_err(|_| std::io::Error::new(std::io::ErrorKind::WouldBlock, "data directory is locked by another process"))?;
-        Ok(Self { root: root.canonicalize()?, _lock: file })
+        Ok(Self { id: NEXT_AUTHORITY.fetch_add(1, Ordering::Relaxed), root: root.canonicalize()?, _lock: file })
     }
 
     pub fn root(&self) -> &Path {
         &self.root
+    }
+
+    /// Identité de cette autorité, unique dans le processus (jamais 0).
+    pub fn id(&self) -> u64 {
+        self.id
     }
 }
 
@@ -100,9 +114,19 @@ pub struct IncarnationGrant {
     shard: u16,
     inc: u32,
     durable: bool,
+    /// Autorité de stockage et objet `Shard` observés par `file::establish` (0 : Memory ou grant de test, non lié).
+    authority: u64,
+    instance: u64,
 }
 
 impl IncarnationGrant {
+    pub(crate) fn authority(&self) -> u64 {
+        self.authority
+    }
+    pub(crate) fn instance(&self) -> u64 {
+        self.instance
+    }
+
     pub fn shard(&self) -> u16 {
         self.shard
     }
@@ -116,13 +140,13 @@ impl IncarnationGrant {
     /// Memory (AD-5) : tirage unique ; renvoie aussi la base du compteur de réservation. Une erreur système est retournée.
     pub fn memory(shard: u16) -> std::io::Result<(Self, u64)> {
         let (inc, base) = memory_epoch()?;
-        Ok((Self { shard, inc, durable: false }, base))
+        Ok((Self { shard, inc, durable: false, authority: 0, instance: 0 }, base))
     }
 
     /// Support de test uniquement (feature `test-support`, absente des builds ordinaires).
     #[cfg(any(test, feature = "test-support"))]
     pub fn for_test(shard: u16, inc: u32) -> Self {
-        Self { shard, inc, durable: false }
+        Self { shard, inc, durable: false, authority: 0, instance: 0 }
     }
 
     /// Support de test uniquement : autorité « durable » sans preuve (absente des builds ordinaires).
@@ -131,7 +155,7 @@ impl IncarnationGrant {
         if inc == 0 {
             return Err(GrantError::Zero);
         }
-        Ok(Self { shard, inc, durable: true })
+        Ok(Self { shard, inc, durable: true, authority: 0, instance: 0 })
     }
 }
 

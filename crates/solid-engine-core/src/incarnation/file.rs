@@ -139,6 +139,26 @@ fn fault(_: &str) -> io::Result<()> {
     Ok(())
 }
 
+/// Répertoire canonique d'un shard : la racine verrouillée elle-même ou l'un de ses enfants directs. La comparaison porte sur des
+/// chemins canoniques (liens symboliques, `..` et chemins relatifs résolus) et non sur du texte ; un remplacement externe du
+/// répertoire pendant l'opération reste hors du modèle de menace.
+fn checked_dir(auth: &DirAuthority, dir: &Path, shard: u16) -> Result<std::path::PathBuf, EstablishError> {
+    let canon = dir.canonicalize()?;
+    if canon != auth.root() && canon.parent() != Some(auth.root()) {
+        return fail(format!("shard {shard}: répertoire {} hors de la racine verrouillée {} (ni la racine ni un enfant direct)", canon.display(), auth.root().display()));
+    }
+    Ok(canon)
+}
+
+/// Lie `shard` au contexte de récupération (autorité et répertoire canonique), une seule fois, AVANT le rejeu : `establish`
+/// refuse un shard non lié, ou lié à un autre répertoire ou à une autre autorité. Liaison explicite : un intégrateur peut lier un
+/// `Shard` qu'il a fabriqué lui-même ; ce qui est exclu, c'est la confusion accidentelle entre contextes et la présentation d'un grant
+/// émis pour un autre objet `Shard`.
+pub fn bind_recovery(auth: &DirAuthority, dir: &Path, shard: &mut Shard) -> Result<(), EstablishError> {
+    let canon = checked_dir(auth, dir, shard.id())?;
+    shard.bind_recovery_context(auth.id(), canon)
+}
+
 /// Lit, valide, calcule et publie durablement l'incarnation suivante du shard. Retourne l'autorité `IncarnationGrant` et l'origine.
 /// L'autorité n'est construite qu'ici, après `sync_dir` : son constructeur est privé au module `incarnation` (aucune API publique ne
 /// permet de fabriquer une preuve durable).
@@ -148,14 +168,15 @@ fn fault(_: &str) -> io::Result<()> {
 /// observées ici (état du shard et contenu du répertoire), jamais fournies par l'appelant.
 pub fn establish(auth: &DirAuthority, dir: &Path, shard_state: &Shard) -> Result<(IncarnationGrant, Origin), EstablishError> {
     let shard = shard_state.id();
-    let canon = dir.canonicalize()?;
-    if !canon.starts_with(auth.root()) {
-        return fail(format!("shard {shard}: répertoire {} hors de la racine verrouillée {}", canon.display(), auth.root().display()));
+    let canon = checked_dir(auth, dir, shard)?;
+    match shard_state.recovery_context() {
+        Some((a, p)) if a == auth.id() && p == canon.as_path() => {}
+        _ => return fail(format!("shard {shard}: non lié à la récupération de {} sous cette autorité (bind_recovery requis avant le rejeu)", canon.display())),
     }
     let ev = Evidence { had_state: dir_has_state(&canon)?, max_fence_inc: shard_state.max_fence_incarnation() };
     let ev = &ev;
-    let path = dir.join(FILE);
-    let tmp = dir.join(TMP);
+    let path = canon.join(FILE);
+    let tmp = canon.join(TMP);
     let (prev, origin) = match fs::read(&path) {
         Ok(data) => match decode(shard, &data) {
             Ok(inc) => (inc, Origin::Reopen),
@@ -191,7 +212,7 @@ pub fn establish(auth: &DirAuthority, dir: &Path, shard_state: &Shard) -> Result
     let Some(next) = base.checked_add(1) else {
         return fail(format!("shard {shard}: incarnation maximale atteinte ({base}) : renouvellement refusé, shard fermé"));
     };
-    if let Some(parent) = dir.parent().filter(|p| !p.as_os_str().is_empty()) {
+    if let Some(parent) = canon.parent().filter(|p| !p.as_os_str().is_empty()) {
         sync_dir(parent)?; // l'entrée `shard-N` elle-même
     }
     let bytes = encode(shard, next);
@@ -205,9 +226,9 @@ pub fn establish(auth: &DirAuthority, dir: &Path, shard_state: &Shard) -> Result
     fault("rename")?;
     fs::rename(&tmp, &path)?;
     fault("sync_dir")?;
-    sync_dir(dir)?;
+    sync_dir(&canon)?;
     fault("after_sync_dir")?;
-    Ok((IncarnationGrant { shard, inc: next, durable: true }, origin))
+    Ok((IncarnationGrant { shard, inc: next, durable: true, authority: auth.id(), instance: shard_state.instance() }, origin))
 }
 
 #[cfg(test)]
