@@ -1103,6 +1103,12 @@ impl Shard {
     pub fn has_exact(&self) -> bool {
         self.counts.iter().any(|(c, n)| c.is_exact() && n.iter().any(|&x| x != 0))
     }
+    /// Plus gros payload retenu par un job actif (Ready, Scheduled, Claimed) : `(job_id, octets)`.
+    /// Sert à vérifier la compatibilité d'un état récupéré avec les limites courantes (aucun contenu exposé).
+    pub fn largest_job_payload(&self) -> Option<(u128, usize)> {
+        self.jobs.iter().map(|(id, j)| (*id, j.payload.len())).max_by_key(|(id, n)| (*n, std::cmp::Reverse(*id)))
+    }
+
 
     /// Références Exact portées par au moins un job, sans doublon, triées.
     pub fn exact_channels(&self) -> Vec<ChannelRef> {

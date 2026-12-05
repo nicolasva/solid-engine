@@ -73,6 +73,9 @@ pub enum StorageError {
     Io(io::Error),
     /// Corruption irrécupérable : jamais de récupération silencieuse avec perte de jobs.
     Corrupt(String),
+    /// P4-c2 (D862) : état récupéré valide mais incompatible avec les limites courantes (ce n'est pas une corruption).
+    /// Ouverture refusée avant toute écriture ; WAL et snapshot restent intacts et récupérables sous une configuration compatible.
+    ConfigIncompatible(String),
 }
 
 impl fmt::Display for StorageError {
@@ -80,6 +83,7 @@ impl fmt::Display for StorageError {
         match self {
             Self::Io(e) => write!(f, "storage I/O error: {e}"),
             Self::Corrupt(m) => write!(f, "storage corruption: {m}"),
+            Self::ConfigIncompatible(m) => write!(f, "recovered state incompatible with the current configuration (data intact, not corrupt): {m}"),
         }
     }
 }
@@ -1978,7 +1982,10 @@ fn recover_shard_impl(
     exact_validator: Option<ExactValidator>,
 ) -> Result<(Shard, Wal), StorageError> {
     fs::create_dir_all(dir)?;
-    let max_payload = cfg.limits.max_payload_bytes + 4096;
+    // Borne structurelle d'un record, indépendante de la configuration courante : la compatibilité des payloads avec
+    // `max_payload_bytes` est jugée sur l'état final récupéré (ci-dessous), pas par record (D862/D863).
+    let max_payload = solid_engine_core::config::MAX_CLAIM_RESPONSE_MAX_BYTES + 4096;
+    let configured_max = cfg.limits.max_payload_bytes;
 
     let mut chosen: Option<(u64, Shard)> = None;
     let mut snapshot_errors = Vec::new();
@@ -2081,6 +2088,16 @@ fn recover_shard_impl(
         _ => {}
     }
 
+    // D862 : refus avant toute écriture de récupération et avant toute admission métier. Aucune donnée n'est modifiée.
+    if let Some((job_id, size)) = shard.largest_job_payload() {
+        if size > configured_max {
+            return Err(StorageError::ConfigIncompatible(format!(
+                "shard {shard_id}: job {job_id} retains a payload of {size} bytes > limits.max_payload_bytes = {configured_max} (recovered from snapshot seq {snapshot_seq} + WAL up to seq {}); restore a compatible configuration (>= {size})",
+                expected - 1
+            )));
+        }
+    }
+
     // AD-5 / E.3 : l'état est lu et validé ; l'incarnation est établie durablement avant la moindre écriture de
     // récupération (nettoyage des .tmp, réparation de queue, ouverture du WAL, invalidation des réservations).
     if establish_incarnation {
@@ -2159,3 +2176,5 @@ fn recover_shard_impl(
 mod tests;
 #[cfg(test)]
 mod tests_wal02;
+#[cfg(test)]
+mod tests_wd6;
