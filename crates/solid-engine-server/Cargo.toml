@@ -35,6 +35,8 @@ wal-diagnostics = ["solid-engine-storage/wal-diagnostics"]
 diag-publish = ["solid-engine-storage/diag-publish"]
 # Compteurs de qualification SPSC (G3-b2, D1193) : absents des builds ordinaires.
 spsc-stats = []
+# G3-b2-R1 (D1355) : injection déterministe d'un échec de création de thread au démarrage ; absente des builds ordinaires.
+spawn-fault-injection = []
 spsc-test-hooks = ["spsc-stats"]
 # Mutants de qualification SPSC (D1192) : jamais activés hors des contrôles négatifs.
 mut_spsc_no_barrier = ["spsc-stats"]

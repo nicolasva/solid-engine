@@ -1081,10 +1081,23 @@ impl Engine {
         for (id, ((tx, rx), lanes)) in chans.drain(..).zip(lane_sets.into_iter()).enumerate() {
             let busy = Arc::new(AtomicU64::new(0));
             let (n, c, r, cap, val, b, auth) = (notifier.clone(), cfg.clone(), ready_tx.clone(), capacity.clone(), validator.clone(), busy.clone(), authority.clone());
-            let t = std::thread::Builder::new()
-                .name(format!("shard-{id}"))
-                .spawn(move || shard_thread(id, c, rx, lanes, n, r, cap, val, b, auth))
-                .map_err(|e| e.to_string())?;
+            #[cfg(feature = "spawn-fault-injection")]
+            let injected = spawn_fault_hit(id);
+            #[cfg(not(feature = "spawn-fault-injection"))]
+            let injected = false;
+            let spawned_thread = if injected {
+                Err(std::io::Error::other("injected shard thread spawn failure"))
+            } else {
+                std::thread::Builder::new().name(format!("shard-{id}")).spawn(move || shard_thread(id, c, rx, lanes, n, r, cap, val, b, auth))
+            };
+            let t = match spawned_thread {
+                Ok(t) => t,
+                Err(e) => {
+                    // G3-b2-R1 (D1354) : les shards déjà lancés sont arrêtés et joints avant de libérer le verrou du stockage.
+                    abort_start(&senders, &notifier, std::mem::take(&mut threads));
+                    return Err(e.to_string());
+                }
+            };
             senders.push(ShardTx::Channel(tx.clone(), busy));
             if let Some(c) = capacity.as_ref() {
                 c.register_wake_sender(id as u16, Box::new(move |epoch| wake_result(tx.try_send(Cmd::PressureWake(epoch)))));
@@ -4560,6 +4573,20 @@ pub(crate) struct Durable {
 
 /// Échec de démarrage après création des threads de shard : arrêt demandé puis jointure, pour que l'autorité du stockage
 /// (portée par chaque thread) ne soit libérée qu'une fois plus aucun thread susceptible d'écrire n'est actif.
+/// Qualification uniquement (feature `spawn-fault-injection`, absente des builds ordinaires) : fait échouer la création du thread du
+/// shard `id` pendant le démarrage. `usize::MAX` = aucune injection.
+#[cfg(feature = "spawn-fault-injection")]
+static SPAWN_FAIL_AT: AtomicUsize = AtomicUsize::new(usize::MAX);
+#[cfg(feature = "spawn-fault-injection")]
+#[doc(hidden)]
+pub fn set_spawn_fail_at(id: Option<usize>) {
+    SPAWN_FAIL_AT.store(id.unwrap_or(usize::MAX), Ordering::SeqCst);
+}
+#[cfg(feature = "spawn-fault-injection")]
+fn spawn_fault_hit(id: usize) -> bool {
+    SPAWN_FAIL_AT.load(Ordering::SeqCst) == id
+}
+
 fn abort_start(senders: &[ShardTx], notifier: &Notifier, threads: Vec<std::thread::JoinHandle<()>>) {
     for s in senders {
         let _ = s.try_send(Cmd::Shutdown);
