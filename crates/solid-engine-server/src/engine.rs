@@ -526,18 +526,42 @@ impl Mailbox {
 }
 
 enum ShardTx {
-    Channel(SyncSender<Cmd>),
+    /// Le second champ est l'estampille de début de lot du thread du shard (ms monotones, 0 = au repos) : lue seulement
+    /// avant admission par les balayages de réservation (P3-c, R-P3-1).
+    Channel(SyncSender<Cmd>, Arc<AtomicU64>),
     Mailbox(Arc<Mailbox>),
 }
 
 impl ShardTx {
     fn try_send(&self, cmd: Cmd) -> std::result::Result<(), TrySendError<Cmd>> {
         match self {
-            ShardTx::Channel(tx) => tx.try_send(cmd),
+            ShardTx::Channel(tx, _) => tx.try_send(cmd),
             ShardTx::Mailbox(m) => m.push(cmd),
         }
     }
+
+    /// Le thread du shard est-il dans le même lot depuis au moins `CLAIM_STALL_SKIP_MS` ? (Faux pour un shard de réacteur.)
+    fn stalled(&self) -> bool {
+        match self {
+            ShardTx::Channel(_, busy) => {
+                let since = busy.load(Ordering::Relaxed);
+                since != 0 && mono_ms().saturating_sub(since) >= CLAIM_STALL_SKIP_MS.load(Ordering::Relaxed)
+            }
+            ShardTx::Mailbox(_) => false,
+        }
+    }
 }
+
+/// Millisecondes monotones depuis la première lecture, toujours >= 1.
+fn mono_ms() -> u64 {
+    static BASE: std::sync::OnceLock<Instant> = std::sync::OnceLock::new();
+    BASE.get_or_init(Instant::now).elapsed().as_millis() as u64 + 1
+}
+
+/// Durée (ms) au-delà de laquelle un shard encore dans le même lot n'est plus visité par les balayages de réservation
+/// synchrones : la commande n'est pas admise, donc aucune responsabilité n'est engagée (refus `Overloaded` non exécuté,
+/// traité comme un shard saturé : jamais une absence de job affirmée).
+pub static CLAIM_STALL_SKIP_MS: AtomicU64 = AtomicU64::new(100);
 
 /// Échéance (ms) d'une recherche exhaustive Get/Cancel ; au-delà, la recherche est incomplète (erreur technique).
 pub static SWEEP_TIMEOUT_MS: AtomicU64 = AtomicU64::new(5_000);
@@ -741,7 +765,7 @@ impl Engine {
                 break;
             }
             let grant = left.saturating_sub(held.bytes);
-            match self.call((start + i) % n, |reply| Cmd::ClaimManyRef { channel, lease_ms, max: want, budget: grant, gate: gate.clone(), reply }) {
+            match self.claim_call((start + i) % n, |reply| Cmd::ClaimManyRef { channel, lease_ms, max: want, budget: grant, gate: gate.clone(), reply }) {
                 Ok(mut got) => {
                     left = left.saturating_sub(claimed_cost_sum(&got));
                     jobs.append(&mut got)
@@ -843,12 +867,13 @@ impl Engine {
         };
         for id in 0..spawned {
             let (tx, rx) = sync_channel(cfg.engine.mailbox_capacity);
-            let (n, c, r, cap, val) = (notifier.clone(), cfg.clone(), ready_tx.clone(), capacity.clone(), validator.clone());
+            let busy = Arc::new(AtomicU64::new(0));
+            let (n, c, r, cap, val, b) = (notifier.clone(), cfg.clone(), ready_tx.clone(), capacity.clone(), validator.clone(), busy.clone());
             let t = std::thread::Builder::new()
                 .name(format!("shard-{id}"))
-                .spawn(move || shard_thread(id, c, rx, n, r, cap, val))
+                .spawn(move || shard_thread(id, c, rx, n, r, cap, val, b))
                 .map_err(|e| e.to_string())?;
-            senders.push(ShardTx::Channel(tx.clone()));
+            senders.push(ShardTx::Channel(tx.clone(), busy));
             if let Some(c) = capacity.as_ref() {
                 c.register_wake_sender(id as u16, Box::new(move |epoch| wake_result(tx.try_send(Cmd::PressureWake(epoch)))));
             }
@@ -967,6 +992,16 @@ impl Engine {
 
     pub fn is_shutting_down(&self) -> bool {
         self.shutting_down.load(Ordering::SeqCst)
+    }
+
+    /// Appel d'un balayage de réservation synchrone : un shard dont le thread est dans le même lot depuis `CLAIM_STALL_SKIP_MS`
+    /// n'est pas sollicité. Non-admission prouvée (rien n'est envoyé) : aucune responsabilité engagée, aucun budget consommé ;
+    /// l'appelant traite le refus comme celui d'un shard saturé. Les commandes déjà admises ne sont jamais abandonnées.
+    fn claim_call<T: Send + 'static>(&self, shard: usize, make: impl FnOnce(Reply<T>) -> Cmd) -> Result<T> {
+        if self.shards[shard].stalled() {
+            return Err(EngineError::not_executed(ErrorCode::Overloaded, "shard busy: not admitted"));
+        }
+        self.call(shard, make)
     }
 
     fn call<T: Send + 'static>(
@@ -1306,7 +1341,7 @@ impl Engine {
         let mut first_err = None;
         for i in 0..n {
             let shard = (start + i) % n;
-            match self.call(shard, |reply| Cmd::Claim {
+            match self.claim_call(shard, |reply| Cmd::Claim {
                 channel_id,
                 lease_ms,
                 gate: gate.clone(),
@@ -1371,7 +1406,7 @@ impl Engine {
                 break;
             }
             let grant = left.saturating_sub(held.bytes);
-            match self.call((start + i) % n, |reply| Cmd::ClaimMany {
+            match self.claim_call((start + i) % n, |reply| Cmd::ClaimMany {
                 channel_id,
                 lease_ms,
                 max: want,
@@ -1431,7 +1466,7 @@ impl Engine {
             if want == 0 {
                 break;
             }
-            match self.call((start + i) % n, |reply| Cmd::ClaimDispatch {
+            match self.claim_call((start + i) % n, |reply| Cmd::ClaimDispatch {
                 channel_id,
                 lease_ms,
                 max: want,
@@ -4655,6 +4690,7 @@ fn shard_thread(
     ready: std::sync::mpsc::Sender<std::result::Result<(), String>>,
     capacity: Option<Arc<CapacityController>>,
     validator: Option<solid_engine_storage::ExactValidator>,
+    busy: Arc<AtomicU64>,
 ) {
     pin_shard_thread(id);
     let (mut shard, mut durable) = match open_shard(id, &cfg, capacity, validator) {
@@ -4673,7 +4709,7 @@ fn shard_thread(
     // `shard` et `durable` (donc le writer et `Orphans`) appartiennent à ce cadre, hors de la frontière de panique : ils survivent
     // à un unwind de `shard_loop`. Le catch ne prouve pas la cohérence de l'état métier : le shard défaillant ne reprend jamais.
     let mut pending = Pending::new();
-    let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| shard_loop(id, &cfg, rx.as_ref().expect("rx"), &notifier, &mut shard, &mut durable, &mut pending)));
+    let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| shard_loop(id, &cfg, rx.as_ref().expect("rx"), &notifier, &mut shard, &mut durable, &mut pending, &busy)));
     let panicked = outcome.is_err();
     if let Err(payload) = outcome {
         // Commandes déjà en file : refusées, chacune isolée. Puis fermeture des admissions (plus de consommateur : `shard_gone`).
@@ -4721,7 +4757,7 @@ fn shard_thread(
     disarm_recovery(&io_failure("shard", "stopped; outcome unknown (command accepted before shard end, effect not proven)"));
 }
 
-fn shard_loop(id: usize, cfg: &Config, rx: &Receiver<Cmd>, notifier: &Notifier, shard: &mut Shard, durable: &mut Option<Durable>, pending: &mut Pending) {
+fn shard_loop(id: usize, cfg: &Config, rx: &Receiver<Cmd>, notifier: &Notifier, shard: &mut Shard, durable: &mut Option<Durable>, pending: &mut Pending, busy: &AtomicU64) {
     let mut gate = SpinGate::default();
     let mut failed: Option<EngineError> = None;
     let mem_stats = std::env::var("SOLID_ENGINE_MEM_STATS").is_ok();
@@ -4730,6 +4766,7 @@ fn shard_loop(id: usize, cfg: &Config, rx: &Receiver<Cmd>, notifier: &Notifier, 
 
     loop {
         let now = now_ms();
+        busy.store(mono_ms(), Ordering::Relaxed);
         // Après un fail-stop, plus aucune transition métier (expirations incluses) : elle ne pourrait pas être journalisée.
         if failed.is_none() {
             shard.tick(now);
@@ -4754,6 +4791,7 @@ fn shard_loop(id: usize, cfg: &Config, rx: &Receiver<Cmd>, notifier: &Notifier, 
             notifier.notify();
         }
 
+        busy.store(0, Ordering::Relaxed);
         // Les échéances ne sont plus traitées en échec : s'y réveiller tournerait à vide.
         let wait = shard
             .next_deadline()
@@ -4811,6 +4849,9 @@ fn shard_loop(id: usize, cfg: &Config, rx: &Receiver<Cmd>, notifier: &Notifier, 
             }
         };
 
+        if first.is_some() {
+            busy.store(mono_ms(), Ordering::Relaxed);
+        }
         let t_apply = shard_phase::on().then(Instant::now);
         if let (Some(w), Some(a)) = (t_wait, t_apply) {
             shard_phase::add(shard_phase::WAIT, a - w);

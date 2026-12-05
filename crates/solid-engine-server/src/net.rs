@@ -102,8 +102,10 @@ impl Server {
                                         c.fetch_sub(1, Ordering::SeqCst);
                                         continue;
                                     }
-                                    handles[next % reactors].add(s, needs_auth);
-                                    next += 1;
+                                    if !crate::reactor::place(&handles, &mut next, s, needs_auth) {
+                                        // Aucun réacteur vivant : flux fermé, capacité restituée une fois (R-P3-6).
+                                        c.fetch_sub(1, Ordering::SeqCst);
+                                    }
                                 }
                                 Err(e) => pause_after_accept_error(&e, listener.as_raw_fd()),
                             }
@@ -121,8 +123,9 @@ impl Server {
                         s.set_nodelay(true)?;
                         let w = s.try_clone()?;
                         let timeout = idle_timeout(&e);
+                        let fd = s.as_raw_fd();
                         s.set_read_timeout(timeout)?;
-                        Ok((s, w))
+                        Ok((s, w, Some(fd)))
                     })
                 }));
             }
@@ -155,8 +158,9 @@ impl Server {
                                     c.fetch_sub(1, Ordering::SeqCst);
                                     continue;
                                 }
-                                handles[next % reactors].add(s, false);
-                                next += 1;
+                                if !crate::reactor::place(&handles, &mut next, s, false) {
+                                    c.fetch_sub(1, Ordering::SeqCst);
+                                }
                             }
                             Err(e) => pause_after_accept_error(&e, listener.as_raw_fd()),
                         }
@@ -176,8 +180,9 @@ impl Server {
                         .inspect_err(|err| pause_after_accept_error(err, listener.as_raw_fd()))?;
                     s.set_nonblocking(false)?;
                     let w = s.try_clone()?;
+                    let fd = s.as_raw_fd();
                     s.set_read_timeout(idle_timeout(&e))?;
-                    Ok((s, w))
+                    Ok((s, w, Some(fd)))
                 })
             }));
         }
@@ -226,14 +231,14 @@ fn accept_loop<R, W>(
     engine: &Arc<Engine>,
     conns: &Arc<AtomicUsize>,
     auth: Option<Arc<Vec<u8>>>,
-    mut accept: impl FnMut() -> std::io::Result<(R, W)>,
+    mut accept: impl FnMut() -> std::io::Result<(R, W, Option<i32>)>,
 ) where
     R: Read + Send + 'static,
     W: Write + Send + 'static,
 {
     while !engine.is_shutting_down() {
         match accept() {
-            Ok((r, w)) => {
+            Ok((r, w, fd)) => {
                 if conns.fetch_add(1, Ordering::SeqCst) >= engine.config().limits.max_connections {
                     conns.fetch_sub(1, Ordering::SeqCst);
                     continue; // fermeture immédiate : limite de connexions atteinte
@@ -242,7 +247,7 @@ fn accept_loop<R, W>(
                 let _ = std::thread::Builder::new()
                     .name("se-reader".into())
                     .spawn(move || {
-                        serve_connection(e, r, w, a);
+                        serve_connection(e, r, w, a, fd);
                         c.fetch_sub(1, Ordering::SeqCst);
                     });
             }
@@ -415,13 +420,50 @@ impl Out {
 struct InFlight {
     count: Mutex<usize>,
     cv: Condvar,
+    /// Descripteur de la socket du pair (sonde de fermeture) et porte d'annulation de la connexion (R-P3-4).
+    peer_fd: Option<i32>,
+    gate: Arc<crate::engine::CancelGate>,
+}
+
+#[cfg(target_os = "linux")]
+fn peer_gone(fd: i32) -> bool {
+    #[repr(C)]
+    struct PollFd {
+        fd: i32,
+        events: i16,
+        revents: i16,
+    }
+    extern "C" {
+        fn poll(fds: *mut PollFd, n: std::ffi::c_ulong, timeout: i32) -> i32;
+    }
+    const POLLRDHUP: i16 = 0x2000;
+    const POLLERR_HUP: i16 = 0x8 | 0x10;
+    let mut p = PollFd { fd, events: POLLRDHUP, revents: 0 };
+    // Délai nul : sonde non bloquante ; `POLLRDHUP` est signalé même si des octets non lus précèdent la fin du flux.
+    unsafe { poll(&mut p, 1, 0) > 0 && p.revents & (POLLRDHUP | POLLERR_HUP) != 0 }
+}
+
+#[cfg(not(target_os = "linux"))]
+fn peer_gone(_fd: i32) -> bool {
+    false
 }
 
 impl InFlight {
+    /// Quand la fenêtre est pleine, le lecteur ne peut pas lire (donc ne voit pas l'EOF derrière les octets non lus) :
+    /// il sonde périodiquement la fermeture du pair et annule alors les attentes de la connexion, sans relâcher de slot lui-même.
     fn acquire(&self) {
         let mut n = self.count.lock().unwrap();
         while *n >= MAX_IN_FLIGHT {
-            n = self.cv.wait(n).unwrap();
+            n = match self.peer_fd {
+                Some(fd) if !self.gate.is_cancelled() => {
+                    let (g, _) = self.cv.wait_timeout(n, Duration::from_millis(50)).unwrap();
+                    if peer_gone(fd) {
+                        self.gate.cancel();
+                    }
+                    g
+                }
+                _ => self.cv.wait(n).unwrap(),
+            };
         }
         *n += 1;
     }
@@ -436,7 +478,7 @@ impl InFlight {
 #[cfg(feature = "snapshot-fault-injection")]
 #[doc(hidden)]
 pub fn serve_connection_for_witness<R: Read, W: Write + Send + 'static>(engine: Arc<Engine>, reader: R, writer: W) {
-    serve_connection(engine, reader, writer, None)
+    serve_connection(engine, reader, writer, None, None)
 }
 
 /// `write_all` qui rapporte les octets effectivement acceptés par le système (offset d'écriture), y compris en cas d'échec.
@@ -461,6 +503,7 @@ fn serve_connection<R: Read, W: Write + Send + 'static>(
     reader: R,
     mut writer: W,
     auth: Option<Arc<Vec<u8>>>,
+    peer_fd: Option<i32>,
 ) {
     let (tx, out_rx) = std::sync::mpsc::channel::<OutCarrier>();
     let queue = Arc::new(OutQueue {
@@ -597,9 +640,13 @@ fn serve_connection<R: Read, W: Write + Send + 'static>(
         });
     let mut reader =
         std::io::BufReader::with_capacity(64 * 1024, crate::stats::CountingReader::new(reader));
+    // Annule les attentes de réservation de cette connexion à sa disparition (arbitrage par le shard, C3).
+    let gate = crate::engine::CancelGate::new();
     let in_flight = Arc::new(InFlight {
         count: Mutex::new(0),
         cv: Condvar::new(),
+        peer_fd,
+        gate: gate.clone(),
     });
     let max_body = conn_max_body(engine.config());
     let affinity = crate::engine::claim_affinity();
@@ -607,8 +654,6 @@ fn serve_connection<R: Read, W: Write + Send + 'static>(
     let mut authed = auth.is_none();
     let mut sub: Option<Arc<Subscription>> = None;
     let mut bound = false;
-    // Annule les attentes de réservation de cette connexion à sa disparition (arbitrage par le shard, C3).
-    let gate = crate::engine::CancelGate::new();
     let _cancel_waits = crate::engine::CancelOnDrop(gate.clone());
     let _stop_sub = StopOnDrop(&mut sub as *mut _);
     loop {

@@ -23,6 +23,7 @@ const EPOLLIN: u32 = 1;
 const EPOLLOUT: u32 = 4;
 const EPOLLERR: u32 = 8;
 const EPOLLHUP: u32 = 0x10;
+const EPOLLRDHUP: u32 = 0x2000;
 const CTL_ADD: i32 = 1;
 const CTL_DEL: i32 = 2;
 const CTL_MOD: i32 = 3;
@@ -58,6 +59,8 @@ struct Shared {
     efd: i32,
     responses: Mutex<Vec<(u64, Frame)>>,
     new_conns: Mutex<Vec<(u64, Stream, bool)>>,
+    /// Posé (sous le verrou de `new_conns`) à la sortie définitive du réacteur : plus aucune connexion n'y est adoptée (P3-c, R-P3-6).
+    dead: AtomicBool,
 }
 
 impl Shared {
@@ -281,7 +284,7 @@ pub fn start(
         let ep = unsafe { epoll_create1(0x80000) };
         let efd = unsafe { eventfd(0, 0x800 | 0x80000) };
         assert!(ep >= 0 && efd >= 0, "epoll/eventfd indisponibles");
-        let shared = Arc::new(Shared { efd, responses: Mutex::new(Vec::new()), new_conns: Mutex::new(Vec::new()) });
+        let shared = Arc::new(Shared { efd, responses: Mutex::new(Vec::new()), new_conns: Mutex::new(Vec::new()), dead: AtomicBool::new(false) });
         let mut ev = EpollEvent { events: EPOLLIN, data: WAKE_ID };
         unsafe { epoll_ctl(ep, CTL_ADD, efd, &mut ev) };
         let hungry = Arc::new(AtomicBool::new(false));
@@ -327,10 +330,59 @@ pub fn start(
 
 impl Handle {
     /// `needs_auth` : la connexion doit s'authentifier (AUTH) avant toute autre commande.
-    pub fn add(&self, stream: impl Into<Stream>, needs_auth: bool) {
+    /// Rend le flux si le réacteur est définitivement éteint (le verrou ferme la course avec `ReactorGone`).
+    pub fn add(&self, stream: impl Into<Stream>, needs_auth: bool) -> std::result::Result<(), Stream> {
+        let stream: Stream = stream.into();
         let id = self.next_id.fetch_add(1, Ordering::Relaxed) + 1;
-        self.shared.new_conns.lock().unwrap().push((id, stream.into(), needs_auth));
+        let mut q = self.shared.new_conns.lock().unwrap_or_else(|e| e.into_inner());
+        if self.shared.dead.load(Ordering::SeqCst) {
+            return Err(stream);
+        }
+        q.push((id, stream, needs_auth));
+        drop(q);
         self.shared.wake();
+        Ok(())
+    }
+}
+
+/// Répartit une connexion sur le premier réacteur vivant à partir de `*next` ; `false` si tous sont éteints
+/// (le flux est alors fermé et l'appelant restitue la capacité de connexion).
+pub fn place(handles: &[Handle], next: &mut usize, stream: impl Into<Stream>, needs_auth: bool) -> bool {
+    let mut stream = stream.into();
+    for k in 0..handles.len() {
+        match handles[(*next + k) % handles.len()].add(stream, needs_auth) {
+            Ok(()) => {
+                *next += k + 1;
+                return true;
+            }
+            Err(back) => stream = back,
+        }
+    }
+    false
+}
+
+/// Sortie définitive du réacteur (normale ou par unwind) : les connexions en attente d'adoption sont fermées et leur capacité
+/// restituée une fois ; plus aucune n'est acceptée ensuite.
+struct ReactorGone {
+    shared: Arc<Shared>,
+    live: Arc<AtomicUsize>,
+}
+
+impl Drop for ReactorGone {
+    fn drop(&mut self) {
+        let orphans = {
+            let mut q = self.shared.new_conns.lock().unwrap_or_else(|e| e.into_inner());
+            self.shared.dead.store(true, Ordering::SeqCst);
+            std::mem::take(&mut *q)
+        };
+        self.live.fetch_sub(orphans.len(), Ordering::SeqCst);
+    }
+}
+
+impl Drop for Reactor {
+    /// Les connexions encore possédées à la destruction sont fermées avec le réacteur : capacité restituée une fois chacune.
+    fn drop(&mut self) {
+        self.live.fetch_sub(self.conns.len(), Ordering::SeqCst);
     }
 }
 
@@ -349,6 +401,7 @@ impl Drop for SealOnDrop {
 /// Frontière de panic du réacteur : quelle que soit la sortie, la mailbox est fermée et ses commandes sont finalisées
 /// hors du unwind initial.
 fn run_guarded(mut r: Reactor, index: usize, ready: std::sync::mpsc::Sender<()>) {
+    let _gone = ReactorGone { shared: r.shared.clone(), live: r.live.clone() };
     let Some(mailbox) = r.direct.as_ref().map(|d| d.borrow().mailbox.clone()) else {
         let _ = ready.send(());
         return r.run();
@@ -429,6 +482,9 @@ impl Reactor {
                 }
                 if flags & EPOLLIN != 0 {
                     self.on_readable(id);
+                } else if flags & EPOLLRDHUP != 0 {
+                    // Fin du pair observée alors que la lecture est suspendue (fenêtre de requêtes pleine) : traitée comme l'EOF.
+                    self.peer_closed(id);
                 }
                 self.service(id);
             }
@@ -649,7 +705,7 @@ impl Reactor {
     fn adopt(&mut self) {
         let fresh = std::mem::take(&mut *self.shared.new_conns.lock().unwrap());
         for (id, stream, needs_auth) in fresh {
-            let mut ev = EpollEvent { events: EPOLLIN, data: id };
+            let mut ev = EpollEvent { events: EPOLLIN | EPOLLRDHUP, data: id };
             if unsafe { epoll_ctl(self.ep, CTL_ADD, stream.as_raw_fd(), &mut ev) } != 0 {
                 self.live.fetch_sub(1, Ordering::SeqCst);
                 continue;
@@ -663,7 +719,7 @@ impl Reactor {
                     out: Vec::new(),
                     out_pos: 0,
                     inflight: 0,
-                    interest: EPOLLIN,
+                    interest: EPOLLIN | EPOLLRDHUP,
                     closing: false,
                     last_push_shard: None,
                     claims: 0,
@@ -695,6 +751,20 @@ impl Reactor {
         }
     }
 
+    fn peer_closed(&mut self, id: u64) {
+        let Some(c) = self.conns.get_mut(&id) else { return };
+        c.closing = true;
+        c.pos = c.inbuf.len();
+        // Fermeture observée : demande d'annulation interne immédiate, sans attendre `inflight == 0` (C3, D440).
+        c.gate.cancel();
+        // Waiters du shard local : retirés dans le tour du propriétaire, avant `serve_waiters` ; aucune réservation
+        // n'est jamais faite pour eux après ce point. Les obligations transférées à d'autres shards ne sont pas révoquées ici.
+        if let Some(d) = &self.direct {
+            let retired = retire_waiters(&mut d.borrow_mut().waiters, id);
+            c.inflight = c.inflight.saturating_sub(retired);
+        }
+    }
+
     fn on_readable(&mut self, id: u64) {
         let Some(c) = self.conns.get_mut(&id) else { return };
         if c.closing || c.inflight >= MAX_IN_FLIGHT {
@@ -705,18 +775,7 @@ impl Reactor {
         self.prof.add(1, t);
         self.prof.cnt(2, 1);
         match got {
-            Ok(0) => {
-                c.closing = true;
-                c.pos = c.inbuf.len();
-                // Fermeture observée : demande d'annulation interne immédiate, sans attendre `inflight == 0` (C3, D440).
-                c.gate.cancel();
-                // Waiters du shard local : retirés dans le tour du propriétaire, avant `serve_waiters` ; aucune réservation
-                // n'est jamais faite pour eux après ce point. Les obligations transférées à d'autres shards ne sont pas révoquées ici.
-                if let Some(d) = &self.direct {
-                    let retired = retire_waiters(&mut d.borrow_mut().waiters, id);
-                    c.inflight = c.inflight.saturating_sub(retired);
-                }
-            }
+            Ok(0) => self.peer_closed(id),
             Ok(n) => {
                 self.prof.cnt(3, n as u64);
                 c.inbuf.extend_from_slice(&self.scratch[..n])
@@ -1257,6 +1316,9 @@ impl Reactor {
         if !c.closing && c.inflight < MAX_IN_FLIGHT {
             want |= EPOLLIN;
         }
+        if !c.closing {
+            want |= EPOLLRDHUP;
+        }
         if !c.out.is_empty() {
             want |= EPOLLOUT;
         }
@@ -1562,7 +1624,7 @@ mod tests {
             let (s1, _, mb1) = e.take_direct(1).unwrap();
             mb0.open();
             mb1.open();
-            let shared = Arc::new(Shared { efd: unsafe { eventfd(0, 0) }, responses: Mutex::new(Vec::new()), new_conns: Mutex::new(Vec::new()) });
+            let shared = Arc::new(Shared { efd: unsafe { eventfd(0, 0) }, responses: Mutex::new(Vec::new()), new_conns: Mutex::new(Vec::new()), dead: AtomicBool::new(false) });
             let (a, peer) = UnixStream::pair().unwrap();
             let st = Arc::new(SubState {
                 credits: AtomicU64::new(credits),
