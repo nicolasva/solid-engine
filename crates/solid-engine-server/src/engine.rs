@@ -943,6 +943,7 @@ impl Engine {
         // fois tous les INCARNATION établis.
         let mut publish_gen = false;
         let mut validator: Option<solid_engine_storage::ExactValidator> = None;
+        let mut authority: Option<Arc<solid_engine_core::incarnation::DirAuthority>> = None;
         let mut registry: Option<Arc<solid_engine_storage::channels::ChannelRegistry>> = None;
         let lock = match (&cfg.storage.durability, &cfg.storage.data_dir) {
             // D176 : registre volatile (bijection, quota, non-réutilisation pendant la session), aucun fichier META/CHANNELS.
@@ -968,6 +969,7 @@ impl Engine {
                 let r = reg.clone();
                 validator = Some(Arc::new(move |c| r.is_published(c)) as solid_engine_storage::ExactValidator);
                 registry = Some(reg);
+                authority = Some(l.authority());
                 Some(l)
             }
         };
@@ -977,7 +979,7 @@ impl Engine {
         let mut direct = Vec::new();
         let spawned = if direct_enabled() {
             for id in 0..cfg.engine.shards {
-                let (shard, durable) = open_shard(id, &cfg, capacity.clone(), validator.clone())?;
+                let (shard, durable) = open_shard(id, &cfg, capacity.clone(), validator.clone(), authority.as_deref())?;
                 let mailbox = Arc::new(Mailbox::new_unopened(cfg.engine.mailbox_capacity));
                 senders.push(ShardTx::Mailbox(mailbox.clone()));
                 if let Some(c) = capacity.as_ref() {
@@ -1003,10 +1005,10 @@ impl Engine {
         }
         for (id, ((tx, rx), lanes)) in chans.drain(..).zip(lane_sets.into_iter()).enumerate() {
             let busy = Arc::new(AtomicU64::new(0));
-            let (n, c, r, cap, val, b) = (notifier.clone(), cfg.clone(), ready_tx.clone(), capacity.clone(), validator.clone(), busy.clone());
+            let (n, c, r, cap, val, b, auth) = (notifier.clone(), cfg.clone(), ready_tx.clone(), capacity.clone(), validator.clone(), busy.clone(), authority.clone());
             let t = std::thread::Builder::new()
                 .name(format!("shard-{id}"))
-                .spawn(move || shard_thread(id, c, rx, lanes, n, r, cap, val, b))
+                .spawn(move || shard_thread(id, c, rx, lanes, n, r, cap, val, b, auth))
                 .map_err(|e| e.to_string())?;
             senders.push(ShardTx::Channel(tx.clone(), busy));
             if let Some(c) = capacity.as_ref() {
@@ -4480,6 +4482,7 @@ fn open_shard(
     cfg: &Arc<Config>,
     capacity: Option<Arc<CapacityController>>,
     validator: Option<solid_engine_storage::ExactValidator>,
+    authority: Option<&solid_engine_core::incarnation::DirAuthority>,
 ) -> std::result::Result<(Shard, Option<Durable>), String> {
     let storage = &cfg.storage;
     if storage.durability == Durability::Memory {
@@ -4493,9 +4496,12 @@ fn open_shard(
     }
     let dir = Path::new(storage.data_dir.as_deref().unwrap()).join(format!("shard-{id}"));
     let started = Instant::now();
+    let Some(auth) = authority else {
+        return Err(format!("shard {id}: autorité d'exclusivité du stockage absente (établissement durable refusé)"));
+    };
     let recovered = match validator {
-        Some(v) => solid_engine_storage::recover_shard_durable_exact(&dir, id as u16, cfg.clone(), v),
-        None => solid_engine_storage::recover_shard_durable(&dir, id as u16, cfg.clone()),
+        Some(v) => solid_engine_storage::recover_shard_durable_exact(auth, &dir, id as u16, cfg.clone(), v),
+        None => solid_engine_storage::recover_shard_durable(auth, &dir, id as u16, cfg.clone()),
     };
     let (mut shard, mut wal) = recovered.map_err(|e| format!("shard {id}: {e}"))?;
     let mut ledger = None;
@@ -5169,9 +5175,11 @@ fn shard_thread(
     capacity: Option<Arc<CapacityController>>,
     validator: Option<solid_engine_storage::ExactValidator>,
     busy: Arc<AtomicU64>,
+    authority: Option<Arc<solid_engine_core::incarnation::DirAuthority>>,
 ) {
     pin_shard_thread(id);
-    let (mut shard, mut durable) = match open_shard(id, &cfg, capacity, validator) {
+    // `authority` reste détenue jusqu'à la fin du thread : le verrou du stockage survit aux shards.
+    let (mut shard, mut durable) = match open_shard(id, &cfg, capacity, validator, authority.as_deref()) {
         Ok(v) => {
             let _ = ready.send(Ok(()));
             v

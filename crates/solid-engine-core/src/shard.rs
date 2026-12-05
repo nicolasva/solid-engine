@@ -287,8 +287,12 @@ impl Shard {
         if self.fence_issued {
             return Err(GrantError::AdmissionsOpen);
         }
+        if grant.incarnation() <= self.max_fence_incarnation() {
+            return Err(GrantError::NotAboveState);
+        }
         self.incarnation = grant.incarnation();
         self.recovered_only = false;
+        self.durable_unestablished = false;
         Ok(())
     }
 

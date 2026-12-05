@@ -5,7 +5,8 @@
 //! Publication : `INCARNATION.tmp` écrit, `sync_all`, `rename`, `sync_dir`. Seul un retour `Ok` de `establish` prouve
 //! l'incarnation durable ; toute erreur ferme le shard. Aucun fichier corrompu ou ambigu n'est jamais réinitialisé ou supprimé.
 
-use super::IncarnationGrant;
+use super::{DirAuthority, IncarnationGrant};
+use crate::shard::Shard;
 use std::fs::{self, File};
 use std::io::{self, Write};
 use std::path::Path;
@@ -76,12 +77,28 @@ pub fn decode(shard: u16, data: &[u8]) -> Result<u32, String> {
     Ok(inc)
 }
 
-/// Ce que la récupération (lecture seule) a établi sur l'état du shard avant toute écriture.
-pub struct Evidence {
-    /// Un snapshot a été retenu ou au moins un enregistrement WAL a été rejoué.
-    pub had_state: bool,
-    /// Plus grande incarnation vue dans les tokens récupérés.
-    pub max_fence_inc: u32,
+/// Preuves de récupération, calculées ici (jamais fournies par l'appelant) : `max_fence_inc` depuis l'état réel du shard,
+/// `had_state` depuis le contenu du répertoire (snapshot ou segment WAL au-delà de l'en-tête). Un appelant ne peut donc pas les minorer.
+struct Evidence {
+    had_state: bool,
+    max_fence_inc: u32,
+}
+
+const WAL_HEADER_LEN: u64 = 8;
+
+fn dir_has_state(dir: &Path) -> io::Result<bool> {
+    for entry in fs::read_dir(dir)? {
+        let entry = entry?;
+        let name = entry.file_name();
+        let name = name.to_string_lossy();
+        if name.starts_with("snap-") && name.ends_with(".snap") {
+            return Ok(true);
+        }
+        if name.starts_with("wal-") && name.ends_with(".log") && entry.metadata()?.len() > WAL_HEADER_LEN {
+            return Ok(true);
+        }
+    }
+    Ok(false)
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -126,7 +143,17 @@ fn fault(_: &str) -> io::Result<()> {
 /// L'autorité n'est construite qu'ici, après `sync_dir` : son constructeur est privé au module `incarnation` (aucune API publique ne
 /// permet de fabriquer une preuve durable).
 /// À appeler après la lecture de l'état récupérable et AVANT toute écriture de récupération.
-pub fn establish(dir: &Path, shard: u16, ev: &Evidence) -> Result<(IncarnationGrant, Origin), EstablishError> {
+///
+/// G3-b2-R1 : `auth` prouve l'exclusivité du stockage ; `dir` doit se trouver sous sa racine verrouillée ; les preuves sont
+/// observées ici (état du shard et contenu du répertoire), jamais fournies par l'appelant.
+pub fn establish(auth: &DirAuthority, dir: &Path, shard_state: &Shard) -> Result<(IncarnationGrant, Origin), EstablishError> {
+    let shard = shard_state.id();
+    let canon = dir.canonicalize()?;
+    if !canon.starts_with(auth.root()) {
+        return fail(format!("shard {shard}: répertoire {} hors de la racine verrouillée {}", canon.display(), auth.root().display()));
+    }
+    let ev = Evidence { had_state: dir_has_state(&canon)?, max_fence_inc: shard_state.max_fence_incarnation() };
+    let ev = &ev;
     let path = dir.join(FILE);
     let tmp = dir.join(TMP);
     let (prev, origin) = match fs::read(&path) {

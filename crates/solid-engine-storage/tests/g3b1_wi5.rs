@@ -24,13 +24,15 @@ fn req() -> PushRequest {
 fn wi5_no_exploitable_authority_without_durable_proof() {
     for dur in [Durability::Strict, Durability::Balanced] {
         for point in ["write", "sync_file", "rename", "sync_dir", "after_sync_dir"] {
-            let dir = std::env::temp_dir().join(format!("g3b1_wi5_{:?}_{point}_{}", dur, std::process::id()));
-            let _ = std::fs::remove_dir_all(&dir);
+            let root = std::env::temp_dir().join(format!("g3b1_wi5_{:?}_{point}_{}", dur, std::process::id()));
+            let _ = std::fs::remove_dir_all(&root);
+            let dir = root.join("shard-0");
             std::fs::create_dir_all(&dir).unwrap();
+            let auth = solid_engine_core::incarnation::DirAuthority::acquire(&root).unwrap();
 
             // 1. échec injecté : aucune autorité émise, aucun shard (donc aucune admission) retourné.
             std::env::set_var("SOLID_ENGINE_TEST_INC_FAULT", format!("{point}:err"));
-            let r = recover_shard_durable(&dir, 0, cfg(dur));
+            let r = recover_shard_durable(&auth, &dir, 0, cfg(dur));
             std::env::remove_var("SOLID_ENGINE_TEST_INC_FAULT");
             assert!(r.is_err(), "{dur:?}/{point} : l'établissement doit échouer");
             if matches!(point, "write" | "sync_file") {
@@ -39,7 +41,7 @@ fn wi5_no_exploitable_authority_without_durable_proof() {
             drop(r);
 
             // 2. sans injection : preuve → jeton (+1) → établissement → admission avec jetons portant l'incarnation.
-            let (mut shard, _wal) = recover_shard_durable(&dir, 0, cfg(dur)).expect("réouverture sans faute");
+            let (mut shard, _wal) = recover_shard_durable(&auth, &dir, 0, cfg(dur)).expect("réouverture sans faute");
             let inc = shard.incarnation();
             assert!(inc >= 1);
             let on_disk = solid_engine_storage::incarnation::decode(0, &std::fs::read(dir.join("INCARNATION")).unwrap()).unwrap();

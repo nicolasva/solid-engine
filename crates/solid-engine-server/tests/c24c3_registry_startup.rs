@@ -40,7 +40,7 @@ fn build(root: &PathBuf, published: &[&str], extra: u32) {
     }
     let ids = [1u32, extra];
     let v: ExactValidator = Arc::new(move |c| ids.iter().any(|&i| ChannelRef::exact(i).unwrap() == c));
-    let (mut s, mut w) = recover_shard_durable_exact(&root.join("shard-0"), 0, Arc::new(cfg(root)), v).unwrap();
+    let (mut s, mut w) = recover_shard_durable_exact(&lock.authority(), &root.join("shard-0"), 0, Arc::new(cfg(root)), v).unwrap();
     s.set_logging(true);
     s.push_ref(first.unwrap(), req(1), now_ms()).unwrap();
     s.push_ref(ChannelRef::exact(extra).unwrap(), req(2), now_ms()).unwrap();
