@@ -191,6 +191,9 @@ pub struct Shard {
     /// C2.1 : faux pour un shard issu de `recover_shard` (état reconstruit, sans incarnation établie) : les opérations
     /// worker sont refusées avant tout effet jusqu'à `set_incarnation`.
     recovered_only: bool,
+    /// G3-b2-R1 : vrai pour un shard configuré Balanced ou Strict tant qu'aucune incarnation n'est établie : les admissions
+    /// (push) sont refusées. Distinct de `recovered_only` pour ne pas changer le comportement des shards « état reconstruit ».
+    durable_unestablished: bool,
     /// Vrai dès qu'un jeton de fencing a été émis : l'incarnation ne peut plus être établie (G3-a2).
     fence_issued: bool,
     rng: u64,
@@ -234,6 +237,7 @@ impl Shard {
     }
 
     pub fn new(id: u16, cfg: Arc<Config>) -> Self {
+        let durable_unestablished = cfg.storage.durability != crate::config::Durability::Memory;
         Self {
             id,
             cfg,
@@ -256,6 +260,7 @@ impl Shard {
             next_reservation: 1,
             incarnation: 0,
             recovered_only: false,
+            durable_unestablished,
             fence_issued: false,
             rng: 0x9E37_79B9_7F4A_7C15 ^ ((id as u64 + 1) << 32) ^ now_ms(),
             counters: Stats::default(),
@@ -302,6 +307,7 @@ impl Shard {
         assert!(inc >= 1, "incarnation 0 réservée aux tokens historiques");
         self.incarnation = inc;
         self.recovered_only = false;
+        self.durable_unestablished = false;
     }
 
     /// C2.1 : marque le shard comme simple état reconstruit (non opérationnel) tant qu'aucune incarnation n'est fixée.
@@ -760,6 +766,9 @@ impl Shard {
     }
 
     fn admit_push(&mut self, channel: ChannelRef, req: PushRequest, id: u128, now: u64) -> Result<PushOutcome> {
+        if self.durable_unestablished {
+            return Err(EngineError::not_executed(ErrorCode::Internal, "shard_not_established"));
+        }
         // Le record Exact (type 8) est plus long de 2 octets : la réservation de capacité reste exacte.
         let extra = if channel.is_exact() { 2 } else { 0 };
         if !self.can_alloc_birth() {
