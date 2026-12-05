@@ -450,6 +450,8 @@ thread_local! {
 fn run_guarded(mut r: Reactor, index: usize, ready: std::sync::mpsc::Sender<()>) {
     #[cfg(feature = "snapshot-fault-injection")]
     REACTOR_INDEX.with(|c| c.set(index));
+    // SPSC expérimental (désactivé par défaut) : ce thread devient le producteur exclusif de ses lanes.
+    r.engine.install_lane_producers(index);
     let _gone = ReactorGone { shared: r.shared.clone(), live: r.live.clone() };
     let Some(mailbox) = r.direct.as_ref().map(|d| d.borrow().mailbox.clone()) else {
         let _ = ready.send(());
@@ -1181,6 +1183,12 @@ impl Reactor {
                 |lease_deadline| Response::ExtendLease { lease_deadline }
             ),
             Ok(Request::ClaimNextJob { channel_id, lease_ms, wait_ms }) => {
+                // D2 : les étapes suivantes du balayage partent d'autres threads (MPSC) ; publications antérieures couvertes d'abord.
+                if let Err(e) = engine.lane_fence() {
+                    c.put_resp(&to_response(Err(e)).to_frame(ty, rid));
+                    self.prof.add(3, t);
+                    return;
+                }
                 c.claims = c.claims.wrapping_add(1);
                 // Un job local est servi sans changer de thread ; un tour sur 8 balaie d'abord les autres shards.
                 // Shard local en échec : le balayage des autres shards passe par le chemin asynchrone.
@@ -1240,6 +1248,11 @@ impl Reactor {
     }
 
     fn gated_wait(&self, c: &mut Conn, id: u64, ty: u8, rid: u64, work: impl FnOnce(&Engine, Arc<crate::engine::CancelGate>) -> Result<Response> + Send + 'static) {
+        // D2 : le thread temporaire ne peut pas écrire dans les lanes ; les publications antérieures sont couvertes avant le `spawn`.
+        if let Err(e) = self.engine.lane_fence() {
+            self.shared.respond(id, to_response(Err(e)).to_frame(ty, rid));
+            return;
+        }
         c.inflight += 1;
         let (e, shared, gate) = (self.engine.clone(), self.shared.clone(), c.gate.clone());
         e.spawn_wait(&gate.clone(), move |e| work(e, gate), move |r| shared.respond(id, to_response(r).to_frame(ty, rid)));

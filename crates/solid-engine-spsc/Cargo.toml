@@ -1,0 +1,27 @@
+[package]
+name = "solid-engine-spsc"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Primitive SPSC interne (G3-b1, copie octet pour octet de g3b1_spsc) : expérimentale, activée seulement par SOLID_ENGINE_SPSC"
+repository.workspace = true
+publish = false
+
+[target.'cfg(loom)'.dependencies]
+loom = "0.7"
+
+[features]
+test-hooks = []
+# Mutants discriminants (D1164) : jamais activés dans le moteur.
+mut_publish_after_seal = []
+mut_read_before_publish = []
+mut_early_reuse = []
+mut_double_drop = []
+mut_no_guard = []
+mut_wrong_error = []
+mut_no_fence = []
+mut_producer_returns_pending = []
+mut_consumer_keeps_pending = []
+
+[lints.rust]
+unexpected_cfgs = { level = "warn", check-cfg = ['cfg(loom)'] }
