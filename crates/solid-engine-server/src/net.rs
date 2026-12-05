@@ -1106,14 +1106,15 @@ fn serve_connection<R: Read, W: Write + Send + 'static>(
                 channel_id,
                 timeout_ms,
             }) if timeout_ms > 0 => {
-                let (e, out) = (engine.clone(), out.clone());
-                std::thread::spawn(move || {
-                    let resp = to_response(
-                        e.wait_for_job(channel_id, timeout_ms)
-                            .map(|a| Response::Wait { available: a }),
-                    );
-                    let _ = out.send(resp.to_frame(ty, id));
-                });
+                // Thread temporaire sous le quota local et le plafond global, acquis avant le `spawn`.
+                let (out, g) = (out.clone(), gate.clone());
+                engine.spawn_wait(
+                    &gate,
+                    move |e| e.wait_for_job_gated(channel_id, timeout_ms, Some(g)).map(|a| Response::Wait { available: a }),
+                    move |r| {
+                        let _ = out.send(to_response(r).to_frame(ty, id));
+                    },
+                );
             }
             // D458 : attentes qui bloquaient le thread de lecture (EOF inobservable) ; désormais sous la porte d'annulation.
             Ok(Request::ClaimBatch { channel_id, lease_ms, max, wait_ms }) if wait_ms > 0 && max > 0 => {
@@ -1613,7 +1614,8 @@ fn spawn_gated_wait(
 ) {
     in_flight.acquire();
     let (out, in_flight) = (out.clone(), in_flight.clone());
-    engine.spawn_wait(work, move |r| {
+    let gate = in_flight.gate.clone();
+    engine.spawn_wait(&gate, work, move |r| {
         let _ = out.send(to_response(r).to_frame(ty, id));
         drop(resv);
         in_flight.release();

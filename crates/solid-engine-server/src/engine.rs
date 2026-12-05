@@ -276,6 +276,17 @@ pub mod fault {
     /// R1-A : si vrai, la panique n'a lieu que lorsque la mailbox contient au moins une commande.
     /// P4-c2 / D926 : le reactor NON direct d'indice donné panique à son prochain tour de boucle ; usage unique (`usize::MAX` = aucun).
     pub static REACTOR_NONDIRECT_PANIC: AtomicUsize = AtomicUsize::new(usize::MAX);
+    /// P4-c2 / D977 : plafonds réduits des threads temporaires (global, local par connexion) ; `usize::MAX` = valeur nominale.
+    pub static WAIT_LIMIT_OVERRIDE: AtomicUsize = AtomicUsize::new(usize::MAX);
+    pub static CONN_WAIT_LIMIT_OVERRIDE: AtomicUsize = AtomicUsize::new(usize::MAX);
+    /// Le prochain thread temporaire panique dans son travail (usage unique).
+    pub static TEMP_THREAD_PANIC: AtomicBool = AtomicBool::new(false);
+    /// Acquisitions et restitutions de la capacité d'un thread temporaire (une paire locale + globale) : égales au repos.
+    pub static TEMP_ACQUIRED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    pub static TEMP_RELEASED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    /// Refus par quota local, refus par plafond global.
+    pub static TEMP_REFUSED_LOCAL: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    pub static TEMP_REFUSED_GLOBAL: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
     pub static REACTOR_PANIC_NEEDS_CMD: AtomicBool = AtomicBool::new(true);
     /// C-2.3 Linux : le reactor panique pendant `apply`, avant la commande d'indice k du lot ; valeur = (shard << 32) | k, usize::MAX = aucun.
     pub static REACTOR_APPLY_PANIC: AtomicUsize = AtomicUsize::new(usize::MAX);
@@ -2028,11 +2039,13 @@ impl Engine {
     /// `done` est appelé exactement une fois (y compris en refus de capacité ou en échec de `spawn`).
     pub(crate) fn spawn_wait<T: Send + 'static>(
         self: &Arc<Self>,
+        conn: &Arc<CancelGate>,
         work: impl FnOnce(&Engine) -> Result<T> + Send + 'static,
         done: impl FnOnce(Result<T>) + Send + 'static,
     ) {
-        let Some(slot) = WaitSlot::acquire() else {
-            return done(Err(EngineError::not_executed(ErrorCode::Overloaded, "too many blocked waits")));
+        let slot = match TempSlot::acquire(conn) {
+            Ok(s) => s,
+            Err(why) => return done(Err(EngineError::not_executed(ErrorCode::Overloaded, why))),
         };
         let me = self.clone();
         // Le travail et `done` voyagent dans une cellule : un échec de `spawn` les rend à l'appelant, sans fuite de capacité.
@@ -2041,7 +2054,16 @@ impl Engine {
         let body = move || {
             let _slot = slot;
             if let Some((work, done)) = c2.lock().unwrap().take() {
-                done(work(&me));
+                // Une panique du travail laisse un effet indéterminé : la réponse n'est pas perdue et la capacité est restituée.
+                let r = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                    #[cfg(feature = "snapshot-fault-injection")]
+                    if fault::TEMP_THREAD_PANIC.swap(false, Ordering::SeqCst) {
+                        panic!("injected temporary thread panic");
+                    }
+                    work(&me)
+                }))
+                .unwrap_or_else(|_| Err(EngineError::new(ErrorCode::Internal, "temporary thread panicked; outcome unknown (effect not proven)")));
+                done(r);
             }
         };
         // Injection ciblée d'un échec de création (un vrai échec système n'est pas reproductible) : le corps, et son `WaitSlot`, sont détruits.
@@ -2071,11 +2093,17 @@ impl Engine {
         gate: Arc<CancelGate>,
         done: impl FnOnce(Result<Option<ClaimedJob>>) + Send + 'static,
     ) {
-        self.spawn_wait(move |e| e.claim_gated(channel_id, lease_ms, wait_ms, Some(gate)), done);
+        let conn = gate.clone();
+        self.spawn_wait(&conn, move |e| e.claim_gated(channel_id, lease_ms, wait_ms, Some(gate)), done);
     }
 
     /// Attend qu'un job soit disponible sur le canal, sans le réserver.
     pub fn wait_for_job(&self, channel_id: u16, timeout_ms: u32) -> Result<bool> {
+        self.wait_for_job_gated(channel_id, timeout_ms, None)
+    }
+
+    /// Lecture pure : l'annulation de la porte de la connexion libère le thread temporaire sans effet métier à arbitrer.
+    pub(crate) fn wait_for_job_gated(&self, channel_id: u16, timeout_ms: u32, gate: Option<Arc<CancelGate>>) -> Result<bool> {
         let deadline = Instant::now() + Duration::from_millis(timeout_ms as u64);
         loop {
             let seen = self.notifier.generation();
@@ -2085,12 +2113,18 @@ impl Engine {
             if self.is_shutting_down() {
                 return Err(shutting_down().into_not_executed());
             }
-            let Some(left) = deadline
+            let Some(mut left) = deadline
                 .checked_duration_since(Instant::now())
                 .filter(|d| !d.is_zero())
             else {
                 return Ok(false);
             };
+            if let Some(g) = &gate {
+                if g.is_cancelled() {
+                    return Err(EngineError::not_executed(ErrorCode::InvalidState, "wait cancelled: connection gone"));
+                }
+                left = left.min(CANCEL_POLL);
+            }
             self.notifier.wait_change(seen, left);
         }
     }
@@ -2478,7 +2512,7 @@ pub fn cancel_accepted_total() -> u64 {
 /// une réservation qui est entrée avant `cancel` précède l'annulation ; après `cancel`, `enter` échoue et aucune
 /// réservation n'a lieu. L'annulation n'est « acceptée » (compteur) que lorsque plus aucune réservation n'est en cours.
 #[derive(Default)]
-pub struct CancelGate(AtomicU64);
+pub struct CancelGate(AtomicU64, AtomicUsize);
 
 impl CancelGate {
     pub fn new() -> Arc<Self> {
@@ -2512,6 +2546,11 @@ impl CancelGate {
     /// Annulation publiée et plus aucune opération engagée.
     pub fn is_drained(&self) -> bool {
         self.0.load(Ordering::SeqCst) == GATE_CANCELLED
+    }
+
+    /// Threads temporaires actuellement engagés pour la connexion propriétaire de cette porte (quota local, P4-c2 / D973).
+    pub fn temp_threads(&self) -> usize {
+        self.1.load(Ordering::SeqCst)
     }
 
     /// Appelé exactement une fois par `enter` réussi (garantie par `EnterGuard`).
@@ -2556,12 +2595,86 @@ pub fn wait_threads_in_use() -> usize {
     WAIT_THREADS.load(Ordering::SeqCst)
 }
 
+/// Quota local de threads temporaires par connexion (P4-c2 / D973) : 32, soit 1/32 du plafond global.
+pub(crate) const MAX_CONN_WAIT_THREADS: usize = 32;
+
+fn wait_limit() -> usize {
+    #[cfg(feature = "snapshot-fault-injection")]
+    {
+        let v = fault::WAIT_LIMIT_OVERRIDE.load(Ordering::SeqCst);
+        if v != usize::MAX {
+            return v;
+        }
+    }
+    MAX_WAIT_THREADS
+}
+
+fn conn_wait_limit() -> usize {
+    #[cfg(feature = "snapshot-fault-injection")]
+    {
+        let v = fault::CONN_WAIT_LIMIT_OVERRIDE.load(Ordering::SeqCst);
+        if v != usize::MAX {
+            return v;
+        }
+    }
+    MAX_CONN_WAIT_THREADS
+}
+
+/// Capacité locale d'un thread temporaire, restituée au `Drop` (RAII, non clonable).
+struct ConnSlot(Arc<CancelGate>);
+
+impl ConnSlot {
+    fn acquire(gate: &Arc<CancelGate>) -> Option<Self> {
+        let limit = conn_wait_limit();
+        gate.1.fetch_update(Ordering::SeqCst, Ordering::SeqCst, |n| (n < limit).then(|| n + 1)).ok()?;
+        Some(Self(gate.clone()))
+    }
+}
+
+impl Drop for ConnSlot {
+    fn drop(&mut self) {
+        self.0 .1.fetch_sub(1, Ordering::SeqCst);
+    }
+}
+
+/// Admission d'un thread temporaire : quota local de la connexion, puis plafond global. Aucune attente ; en cas de refus,
+/// la capacité locale déjà prise est restituée par `Drop`. Une seule acquisition par obligation.
+pub(crate) struct TempSlot {
+    _local: ConnSlot,
+    _global: WaitSlot,
+}
+
+impl TempSlot {
+    pub(crate) fn acquire(gate: &Arc<CancelGate>) -> std::result::Result<Self, &'static str> {
+        let Some(local) = ConnSlot::acquire(gate) else {
+            #[cfg(feature = "snapshot-fault-injection")]
+            fault::TEMP_REFUSED_LOCAL.fetch_add(1, Ordering::SeqCst);
+            return Err("too many blocked waits on this connection");
+        };
+        let Some(global) = WaitSlot::acquire() else {
+            #[cfg(feature = "snapshot-fault-injection")]
+            fault::TEMP_REFUSED_GLOBAL.fetch_add(1, Ordering::SeqCst);
+            return Err("too many blocked waits");
+        };
+        #[cfg(feature = "snapshot-fault-injection")]
+        fault::TEMP_ACQUIRED.fetch_add(1, Ordering::SeqCst);
+        Ok(Self { _local: local, _global: global })
+    }
+}
+
+#[cfg(feature = "snapshot-fault-injection")]
+impl Drop for TempSlot {
+    fn drop(&mut self) {
+        fault::TEMP_RELEASED.fetch_add(1, Ordering::SeqCst);
+    }
+}
+
 pub(crate) struct WaitSlot(bool);
 
 impl WaitSlot {
     pub(crate) fn acquire() -> Option<Self> {
         WAIT_THREADS
-            .fetch_update(Ordering::SeqCst, Ordering::SeqCst, |n| (n < MAX_WAIT_THREADS).then(|| n + 1))
+            .fetch_update(Ordering::SeqCst, Ordering::SeqCst, |n| (n < wait_limit()).then(|| n + 1))
             .ok()
             .map(|_| Self(true))
     }
@@ -6578,7 +6691,7 @@ mod c25c_lost_response_tests {
         let (tx, rx) = std::sync::mpsc::channel();
         let calls = Arc::new(AtomicUsize::new(0));
         let c2 = calls.clone();
-        e.spawn_wait(|_| Ok(5u8), move |r| {
+        e.spawn_wait(&CancelGate::new(), |_| Ok(5u8), move |r| {
             c2.fetch_add(1, Ordering::SeqCst);
             tx.send(r.unwrap()).unwrap();
         });
@@ -6593,7 +6706,7 @@ mod c25c_lost_response_tests {
         let held: Vec<_> = (0..MAX_WAIT_THREADS - base).map(|_| WaitSlot::acquire().unwrap()).collect();
         let refused = Arc::new(AtomicUsize::new(0));
         let r2 = refused.clone();
-        e.spawn_wait(|_| Ok(1u8), move |r| {
+        e.spawn_wait(&CancelGate::new(), |_| Ok(1u8), move |r| {
             assert!(matches!(r, Err(ref x) if x.is_not_executed() && x.code == ErrorCode::Overloaded));
             r2.fetch_add(1, Ordering::SeqCst);
         });
@@ -6611,7 +6724,7 @@ mod c25c_lost_response_tests {
         FAIL_WAIT_SPAWN.with(|f| f.set(true));
         let calls = Arc::new(AtomicUsize::new(0));
         let c2 = calls.clone();
-        e.spawn_wait(|_| Ok(1u8), move |r| {
+        e.spawn_wait(&CancelGate::new(), |_| Ok(1u8), move |r| {
             assert!(matches!(r, Err(ref x) if x.is_not_executed() && x.code == ErrorCode::Overloaded));
             c2.fetch_add(1, Ordering::SeqCst);
         });
