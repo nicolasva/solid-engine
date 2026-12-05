@@ -1610,3 +1610,7 @@ pub(crate) mod p4c2_observe {
 #[cfg(test)]
 #[path = "net_p4c2_witness.rs"]
 mod p4c2_witness;
+
+#[cfg(test)]
+#[path = "net_wd6_witness.rs"]
+mod wd6_witness;
