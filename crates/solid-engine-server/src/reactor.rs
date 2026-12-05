@@ -169,8 +169,10 @@ struct Conn {
 }
 
 impl Conn {
+    /// P4-c2 : longueur physique de `out`. Le tampon n'est vidé (`clear`) qu'une fois entièrement écrit ; compter seulement
+    /// `out.len() - out_pos` laissait la `Vec` croître sans borne sous un lecteur lent mais continu.
     fn live(&self) -> usize {
-        self.out.len() - self.out_pos
+        self.out.len()
     }
 
     /// Place de sortie restante (octets vivants + engagés déjà déduits).
