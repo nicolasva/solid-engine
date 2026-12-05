@@ -874,6 +874,8 @@ impl Reactor {
                         c.resv.push((frame.request_id, need));
                         c.out_reserved += need;
                     }
+                    #[cfg(feature = "snapshot-fault-injection")]
+                    crate::net::wd6_probe::record(c.resv.iter().find(|(r, _)| *r == frame.request_id).map_or(0, |(_, n)| *n), c.out_reserved);
                 }
             }
             c.pos += total;

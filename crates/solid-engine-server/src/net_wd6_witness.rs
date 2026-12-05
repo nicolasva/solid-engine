@@ -95,3 +95,28 @@ fn reservation_at_32mib_boundary_is_bounded() {
     let s = wire(&Response::Claim(Some(job(len))).to_frame(msg::CLAIM_NEXT_JOB, 1));
     assert!(s <= one, "S={s} R={one}");
 }
+
+/// D904 : une capacité encore détenue n'est jamais réattribuée ; elle ne redevient disponible qu'à la restitution.
+#[test]
+fn held_capacity_is_not_reallocated_until_released() {
+    let q = Arc::new(OutQueue {
+        depth: std::sync::atomic::AtomicUsize::new(0),
+        bytes: std::sync::atomic::AtomicUsize::new(0),
+        byte_limit: 3 * 16_457,
+        closed: std::sync::atomic::AtomicBool::new(false),
+        limit: 8192,
+        mu: Mutex::new(()),
+        cv: Condvar::new(),
+    });
+    let out = Out(std::sync::mpsc::channel().0, q.clone());
+    let a = out.try_reserve_up_to(16_457, 16_457).expect("1");
+    let b = out.try_reserve_up_to(16_457, 16_457).expect("2");
+    let c = out.try_reserve_up_to(16_457, 16_457).expect("3");
+    assert!(out.try_reserve_up_to(16_457, 16_457).is_none(), "capacité détenue réattribuée");
+    assert!(!q.try_reserve(1) || { q.release(1); false }, "aucun octet libre tant que tout est détenu");
+    drop(b);
+    let d = out.try_reserve_up_to(16_457, 16_457).expect("restituée puis réattribuée");
+    assert!(out.try_reserve_up_to(16_457, 16_457).is_none());
+    drop((a, c, d));
+    assert_eq!(q.bytes.load(std::sync::atomic::Ordering::SeqCst), 0, "toute capacité restituée");
+}
