@@ -110,6 +110,8 @@ struct Rig {
 }
 
 fn rig() -> Rig {
+    // D572 : d'autres tests du processus exportent SOLID_ENGINE_REACTOR_DIRECT=1 sans le retirer ; ce témoin exige le moteur classique.
+    std::env::remove_var("SOLID_ENGINE_REACTOR_DIRECT");
     let mut cfg = Config::default();
     cfg.engine.shards = 1;
     let engine = Engine::start(cfg).unwrap();
@@ -202,6 +204,8 @@ mod dispatch_refund {
     use solid_engine_storage::{HOLD_SYNC, INJECT_IO_ERROR, SYNC_BLOCKED};
 
     fn cfg(shards: usize, dir: &std::path::Path) -> Config {
+        // D572 : d'autres tests du processus exportent SOLID_ENGINE_REACTOR_DIRECT=1 sans le retirer ; ce témoin exige le moteur classique.
+        std::env::remove_var("SOLID_ENGINE_REACTOR_DIRECT");
         let mut cfg = Config::default();
         cfg.engine.shards = shards;
         cfg.storage.durability = Durability::Strict;

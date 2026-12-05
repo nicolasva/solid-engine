@@ -1721,6 +1721,58 @@ mod tests {
         assert_eq!(reserved, 3, "les réservations restent portées par le shard (état Claimed, lease)");
     }
 
+    /// D486 / D571 : ancien abonnement fermé, complétion tardive indéterminée, NOUVEL abonnement indépendant, puis destruction finale de
+    /// l'ancien état. Preuve de destruction par `Weak` (aucune génération numérique : l'`Arc` suffit) ; responsabilités survivantes lues sur S1.
+    #[test]
+    fn old_subscription_final_destruction_does_not_contaminate_new_one_d486() {
+        let mut r = SubRig::new(10);
+        r.push_s1(3);
+        r.dispatch();
+        let old = r.st.clone();
+        let weak = Arc::downgrade(&old);
+        r.conns.remove(&1);
+        r.subs.clear();
+        r.st = Arc::new(fresh_state(10));
+        let (a, peer) = UnixStream::pair().unwrap();
+        let fresh = r.st.clone();
+        r.conns.insert(
+            2,
+            Conn {
+                stream: Stream::Unix(a),
+                inbuf: Vec::new(),
+                pos: 0,
+                out: Vec::new(),
+                out_pos: 0,
+                inflight: 0,
+                interest: 0,
+                closing: false,
+                last_push_shard: None,
+                claims: 0,
+                gate: crate::engine::CancelGate::new(),
+                authed: true,
+                bound: false,
+                sub: Some(Sub { channel_id: 1, lease_ms: 60_000, rid: 8, st: fresh.clone() }),
+            },
+        );
+        r.subs.push(2);
+        r._peer = peer;
+        r.serve_s1_unknown();
+        assert_eq!((old.credits.load(Ordering::SeqCst), old.unproven.load(Ordering::SeqCst)), (0, 10), "complétion tardive : crédits de l'ancien non restitués");
+        assert!(weak.strong_count() >= 1, "l'ancien état est vivant tant qu'une référence existe");
+        drop(old);
+        assert!(weak.upgrade().is_none(), "destruction finale de l'ancien état : plus aucune référence (callback, connexion, abonnement)");
+        r.drain();
+        let reserved = (1001..=1003u128).filter(|id| r.s1.get(*id, now_ms()).unwrap().attempts > 0).count();
+        assert_eq!(reserved, 3, "les réservations survivent à la destruction de l'ancien état");
+        r.s1.push(PushRequest { job_id: 1004, channel_id: 1, priority: 0, max_attempts: 3, delay_ms: 0, partition_key: vec![], payload: vec![1] }, now_ms()).unwrap();
+        r.dispatch();
+        r.serve_s1();
+        let (errors, ids) = r.drain();
+        println!("D486 réservations_survivantes={reserved} nouvel_abonnement_livre={ids:?} A_nouveau={} U_nouveau={}", fresh.credits.load(Ordering::SeqCst), fresh.unproven.load(Ordering::SeqCst));
+        assert_eq!((errors, ids), (vec![], vec![1004]), "seul le nouvel abonnement sert, sans redélivrer les jobs Claimed de l'ancien");
+        assert_eq!((fresh.credits.load(Ordering::SeqCst), fresh.unproven.load(Ordering::SeqCst)), (9, 0), "nouvel abonnement non contaminé");
+    }
+
     #[test]
     fn retire_waiters_returns_each_inflight_once_and_keeps_others_c3() {
         let w = |conn, rid| Waiter { conn, ty: 1, rid, channel_id: 1, lease_ms: Some(1), deadline: 9 };
@@ -1815,6 +1867,19 @@ mod tests {
         let st = fresh_state(0);
         settle_credits(&st, 10, 3, 2);
         assert_eq!((st.credits.load(Ordering::SeqCst), st.unproven.load(Ordering::SeqCst)), (5, 2));
+    }
+
+    /// D566 : saturation de U. Une dette indéterminée ne se convertit jamais en crédit disponible : même quand U sature, les crédits
+    /// engagés restent retirés de A (sous-livraison sûre) ; U est une variable de preuve, écrite seulement (aucune décision ne la lit).
+    #[test]
+    fn saturated_unproven_never_becomes_available_credit_d566() {
+        let st = fresh_state(0);
+        st.unproven.store(u64::MAX - 5, Ordering::SeqCst);
+        settle_credits(&st, 256, 0, 256);
+        assert_eq!(st.unproven.load(Ordering::SeqCst), u64::MAX, "U sature, jamais de wrap");
+        assert_eq!(st.credits.load(Ordering::SeqCst), 0, "aucun des 256 crédits engagés n'est restitué à A");
+        settle_credits(&st, 256, 256, 0);
+        assert_eq!((st.credits.load(Ordering::SeqCst), st.unproven.load(Ordering::SeqCst)), (0, u64::MAX));
     }
 
     #[test]

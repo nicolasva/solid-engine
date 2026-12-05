@@ -452,6 +452,7 @@ fn w8_authorized_response_not_yet_transmitted() {
 
 /// Observation indépendante : le callback capture lui-même sa pile d'appel et l'état d'unwind. Aucun compteur du moteur.
 /// Un frame `Drop::drop`/`drop_in_place` d'un type dont le nom contient `needle` signifie « exécuté depuis la destruction de ce type ».
+#[inline(never)]
 fn run_from_drop_of(needle: &str) -> (bool, bool) {
     let bt = std::backtrace::Backtrace::force_capture().to_string();
     let from_drop = bt.lines().any(|l| l.contains(needle) && (l.contains("ops::drop::Drop>::drop") || l.contains("drop_in_place")));
@@ -460,6 +461,7 @@ fn run_from_drop_of(needle: &str) -> (bool, bool) {
 
 struct DropProbe(Arc<Mutex<Option<(bool, bool)>>>);
 impl Drop for DropProbe {
+    #[inline(never)]
     fn drop(&mut self) {
         *self.0.lock().unwrap() = Some(run_from_drop_of("DropProbe"));
     }
