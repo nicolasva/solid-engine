@@ -386,6 +386,8 @@ pub mod spsc_hooks {
 
     /// (source, genre, job_id) dans l'ordre d'application réelle sur le thread du shard.
     pub fn journal() -> Vec<(u8, u8, u128)> {
+        // Une saturation ferait disparaître des applications : le témoin est alors en échec, jamais conclusif.
+        assert_eq!(OVERFLOW.load(Ordering::SeqCst), 0, "journal saturé ({JOURNAL_CAP} entrées) : témoin non concluant");
         JOURNAL.lock().unwrap().clone()
     }
 
