@@ -229,6 +229,9 @@ pub const CLAIMED_JOB_FIXED_BYTES: usize = 48;
 pub const CLAIM_BODY_HEADER_BYTES: usize = 4;
 
 /// Coût encodé canonique d'un job réservé (corps de trame, hors en-tête et CRC) ; `None` si débordement.
+/// Message du refus « la réponse ne peut pas représenter le job » (non exécuté, job intact).
+pub const CLAIM_TOO_LARGE_MSG: &str = "claim_response_too_large";
+
 pub fn claimed_job_cost(payload_len: usize) -> Option<usize> {
     CLAIMED_JOB_FIXED_BYTES.checked_add(payload_len)
 }
