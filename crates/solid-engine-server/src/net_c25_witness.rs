@@ -170,6 +170,7 @@ fn c25_f3_mutation_admitted_after_writer_termination() {
 /// F-1 : la déconnexion est entièrement traitée (le gestionnaire de connexion est retourné) avant le push ;
 /// le job est-il quand même réservé par l'attente restée vivante, et sa réponse écrite vers la connexion morte ?
 #[test]
+#[ignore = "compteur global CANCEL_ACCEPTED : exécuter seul via scripts/run_isolated_lib_tests.sh (G3-b2-R1, D1209/D1244)"]
 fn c25_f1_wait_survives_connection_handler() {
     let mut rig = rig();
     rig.feed(&Request::ClaimNextJob { channel_id: 1, lease_ms: 300, wait_ms: 20_000 }, 7);
