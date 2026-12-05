@@ -348,7 +348,8 @@ struct OutQueue {
 /// grosse réponse est admise, juste avant toute mutation métier. Observe l'état de la file (octets détenus), pas la formule.
 #[cfg(feature = "snapshot-fault-injection")]
 pub mod wd6_probe {
-    use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering::SeqCst};
+    use std::sync::atomic::{AtomicI64, AtomicU64, AtomicUsize, Ordering::SeqCst};
+    static MIN_COVER: AtomicI64 = AtomicI64::new(i64::MAX);
     static COUNT: AtomicU64 = AtomicU64::new(0);
     static MIN_HELD: AtomicUsize = AtomicUsize::new(usize::MAX);
     static MIN_TOTAL: AtomicUsize = AtomicUsize::new(usize::MAX);
@@ -356,11 +357,19 @@ pub mod wd6_probe {
         COUNT.store(0, SeqCst);
         MIN_HELD.store(usize::MAX, SeqCst);
         MIN_TOTAL.store(usize::MAX, SeqCst);
+        MIN_COVER.store(i64::MAX, SeqCst);
     }
     pub(crate) fn record(held: usize, total: usize) {
         COUNT.fetch_add(1, SeqCst);
         MIN_HELD.fetch_min(held, SeqCst);
         MIN_TOTAL.fetch_min(total, SeqCst);
+    }
+    /// Réacteur : `out_reserved - somme des réservations de requêtes en cours` (>= 0 : les engagements détenus couvrent chaque réservation).
+    pub(crate) fn record_cover(c: i64) {
+        MIN_COVER.fetch_min(c, SeqCst);
+    }
+    pub fn min_cover() -> i64 {
+        MIN_COVER.load(SeqCst)
     }
     /// (admissions observées, plus petite capacité détenue pour une requête, plus petit total détenu par la connexion).
     pub fn snapshot() -> (u64, usize, usize) {
