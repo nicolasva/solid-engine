@@ -278,6 +278,9 @@ impl Shard {
         if grant.incarnation() == 0 {
             return Err(GrantError::Zero);
         }
+        if !grant.is_durable() && self.cfg.storage.durability != crate::config::Durability::Memory {
+            return Err(GrantError::NotDurable);
+        }
         if self.incarnation != 0 {
             return Err(GrantError::AlreadyEstablished);
         }

@@ -5,6 +5,8 @@
 
 use std::io::Read;
 
+pub mod file;
+
 /// Borne haute du compteur de réservation (48 bits bas de `reservation_id`).
 pub const RESERVATION_MASK: u64 = (1 << 48) - 1;
 
@@ -55,18 +57,16 @@ pub enum GrantError {
     ShardMismatch,
     AlreadyEstablished,
     AdmissionsOpen,
+    /// Autorité non durable (Memory) présentée à un shard configuré Balanced ou Strict.
+    NotDurable,
 }
 
 /// Droit unique d'établir l'incarnation d'un shard. Ni `Clone` ni `Copy` : consommé par `Shard::establish_incarnation`.
 /// Lié à un shard et à une incarnation >= 1. Constructeurs :
-/// - `memory` : dans ce crate seulement (tirage système, aucune persistance) ;
-/// - `issue_after_durable_proof` : appelé par le seul crate de stockage, APRÈS la publication durable de la preuve.
-///   Rust n'a pas de visibilité « crate ami » : ce constructeur est public mais caché ; les sites d'appel autorisés sont
-///   verrouillés par le test `grant_issue_sites_are_whitelisted` (convention vérifiée, non preuve de type).
-/// Compteur de témoin (WI-5) : nombre d'autorités durables émises dans ce processus. Absent des builds ordinaires.
-#[cfg(any(test, feature = "test-support"))]
-pub static DURABLE_GRANTS_ISSUED: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
-
+/// - `memory` : tirage système, aucune persistance (refusé par un shard configuré durable) ;
+/// - `file::establish` : seul chemin durable ; le constructeur de la preuve durable est PRIVÉ (champs privés au module
+///   `incarnation`, visibles seulement par son sous-module `file`, qui exécute lui-même write/sync/rename/sync_dir).
+///   Aucune API publique ne prend une incarnation fournie par l'appelant dans un build ordinaire (G3-b2, D1173).
 #[derive(Debug)]
 pub struct IncarnationGrant {
     shard: u16,
@@ -91,21 +91,19 @@ impl IncarnationGrant {
         Ok((Self { shard, inc, durable: false }, base))
     }
 
-    /// Autorité durable : à appeler uniquement après `establish` (preuve synchronisée). 0 est refusé.
-    #[doc(hidden)]
-    pub fn issue_after_durable_proof(shard: u16, inc: u32) -> Result<Self, GrantError> {
-        if inc == 0 {
-            return Err(GrantError::Zero);
-        }
-        #[cfg(any(test, feature = "test-support"))]
-        DURABLE_GRANTS_ISSUED.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
-        Ok(Self { shard, inc, durable: true })
-    }
-
     /// Support de test uniquement (feature `test-support`, absente des builds ordinaires).
     #[cfg(any(test, feature = "test-support"))]
     pub fn for_test(shard: u16, inc: u32) -> Self {
         Self { shard, inc, durable: false }
+    }
+
+    /// Support de test uniquement : autorité « durable » sans preuve (absente des builds ordinaires).
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn for_test_durable(shard: u16, inc: u32) -> Result<Self, GrantError> {
+        if inc == 0 {
+            return Err(GrantError::Zero);
+        }
+        Ok(Self { shard, inc, durable: true })
     }
 }
 
@@ -115,8 +113,8 @@ mod tests {
 
     #[test]
     fn grant_binding_and_zero() {
-        assert_eq!(IncarnationGrant::issue_after_durable_proof(3, 0).unwrap_err(), GrantError::Zero);
-        let g = IncarnationGrant::issue_after_durable_proof(3, 7).unwrap();
+        assert_eq!(IncarnationGrant::for_test_durable(3, 0).unwrap_err(), GrantError::Zero);
+        let g = IncarnationGrant::for_test_durable(3, 7).unwrap();
         assert_eq!((g.shard(), g.incarnation(), g.is_durable()), (3, 7, true));
     }
 

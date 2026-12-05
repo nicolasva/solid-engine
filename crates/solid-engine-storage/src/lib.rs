@@ -2102,10 +2102,12 @@ fn recover_shard_impl(
     // récupération (nettoyage des .tmp, réparation de queue, ouverture du WAL, invalidation des réservations).
     if establish_incarnation {
         let ev = incarnation::Evidence { had_state: expected > 1, max_fence_inc: shard.max_fence_incarnation() };
-        let (inc, origin) = incarnation::establish(dir, shard_id, &ev)?;
-        // Preuve durable publiée (fichier synchronisé) : seul instant où un jeton durable peut être émis.
-        let grant = solid_engine_core::incarnation::IncarnationGrant::issue_after_durable_proof(shard_id, inc)
-            .map_err(|e| StorageError::Corrupt(format!("shard {shard_id}: jeton d'incarnation refusé ({e:?})")))?;
+        let (grant, origin) = incarnation::establish(dir, shard_id, &ev).map_err(|e| match e {
+            incarnation::EstablishError::Io(e) => StorageError::Io(e),
+            incarnation::EstablishError::Corrupt(m) => StorageError::Corrupt(m),
+        })?;
+        // Preuve durable publiée (fichier synchronisé) : l'autorité n'a pu être construite qu'au sein de `establish` (crate core).
+        let inc = grant.incarnation();
         shard
             .establish_incarnation(grant)
             .map_err(|e| StorageError::Corrupt(format!("shard {shard_id}: incarnation non établie ({e:?})")))?;
