@@ -8,7 +8,7 @@ use super::*;
 fn c4_carrier_is_closed_once() {
     let before = OUT_ABANDONED_QUEUED.load(Ordering::SeqCst);
     let c = OutCarrier(Some(OutMsg::Frame(Response::Pong.to_frame(0, 1))));
-    let _f = c.into_frame();
+    let _f = c.into_parts();
     assert_eq!(OUT_ABANDONED_QUEUED.load(Ordering::SeqCst), before, "clôturé : pas d'abandon");
     drop(OutCarrier(Some(OutMsg::Frame(Response::Pong.to_frame(0, 2)))));
     assert_eq!(OUT_ABANDONED_QUEUED.load(Ordering::SeqCst), before + 1, "détruit sans clôture : un abandon");
@@ -18,11 +18,11 @@ fn c4_carrier_is_closed_once() {
 #[test]
 fn c4_carry_abandon_is_recorded_once() {
     let before = OUT_ABANDONED_QUEUED.load(Ordering::SeqCst);
-    let mut c = Carry(Some(Response::Pong.to_frame(0, 1)));
+    let mut c = Carry(Some((Response::Pong.to_frame(0, 1), 0)));
     let _taken = c.0.take();
     drop(c);
     assert_eq!(OUT_ABANDONED_QUEUED.load(Ordering::SeqCst), before, "reprise : pas d'abandon");
-    drop(Carry(Some(Response::Pong.to_frame(0, 2))));
+    drop(Carry(Some((Response::Pong.to_frame(0, 2), 0))));
     assert_eq!(OUT_ABANDONED_QUEUED.load(Ordering::SeqCst), before + 1);
 }
 
@@ -49,6 +49,8 @@ fn c4_push_on_closed_channel_disposes_carrier_once_and_restores_depth() {
     use std::sync::atomic::AtomicUsize;
     let queue = Arc::new(OutQueue {
         depth: AtomicUsize::new(0),
+        bytes: AtomicUsize::new(0),
+        byte_limit: usize::MAX,
         closed: std::sync::atomic::AtomicBool::new(false),
         limit: 8,
         mu: Mutex::new(()),
@@ -61,7 +63,7 @@ fn c4_push_on_closed_channel_disposes_carrier_once_and_restores_depth() {
     assert_eq!(OUT_ABANDONED_QUEUED.load(Ordering::SeqCst), before, "transfert nominal : pas d'abandon");
     assert_eq!(queue.depth.load(Ordering::SeqCst), 1);
     let c = rx.recv().unwrap();
-    let _f = c.into_frame();
+    let _f = c.into_parts();
     drop(rx);
     assert!(out.send(Response::Pong.to_frame(0, 2)).is_err());
     assert_eq!(OUT_ABANDONED_QUEUED.load(Ordering::SeqCst), before + 1, "canal fermé : une disposition d'abandon");
