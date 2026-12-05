@@ -443,7 +443,50 @@ fn peer_gone(fd: i32) -> bool {
     unsafe { poll(&mut p, 1, 0) > 0 && p.revents & (POLLRDHUP | POLLERR_HUP) != 0 }
 }
 
-#[cfg(not(target_os = "linux"))]
+#[cfg(target_os = "macos")]
+fn peer_gone(fd: i32) -> bool {
+    // Pas de POLLRDHUP sous macOS (`POLLHUP` n'apparaît qu'à la fermeture dans les deux sens) : `EVFILT_READ` signale `EV_EOF`
+    // dès que le pair a fermé son émission, même quand des octets non lus le précèdent. Aucune donnée n'est lue ; kqueue
+    // éphémère, uniquement sur le chemin « fenêtre pleine » (une fois par tranche de 50 ms).
+    #[repr(C)]
+    struct KEvent {
+        ident: usize,
+        filter: i16,
+        flags: u16,
+        fflags: u32,
+        data: isize,
+        udata: *mut std::ffi::c_void,
+    }
+    #[repr(C)]
+    struct TimeSpec {
+        sec: i64,
+        nsec: i64,
+    }
+    extern "C" {
+        fn kqueue() -> i32;
+        fn kevent(kq: i32, ch: *const KEvent, nch: i32, out: *mut KEvent, nout: i32, to: *const TimeSpec) -> i32;
+        fn close(fd: i32) -> i32;
+    }
+    const EVFILT_READ: i16 = -1;
+    const EV_ADD: u16 = 0x1;
+    const EV_ONESHOT: u16 = 0x10;
+    const EV_ERROR: u16 = 0x4000;
+    const EV_EOF: u16 = 0x8000;
+    unsafe {
+        let kq = kqueue();
+        if kq < 0 {
+            return false;
+        }
+        let ch = KEvent { ident: fd as usize, filter: EVFILT_READ, flags: EV_ADD | EV_ONESHOT, fflags: 0, data: 0, udata: std::ptr::null_mut() };
+        let mut out = KEvent { ident: 0, filter: 0, flags: 0, fflags: 0, data: 0, udata: std::ptr::null_mut() };
+        let to = TimeSpec { sec: 0, nsec: 0 };
+        let n = kevent(kq, &ch, 1, &mut out, 1, &to);
+        close(kq);
+        n > 0 && out.flags & EV_ERROR == 0 && out.flags & EV_EOF != 0
+    }
+}
+
+#[cfg(not(any(target_os = "linux", target_os = "macos")))]
 fn peer_gone(_fd: i32) -> bool {
     false
 }

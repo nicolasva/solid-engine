@@ -4710,6 +4710,9 @@ fn shard_thread(
     // à un unwind de `shard_loop`. Le catch ne prouve pas la cohérence de l'état métier : le shard défaillant ne reprend jamais.
     let mut pending = Pending::new();
     let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| shard_loop(id, &cfg, rx.as_ref().expect("rx"), &notifier, &mut shard, &mut durable, &mut pending, &busy)));
+    // Propriétaire sorti (arrêt ou panique) : l'estampille ne doit pas survivre, sinon un shard mort passerait pour « occupé »
+    // et masquerait l'erreur terminale `shard_gone` aux balayages.
+    busy.store(0, Ordering::Relaxed);
     let panicked = outcome.is_err();
     if let Err(payload) = outcome {
         // Commandes déjà en file : refusées, chacune isolée. Puis fermeture des admissions (plus de consommateur : `shard_gone`).
