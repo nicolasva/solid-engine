@@ -78,9 +78,10 @@ fn is_incompat<T>(r: &std::result::Result<T, StorageError>) -> bool {
 
 /// Refus sous `small`, sans effet sur le répertoire, puis récupération et payload intact sous `big`.
 fn refuse_then_recover(d: &Dir, small: Arc<Config>, big: Arc<Config>, ids: &[(u128, usize)]) {
+    let auth = solid_engine_core::incarnation::DirAuthority::acquire(&d.0).unwrap();
     let before = d.image();
     for durable in [false, true] {
-        let r = if durable { recover_shard_durable(&d.0, 0, small.clone()) } else { recover_shard(&d.0, 0, small.clone()) };
+        let r = if durable { recover_shard_durable(&auth, &d.0, 0, small.clone()) } else { recover_shard(&d.0, 0, small.clone()) };
         assert!(is_incompat(&r), "durable={durable} : ConfigIncompatible attendu, obtenu {:?}", r.as_ref().err());
         let msg = r.err().unwrap().to_string();
         assert!(msg.contains("not corrupt") && msg.contains("limits.max_payload_bytes"), "{msg}");

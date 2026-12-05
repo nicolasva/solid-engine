@@ -3,7 +3,9 @@
 //! `fencing_token = incarnation << 32 | compteur32`. Une incarnation vaut au moins 1 : 0 est réservé aux tokens
 //! historiques (valeurs < 2^32). Aucune fonction ici ne fait d'E/S durable ; seul `memory_epoch` lit l'aléa du système.
 
+use std::fs::{self, File, OpenOptions};
 use std::io::Read;
+use std::path::{Path, PathBuf};
 
 pub mod file;
 
@@ -59,6 +61,32 @@ pub enum GrantError {
     AdmissionsOpen,
     /// Autorité non durable (Memory) présentée à un shard configuré Balanced ou Strict.
     NotDurable,
+    /// L'incarnation du grant n'est pas strictement supérieure aux tokens déjà présents dans l'état du shard (G3-b2-R1, provenance).
+    NotAboveState,
+}
+
+/// Capacité d'exclusivité sur un répertoire de données (G3-b2-R1) : détient le verrou `LOCK` tant qu'elle vit.
+/// Seule `acquire` la construit ; elle ne se clone pas. `file::establish` l'exige : établir une incarnation durable suppose
+/// donc d'avoir réellement obtenu l'exclusivité du stockage concerné, et seulement sous la racine verrouillée.
+/// Ce n'est pas une barrière contre un acteur disposant déjà d'un accès en écriture au système de fichiers.
+#[derive(Debug)]
+pub struct DirAuthority {
+    root: PathBuf,
+    _lock: File,
+}
+
+impl DirAuthority {
+    pub fn acquire(root: &Path) -> std::io::Result<Self> {
+        fs::create_dir_all(root)?;
+        let file = OpenOptions::new().create(true).truncate(false).write(true).open(root.join("LOCK"))?;
+        file.try_lock()
+            .map_err(|_| std::io::Error::new(std::io::ErrorKind::WouldBlock, "data directory is locked by another process"))?;
+        Ok(Self { root: root.canonicalize()?, _lock: file })
+    }
+
+    pub fn root(&self) -> &Path {
+        &self.root
+    }
 }
 
 /// Droit unique d'établir l'incarnation d'un shard. Ni `Clone` ni `Copy` : consommé par `Shard::establish_incarnation`.

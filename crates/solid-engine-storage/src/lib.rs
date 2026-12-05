@@ -175,7 +175,14 @@ fn diag_prepare_dir(dir: &Path) -> Result<(), StorageError> {
 
 /// Verrou exclusif du répertoire de données + vérification du nombre de shards.
 pub struct DataDirLock {
-    _file: File,
+    auth: Arc<solid_engine_core::incarnation::DirAuthority>,
+}
+
+impl DataDirLock {
+    /// Capacité d'exclusivité requise pour établir une incarnation durable ; partager le `Arc` prolonge le verrou.
+    pub fn authority(&self) -> Arc<solid_engine_core::incarnation::DirAuthority> {
+        self.auth.clone()
+    }
 }
 
 pub fn lock_data_dir(dir: &Path, shard_count: usize) -> Result<DataDirLock, StorageError> {
@@ -187,11 +194,7 @@ pub fn lock_data_dir(dir: &Path, shard_count: usize) -> Result<DataDirLock, Stor
             "data directory was produced by a diagnostic run (DIAG_NO_DURABILITY) and must not be reused",
         )));
     }
-    fs::create_dir_all(dir)?;
-    let file = OpenOptions::new().create(true).truncate(false).write(true).open(dir.join("LOCK"))?;
-    file.try_lock().map_err(|_| {
-        StorageError::Io(io::Error::new(io::ErrorKind::WouldBlock, "data directory is locked by another process"))
-    })?;
+    let auth = solid_engine_core::incarnation::DirAuthority::acquire(dir)?;
     let meta = dir.join("META");
     let expected = format!("format={FORMAT_VERSION}\nshards={shard_count}\n");
     match fs::read_to_string(&meta) {
@@ -209,7 +212,7 @@ pub fn lock_data_dir(dir: &Path, shard_count: usize) -> Result<DataDirLock, Stor
         }
         Err(e) => return Err(e.into()),
     }
-    Ok(DataDirLock { _file: file })
+    Ok(DataDirLock { auth: Arc::new(auth) })
 }
 
 fn sync_dir(dir: &Path) -> io::Result<()> {
@@ -1941,7 +1944,7 @@ pub(crate) fn recover_shard_with(
     decode_fallback: bool,
     skip_unneeded: bool,
 ) -> Result<(Shard, Wal), StorageError> {
-    recover_shard_impl(dir, shard_id, cfg, now, decode_fallback, skip_unneeded, false, None)
+    recover_shard_impl(dir, shard_id, cfg, now, decode_fallback, skip_unneeded, None, None)
 }
 
 /// Comme `recover_shard_at`, avec un validateur de références Exact (registre CHANNELS déjà ouvert).
@@ -1953,21 +1956,32 @@ pub fn recover_shard_exact_at(
     validator: ExactValidator,
 ) -> Result<(Shard, Wal), StorageError> {
     let two_generations = retain_generations_from_env()? >= 2;
-    recover_shard_impl(dir, shard_id, cfg, now, two_generations, two_generations && !test_skip_disabled(), false, Some(validator))
+    recover_shard_impl(dir, shard_id, cfg, now, two_generations, two_generations && !test_skip_disabled(), None, Some(validator))
 }
 
 /// Comme `recover_shard_durable`, avec un validateur de références Exact.
-pub fn recover_shard_durable_exact(dir: &Path, shard_id: u16, cfg: Arc<Config>, validator: ExactValidator) -> Result<(Shard, Wal), StorageError> {
+pub fn recover_shard_durable_exact(
+    auth: &solid_engine_core::incarnation::DirAuthority,
+    dir: &Path,
+    shard_id: u16,
+    cfg: Arc<Config>,
+    validator: ExactValidator,
+) -> Result<(Shard, Wal), StorageError> {
     let two_generations = retain_generations_from_env()? >= 2;
-    recover_shard_impl(dir, shard_id, cfg, solid_engine_core::now_ms(), two_generations, two_generations && !test_skip_disabled(), true, Some(validator))
+    recover_shard_impl(dir, shard_id, cfg, solid_engine_core::now_ms(), two_generations, two_generations && !test_skip_disabled(), Some(auth), Some(validator))
 }
 
 /// Chemin du moteur (AD-5) : comme `recover_shard`, mais établit durablement l'incarnation du shard (fichier
 /// `INCARNATION`) après la lecture de l'état et avant toute écriture de récupération. Le shard retourné porte une
 /// incarnation >= 1 ; toute erreur laisse le shard fermé.
-pub fn recover_shard_durable(dir: &Path, shard_id: u16, cfg: Arc<Config>) -> Result<(Shard, Wal), StorageError> {
+pub fn recover_shard_durable(
+    auth: &solid_engine_core::incarnation::DirAuthority,
+    dir: &Path,
+    shard_id: u16,
+    cfg: Arc<Config>,
+) -> Result<(Shard, Wal), StorageError> {
     let two_generations = retain_generations_from_env()? >= 2;
-    recover_shard_impl(dir, shard_id, cfg, solid_engine_core::now_ms(), two_generations, two_generations && !test_skip_disabled(), true, None)
+    recover_shard_impl(dir, shard_id, cfg, solid_engine_core::now_ms(), two_generations, two_generations && !test_skip_disabled(), Some(auth), None)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1978,7 +1992,7 @@ fn recover_shard_impl(
     now: u64,
     decode_fallback: bool,
     skip_unneeded: bool,
-    establish_incarnation: bool,
+    authority: Option<&solid_engine_core::incarnation::DirAuthority>,
     exact_validator: Option<ExactValidator>,
 ) -> Result<(Shard, Wal), StorageError> {
     fs::create_dir_all(dir)?;
@@ -2100,9 +2114,8 @@ fn recover_shard_impl(
 
     // AD-5 / E.3 : l'état est lu et validé ; l'incarnation est établie durablement avant la moindre écriture de
     // récupération (nettoyage des .tmp, réparation de queue, ouverture du WAL, invalidation des réservations).
-    if establish_incarnation {
-        let ev = incarnation::Evidence { had_state: expected > 1, max_fence_inc: shard.max_fence_incarnation() };
-        let (grant, origin) = incarnation::establish(dir, shard_id, &ev).map_err(|e| match e {
+    if let Some(auth) = authority {
+        let (grant, origin) = incarnation::establish(auth, dir, &shard).map_err(|e| match e {
             incarnation::EstablishError::Io(e) => StorageError::Io(e),
             incarnation::EstablishError::Corrupt(m) => StorageError::Corrupt(m),
         })?;
