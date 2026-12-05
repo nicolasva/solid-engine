@@ -48,9 +48,71 @@ pub fn epoch_from_random(r_inc: u64, r_res: u64) -> (u32, u64) {
     (inc, base)
 }
 
+/// Refus d'établissement d'incarnation (G3-a2, D1124/D1125).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum GrantError {
+    Zero,
+    ShardMismatch,
+    AlreadyEstablished,
+    AdmissionsOpen,
+}
+
+/// Droit unique d'établir l'incarnation d'un shard. Ni `Clone` ni `Copy` : consommé par `Shard::establish_incarnation`.
+/// Lié à un shard et à une incarnation >= 1. Constructeurs :
+/// - `memory` : dans ce crate seulement (tirage système, aucune persistance) ;
+/// - `issue_after_durable_proof` : appelé par le seul crate de stockage, APRÈS la publication durable de la preuve.
+///   Rust n'a pas de visibilité « crate ami » : ce constructeur est public mais caché ; les sites d'appel autorisés sont
+///   verrouillés par le test `grant_issue_sites_are_whitelisted` (convention vérifiée, non preuve de type).
+#[derive(Debug)]
+pub struct IncarnationGrant {
+    shard: u16,
+    inc: u32,
+    durable: bool,
+}
+
+impl IncarnationGrant {
+    pub fn shard(&self) -> u16 {
+        self.shard
+    }
+    pub fn incarnation(&self) -> u32 {
+        self.inc
+    }
+    pub fn is_durable(&self) -> bool {
+        self.durable
+    }
+
+    /// Memory (AD-5) : tirage unique ; renvoie aussi la base du compteur de réservation. Une erreur système est retournée.
+    pub fn memory(shard: u16) -> std::io::Result<(Self, u64)> {
+        let (inc, base) = memory_epoch()?;
+        Ok((Self { shard, inc, durable: false }, base))
+    }
+
+    /// Autorité durable : à appeler uniquement après `establish` (preuve synchronisée). 0 est refusé.
+    #[doc(hidden)]
+    pub fn issue_after_durable_proof(shard: u16, inc: u32) -> Result<Self, GrantError> {
+        if inc == 0 {
+            return Err(GrantError::Zero);
+        }
+        Ok(Self { shard, inc, durable: true })
+    }
+
+    /// Support de test uniquement (feature `test-support`, absente des builds ordinaires).
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn for_test(shard: u16, inc: u32) -> Self {
+        Self { shard, inc, durable: false }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn grant_binding_and_zero() {
+        assert_eq!(IncarnationGrant::issue_after_durable_proof(3, 0).unwrap_err(), GrantError::Zero);
+        let g = IncarnationGrant::issue_after_durable_proof(3, 7).unwrap();
+        assert_eq!((g.shard(), g.incarnation(), g.is_durable()), (3, 7, true));
+    }
 
     #[test]
     fn fence_rules() {

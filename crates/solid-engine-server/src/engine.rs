@@ -4367,10 +4367,10 @@ fn open_shard(
     let storage = &cfg.storage;
     if storage.durability == Durability::Memory {
         // AD-5 (Memory) : identité de démarrage tirée une seule fois par shard ; échec = shard fermé.
-        let (inc, base) = solid_engine_core::incarnation::memory_epoch()
+        let (grant, base) = solid_engine_core::incarnation::IncarnationGrant::memory(id as u16)
             .map_err(|e| format!("shard {id}: tirage de l'identité de démarrage impossible : {e}"))?;
         let mut shard = Shard::new(id as u16, cfg.clone());
-        shard.set_incarnation(inc);
+        shard.establish_incarnation(grant).map_err(|e| format!("shard {id}: incarnation non établie ({e:?})"))?;
         shard.seed_reservation_counter(base);
         return Ok((shard, None));
     }
