@@ -26,5 +26,7 @@ diag-publish = []
 [target.'cfg(loom)'.dependencies]
 loom = "0.7"
 
+[dev-dependencies]
+solid-engine-core = { path = "../solid-engine-core", default-features = false, features = ["test-support"] }
 [lints.rust]
 unexpected_cfgs = { level = "warn", check-cfg = ['cfg(loom)'] }

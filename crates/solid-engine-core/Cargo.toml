@@ -19,4 +19,9 @@ dense-done = []
 # Validation uniquement (désactivée par défaut) : permet de supprimer volontairement les réveils de donneur.
 test-hooks = []
 slot64 = []
+# Validation uniquement (désactivée par défaut, jamais en build ordinaire) : expose `Shard::set_incarnation` et `IncarnationGrant::for_test`.
+test-support = []
 split-done = ["dense-done"]
+
+[dev-dependencies]
+solid-engine-core = { path = ".", default-features = false, features = ["test-support"] }

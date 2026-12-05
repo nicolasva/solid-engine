@@ -191,6 +191,8 @@ pub struct Shard {
     /// C2.1 : faux pour un shard issu de `recover_shard` (état reconstruit, sans incarnation établie) : les opérations
     /// worker sont refusées avant tout effet jusqu'à `set_incarnation`.
     recovered_only: bool,
+    /// Vrai dès qu'un jeton de fencing a été émis : l'incarnation ne peut plus être établie (G3-a2).
+    fence_issued: bool,
     rng: u64,
     counters: Stats,
     became_ready: bool,
@@ -254,6 +256,7 @@ impl Shard {
             next_reservation: 1,
             incarnation: 0,
             recovered_only: false,
+            fence_issued: false,
             rng: 0x9E37_79B9_7F4A_7C15 ^ ((id as u64 + 1) << 32) ^ now_ms(),
             counters: Stats::default(),
             became_ready: false,
@@ -265,8 +268,29 @@ impl Shard {
         }
     }
 
-    /// AD-5 : fixe l'incarnation (>= 1). À appeler une fois, après la preuve d'établissement (durable) ou le tirage
-    /// Memory, avant toute admission.
+    /// AD-5 (G3-a2) : établit l'incarnation en consommant un `IncarnationGrant` lié à ce shard. Transition unique 0 → n :
+    /// refusée si le shard a déjà une incarnation ou si un jeton de fencing a déjà été émis (admissions ouvertes).
+    pub fn establish_incarnation(&mut self, grant: crate::incarnation::IncarnationGrant) -> std::result::Result<(), crate::incarnation::GrantError> {
+        use crate::incarnation::GrantError;
+        if grant.shard() != self.id {
+            return Err(GrantError::ShardMismatch);
+        }
+        if grant.incarnation() == 0 {
+            return Err(GrantError::Zero);
+        }
+        if self.incarnation != 0 {
+            return Err(GrantError::AlreadyEstablished);
+        }
+        if self.fence_issued {
+            return Err(GrantError::AdmissionsOpen);
+        }
+        self.incarnation = grant.incarnation();
+        self.recovered_only = false;
+        Ok(())
+    }
+
+    /// Historique (tests uniquement, feature `test-support` absente des builds ordinaires) : fixe l'incarnation sans jeton.
+    #[cfg(any(test, feature = "test-support"))]
     pub fn set_incarnation(&mut self, inc: u32) {
         assert!(inc >= 1, "incarnation 0 réservée aux tokens historiques");
         self.incarnation = inc;
@@ -853,6 +877,7 @@ impl Shard {
             self.make_ready(id);
             return Err(EngineError::not_executed(ErrorCode::Internal, "fencing_epoch_exhausted"));
         };
+        self.fence_issued = true;
         let reservation_id = ((self.id as u64) << 48) | self.next_reservation;
         let lease_deadline = now + lease_ms as u64;
         self.commit(Record::Claim { job_id: id, reservation_id, fencing_token, lease_deadline });
