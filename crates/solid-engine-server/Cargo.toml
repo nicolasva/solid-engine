@@ -182,6 +182,10 @@ name = "g3c_w8_concurrent_composition"
 required-features = ["spsc-test-hooks"]
 
 [[test]]
+name = "g3c_t4_shutdown_trace"
+required-features = ["spsc-test-hooks", "wal-fault-injection"]
+
+[[test]]
 name = "c25b_f6_f7_witnesses"
 required-features = ["wal-fault-injection"]
 
