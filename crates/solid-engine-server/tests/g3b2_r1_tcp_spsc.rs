@@ -1,0 +1,326 @@
+//! G3-b2-R1 / D1302 (D1382–D1386) : qualification TCP réelle de l'intégration SPSC. Linux uniquement (réacteurs epoll ; hors Linux
+//! `SOLID_ENGINE_SPSC=1` est ignoré). À exécuter avec `--test-threads=1` (environnement et journaux globaux au processus) :
+//! `G3B2_TCP_MODE=on|off cargo test -p solid-engine-server --features spsc-test-hooks --test g3b2_r1_tcp_spsc -- --test-threads=1 --nocapture`
+#![cfg(target_os = "linux")]
+mod g3b2_tcp_common;
+use g3b2_tcp_common::*;
+use solid_engine_core::config::Durability;
+use solid_engine_core::*;
+use solid_engine_protocol::{Request, Response};
+use solid_engine_server::engine::{spsc_hooks as h, spsc_stats};
+use std::time::Duration;
+
+fn rsv(j: &ClaimedJob) -> Reservation {
+    Reservation { job_id: j.job_id, reservation_id: j.reservation_id, fencing_token: j.fencing_token }
+}
+
+/// D1383 : chacune des cinq commandes éligibles, individuellement, via TCP.
+#[test]
+fn d1383_five_eligible_commands_take_the_expected_path() {
+    let _g = serial();
+    let on = spsc_on();
+    let server = start(1, Durability::Memory, None);
+    let before = spsc_stats::snapshot();
+    let mut c = Conn::new(&server);
+    let id = 5001u128;
+
+    let (r, t0, t1) = c.call(1, &Request::PushJob(pr(id, 1, b"")));
+    let Response::Push(out) = r else { panic!("{r:?}") };
+    assert_eq!(out.job_id, id);
+    println!("D1383 {}", assert_path("PushJob", K_PUSH, id, t0, t1, on));
+
+    let (r, t0, t1) = c.call(2, &Request::ClaimNextJob { channel_id: 1, lease_ms: 60_000, wait_ms: 0 });
+    let Response::Claim(Some(job)) = r else { panic!("{r:?}") };
+    assert_eq!((job.job_id, job.fencing_token > 0, job.attempts, job.payload.len()), (id, true, 1, 12));
+    println!("D1383 {}", assert_path("ClaimNextJob(premier)", K_CLAIM, 1, t0, t1, on));
+
+    let (r, t0, t1) = c.call(3, &Request::ExtendLease { reservation: rsv(&job), lease_ms: 120_000 });
+    let Response::ExtendLease { lease_deadline } = r else { panic!("{r:?}") };
+    assert!(lease_deadline > job.lease_deadline, "le bail est effectivement prolongé");
+    println!("D1383 {}", assert_path("ExtendLease", K_EXTEND, id, t0, t1, on));
+
+    let (r, t0, t1) = c.call(4, &Request::NackJob { reservation: rsv(&job), kind: NackKind::Retry { delay_ms: Some(0) } });
+    assert_eq!(r, Response::Nack);
+    println!("D1383 {}", assert_path("NackJob", K_NACK, id, t0, t1, on));
+
+    let (r, _, _) = c.call(5, &Request::ClaimNextJob { channel_id: 1, lease_ms: 60_000, wait_ms: 0 });
+    let Response::Claim(Some(job2)) = r else { panic!("{r:?}") };
+    assert_eq!((job2.job_id, job2.attempts), (id, 2));
+    assert!(job2.fencing_token > job.fencing_token, "nouveau fencing token après Nack");
+    let (r, t0, t1) = c.call(6, &Request::AckJob(rsv(&job2)));
+    assert_eq!(r, Response::Ack);
+    println!("D1383 {}", assert_path("AckJob", K_ACK, id, t0, t1, on));
+
+    // Résultat métier final et ancienne réservation refusée.
+    let (r, ..) = c.call(7, &Request::GetJob { job_id: id });
+    let Response::Job(v) = r else { panic!("{r:?}") };
+    assert_eq!((v.state, v.attempts), (JobState::Completed, 2));
+    let (r, ..) = c.call(8, &Request::AckJob(rsv(&job)));
+    assert!(matches!(r, Response::Error(ref e) if e.code == ErrorCode::StaleReservation), "{r:?}");
+
+    let d = spsc_stats::snapshot();
+    let lanes = d[0] - before[0];
+    println!("D1383 mode={} commandes_SPSC={lanes} commandes_MPSC={}", if on { "ON" } else { "OFF" }, d[1] - before[1]);
+    // 5 commandes isolées + Claim n°2 + Ack périmé (refusé par le shard) = 7 commandes éligibles.
+    assert_eq!(lanes, if on { 7 } else { 0 }, "le trafic éligible passe par SPSC si et seulement si SPSC est activé");
+    server.shutdown();
+}
+
+/// D1384 : les commandes non éligibles restent MPSC (aucune publication dans une lane).
+#[test]
+fn d1384_non_eligible_commands_stay_mpsc() {
+    let _g = serial();
+    let on = spsc_on();
+    let server = start(1, Durability::Memory, None);
+    let mut c = Conn::new(&server);
+    let mut rid = 100;
+    let mut run = |c: &mut Conn, req: Request, kind: u8, id: u128, expect_shard_cmd: bool| {
+        rid += 1;
+        let (r, t0, t1) = c.call(rid, &req);
+        let evs = window(kind, id, t0, t1);
+        let lane = stage(&evs, STAGE_PUB_LANE).len();
+        let mbx = stage(&evs, STAGE_PUB_MAILBOX).len();
+        println!("D1384 {req:?} -> {:?} lane={lane} mailbox={mbx}", std::mem::discriminant(&r));
+        assert_eq!(lane, 0, "aucune publication SPSC pour une commande non éligible : {evs:?}");
+        if expect_shard_cmd {
+            assert!(mbx >= 1, "chemin MPSC démontré : {evs:?}");
+        }
+        r
+    };
+    let (_, ..) = c.call(1, &Request::PushJob(pr(6001, 1, b"")));
+    assert!(matches!(run(&mut c, Request::GetJob { job_id: 6001 }, K_GET, 6001, true), Response::Job(_)));
+    let (_, ..) = c.call(2, &Request::PushJob(pr(6002, 1, b"")));
+    assert_eq!(run(&mut c, Request::CancelJob { job_id: 6002 }, K_CANCEL, 6002, true), Response::Cancel);
+    assert!(matches!(run(&mut c, Request::GetQueueStats { channel_id: None }, K_STATS, 0, true), Response::Stats(_)));
+    assert!(matches!(run(&mut c, Request::PushBatch(vec![pr(6101, 1, b""), pr(6102, 1, b"")]), K_PUSH_BATCH, 0, true), Response::PushBatch(_)));
+    let r = run(&mut c, Request::ClaimBatch { channel_id: 1, lease_ms: 60_000, max: 10, wait_ms: 0 }, K_CLAIM_BATCH, 0, true);
+    let Response::ClaimBatch(js) = r else { panic!("{r:?}") };
+    assert_eq!(js.len(), 3, "6001 + 6101 + 6102 réservés par ClaimBatch (MPSC)");
+    let resv: Vec<Reservation> = js.iter().map(rsv).collect();
+    assert!(matches!(run(&mut c, Request::AckBatch(resv), h::K_ACK_BATCH, 0, true), Response::AckBatch(_)));
+    // Commandes de contrôle : traitées sans publication dans une lane.
+    assert_eq!(run(&mut c, Request::Ping, 0, 0, false), Response::Pong);
+    assert!(matches!(run(&mut c, Request::GetCapabilities, 0, 0, false), Response::Capabilities(_)));
+
+    // Continuation d'un Claim en attente : seul le premier Claim est éligible ; la suite ne publie plus dans la lane.
+    let mut waiter = Conn::new(&server);
+    let t0 = waiter.send(900, &Request::ClaimNextJob { channel_id: 7, lease_ms: 60_000, wait_ms: 3000 });
+    std::thread::sleep(Duration::from_millis(300));
+    assert!(waiter.recv(Duration::from_millis(50)).is_none(), "le Claim attend un job");
+    let (r, ..) = c.call(901, &Request::PushJob(pr(7001, 7, b"")));
+    assert!(matches!(r, Response::Push(_)));
+    let (rid_w, r, t1) = waiter.recv(Duration::from_secs(10)).expect("le waiter reçoit le job poussé");
+    assert_eq!(rid_w, 900);
+    let Response::Claim(Some(j)) = r else { panic!("{r:?}") };
+    assert_eq!(j.job_id, 7001);
+    let evs = window(K_CLAIM, 7, t0, t1);
+    let lane = stage(&evs, STAGE_PUB_LANE).len();
+    let mbx = stage(&evs, STAGE_PUB_MAILBOX).len();
+    let app_lane = stage(&evs, STAGE_APPLY).iter().filter(|e| e.src == h::SRC_LANE).count();
+    println!("D1384 Claim+continuation: publications lane={lane} mailbox={mbx} applications_lane={app_lane} événements={}", evs.len());
+    assert_eq!(lane, if on { 1 } else { 0 }, "seul le premier Claim est publié dans la lane");
+    assert_eq!(app_lane, if on { 1 } else { 0 }, "aucune continuation appliquée depuis la lane");
+    server.shutdown();
+}
+
+fn pipelined(c: &mut Conn, reqs: Vec<(u64, Request)>) -> Vec<(u64, Response, u64)> {
+    let n = reqs.len();
+    for (rid, r) in &reqs {
+        c.send(*rid, r);
+    }
+    let mut out: Vec<_> = (0..n).map(|_| c.recv(Duration::from_secs(10)).expect("réponse pipelinée")).collect();
+    out.sort_by_key(|(rid, ..)| *rid);
+    out
+}
+
+fn app_seq(kind: u8, id: u128, t0: u64, t1: u64) -> u64 {
+    let a = stage(&window(kind, id, t0, t1), STAGE_APPLY);
+    assert_eq!(a.len(), 1, "application unique de ({kind},{id})");
+    a[0].seq
+}
+
+/// D1385 : dépendances causales W-ORD, requêtes pipelinées (émises sans attendre la réponse précédente) d'une même connexion.
+#[test]
+fn d1385_word_pipelined_dependencies() {
+    let _g = serial();
+    let on = spsc_on();
+    let server = start(1, Durability::Memory, None);
+    let mut c = Conn::new(&server);
+    let n = 200u64;
+    let (mut v_get, mut v_cancel, mut v_batch, mut v_rev, mut v_order, mut inv_pipelined, mut incoherent) = (0, 0, 0, 0, 0, 0, 0);
+    for i in 0..n {
+        let ch = 100 + i as u16;
+        let t0 = h::tick();
+        let base = 10_000 + (i as u128) * 10;
+        // SPSC -> MPSC : Push puis Get, Push puis Cancel, Push puis ClaimBatch.
+        let r = pipelined(&mut c, vec![(1, Request::PushJob(pr(base, ch, b""))), (2, Request::GetJob { job_id: base })]);
+        v_get += !matches!(r[1].1, Response::Job(_)) as u32;
+        let r = pipelined(&mut c, vec![(3, Request::PushJob(pr(base + 1, ch, b""))), (4, Request::CancelJob { job_id: base + 1 })]);
+        v_cancel += (r[1].1 != Response::Cancel) as u32;
+        let r = pipelined(&mut c, vec![(5, Request::PushJob(pr(base + 2, ch, b""))), (6, Request::ClaimBatch { channel_id: ch, lease_ms: 60_000, max: 10, wait_ms: 0 })]);
+        match &r[1].1 {
+            Response::ClaimBatch(js) if js.iter().any(|j| j.job_id == base + 2) => {}
+            _ => v_batch += 1,
+        }
+        let t1 = h::tick();
+        // Ordre réel d'application sur le shard (journal), indépendant des réponses.
+        let (ap, ag) = (app_seq(K_PUSH, base, t0, t1), app_seq(K_GET, base, t0, t1));
+        let (ap1, ac1) = (app_seq(K_PUSH, base + 1, t0, t1), app_seq(K_CANCEL, base + 1, t0, t1));
+        v_order += (ap > ag) as u32 + (ap1 > ac1) as u32;
+
+        // MPSC -> SPSC PIPELINÉ : Cancel (requête rare, exécutée sur un thread temporaire hors du réacteur) puis Push.
+        // Aucune garantie d'ordre d'exécution n'existe à ce niveau, SPSC activé ou non (mesure de base). On exige seulement
+        // la cohérence entre l'ordre d'application observé et les résultats rendus (aucune perte, aucune réponse contradictoire).
+        let (ta, id3) = (h::tick(), base + 3);
+        let r = pipelined(&mut c, vec![(7, Request::CancelJob { job_id: id3 }), (8, Request::PushJob(pr(id3, ch, b""))), (9, Request::GetJob { job_id: id3 })]);
+        let tb = h::tick();
+        let (ac, ap3) = (app_seq(K_CANCEL, id3, ta, tb), app_seq(K_PUSH, id3, ta, tb));
+        let push_first = ap3 < ac;
+        inv_pipelined += push_first as u32;
+        let cancel_ok = r[0].1 == Response::Cancel;
+        let cancel_nf = matches!(r[0].1, Response::Error(ref e) if e.code == ErrorCode::NotFound);
+        incoherent += (!(matches!(r[1].1, Response::Push(_)) && ((push_first && cancel_ok) || (!push_first && cancel_nf)))) as u32;
+
+        // MPSC -> SPSC émis APRÈS la réponse du Cancel : l'ordre est alors imposé par la causalité client.
+        let id4 = base + 4;
+        let (r, ..) = c.call(10, &Request::CancelJob { job_id: id4 });
+        v_rev += (!matches!(r, Response::Error(ref e) if e.code == ErrorCode::NotFound)) as u32;
+        let (r, ..) = c.call(11, &Request::PushJob(pr(id4, ch, b"")));
+        v_rev += (!matches!(r, Response::Push(_))) as u32;
+        let (r, ..) = c.call(12, &Request::GetJob { job_id: id4 });
+        v_rev += (!matches!(r, Response::Job(ref v) if v.state == JobState::Ready)) as u32;
+    }
+    println!("D1385 mode={} n={n} push->get={v_get} push->cancel={v_cancel} push->claimbatch={v_batch} mpsc->spsc(après réponse)={v_rev} ordre_application={v_order} pipeline_cancel_puis_push_inversés(base, non garanti)={inv_pipelined} incohérences={incoherent} stats={:?}", if on { "ON" } else { "OFF" }, spsc_stats::snapshot());
+    assert_eq!((v_get, v_cancel, v_batch, v_rev, v_order, incoherent), (0, 0, 0, 0, 0, 0));
+    server.shutdown();
+}
+
+/// D1385 : dépendances émises APRÈS réception de la réponse (Claim -> Ack / Nack / Extend), D2 interne au shard.
+#[test]
+fn d1385_word_response_gated_claim_then_ack_nack_extend() {
+    let _g = serial();
+    let on = spsc_on();
+    let server = start(1, Durability::Memory, None);
+    let mut c = Conn::new(&server);
+    let mut viol = 0;
+    for i in 0..300u64 {
+        let id = 50_000 + i as u128;
+        c.call(1, &Request::PushJob(pr(id, 3, b"")));
+        let (r, t0, _) = c.call(2, &Request::ClaimNextJob { channel_id: 3, lease_ms: 60_000, wait_ms: 0 });
+        let Response::Claim(Some(j)) = r else { panic!("{r:?}") };
+        let (kind, req) = match i % 3 {
+            0 => (K_ACK, Request::AckJob(rsv(&j))),
+            1 => (K_NACK, Request::NackJob { reservation: rsv(&j), kind: NackKind::Fail }),
+            _ => (K_EXTEND, Request::ExtendLease { reservation: rsv(&j), lease_ms: 90_000 }),
+        };
+        let (r, _, t1) = c.call(3, &req);
+        viol += matches!(r, Response::Error(_)) as u32;
+        let claim_app = app_seq(K_CLAIM, 3, t0, t1);
+        let dep_app = app_seq(kind, id, t0, t1);
+        viol += (claim_app > dep_app) as u32;
+        if kind == K_EXTEND {
+            c.call(4, &Request::AckJob(rsv(&j)));
+        }
+    }
+    println!("D1385 mode={} claim->(ack|nack|extend) violations={viol}", if on { "ON" } else { "OFF" });
+    assert_eq!(viol, 0);
+    server.shutdown();
+}
+
+/// D1385/D1386 : indépendance — aucun ordre global n'est exigé entre deux connexions ; chaque connexion garde son ordre propre.
+#[test]
+fn d1385_independent_producers_each_keep_their_own_order() {
+    let _g = serial();
+    let on = spsc_on();
+    let server = start(2, Durability::Memory, None);
+    let addr = server.tcp_addr().unwrap();
+    let viol = std::sync::atomic::AtomicU32::new(0);
+    std::thread::scope(|sc| {
+        for k in 0..4u128 {
+            let viol = &viol;
+            sc.spawn(move || {
+                let mut c = Conn { s: std::net::TcpStream::connect(addr).unwrap() };
+                for i in 0..150u128 {
+                    let id = 1_000_000 + k * 1000 + i;
+                    let r = pipelined(&mut c, vec![(1, Request::PushJob(pr(id, 9, &id.to_le_bytes()))), (2, Request::GetJob { job_id: id })]);
+                    if !matches!(r[1].1, Response::Job(_)) {
+                        viol.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                    }
+                }
+            });
+        }
+    });
+    let v = viol.load(std::sync::atomic::Ordering::SeqCst);
+    println!("D1385 mode={} 4 connexions x 150 push->get sur 2 shards : violations={v} stats={:?}", if on { "ON" } else { "OFF" }, spsc_stats::snapshot());
+    assert_eq!(v, 0);
+    server.shutdown();
+}
+
+fn wait_event(kind: u8, id: u128, st: u8, after: u64) -> u64 {
+    let end = std::time::Instant::now() + Duration::from_secs(10);
+    loop {
+        if let Some(e) = h::events().into_iter().find(|e| e.kind == kind && e.id == id && e.stage == st && e.seq > after) {
+            return e.seq;
+        }
+        assert!(std::time::Instant::now() < end, "événement attendu non observé (kind={kind}, id={id}, stage={st})");
+        std::thread::sleep(Duration::from_millis(1));
+    }
+}
+
+fn first(kind: u8, id: u128, st: u8, after: u64) -> u64 {
+    h::events().into_iter().find(|e| e.kind == kind && e.id == id && e.stage == st && e.seq > after).map_or(u64::MAX, |e| e.seq)
+}
+
+/// D1387 / D1392 : fenêtre déterministe (shard suspendu entre l'instantané des lanes et la lecture de la mailbox), atteinte par TCP réel.
+/// W1 (D2, MPSC -> SPSC, cible `mut_spsc_late_snapshot`) : Cancel(X) publié (mailbox) PUIS Push(X) publié (lane), même connexion.
+/// W2 (D2, SPSC -> MPSC, cible `mut_spsc_no_barrier`) : Push(Y) publié (lane) PUIS Get(Y) publié (mailbox), même connexion.
+/// L'ordre des publications est établi par le journal d'événements (et non par les réponses, impossibles pendant la suspension).
+#[test]
+fn d1387_d1392_tcp_window_d2_witness() {
+    let _g = serial();
+    if !spsc_on() {
+        println!("D1387 mode=OFF : fenêtre propre à SPSC, non applicable");
+        return;
+    }
+    let server = start(1, Durability::Memory, None);
+    let (x, y, neutral) = (4242u128, 4343u128, 7u128);
+    let mut a = Conn::new(&server);
+    let mut b = Conn::new(&server);
+
+    h::arm();
+    let ta = a.send(1, &Request::CancelJob { job_id: neutral });
+    h::wait_reached();
+
+    // W1
+    let t = b.send(10, &Request::CancelJob { job_id: x });
+    let p_cancel = wait_event(K_CANCEL, x, STAGE_PUB_MAILBOX, t);
+    b.send(11, &Request::PushJob(pr(x, 1, b"")));
+    let p_push = wait_event(K_PUSH, x, STAGE_PUB_LANE, p_cancel);
+    // W2
+    b.send(12, &Request::PushJob(pr(y, 2, b"")));
+    let p_pushy = wait_event(K_PUSH, y, STAGE_PUB_LANE, p_push);
+    b.send(13, &Request::GetJob { job_id: y });
+    let p_get = wait_event(K_GET, y, STAGE_PUB_MAILBOX, p_pushy);
+    println!("D1387 publications : Cancel(X)={p_cancel} < Push(X)={p_push} ; Push(Y)={p_pushy} < Get(Y)={p_get} ; le shard est suspendu (aucune application)");
+    assert!(first(K_CANCEL, x, STAGE_APPLY, t) == u64::MAX && first(K_PUSH, x, STAGE_APPLY, t) == u64::MAX, "aucune application pendant la suspension");
+    h::release();
+
+    let mut res = std::collections::HashMap::new();
+    for _ in 0..4 {
+        let (rid, r, _) = b.recv(Duration::from_secs(10)).expect("réponse");
+        res.insert(rid, r);
+    }
+    let (rn, _, _) = a.recv(Duration::from_secs(10)).unwrap();
+    assert_eq!(rn, 1);
+    let _ = ta;
+    let (ac, ap) = (first(K_CANCEL, x, STAGE_APPLY, t), first(K_PUSH, x, STAGE_APPLY, t));
+    let (apy, ag) = (first(K_PUSH, y, STAGE_APPLY, t), first(K_GET, y, STAGE_APPLY, t));
+    let w1 = ac < ap && matches!(res[&10], Response::Error(ref e) if e.code == ErrorCode::NotFound) && matches!(res[&11], Response::Push(_));
+    let w2 = apy < ag && matches!(res[&13], Response::Job(_));
+    println!("D1387 W1 (MPSC->SPSC) : application Cancel={ac} Push={ap} cancel={:?} => {}", res[&10], if w1 { "CONFORME" } else { "VIOLATION D2" });
+    println!("D1387 W2 (SPSC->MPSC) : application Push={apy} Get={ag} get={:?} => {}", res[&13], if w2 { "CONFORME" } else { "VIOLATION D2" });
+    assert!(w1, "VIOLATION D2 (W1) : Push(X) SPSC appliqué avant Cancel(X) MPSC publié antérieurement");
+    assert!(w2, "VIOLATION D2 (W2) : Get(Y) MPSC appliqué avant Push(Y) SPSC publié antérieurement");
+    drop((a, b));
+    server.shutdown();
+}

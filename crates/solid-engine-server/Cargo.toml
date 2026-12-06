@@ -147,3 +147,11 @@ required-features = ["spsc-test-hooks", "snapshot-fault-injection"]
 [[test]]
 name = "g3b2_r1_late_snapshot"
 required-features = ["spsc-test-hooks"]
+
+[[test]]
+name = "g3b2_r1_tcp_spsc"
+required-features = ["spsc-test-hooks"]
+
+[[test]]
+name = "g3b2_r1_tcp_spsc_safety"
+required-features = ["spsc-test-hooks"]

@@ -110,6 +110,11 @@ fn wi_p15_artificially_minored_state_with_operator_migration() {
             _ => "autre",
         };
         println!("WI-P15 {dur:?} CLASSE={class} ; INCARNATION écrite={written:?} ; jetons historiques max={hist_max}");
+        // D1380 : une incarnation persistée inférieure ou égale aux jetons historiques, ou une modification persistante suivie d'un refus, est interdite.
+        assert!(
+            written.map_or(true, |w| w > hist_max) && !(est.is_err() && written.is_some()),
+            "{dur:?} D1380 : incarnation incorrecte persistée (classe {class}, écrite={written:?}, historique max={hist_max})"
+        );
         let grant_inc = est.as_ref().ok().map(|(g, _)| g.incarnation());
         println!("WI-P15 {dur:?} grant émis={grant_inc:?} (n'ouvre que le shard fabriqué)");
 
