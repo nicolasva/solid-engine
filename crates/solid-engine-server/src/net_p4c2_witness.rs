@@ -15,6 +15,8 @@ fn queue(limit: usize, byte_limit: usize) -> Arc<OutQueue> {
         limit,
         mu: Mutex::new(()),
         cv: Condvar::new(),
+        need: Default::default(),
+        stats: Default::default(),
     })
 }
 

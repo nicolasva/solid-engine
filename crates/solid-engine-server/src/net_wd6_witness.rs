@@ -107,6 +107,8 @@ fn held_capacity_is_not_reallocated_until_released() {
         limit: 8192,
         mu: Mutex::new(()),
         cv: Condvar::new(),
+        need: Default::default(),
+        stats: Default::default(),
     });
     let out = Out(std::sync::mpsc::channel().0, q.clone());
     let a = out.try_reserve_up_to(16_457, 16_457).expect("1");
