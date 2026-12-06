@@ -3467,6 +3467,8 @@ pub(crate) struct Responsible {
     items: Pending,
     durable: bool,
     orphans: Arc<Orphans>,
+    #[cfg(feature = "wal-perf-stats")]
+    t_new: Instant,
 }
 
 thread_local! {
@@ -3476,7 +3478,13 @@ thread_local! {
 
 impl Responsible {
     fn new(items: Pending, orphans: Arc<Orphans>) -> Self {
-        Self { items, durable: false, orphans }
+        Self {
+            items,
+            durable: false,
+            orphans,
+            #[cfg(feature = "wal-perf-stats")]
+            t_new: Instant::now(),
+        }
     }
     /// À n'appeler qu'après un sync réussi couvrant le lot (preuve de durabilité acquise).
     fn mark_durable(&mut self) {
@@ -3915,6 +3923,111 @@ fn print_diag_counters(shards: usize, t0: Instant) {
     eprintln!("{d}");
 }
 
+/// D1643 : compteurs locaux bornés du chemin WAL (aucune allocation par événement, aucun registre global dynamique).
+/// Côté shard : atomiques par shard ; côté writer : état local au thread, publié (écriture unique, tampon de pile) dans
+/// `SOLID_ENGINE_WAL_STATS_FILE.<shard>` toutes les 8 groupes et avant de s'endormir (au plus 7 groupes non publiés à l'arrêt).
+#[cfg(feature = "wal-perf-stats")]
+pub(crate) mod wps {
+    use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
+    pub struct ShardSide {
+        pub commits: AtomicU64,
+        pub records: AtomicU64,
+        pub claims: AtomicU64,
+        pub appends: AtomicU64,
+        pub send_ns: AtomicU64,
+        pub send_max_ns: AtomicU64,
+        pub cap_wait_ns: AtomicU64,
+    }
+    impl ShardSide {
+        const fn new() -> Self {
+            Self {
+                commits: AtomicU64::new(0),
+                records: AtomicU64::new(0),
+                claims: AtomicU64::new(0),
+                appends: AtomicU64::new(0),
+                send_ns: AtomicU64::new(0),
+                send_max_ns: AtomicU64::new(0),
+                cap_wait_ns: AtomicU64::new(0),
+            }
+        }
+    }
+    pub static SHARDS: [ShardSide; 64] = [const { ShardSide::new() }; 64];
+    #[inline]
+    pub fn side(shard: usize) -> &'static ShardSide {
+        &SHARDS[shard.min(63)]
+    }
+    pub fn add(a: &AtomicU64, v: u64) {
+        a.fetch_add(v, Relaxed);
+    }
+    pub fn max(a: &AtomicU64, v: u64) {
+        a.fetch_max(v, Relaxed);
+    }
+
+    #[derive(Default)]
+    pub struct Writer {
+        pub groups: u64,
+        pub commits: u64,
+        pub records: u64,
+        pub claims: u64,
+        pub appends: u64,
+        pub carry_breaks: u64,
+        pub cap_breaks: u64,
+        pub sync_ok: u64,
+        pub sync_err: u64,
+        pub sync_ns: u64,
+        pub sync_max_ns: u64,
+        pub append_ns: u64,
+        pub qwait_ns: u64,
+        pub qwait_max_ns: u64,
+        pub a2d_ns: u64,
+        pub a2d_max_ns: u64,
+        pub d2a_ns: u64,
+        pub d2a_max_ns: u64,
+        pub resp: u64,
+        pub resp_max: u64,
+        pub depth_sum: u64,
+        pub depth_max: u64,
+        pub idle_ns: u64,
+        pub hist: [u64; 8],
+        pub recv_commits: u64,
+        pub since_dump: u64,
+    }
+    impl Writer {
+        pub fn bucket(n: usize) -> usize {
+            match n {
+                0 | 1 => 0,
+                2 => 1,
+                3..=4 => 2,
+                5..=8 => 3,
+                9..=16 => 4,
+                17..=32 => 5,
+                33..=128 => 6,
+                _ => 7,
+            }
+        }
+        /// Publie l'état : tampon de pile, un seul `write_at` (le fichier est réécrit, borné).
+        pub fn dump(&self, shard: usize, f: &std::fs::File) {
+            use std::io::Write;
+            use std::os::unix::fs::FileExt;
+            let s = side(shard);
+            let mut buf = [0u8; 1536];
+            let mut c = std::io::Cursor::new(&mut buf[..]);
+            let l = |a: &AtomicU64| a.load(Relaxed);
+            let _ = write!(
+                c,
+                "WALSTAT shard={shard} groups={} commits={} records={} claims={} appends={} carry_breaks={} cap_breaks={} sync_ok={} sync_err={} sync_ns={} sync_max_ns={} append_ns={} qwait_ns={} qwait_max_ns={} a2d_ns={} a2d_max_ns={} d2a_ns={} d2a_max_ns={} resp={} resp_max={} depth_sum={} depth_max={} idle_ns={} hist={},{},{},{},{},{},{},{} sh_commits={} sh_records={} sh_claims={} sh_appends={} sh_send_ns={} sh_send_max_ns={} sh_cap_wait_ns={}\n",
+                self.groups, self.commits, self.records, self.claims, self.appends, self.carry_breaks, self.cap_breaks, self.sync_ok, self.sync_err,
+                self.sync_ns, self.sync_max_ns, self.append_ns, self.qwait_ns, self.qwait_max_ns, self.a2d_ns, self.a2d_max_ns, self.d2a_ns,
+                self.d2a_max_ns, self.resp, self.resp_max, self.depth_sum, self.depth_max, self.idle_ns, self.hist[0], self.hist[1], self.hist[2],
+                self.hist[3], self.hist[4], self.hist[5], self.hist[6], self.hist[7], l(&s.commits), l(&s.records), l(&s.claims), l(&s.appends),
+                l(&s.send_ns), l(&s.send_max_ns), l(&s.cap_wait_ns)
+            );
+            let n = c.position() as usize;
+            let _ = f.write_at(&buf[..n], 0);
+        }
+    }
+}
+
 pub(crate) struct WalWriter {
     shard_id: usize,
     tx: Option<std::sync::mpsc::SyncSender<WalMsg>>,
@@ -4176,9 +4289,27 @@ impl WalWriter {
                 }
                 let mut tally =
                     crate::stats::Tally::default().with_cpu_role(crate::stats::C::CpuWalNs);
+                #[cfg(feature = "wal-perf-stats")]
+                let mut wps = wps::Writer::default();
+                #[cfg(feature = "wal-perf-stats")]
+                let wps_file = std::env::var("SOLID_ENGINE_WAL_STATS_FILE").ok().and_then(|f| {
+                    std::fs::OpenOptions::new().create(true).write(true).truncate(true).open(format!("{f}.{shard_id}")).ok()
+                });
+                #[cfg(feature = "wal-perf-stats")]
+                let mut wps_last = Instant::now();
                 loop {
                     let carry_none = carry.is_none();
                     let idle_from = (carry_none && diag_on()).then(Instant::now);
+                    #[cfg(feature = "wal-perf-stats")]
+                    let wps_t0 = Instant::now();
+                    #[cfg(feature = "wal-perf-stats")]
+                    if carry_none && wps.since_dump > 0 && wps_last.elapsed() > Duration::from_millis(2) {
+                        if let Some(f) = &wps_file {
+                            wps.dump(shard_id, f);
+                        }
+                        wps.since_dump = 0;
+                        wps_last = Instant::now();
+                    }
                     let msg = match carry.take() {
                         Some(m) => Ok(m),
                         None => match due {
@@ -4186,6 +4317,10 @@ impl WalWriter {
                             None => rx.recv().map_err(|_| RecvTimeoutError::Disconnected),
                         },
                     };
+                    #[cfg(feature = "wal-perf-stats")]
+                    if carry_none {
+                        wps.idle_ns += wps_t0.elapsed().as_nanos() as u64;
+                    }
                     if let Some(t) = idle_from {
                         let ns = t.elapsed().as_nanos() as u64;
                         diag_add(shard_id, 6, ns);
@@ -4211,6 +4346,10 @@ impl WalWriter {
                     }
                     match msg {
                         Ok(WalMsg::Append(records, credit)) => {
+                            #[cfg(feature = "wal-perf-stats")]
+                            {
+                                wps.appends += 1;
+                            }
                             if slot.lock().unwrap().is_none() {
                                 let t0 = wal_trace::on().then(Instant::now);
                                 let td = diag_on().then(Instant::now);
@@ -4259,6 +4398,22 @@ impl WalWriter {
                             }
                         }
                         Ok(WalMsg::Commit(records, pending, credit)) => {
+                            #[cfg(feature = "wal-perf-stats")]
+                            let wps_g0 = Instant::now();
+                            #[cfg(feature = "wal-perf-stats")]
+                            let mut wps_rec = records.len() as u64;
+                            #[cfg(feature = "wal-perf-stats")]
+                            let mut wps_clm = records.iter().filter(|r| matches!(r, solid_engine_core::record::Record::Claim { .. })).count() as u64;
+                            #[cfg(feature = "wal-perf-stats")]
+                            {
+                                wps.recv_commits += 1;
+                                let depth = wps::side(shard_id).commits.load(Ordering::Relaxed).saturating_sub(wps.recv_commits - 1);
+                                wps.depth_sum += depth;
+                                wps.depth_max = wps.depth_max.max(depth);
+                                let q = wps_g0.saturating_duration_since(pending.t_new).as_nanos() as u64;
+                                wps.qwait_ns += q;
+                                wps.qwait_max_ns = wps.qwait_max_ns.max(q);
+                            }
                             let mut batch: Vec<Responsible> = vec![pending];
                             // Crédits en attente du fsync : confirmés seulement si append et sync ont réussi.
                             let mut staged: Vec<(solid_engine_core::capacity::Credit, bool, u64)> = Vec::new();
@@ -4315,6 +4470,18 @@ impl WalWriter {
                                         if wal_trace::on() {
                                             wal_trace::received(r.len());
                                         }
+                                        #[cfg(feature = "wal-perf-stats")]
+                                        {
+                                            wps_rec += r.len() as u64;
+                                            wps_clm += r.iter().filter(|x| matches!(x, solid_engine_core::record::Record::Claim { .. })).count() as u64;
+                                            wps.recv_commits += 1;
+                                            let depth = wps::side(shard_id).commits.load(Ordering::Relaxed).saturating_sub(wps.recv_commits - 1);
+                                            wps.depth_sum += depth;
+                                            wps.depth_max = wps.depth_max.max(depth);
+                                            let q = Instant::now().saturating_duration_since(p.t_new).as_nanos() as u64;
+                                            wps.qwait_ns += q;
+                                            wps.qwait_max_ns = wps.qwait_max_ns.max(q);
+                                        }
                                         write(r, c, false);
                                         batch.push(p);
                                     }
@@ -4329,6 +4496,11 @@ impl WalWriter {
                                                 std::sync::atomic::Ordering::Relaxed,
                                             );
                                         }
+                                        #[cfg(feature = "wal-perf-stats")]
+                                        {
+                                            wps.appends += 1;
+                                            wps_rec += r.len() as u64;
+                                        }
                                         write(r, c, true);
                                         absorbed += 1;
                                     }
@@ -4338,6 +4510,10 @@ impl WalWriter {
                                             wal_trace::received(r.len());
                                         }
                                         carry = Some(other);
+                                        #[cfg(feature = "wal-perf-stats")]
+                                        {
+                                            wps.carry_breaks += 1;
+                                        }
                                         break;
                                     }
                                     Err(_) => break,
@@ -4351,7 +4527,30 @@ impl WalWriter {
                             if slot.lock().unwrap().is_none() {
                                 let t0 = wal_trace::on().then(Instant::now);
                                 let td = diag_on().then(Instant::now);
-                                if let Err(e) = wal.sync() {
+                                #[cfg(feature = "wal-perf-stats")]
+                                let wps_s0 = Instant::now();
+                                #[cfg(feature = "wal-perf-stats")]
+                                {
+                                    wps.append_ns += wps_s0.saturating_duration_since(wps_g0).as_nanos() as u64;
+                                }
+                                #[cfg(feature = "wal-perf-stats")]
+                                let wps_res = wal.sync();
+                                #[cfg(feature = "wal-perf-stats")]
+                                {
+                                    let ns = wps_s0.elapsed().as_nanos() as u64;
+                                    wps.sync_ns += ns;
+                                    wps.sync_max_ns = wps.sync_max_ns.max(ns);
+                                    if wps_res.is_ok() {
+                                        wps.sync_ok += 1;
+                                    } else {
+                                        wps.sync_err += 1;
+                                    }
+                                }
+                                #[cfg(feature = "wal-perf-stats")]
+                                let wps_sync_result = wps_res;
+                                #[cfg(not(feature = "wal-perf-stats"))]
+                                let wps_sync_result = wal.sync();
+                                if let Err(e) = wps_sync_result {
                                     if wal_observer::on() {
                                         wal_observer::sync_err(shard_id as u16);
                                     }
@@ -4398,7 +4597,45 @@ impl WalWriter {
                                     panic!("injected writer panic after durable sync, before release");
                                 }
                             }
+                            #[cfg(feature = "wal-perf-stats")]
+                            let wps_d = Instant::now();
+                            #[cfg(feature = "wal-perf-stats")]
+                            {
+                                let n = batch.len();
+                                for p in &batch {
+                                    let a = wps_d.saturating_duration_since(p.t_new).as_nanos() as u64;
+                                    wps.a2d_ns += a;
+                                    wps.a2d_max_ns = wps.a2d_max_ns.max(a);
+                                    let r = p.items.len() as u64;
+                                    wps.resp += r;
+                                    wps.resp_max = wps.resp_max.max(r);
+                                }
+                                wps.groups += 1;
+                                wps.commits += n as u64;
+                                wps.records += wps_rec;
+                                wps.claims += wps_clm;
+                                wps.hist[wps::Writer::bucket(n)] += 1;
+                                if n >= wal_batch_cap() {
+                                    wps.cap_breaks += 1;
+                                }
+                            }
+                            #[cfg(feature = "wal-perf-stats")]
+                            let wps_n = batch.len() as u64;
                             finalize_batch(batch, failure.as_ref());
+                            #[cfg(feature = "wal-perf-stats")]
+                            {
+                                let d = wps_d.elapsed().as_nanos() as u64;
+                                wps.d2a_ns += d * wps_n;
+                                wps.d2a_max_ns = wps.d2a_max_ns.max(d);
+                                wps.since_dump += 1;
+                                if wps.since_dump >= 8 {
+                                    if let Some(f) = &wps_file {
+                                        wps.dump(shard_id, f);
+                                    }
+                                    wps.since_dump = 0;
+                                    wps_last = Instant::now();
+                                }
+                            }
                         }
                         Ok(WalMsg::Snapshot(state, ticket)) if worker => {
                             snap_cnt(0);
@@ -4970,9 +5207,24 @@ pub(crate) fn flush(
                     *failed = Some(io_failure("WAL failure", e));
                 } else if d.mode == Durability::Strict || claim_durable {
                     if count > 0 {
+                        #[cfg(feature = "wal-perf-stats")]
+                        let wps_c0 = Instant::now();
                         if claim_durable {
                             w.wait_for_capacity();
                         }
+                        #[cfg(feature = "wal-perf-stats")]
+                        {
+                            let s = wps::side(w.shard_id);
+                            wps::add(&s.cap_wait_ns, wps_c0.elapsed().as_nanos() as u64);
+                            wps::add(&s.records, count);
+                            wps::add(
+                                &s.claims,
+                                records.iter().filter(|r| matches!(r, solid_engine_core::record::Record::Claim { .. })).count() as u64,
+                            );
+                            wps::add(&s.commits, 1);
+                        }
+                        #[cfg(feature = "wal-perf-stats")]
+                        let wps_s0 = Instant::now();
                         // Les réponses partent avec les enregistrements : le writer les libère après le fsync.
                         let t0 = wal_trace::on().then(Instant::now);
                         if t0.is_some() {
@@ -5006,6 +5258,13 @@ pub(crate) fn flush(
                         };
                         if !sent && obs_bytes > 0 {
                             wal_observer::dropped(shard.id(), obs_bytes, sid);
+                        }
+                        #[cfg(feature = "wal-perf-stats")]
+                        {
+                            let s = wps::side(w.shard_id);
+                            let ns = wps_s0.elapsed().as_nanos() as u64;
+                            wps::add(&s.send_ns, ns);
+                            wps::max(&s.send_max_ns, ns);
                         }
                         if let Some(t0) = t0 {
                             wal_trace::sent(t0.elapsed());

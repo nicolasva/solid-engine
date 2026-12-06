@@ -36,6 +36,8 @@ wal-fault-injection = ["solid-engine-storage/wal-fault-injection"]
 # G3-c (D1582) : API d'état de test du core (force_next_birth, force_idle_for_test, set_explicit_sync).
 test-state-hooks = ["solid-engine-core/test-state-hooks"]
 wal-diagnostics = ["solid-engine-storage/wal-diagnostics"]
+# D1643 : compteurs locaux bornés du chemin WAL (diagnostic de performance, jamais dans la release ordinaire).
+wal-perf-stats = []
 diag-publish = ["solid-engine-storage/diag-publish"]
 # Compteurs de qualification SPSC (G3-b2, D1193) : absents des builds ordinaires.
 spsc-stats = []
