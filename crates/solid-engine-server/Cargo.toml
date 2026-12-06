@@ -170,6 +170,10 @@ name = "c24c3_ad4_exact"
 required-features = ["wal-fault-injection"]
 
 [[test]]
+name = "g3c_w6_ad4"
+required-features = ["wal-fault-injection"]
+
+[[test]]
 name = "c25b_f6_f7_witnesses"
 required-features = ["wal-fault-injection"]
 
