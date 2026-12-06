@@ -120,6 +120,29 @@ fn d1384_non_eligible_commands_stay_mpsc() {
     println!("D1384 Claim+continuation: publications lane={lane} mailbox={mbx} applications_lane={app_lane} événements={}", evs.len());
     assert_eq!(lane, if on { 1 } else { 0 }, "seul le premier Claim est publié dans la lane");
     assert_eq!(app_lane, if on { 1 } else { 0 }, "aucune continuation appliquée depuis la lane");
+
+    // D1461 : phases distinguées. Identité de la requête = file 7 exclusive à ce waiter + fenêtre [t0, t1] exacte (rid 900).
+    // Phase 1 (premier Claim, vide) : publication, consommation, application sur le chemin éligible.
+    // Phase 2 (continuation après attente) : publication mailbox, application mailbox, autorisation de la réponse.
+    let mut evs = evs;
+    evs.sort_by_key(|e| e.seq);
+    for e in &evs {
+        println!("D1461 rid=900 canal=7 seq={} stage={} src={} kind={}", e.seq, e.stage, e.src, e.kind);
+    }
+    let first = |st: u8, src: u8| evs.iter().find(|e| e.stage == st && e.src == src).map(|e| e.seq);
+    let mbx_pub = stage(&evs, STAGE_PUB_MAILBOX);
+    assert!(!mbx_pub.is_empty(), "la continuation publie dans la mailbox (MPSC) : {evs:?}");
+    let mbx_app = first(STAGE_APPLY, h::SRC_MAILBOX).expect("la continuation est appliquée depuis la mailbox");
+    let last_auth = evs.iter().filter(|e| e.stage == STAGE_AUTH).map(|e| e.seq).max().expect("autorisation de la réponse");
+    if on {
+        let (p1, a1) = (first(STAGE_PUB_LANE, 0), first(STAGE_APPLY, h::SRC_LANE));
+        let (p1, a1) = (p1.expect("premier Claim publié lane"), a1.expect("premier Claim appliqué lane"));
+        let p2 = mbx_pub.iter().map(|e| e.seq).min().unwrap();
+        assert!(t0 < p1 && p1 < a1, "phase 1 : publication lane puis application lane");
+        assert!(a1 < p2, "phase 2 postérieure à l'application du premier Claim (job 7001 non encore poussé ou balayage suivant)");
+        assert!(p2 < mbx_app && mbx_app < last_auth && last_auth < t1, "phase 2 : pub mailbox < application mailbox < autorisation < réception");
+        assert_eq!(stage(&evs, STAGE_PUB_LANE).len(), 1, "une seule publication lane pour cette requête, jamais la continuation");
+    }
     server.shutdown();
 }
 
@@ -192,6 +215,53 @@ fn d1385_word_pipelined_dependencies() {
     }
     println!("D1385 mode={} n={n} push->get={v_get} push->cancel={v_cancel} push->claimbatch={v_batch} mpsc->spsc(après réponse)={v_rev} ordre_application={v_order} pipeline_cancel_puis_push_inversés(base, non garanti)={inv_pipelined} incohérences={incoherent} stats={:?}", if on { "ON" } else { "OFF" }, spsc_stats::snapshot());
     assert_eq!((v_get, v_cancel, v_batch, v_rev, v_order, incoherent), (0, 0, 0, 0, 0, 0));
+    server.shutdown();
+}
+
+/// D1408 / R-G3B2-REACTOR-ORDER-1 : témoin DISTINCT de caractérisation (négatif) de l'inversion Cancel puis Push pipelinés sur une
+/// même connexion. Antérieure à SPSC (reproduite avec SPSC OFF) ; non qualifiée de régression, non qualifiée de conforme.
+/// Quatre ordres sont mesurés séparément : émission/réception TCP (ordre d'envoi du client, flux TCP unique), soumission
+/// (publication vers le shard), application (journal du shard), réponses (ordre d'arrivée chez le client).
+/// Le témoin échoue si la réponse contredit l'ordre d'application observé ; il exige que l'anomalie se manifeste
+/// (négatif) tant que le reactor n'est pas corrigé après arbitrage : un correctif devra le mettre à jour explicitement.
+#[test]
+fn d1408_r_g3b2_reactor_order_1_characterization() {
+    let _g = serial();
+    let on = spsc_on();
+    let server = start(1, Durability::Memory, None);
+    let mut c = Conn::new(&server);
+    let n = 200u64;
+    let (mut sub_inv, mut app_inv, mut resp_inv, mut incoherent) = (0, 0, 0, 0);
+    for i in 0..n {
+        let ch = 400 + i as u16;
+        let id = 70_000 + i as u128;
+        let t0 = h::tick();
+        c.send(1, &Request::CancelJob { job_id: id });
+        c.send(2, &Request::PushJob(pr(id, ch, b"")));
+        let (mut arrival, mut cancel_r, mut push_r) = (Vec::new(), None, None);
+        for _ in 0..2 {
+            let (rid, r, _) = c.recv(Duration::from_secs(10)).expect("réponse");
+            arrival.push(rid);
+            if rid == 1 { cancel_r = Some(r) } else { push_r = Some(r) }
+        }
+        let t1 = h::tick();
+        let evs = window(K_CANCEL, id, t0, t1).into_iter().chain(window(K_PUSH, id, t0, t1)).collect::<Vec<_>>();
+        let sub = |kind: u8| evs.iter().filter(|e| e.kind == kind && (e.stage == STAGE_PUB_LANE || e.stage == STAGE_PUB_MAILBOX)).map(|e| e.seq).min().expect("soumission");
+        let app = |kind: u8| evs.iter().filter(|e| e.kind == kind && e.stage == STAGE_APPLY).map(|e| e.seq).min().expect("application");
+        let (push_sub_first, push_app_first) = (sub(K_PUSH) < sub(K_CANCEL), app(K_PUSH) < app(K_CANCEL));
+        sub_inv += push_sub_first as u32;
+        app_inv += push_app_first as u32;
+        resp_inv += (arrival[0] == 2) as u32;
+        let cancel_ok = cancel_r == Some(Response::Cancel);
+        let cancel_nf = matches!(cancel_r, Some(Response::Error(ref e)) if e.code == ErrorCode::NotFound);
+        incoherent += (!(matches!(push_r, Some(Response::Push(_))) && ((push_app_first && cancel_ok) || (!push_app_first && cancel_nf)))) as u32;
+    }
+    println!(
+        "D1408 R-G3B2-REACTOR-ORDER-1 mode={} n={n} émission_client=Cancel→Push soumission_inversée(Push avant Cancel)={sub_inv} application_inversée={app_inv} réponses_Push_avant_Cancel={resp_inv} incohérences_réponse_vs_application={incoherent}",
+        if on { "ON" } else { "OFF" }
+    );
+    assert_eq!(incoherent, 0, "une réponse contredit l'ordre d'application réel");
+    assert!(sub_inv >= 1 && app_inv >= 1, "témoin négatif : l'inversion historique doit se manifester (sinon le reactor a changé : arbitrage)");
     server.shutdown();
 }
 

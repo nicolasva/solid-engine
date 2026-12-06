@@ -407,7 +407,40 @@ pub mod spsc_hooks {
     pub const STAGE_CONSUME: u8 = 3;
     pub const STAGE_APPLY: u8 = 4;
     pub const STAGE_AUTH: u8 = 5;
+    /// Refus de publication (lane pleine), enregistré avant le retour de l'erreur ; la commande n'est ni publiée ni appliquée.
+    pub const STAGE_FULL: u8 = 6;
     pub const EVENTS_CAP: usize = 65536;
+
+    const HOLD_SHARDS: usize = 64;
+    static CONS_HOLD: [AtomicBool; HOLD_SHARDS] = [const { AtomicBool::new(false) }; HOLD_SHARDS];
+    static CONS_HELD: [AtomicBool; HOLD_SHARDS] = [const { AtomicBool::new(false) }; HOLD_SHARDS];
+
+    /// D1411 : suspend (ou reprend) le thread consommateur du shard `shard` au début de son prochain tour.
+    /// Les lanes ne sont plus consommées ; ni capacités, ni admission réseau ne sont modifiées.
+    pub fn consumer_hold(shard: usize, on: bool) {
+        CONS_HOLD[shard].store(on, Ordering::SeqCst);
+    }
+
+    /// Bloque jusqu'à ce que le consommateur du shard soit effectivement suspendu.
+    pub fn consumer_wait_held(shard: usize) {
+        let t = Instant::now();
+        while !CONS_HELD[shard].load(Ordering::SeqCst) {
+            assert!(t.elapsed() < Duration::from_secs(10), "le consommateur du shard {shard} n'est jamais suspendu");
+            std::thread::sleep(Duration::from_millis(1));
+        }
+    }
+
+    pub(crate) fn consumer_gate(shard: usize) {
+        if shard < HOLD_SHARDS && CONS_HOLD[shard].load(Ordering::SeqCst) {
+            CONS_HELD[shard].store(true, Ordering::SeqCst);
+            let t = Instant::now();
+            while CONS_HOLD[shard].load(Ordering::SeqCst) {
+                assert!(t.elapsed() < Duration::from_secs(60), "suspension du consommateur jamais levée");
+                std::thread::sleep(Duration::from_micros(200));
+            }
+            CONS_HELD[shard].store(false, Ordering::SeqCst);
+        }
+    }
 
     static SEQ: AtomicU64 = AtomicU64::new(1);
     pub static EVENTS_OVERFLOW: AtomicU64 = AtomicU64::new(0);
@@ -5483,6 +5516,8 @@ fn shard_loop(id: usize, cfg: &Config, rx: &Receiver<Cmd>, lanes: &mut Option<sp
     let mut tally = crate::stats::Tally::default().with_cpu_role(crate::stats::C::CpuShardNs);
 
     loop {
+        #[cfg(feature = "spsc-test-hooks")]
+        spsc_hooks::consumer_gate(id);
         let now = now_ms();
         busy.store(mono_ms(), Ordering::Relaxed);
         // Après un fail-stop, plus aucune transition métier (expirations incluses) : elle ne pourrait pas être journalisée.
