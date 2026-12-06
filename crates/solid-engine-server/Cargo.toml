@@ -39,6 +39,10 @@ wal-diagnostics = ["solid-engine-storage/wal-diagnostics"]
 diag-publish = ["solid-engine-storage/diag-publish"]
 # Compteurs de qualification SPSC (G3-b2, D1193) : absents des builds ordinaires.
 spsc-stats = []
+# P4-c : diagnostic de l'attente de capacité de sortie (compteurs locaux par connexion, écrits dans SOLID_ENGINE_P4C_STATS_FILE) ; absent des builds ordinaires.
+p4c-wait-stats = []
+# Mutant de contrôle négatif : réintroduit l'ancienne condition de notification (seuil OUT_SLACK seul). Jamais activé hors des contrôles négatifs.
+mut_p4c_old_notify = ["p4c-wait-stats"]
 # G3-b2-R1 (D1355) : injection déterministe d'un échec de création de thread au démarrage ; absente des builds ordinaires.
 spawn-fault-injection = []
 spsc-test-hooks = ["spsc-stats"]

@@ -342,6 +342,71 @@ struct OutQueue {
     limit: usize,
     mu: Mutex<()>,
     cv: Condvar,
+    /// Octets attendus par l'unique demandeur bloqué dans `wait_reserve` (0 si aucun). Écrit sous `mu` avant le dernier test du
+    /// prédicat ; lu par les restitutions pour ne notifier que lorsque ce demandeur peut être admis.
+    need: std::sync::atomic::AtomicUsize,
+    #[cfg(any(test, feature = "p4c-wait-stats"))]
+    stats: WaitStats,
+}
+
+/// Compteurs locaux (par connexion, bornés, sans allocation) du diagnostic de l'attente de capacité ; absents des builds ordinaires.
+#[cfg(any(test, feature = "p4c-wait-stats"))]
+#[derive(Default)]
+pub(crate) struct WaitStats {
+    enter: std::sync::atomic::AtomicU64,
+    blocked: std::sync::atomic::AtomicU64,
+    timeouts: std::sync::atomic::AtomicU64,
+    notified: std::sync::atomic::AtomicU64,
+    wait_ns: std::sync::atomic::AtomicU64,
+    need_max: std::sync::atomic::AtomicU64,
+    free_at_block_sum: std::sync::atomic::AtomicU64,
+    /// Restitutions après lesquelles le prédicat du demandeur bloqué est vrai.
+    rel_true: std::sync::atomic::AtomicU64,
+    /// Parmi elles, celles que l'ancienne condition (`OUT_SLACK`) ne notifiait pas.
+    rel_true_below_old: std::sync::atomic::AtomicU64,
+    notif_sent: std::sync::atomic::AtomicU64,
+}
+
+#[cfg(any(test, feature = "p4c-wait-stats"))]
+macro_rules! ws {
+    ($q:expr, $f:ident, $n:expr) => {
+        $q.stats.$f.fetch_add($n as u64, std::sync::atomic::Ordering::Relaxed)
+    };
+}
+#[cfg(not(any(test, feature = "p4c-wait-stats")))]
+macro_rules! ws {
+    ($q:expr, $f:ident, $n:expr) => {};
+}
+
+#[cfg(feature = "p4c-wait-stats")]
+impl Drop for OutQueue {
+    fn drop(&mut self) {
+        use std::sync::atomic::Ordering::Relaxed;
+        let s = &self.stats;
+        if s.enter.load(Relaxed) == 0 {
+            return;
+        }
+        if let Ok(path) = std::env::var("SOLID_ENGINE_P4C_STATS_FILE") {
+            use std::io::Write;
+            if let Ok(mut f) = std::fs::OpenOptions::new().create(true).append(true).open(path) {
+                let line = format!(
+                    "P4C_WAIT limit={} enter={} blocked={} timeouts={} notified={} wait_ms={} need_max={} free_at_block_avg={} rel_true={} rel_true_below_old={} notif_sent={}\n",
+                    self.byte_limit,
+                    s.enter.load(Relaxed),
+                    s.blocked.load(Relaxed),
+                    s.timeouts.load(Relaxed),
+                    s.notified.load(Relaxed),
+                    s.wait_ns.load(Relaxed) / 1_000_000,
+                    s.need_max.load(Relaxed),
+                    s.free_at_block_sum.load(Relaxed) / s.blocked.load(Relaxed).max(1),
+                    s.rel_true.load(Relaxed),
+                    s.rel_true_below_old.load(Relaxed),
+                    s.notif_sent.load(Relaxed)
+                );
+                let _ = f.write_all(line.as_bytes());
+            }
+        }
+    }
 }
 
 /// P4-c2 / D904 (témoins uniquement) : capacité de sortie effectivement détenue par la connexion AU MOMENT où une requête à
@@ -482,7 +547,29 @@ impl OutQueue {
             return;
         }
         let before = self.bytes.fetch_sub(n, SeqCst);
-        if before + OUT_SLACK >= self.byte_limit {
+        self.wake_after_decrease(before, n, false);
+    }
+
+    /// Notifie après une décrémentation de `bytes` de `before` à `before - n` : (1) ancienne condition (budget quasi plein
+    /// avant la restitution : réveille `wait_room`) ; (2) le demandeur bloqué dans `wait_reserve`, si la capacité libérée
+    /// suffit à son besoin. Le besoin est publié sous `mu` avant le dernier test du prédicat et lu ici après la décrémentation
+    /// (SeqCst des deux côtés) : soit ce côté voit le besoin et prend `mu` (le demandeur est alors endormi ou a déjà
+    /// réussi), soit le demandeur voit la capacité libérée et ne s'endort pas.
+    fn wake_after_decrease(&self, before: usize, n: usize, force: bool) {
+        use std::sync::atomic::Ordering::SeqCst;
+        let near_full = before.saturating_add(OUT_SLACK) >= self.byte_limit;
+        let need = self.need.load(SeqCst);
+        let admits = need != 0 && before.saturating_sub(n).saturating_add(need) <= self.byte_limit;
+        if admits {
+            ws!(self, rel_true, 1);
+            if !near_full {
+                ws!(self, rel_true_below_old, 1);
+            }
+        }
+        #[cfg(feature = "mut_p4c_old_notify")]
+        let admits = false;
+        if force || near_full || admits {
+            ws!(self, notif_sent, 1);
             let _g = self.mu.lock().unwrap();
             self.cv.notify_all();
         }
@@ -507,7 +594,9 @@ impl OutQueue {
         use std::sync::atomic::Ordering::SeqCst;
         let before = self.depth.fetch_sub(n, SeqCst);
         let before_bytes = if bytes > 0 { self.bytes.fetch_sub(bytes, SeqCst) } else { self.bytes.load(SeqCst) };
-        if before >= self.limit || before_bytes + OUT_SLACK >= self.byte_limit {
+        if bytes > 0 {
+            self.wake_after_decrease(before_bytes, bytes, before >= self.limit);
+        } else if before >= self.limit || before_bytes.saturating_add(OUT_SLACK) >= self.byte_limit {
             let _g = self.mu.lock().unwrap();
             self.cv.notify_all();
         }
@@ -597,10 +686,20 @@ impl Out {
         self.1.closed.load(std::sync::atomic::Ordering::SeqCst)
     }
 
-    /// Réserve `n` octets ; attend la place (par tranches de 50 ms, sans activité). `None` si le writer s'est arrêté.
+    /// Réserve `n` octets ; attend la place (tranches de 50 ms, filet d'arrêt). Réveillé dès qu'une restitution libère assez
+    /// pour `n` (voir `wake_after_decrease`). Un seul demandeur par connexion (thread lecteur) ; `need` est remis à 0 sur tout chemin de sortie.
     fn wait_reserve(&self, n: usize) -> Option<Resv> {
         use std::sync::atomic::Ordering::SeqCst;
+        struct NeedClear<'a>(&'a std::sync::atomic::AtomicUsize);
+        impl Drop for NeedClear<'_> {
+            fn drop(&mut self) {
+                self.0.store(0, SeqCst);
+            }
+        }
+        debug_assert!(n > 0);
         let q = &self.1;
+        let _clear = NeedClear(&q.need);
+        ws!(q, enter, 1);
         loop {
             if q.closed.load(SeqCst) {
                 return None;
@@ -609,8 +708,31 @@ impl Out {
                 return Some(Resv { q: q.clone(), n });
             }
             let g = q.mu.lock().unwrap();
-            if q.bytes.load(SeqCst).saturating_add(n) > q.byte_limit && !q.closed.load(SeqCst) {
-                let _ = q.cv.wait_timeout(g, std::time::Duration::from_millis(50)).unwrap();
+            q.need.store(n, SeqCst);
+            let used = q.bytes.load(SeqCst);
+            if used.saturating_add(n) > q.byte_limit && !q.closed.load(SeqCst) {
+                #[cfg(any(test, feature = "p4c-wait-stats"))]
+                let t0 = std::time::Instant::now();
+                ws!(q, blocked, 1);
+                ws!(q, free_at_block_sum, q.byte_limit.saturating_sub(used));
+                #[cfg(any(test, feature = "p4c-wait-stats"))]
+                q.stats.need_max.fetch_max(n as u64, std::sync::atomic::Ordering::Relaxed);
+                let (g, to) = q.cv.wait_timeout(g, std::time::Duration::from_millis(50)).unwrap();
+                #[cfg(any(test, feature = "p4c-wait-stats"))]
+                {
+                    ws!(q, wait_ns, t0.elapsed().as_nanos());
+                    if to.timed_out() {
+                        ws!(q, timeouts, 1);
+                    } else {
+                        ws!(q, notified, 1);
+                    }
+                }
+                #[cfg(not(any(test, feature = "p4c-wait-stats")))]
+                let _ = to;
+                q.need.store(0, SeqCst);
+                drop(g);
+            } else {
+                q.need.store(0, SeqCst);
             }
         }
     }
@@ -783,6 +905,9 @@ fn serve_connection<R: Read, W: Write + Send + 'static>(
         limit: out_limit(),
         mu: Mutex::new(()),
         cv: Condvar::new(),
+        need: std::sync::atomic::AtomicUsize::new(0),
+        #[cfg(any(test, feature = "p4c-wait-stats"))]
+        stats: WaitStats::default(),
     });
     #[cfg(test)]
     p4c2_observe::record(&queue);
@@ -1653,6 +1778,10 @@ pub(crate) mod p4c2_observe {
 #[cfg(test)]
 #[path = "net_p4c2_witness.rs"]
 mod p4c2_witness;
+
+#[cfg(test)]
+#[path = "net_p4c_notify_witness.rs"]
+mod p4c_notify_witness;
 
 #[cfg(test)]
 #[path = "net_wd6_witness.rs"]

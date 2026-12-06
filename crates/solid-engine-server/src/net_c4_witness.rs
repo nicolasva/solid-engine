@@ -55,6 +55,8 @@ fn c4_push_on_closed_channel_disposes_carrier_once_and_restores_depth() {
         limit: 8,
         mu: Mutex::new(()),
         cv: Condvar::new(),
+        need: Default::default(),
+        stats: Default::default(),
     });
     let (tx, rx) = std::sync::mpsc::channel::<OutCarrier>();
     let out = Out(tx, queue.clone());
