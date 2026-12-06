@@ -339,6 +339,9 @@ pub mod fault {
     /// C-2.3 (borne) : capacité du canal du writer et taille maximale d'un groupe, pour un harnais à capacité réduite (0 = valeur réelle).
     pub static WAL_CHANNEL_CAP_OVERRIDE: AtomicUsize = AtomicUsize::new(0);
     pub static WAL_BATCH_CAP_OVERRIDE: AtomicUsize = AtomicUsize::new(0);
+    /// D1644 (témoins de coalescence) : nombre de syncs de groupes `Commit` et taille maximale (messages) d'un groupe.
+    pub static COMMIT_SYNCS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    pub static MAX_GROUP_MSGS: AtomicUsize = AtomicUsize::new(0);
 }
 
 /// Porte de blocage d'un shard (infrastructure de test, feature `snapshot-fault-injection`).
@@ -4259,8 +4262,11 @@ impl WalWriter {
                             let mut batch: Vec<Responsible> = vec![pending];
                             // Crédits en attente du fsync : confirmés seulement si append et sync ont réussi.
                             let mut staged: Vec<(solid_engine_core::capacity::Credit, bool, u64)> = Vec::new();
+                            // `immediate` : enregistrement venu d'un `Append` absorbé ; son crédit est confirmé dès l'écriture
+                            // (contrat Balanced des Append inchangé), non à la preuve durable du groupe.
                             let mut write = |records: Vec<solid_engine_core::record::Record>,
-                                             credit: Option<solid_engine_core::capacity::Credit>| {
+                                             credit: Option<solid_engine_core::capacity::Credit>,
+                                             immediate: bool| {
                                 if slot.lock().unwrap().is_none() && !records.is_empty() {
                                     let rot0 = wal.rotations().append;
                                     if let Err(e) = wal.append(&records) {
@@ -4274,7 +4280,15 @@ impl WalWriter {
                                         }
                                         ledger_step(&mut ledger, &mut wal);
                                         if let Some(c) = credit {
-                                            staged.push((c, wal.rotations().append > rot0, wal.active_segment_first_seq()));
+                                            let rotated = wal.rotations().append > rot0;
+                                            if immediate {
+                                                let conf = c.confirm(rotated);
+                                                if let Some(l) = ledger.as_mut() {
+                                                    l.on_confirmed(wal.active_segment_first_seq(), conf);
+                                                }
+                                            } else {
+                                                staged.push((c, rotated, wal.active_segment_first_seq()));
+                                            }
                                         }
                                         LAG_WRITTEN[shard_id].store(wal.last_seq(), std::sync::atomic::Ordering::Relaxed);
                                     }
@@ -4282,7 +4296,7 @@ impl WalWriter {
                                     wal_observer::skipped(shard_id as u16);
                                 }
                             };
-                            write(records, credit);
+                            write(records, credit, false);
                             #[cfg(feature = "snapshot-fault-injection")]
                             {
                                 let ms = fault::WRITER_COMMIT_DELAY_MS.swap(0, std::sync::atomic::Ordering::SeqCst);
@@ -4291,14 +4305,32 @@ impl WalWriter {
                                 }
                             }
                             // Group commit : on absorbe tout ce qui est déjà en file avant le fsync.
-                            while batch.len() < wal_batch_cap() {
+                            // Les `Append` successifs sont absorbés dans le groupe (écrits en FIFO, couverts par le même sync, sans
+                            // responsabilité) ; tout autre message (snapshot, DirSync, SnapDone) reste une barrière. La borne compte
+                            // tous les messages du groupe.
+                            let mut absorbed = 0usize;
+                            while batch.len() + absorbed < wal_batch_cap() {
                                 match rx.try_recv() {
                                     Ok(WalMsg::Commit(r, p, c)) => {
                                         if wal_trace::on() {
                                             wal_trace::received(r.len());
                                         }
-                                        write(r, c);
+                                        write(r, c, false);
                                         batch.push(p);
+                                    }
+                                    // Un `Append` vide avec crédit n'est pas absorbé : sa confirmation reste celle du chemin Append.
+                                    Ok(WalMsg::Append(r, c)) if !r.is_empty() || c.is_none() => {
+                                        if wal_trace::on() {
+                                            wal_trace::received(r.len());
+                                        }
+                                        if slot.lock().unwrap().is_none() {
+                                            BYTES_WRITTEN[shard_id].fetch_add(
+                                                r.iter().map(|x| x.wire_len()).sum::<u64>(),
+                                                std::sync::atomic::Ordering::Relaxed,
+                                            );
+                                        }
+                                        write(r, c, true);
+                                        absorbed += 1;
                                     }
                                     Ok(other) => {
                                         // Le message reporté est compté ici ; la boucle ne le recompte pas (carry_none).
@@ -4310,6 +4342,11 @@ impl WalWriter {
                                     }
                                     Err(_) => break,
                                 }
+                            }
+                            #[cfg(feature = "snapshot-fault-injection")]
+                            {
+                                fault::COMMIT_SYNCS.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                                fault::MAX_GROUP_MSGS.fetch_max(batch.len() + absorbed, std::sync::atomic::Ordering::SeqCst);
                             }
                             if slot.lock().unwrap().is_none() {
                                 let t0 = wal_trace::on().then(Instant::now);
@@ -6483,6 +6520,10 @@ mod c8_routing_tests {
         assert_eq!(last.map(|_| ()).unwrap_err().code, ErrorCode::Overloaded);
     }
 }
+
+#[cfg(all(test, feature = "snapshot-fault-injection", feature = "wal-fault-injection"))]
+#[path = "engine_wal_coalesce_witness.rs"]
+mod wal_coalesce_witness;
 
 #[cfg(test)]
 mod c23_tests {
