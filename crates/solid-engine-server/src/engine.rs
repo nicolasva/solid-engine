@@ -402,7 +402,105 @@ pub mod spsc_hooks {
         }
     }
 
+    pub const STAGE_PUB_LANE: u8 = 1;
+    pub const STAGE_PUB_MAILBOX: u8 = 2;
+    pub const STAGE_CONSUME: u8 = 3;
+    pub const STAGE_APPLY: u8 = 4;
+    pub const STAGE_AUTH: u8 = 5;
+    pub const EVENTS_CAP: usize = 65536;
+
+    static SEQ: AtomicU64 = AtomicU64::new(1);
+    pub static EVENTS_OVERFLOW: AtomicU64 = AtomicU64::new(0);
+    static EVENTS: Mutex<Vec<Event>> = Mutex::new(Vec::new());
+    std::thread_local! {
+        static CUR: std::cell::Cell<(u8, u128)> = const { std::cell::Cell::new((0, 0)) };
+    }
+
+    /// Événement de l'oracle causal : `seq` est un ordre total de journalisation, jamais un séquenceur métier.
+    #[derive(Clone, Copy, Debug)]
+    pub struct Event {
+        pub seq: u64,
+        pub stage: u8,
+        pub src: u8,
+        pub kind: u8,
+        pub id: u128,
+    }
+
+    /// Estampille de l'ordre de journalisation, utilisable par le client de test (envoi / réception).
+    pub fn tick() -> u64 {
+        SEQ.fetch_add(1, Ordering::SeqCst)
+    }
+
+    pub fn events_clear() {
+        EVENTS.lock().unwrap().clear();
+        EVENTS_OVERFLOW.store(0, Ordering::SeqCst);
+    }
+
+    /// Un dépassement rend le témoin non concluant : jamais de perte silencieuse.
+    pub fn events() -> Vec<Event> {
+        assert_eq!(EVENTS_OVERFLOW.load(Ordering::SeqCst), 0, "journal d'événements saturé ({EVENTS_CAP}) : témoin non concluant");
+        EVENTS.lock().unwrap().clone()
+    }
+
+    pub(crate) fn record(stage: u8, src: u8, kind: u8, id: u128) {
+        record_at(tick(), stage, src, kind, id)
+    }
+
+    /// Publication : l'estampille est prise AVANT l'opération (le consommateur peut agir avant le retour du producteur).
+    pub(crate) fn record_at(seq: u64, stage: u8, src: u8, kind: u8, id: u128) {
+        let mut e = EVENTS.lock().unwrap();
+        if e.len() < EVENTS_CAP {
+            e.push(Event { seq, stage, src, kind, id });
+        } else {
+            EVENTS_OVERFLOW.fetch_add(1, Ordering::SeqCst);
+        }
+    }
+
+    pub const K_PUSH: u8 = 1;
+    pub const K_CANCEL: u8 = 2;
+    pub const K_ACK: u8 = 3;
+    pub const K_NACK: u8 = 4;
+    pub const K_EXTEND: u8 = 5;
+    pub const K_CLAIM: u8 = 6;
+    pub const K_GET: u8 = 7;
+    pub const K_STATS: u8 = 8;
+    pub const K_CLAIM_BATCH: u8 = 9;
+    pub const K_PUSH_BATCH: u8 = 10;
+    pub const K_ACK_BATCH: u8 = 11;
+    pub const K_BARRIER: u8 = 12;
+    pub const K_LANEWAKE: u8 = 13;
+    pub const K_OTHER: u8 = 99;
+
+    /// (genre, identité) : job pour Push/Ack/Nack/Extend/Cancel/Get, channel pour Claim.
+    pub(crate) fn kind_of(cmd: &super::Cmd) -> (u8, u128) {
+        use super::Cmd as C;
+        match cmd {
+            C::Push(r, _, _) => (K_PUSH, r.job_id),
+            C::Cancel(id, _) => (K_CANCEL, *id),
+            C::Ack(r, _) => (K_ACK, r.job_id),
+            C::Nack(r, _, _) => (K_NACK, r.job_id),
+            C::Extend(r, _, _) => (K_EXTEND, r.job_id),
+            C::Claim { channel_id, .. } => (K_CLAIM, *channel_id as u128),
+            C::Get(id, _) => (K_GET, *id),
+            C::Stats(..) | C::StatsRef(..) => (K_STATS, 0),
+            C::ClaimMany { .. } | C::ClaimManyRef { .. } | C::ClaimDispatch { .. } => (K_CLAIM_BATCH, 0),
+            C::PushMany(..) | C::PushManyRef(..) | C::PushRef(..) => (K_PUSH_BATCH, 0),
+            C::AckMany(..) => (K_ACK_BATCH, 0),
+            C::Barrier { .. } => (K_BARRIER, 0),
+            C::LaneWake => (K_LANEWAKE, 0),
+            _ => (K_OTHER, 0),
+        }
+    }
+
+    /// Tag de la commande en cours d'application sur ce thread de shard (lu par `defer` pour journaliser l'autorisation).
+    pub(crate) fn current() -> (u8, u128) {
+        CUR.with(|c| c.get())
+    }
+
     pub(crate) fn applied(src: u8, cmd: &super::Cmd) {
+        let (k, id) = kind_of(cmd);
+        CUR.with(|c| c.set((k, id)));
+        record(STAGE_APPLY, src, k, id);
         let (kind, id) = match cmd {
             super::Cmd::Push(r, _, _) => (KIND_PUSH, r.job_id),
             super::Cmd::Cancel(id, _) => (KIND_CANCEL, *id),
@@ -3277,7 +3375,13 @@ impl SpinGate {
 }
 
 fn defer<T: Send + 'static>(pending: &mut Pending, tx: Reply<T>, result: Result<T>) {
+    #[cfg(feature = "spsc-test-hooks")]
+    let tag = spsc_hooks::current();
     pending.push(Box::new(move |failure| {
+        #[cfg(feature = "spsc-test-hooks")]
+        if failure.is_none() {
+            spsc_hooks::record(spsc_hooks::STAGE_AUTH, 0, tag.0, tag.1);
+        }
         let _ = tx.send(match failure {
             Some(e) => Err(e.clone()),
             None => result,

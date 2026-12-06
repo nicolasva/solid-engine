@@ -129,12 +129,27 @@ pub(super) fn send(shard: usize, tx: &SyncSender<Cmd>, cmd: Cmd) -> Result<(), T
         let mut b = c.borrow_mut();
         let lane = b.as_mut().and_then(|s| s.by_shard.get_mut(shard)).and_then(|l| l.as_mut());
         let Some(l) = lane else {
-            return tx.try_send(cmd);
+            #[cfg(feature = "spsc-test-hooks")]
+            let tag = super::spsc_hooks::kind_of(&cmd);
+            #[cfg(feature = "spsc-test-hooks")]
+            let pre = super::spsc_hooks::tick();
+            let r = tx.try_send(cmd);
+            #[cfg(feature = "spsc-test-hooks")]
+            if r.is_ok() {
+                super::spsc_hooks::record_at(pre, super::spsc_hooks::STAGE_PUB_MAILBOX, 0, tag.0, tag.1);
+            }
+            return r;
         };
+        #[cfg(feature = "spsc-test-hooks")]
+        let tag = super::spsc_hooks::kind_of(&cmd);
+        #[cfg(feature = "spsc-test-hooks")]
+        let pre = super::spsc_hooks::tick();
         if eligible(&cmd) {
             match l.p.try_push(cmd) {
                 Ok(()) => {
                     stat!(SPSC_CMDS, 1);
+                    #[cfg(feature = "spsc-test-hooks")]
+                    super::spsc_hooks::record_at(pre, super::spsc_hooks::STAGE_PUB_LANE, 0, tag.0, tag.1);
                     l.gate.after_publish(|| {
                         stat!(WAKES, 1);
                         tx.try_send(Cmd::LaneWake).is_ok()
@@ -150,7 +165,14 @@ pub(super) fn send(shard: usize, tx: &SyncSender<Cmd>, cmd: Cmd) -> Result<(), T
         } else {
             stat!(MPSC_CMDS, 1);
             match l.fence() {
-                Ok(()) => tx.try_send(cmd),
+                Ok(()) => {
+                    let r = tx.try_send(cmd);
+                    #[cfg(feature = "spsc-test-hooks")]
+                    if r.is_ok() {
+                        super::spsc_hooks::record_at(pre, super::spsc_hooks::STAGE_PUB_MAILBOX, 0, tag.0, tag.1);
+                    }
+                    r
+                }
                 Err(TrySendError::Full(())) => Err(TrySendError::Full(cmd)),
                 Err(TrySendError::Disconnected(())) => Err(TrySendError::Disconnected(cmd)),
             }
@@ -209,7 +231,14 @@ impl LaneSet {
         for l in &mut self.lanes {
             for _ in 0..B_LANE {
                 match l.c.try_pop() {
-                    Some(cmd) => l.buf.push_back(cmd),
+                    Some(cmd) => {
+                        #[cfg(feature = "spsc-test-hooks")]
+                        {
+                            let (k, id) = super::spsc_hooks::kind_of(&cmd);
+                            super::spsc_hooks::record(super::spsc_hooks::STAGE_CONSUME, 1, k, id);
+                        }
+                        l.buf.push_back(cmd)
+                    }
                     None => break,
                 }
             }
