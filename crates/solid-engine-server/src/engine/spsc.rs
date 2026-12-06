@@ -158,6 +158,8 @@ pub(super) fn send(shard: usize, tx: &SyncSender<Cmd>, cmd: Cmd) -> Result<(), T
                 }
                 Err(PushError::Full(c)) => {
                     stat!(FULL, 1);
+                    #[cfg(feature = "spsc-test-hooks")]
+                    super::spsc_hooks::record_at(pre, super::spsc_hooks::STAGE_FULL, 0, tag.0, tag.1);
                     Err(TrySendError::Full(c))
                 }
                 Err(PushError::Closed(c)) => Err(TrySendError::Disconnected(c)),
