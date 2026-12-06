@@ -178,6 +178,10 @@ name = "g3c_w5_writer_death"
 required-features = ["spsc-test-hooks", "wal-fault-injection", "snapshot-fault-injection", "levelc-fault"]
 
 [[test]]
+name = "g3c_w8_concurrent_composition"
+required-features = ["spsc-test-hooks"]
+
+[[test]]
 name = "c25b_f6_f7_witnesses"
 required-features = ["wal-fault-injection"]
 
