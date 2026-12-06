@@ -1254,6 +1254,7 @@ impl CapacityController {
         self.explicit.load(SeqCst)
     }
 
+    #[cfg(any(test, feature = "test-state-hooks"))]
     #[doc(hidden)]
     pub fn set_explicit_sync(&self, on: bool) {
         self.explicit.store(on, SeqCst);
@@ -1263,6 +1264,7 @@ impl CapacityController {
         self.gates.lock().unwrap().get(&shard).map_or(SyncState::Idle, |g| g.state)
     }
 
+    #[cfg(any(test, feature = "test-state-hooks"))]
     #[doc(hidden)]
     pub fn force_idle_for_test(&self, shard: u16) {
         if let Some(g) = self.gates.lock().unwrap().get_mut(&shard) {

@@ -262,17 +262,23 @@ fn list(dir: &Path, prefix: &str, suffix: &str) -> io::Result<Vec<(u64, PathBuf)
 }
 
 /// Injection de panne pour les tests : tant qu'il est à `true`, toute écriture ou fsync du WAL échoue.
+/// Compilé uniquement avec la feature `wal-fault-injection` (désactivée par défaut, jamais en production).
+#[cfg(feature = "wal-fault-injection")]
 #[doc(hidden)]
 pub static INJECT_IO_ERROR: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
-/// Tests : bitmask des shards dont le fsync est retenu tant que le bit reste levé.
+/// Tests : bitmask des shards dont le fsync est retenu tant que le bit reste levé (feature `wal-fault-injection`).
+#[cfg(feature = "wal-fault-injection")]
 #[doc(hidden)]
 pub static HOLD_SYNC: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
-/// Tests : bitmask des shards dont le writer est arrêté sur le point de blocage.
+/// Tests : bitmask des shards dont le writer est arrêté sur le point de blocage (feature `wal-fault-injection`).
+#[cfg(feature = "wal-fault-injection")]
 #[doc(hidden)]
 pub static SYNC_BLOCKED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
 /// Tests : délai (ms) ajouté à chaque écriture de snapshot, pour simuler un disque lent.
+/// Compilé uniquement avec la feature `snapshot-fault-injection`.
+#[cfg(feature = "snapshot-fault-injection")]
 #[doc(hidden)]
 pub static SNAPSHOT_DELAY_MS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
@@ -390,6 +396,17 @@ pub mod levelc {
     }
 }
 
+#[cfg(not(feature = "wal-fault-injection"))]
+#[inline(always)]
+fn hold_sync(_shard_id: u16) {}
+
+#[cfg(not(feature = "wal-fault-injection"))]
+#[inline(always)]
+fn injected() -> io::Result<()> {
+    Ok(())
+}
+
+#[cfg(feature = "wal-fault-injection")]
 fn hold_sync(shard_id: u16) {
     use std::sync::atomic::Ordering::SeqCst;
     let bit = 1u64 << shard_id;
@@ -403,6 +420,7 @@ fn hold_sync(shard_id: u16) {
     SYNC_BLOCKED.fetch_and(!bit, SeqCst);
 }
 
+#[cfg(feature = "wal-fault-injection")]
 fn injected() -> io::Result<()> {
     if INJECT_IO_ERROR.load(std::sync::atomic::Ordering::SeqCst) {
         return Err(io::Error::other("injected I/O error"));
@@ -664,6 +682,18 @@ fn env_snapshot_delay_ms() -> u64 {
     0
 }
 
+/// Délai de snapshot effectif : maximum de `SNAPSHOT_DELAY_MS` et de la variable d'environnement de test.
+#[cfg(feature = "snapshot-fault-injection")]
+fn snapshot_delay_ms() -> u64 {
+    SNAPSHOT_DELAY_MS.load(std::sync::atomic::Ordering::Relaxed).max(env_snapshot_delay_ms())
+}
+
+#[cfg(not(feature = "snapshot-fault-injection"))]
+#[inline(always)]
+fn snapshot_delay_ms() -> u64 {
+    0
+}
+
 /// Publication d'un snapshot hors du thread du writer (camp35-E). Le writer garde la frontière WAL (`seq`),
 /// la rotation et la suppression des segments ; le worker ne touche qu'au fichier de snapshot.
 pub struct SnapshotJob {
@@ -677,7 +707,7 @@ pub struct SnapshotJob {
 impl SnapshotJob {
     /// Écrit `snap-{seq}.snap` de façon atomique (tmp, sync_all, rename, sync du répertoire).
     pub fn publish(&self, state: &[u8]) -> io::Result<()> {
-        let delay = SNAPSHOT_DELAY_MS.load(std::sync::atomic::Ordering::Relaxed).max(env_snapshot_delay_ms());
+        let delay = snapshot_delay_ms();
         if delay > 0 {
             std::thread::sleep(std::time::Duration::from_millis(delay));
         }
@@ -1584,7 +1614,7 @@ impl Wal {
         if diag_mode() != 0 {
             return Err(io::Error::other("diagnostic : le snapshot synchrone n'est pas pris en charge (worker requis)"));
         }
-        let delay = SNAPSHOT_DELAY_MS.load(std::sync::atomic::Ordering::Relaxed).max(env_snapshot_delay_ms());
+        let delay = snapshot_delay_ms();
         if delay > 0 {
             std::thread::sleep(std::time::Duration::from_millis(delay));
         }

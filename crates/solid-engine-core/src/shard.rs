@@ -480,6 +480,7 @@ impl Shard {
         self.next_birth.checked_add(1).is_some()
     }
 
+    #[cfg(any(test, feature = "test-state-hooks"))]
     #[doc(hidden)]
     pub fn force_next_birth(&mut self, v: u64) {
         self.next_birth = v;

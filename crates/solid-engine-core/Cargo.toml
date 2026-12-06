@@ -19,6 +19,8 @@ default = ["split-done"]
 dense-done = []
 # Validation uniquement (désactivée par défaut) : permet de supprimer volontairement les réveils de donneur.
 test-hooks = []
+# Validation uniquement (désactivée par défaut) : expose `Shard::force_next_birth`, `Capacity::force_idle_for_test` et `Capacity::set_explicit_sync` (G3-c, D1582/D1583). La lecture et la variable SOLID_ENGINE_WAL_CAPACITY_EXPLICIT_SYNC restent opérationnelles.
+test-state-hooks = []
 slot64 = []
 # Validation uniquement (désactivée par défaut, jamais en build ordinaire) : expose `Shard::set_incarnation` et `IncarnationGrant::for_test`.
 test-support = []
@@ -27,4 +29,4 @@ snapshot-fault-injection = []
 split-done = ["dense-done"]
 
 [dev-dependencies]
-solid-engine-core = { path = ".", default-features = false, features = ["test-support"] }
+solid-engine-core = { path = ".", default-features = false, features = ["test-support", "test-state-hooks"] }

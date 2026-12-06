@@ -31,6 +31,10 @@ split-done = ["solid-engine-core/split-done"]
 # Désactivées par défaut (validation et campagnes de mesure uniquement) ; elles activent la feature du même nom du stockage.
 levelc-fault = ["solid-engine-storage/levelc-fault"]
 snapshot-fault-injection = ["solid-engine-storage/snapshot-fault-injection", "solid-engine-core/test-hooks"]
+# G3-c (D1579) : injection de pannes WAL des témoins ; distincte de snapshot-fault-injection. Propage `solid-engine-storage/wal-fault-injection`.
+wal-fault-injection = ["solid-engine-storage/wal-fault-injection"]
+# G3-c (D1582) : API d'état de test du core (force_next_birth, force_idle_for_test, set_explicit_sync).
+test-state-hooks = ["solid-engine-core/test-state-hooks"]
 wal-diagnostics = ["solid-engine-storage/wal-diagnostics"]
 diag-publish = ["solid-engine-storage/diag-publish"]
 # Compteurs de qualification SPSC (G3-b2, D1193) : absents des builds ordinaires.
@@ -98,23 +102,23 @@ solid-engine-core = { path = "../solid-engine-core", default-features = false, f
 
 [[test]]
 name = "levelc_smoke"
-required-features = ["snapshot-fault-injection"]
+required-features = ["snapshot-fault-injection", "wal-fault-injection"]
 
 [[test]]
 name = "levelc_c1b"
-required-features = ["levelc-fault"]
+required-features = ["levelc-fault", "wal-fault-injection"]
 
 [[test]]
 name = "levelc_c22"
-required-features = ["levelc-fault"]
+required-features = ["levelc-fault", "wal-fault-injection"]
 
 [[test]]
 name = "levelc_c23"
-required-features = ["levelc-fault", "snapshot-fault-injection"]
+required-features = ["levelc-fault", "snapshot-fault-injection", "wal-fault-injection"]
 
 [[test]]
 name = "levelc_c23b"
-required-features = ["levelc-fault", "snapshot-fault-injection"]
+required-features = ["levelc-fault", "snapshot-fault-injection", "wal-fault-injection"]
 
 [[test]]
 name = "levelc_c23c"
@@ -154,4 +158,73 @@ required-features = ["spsc-test-hooks"]
 
 [[test]]
 name = "g3b2_r1_tcp_spsc_safety"
-required-features = ["spsc-test-hooks"]
+required-features = ["spsc-test-hooks", "wal-fault-injection"]
+
+# G3-c (D1585) : tests de faute WAL/snapshot construits seulement avec les features de faute correspondantes.
+[[test]]
+name = "c22_ad4"
+required-features = ["wal-fault-injection"]
+
+[[test]]
+name = "c24c3_ad4_exact"
+required-features = ["wal-fault-injection"]
+
+[[test]]
+name = "c25b_f6_f7_witnesses"
+required-features = ["wal-fault-injection"]
+
+[[test]]
+name = "c2_b2_snapshot_failstop"
+required-features = ["wal-fault-injection"]
+
+[[test]]
+name = "c2_t13_writer_semantics"
+required-features = ["wal-fault-injection"]
+
+[[test]]
+name = "c2_t20b1_wal_observer"
+required-features = ["wal-fault-injection"]
+
+[[test]]
+name = "c2_t20b3_full_reconciliation"
+required-features = ["wal-fault-injection"]
+
+[[test]]
+name = "c2_t20c1_push_capacity"
+required-features = ["wal-fault-injection"]
+
+[[test]]
+name = "c2_t20c1p_wal_rotations"
+required-features = ["wal-fault-injection"]
+
+[[test]]
+name = "c2_t7_enospc"
+required-features = ["wal-fault-injection"]
+
+[[test]]
+name = "durable_ack"
+required-features = ["wal-fault-injection"]
+
+[[test]]
+name = "fault"
+required-features = ["wal-fault-injection"]
+
+[[test]]
+name = "fault_backpressure"
+required-features = ["wal-fault-injection"]
+
+[[test]]
+name = "snapshot_faults"
+required-features = ["snapshot-fault-injection", "wal-fault-injection"]
+
+[[test]]
+name = "snapshot_gate"
+required-features = ["snapshot-fault-injection", "wal-fault-injection"]
+
+[[test]]
+name = "snapshot_single_flight"
+required-features = ["snapshot-fault-injection", "wal-fault-injection"]
+
+[[test]]
+name = "c23_repro"
+required-features = ["test-state-hooks"]

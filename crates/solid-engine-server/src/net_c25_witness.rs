@@ -198,7 +198,7 @@ fn c25_f1_wait_survives_connection_handler() {
 /// F-6 côté Dispatch (réacteur) : `claim_many_async` est le chemin dont le résultat alimente la restitution de crédit
 /// `credits.fetch_add(rwant - jobs.len())` (reactor.rs:1376). La fermeture du réacteur (Linux) n'est PAS exécutée ici :
 /// on applique la formule du moteur au résultat réellement observé, et on relit les réservations journalisées après redémarrage.
-#[cfg(feature = "snapshot-fault-injection")]
+#[cfg(feature = "wal-fault-injection")]
 mod dispatch_refund {
     use super::*;
     use solid_engine_core::config::Durability;
