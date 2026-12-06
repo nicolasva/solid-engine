@@ -95,6 +95,16 @@ fn scenario(mode: Durability, shards: usize, held: u16, batch: bool, tag: &str) 
         if t_blocked.is_none() && early.is_none() {
             ANOMALIES.lock().unwrap().push(format!("{tag}: ni writer bloqué ni réponse (anomalie de témoin, activation du fsync non démontrée)"));
         }
+        // Réponse précoce : le fsync couvrant doit être encore en attente (retenu par la porte) pour qualifier la manifestation.
+        if early.is_some() && t_blocked.is_none() {
+            let until = Instant::now() + Duration::from_secs(3);
+            while Instant::now() < until && SYNC_BLOCKED.load(SeqCst) & (1 << held) == 0 {
+                std::thread::sleep(Duration::from_millis(1));
+            }
+            if SYNC_BLOCKED.load(SeqCst) & (1 << held) != 0 {
+                t_blocked = Some(Instant::now());
+            }
+        }
     }
     let t_release = Instant::now();
     HOLD_SYNC.store(0, SeqCst);
