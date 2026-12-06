@@ -18,6 +18,8 @@ crc32fast.workspace = true
 snapshot-fault-injection = ["solid-engine-core/snapshot-fault-injection"]
 # Niveau C (C-1b) : injection ciblée shard x opération x occurrence x faute et journal d'événements. Jamais en production.
 levelc-fault = []
+# Injection de pannes WAL pour les témoins (INJECT_IO_ERROR, HOLD_SYNC, SYNC_BLOCKED). Jamais en production ; distincte de `snapshot-fault-injection`.
+wal-fault-injection = []
 # Minuteurs de diagnostic du WAL (campagnes de mesure uniquement).
 wal-diagnostics = []
 # Variantes diagnostiques de publication des snapshots (E9-H2) : durabilité NON garantie, jamais en production.
@@ -28,5 +30,14 @@ loom = "0.7"
 
 [dev-dependencies]
 solid-engine-core = { path = "../solid-engine-core", default-features = false, features = ["test-support"] }
+
+[[test]]
+name = "fault_model"
+required-features = ["wal-fault-injection"]
+
+[[test]]
+name = "fault_model2"
+required-features = ["wal-fault-injection"]
+
 [lints.rust]
 unexpected_cfgs = { level = "warn", check-cfg = ['cfg(loom)'] }
