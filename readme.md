@@ -305,7 +305,8 @@ cd ../benchmark_solid_engine && cargo build --release
 ./target/release/benchmark_solid_engine --jobs 6000 --repeats 3 --workers 1,8,32,128 --targets engine-strict
 ```
 
-**Conditions** : macOS 27.0.1 arm64, 12 CPU, rustc 1.97.1, Redis 8.10.0, TCP loopback, serveur en processus séparé.
+**Conditions** : macOS 27.0.1 arm64, 12 CPU, rustc 1.97.1, Redis 8.10.0, TCP loopback, serveur en processus séparé, fenêtre 1.
+Serveur : `main` (HEAD `71c217b`) avec le correctif `due = None` du writer WAL en arbre de travail (non commité), binaire sha256 `0a72bd1753dbca9fbebae57bc195291f277794c98c9b78a75fc65e8956f116ce`. Banc : copie corrigée (sha256 `768f232a0ed77c3874aada41b5c61b4abcd0980f7d28ea72a192d6ad2836d845`, voir « Relance complète » en fin de section) ; campagne lancée sous `caffeinate -i`, relance du 8 décembre 14:37–16:08, aucune erreur d'ACK.
 Workload noop : chaque worker boucle `push → claim → ack` sur une même queue, payload 256 B, médiane de 3 répétitions (30 000 jobs par run, 6 000 pour `strict`).
 Redis reproduit le schéma de SolidJobs (`LPUSH`, `RPOPLPUSH`, `LREM`), **sans persistance** : comparable à `engine-memory` seulement. La comparaison durable (Redis AOF) n'est pas encore faite. Latences = cycle complet (3 requêtes).
 
@@ -313,23 +314,27 @@ Jobs/s (rapport à Redis entre parenthèses) :
 
 | workers | redis | engine-memory | engine-balanced | engine-strict |
 |---:|---:|---:|---:|---:|
-| 1 | 16 392 | 10 675 (0,65×) | 13 609 (0,83×) | 137 (0,01×) |
-| 8 | 42 756 | 30 822 (0,72×) | 30 444 (0,71×) | 336 (0,01×) |
-| 32 | 52 503 | 34 139 (0,65×) | 33 222 (0,63×) | 981 (0,02×) |
-| 128 | – | – | – | 3 416 |
+| 1 | 17 070 | 12 199 (0,71×) | 429 (0,03×) | 121 (0,01×) |
+| 8 | 43 772 | 30 317 (0,69×) | 1 073 (0,02×) | 361 (0,01×) |
+| 32 | 55 713 | 33 506 (0,60×) | 2 718 (0,05×) | 1 129 (0,02×) |
+| 128 | – | – | – | 2 788 |
 
-Latences (µs) :
+**Balanced a changé.** Les anciens chiffres `balanced` de ce banc (13 609 jobs/s à 1 worker, 30 444 à 8, 33 222 à 32) ne sont plus représentatifs : depuis le commit `ddd32b7` (garantie AD-4), une réservation (`Claim`) n'est autorisée qu'après sa preuve durable (`fsync`) en `balanced` comme en `strict`. Bisect macOS, 1 worker : 13 514 → 234 jobs/s (×57,75), temps par job 74 µs → 4,27 ms ; un `F_FULLFSYNC` dure ≈ 3,5–4,2 ms (p50). Ce coût est la garantie, pas un défaut : il n'est pas supprimé. À fenêtre 1, un seul Claim par sync est possible ; le débit monte avec la concurrence ou les lots (`ClaimBatch`, fenêtre de production), qui amortissent le sync.
+
+Correctif candidat `due = None` : après un Commit dont le sync a réussi, l'échéance du sync périodique devenue sans objet est annulée (1 worker, fenêtre 1 : 243 → 358 jobs/s, +47 %, mesure de qualification D1654). Gain non démontré aux fenêtres 32 et 100. Candidat non intégré (réserves : v9 officiel FAIL=1 par pin d'historique, tests AD-5/TCP et W8/T4 réservés à Linux, ClaimBatch/ClaimDispatch sans témoin dédié sur macOS). Sous Linux virtualisé, 8 workers et fenêtre 100, Balanced a atteint 120 872 jobs/s (autre campagne, non comparable). Linux natif non qualifié.
+
+Latences (µs, cycle complet) :
 
 | cible | workers | p50 | p99 | p99.9 |
 |---|---:|---:|---:|---:|
-| redis | 1 | 58 | 106 | 152 |
-| engine-memory | 1 | 91 | 163 | 268 |
-| engine-balanced | 1 | 68 | 158 | 286 |
-| engine-strict | 1 | 7 127 | 11 992 | 19 905 |
-| redis | 32 | 585 | 904 | 973 |
-| engine-memory | 32 | 911 | 1 082 | 18 201 |
-| engine-balanced | 32 | 944 | 1 247 | 13 926 |
-| engine-strict | 32 | 31 269 | 52 231 | 60 981 |
+| redis | 1 | 57 | 82 | 130 |
+| engine-memory | 1 | 78 | 119 | 152 |
+| engine-balanced | 1 | 2 511 | 6 043 | 9 105 |
+| engine-strict | 1 | 8 975 | 9 693 | 15 177 |
+| redis | 32 | 537 | 889 | 993 |
+| engine-memory | 32 | 956 | 1 131 | 1 297 |
+| engine-balanced | 32 | 10 503 | 28 332 | 35 226 |
+| engine-strict | 32 | 26 763 | 48 880 | 56 029 |
 
 Group commit en `strict` (compteurs instrumentés temporairement, cumul des 4 shards) :
 
@@ -340,7 +345,7 @@ Group commit en `strict` (compteurs instrumentés temporairement, cumul des 4 sh
 
 La taille des lots suit la concurrence disponible par shard ; le plafond de `strict` est le coût du fsync (≈ 3 ms à vide, ≈ 5 ms sous charge sur macOS).
 
-RSS : Redis ≈ 8 MB ; SolidEngine ≈ 28 MB (memory), ≈ 41 MB (balanced), ≈ 23 MB (strict).
+RSS : Redis ≈ 7,5–8 MB ; SolidEngine ≈ 16–19 MB (memory), ≈ 39–44 MB (balanced), ≈ 31–44 MB (strict).
 
 ### Ce qui a changé le plus
 
@@ -802,3 +807,45 @@ Défauts actuels : affinité de claim, `yield` du writer et attente active des s
 Les pourcentages sont relatifs à redis-lua. Avant l'attente active (campagne précédente) : memory 57 976 / 67 351 / 50 526, balanced 60 415 / 76 886 / 76 091 ; memory à 32 workers était à −18 % car, plus rapide que balanced, le shard se rendormait à chaque commande (réveils, `sys` ≈ 71 µs/job).
 
 Coût : CPU/job à 8 workers, usr 49 µs (memory) contre ≈ 14 pour redis-lua, sys 38–42 contre ≈ 3 ; le CPU total par job est donc **nettement supérieur** à Redis. Le `+4 %` de memory à 32 workers est dans le bruit. Face au Redis simplifié (sans leases ni fencing), SolidEngine reste derrière (×0,25 à ×0,7). Réserves : variabilité entre runs de 10 % ou plus, coût CPU au repos de l'attente active non mesuré, pas de Linux natif.
+
+### Relance complète du 8 décembre (macOS arm64, 12 CPU, banc corrigé, sous `caffeinate -i`)
+
+Même serveur (`main` + `due = None`, non commité, sha256 `0a72bd17…16ce`), même machine, 14:37 → 16:08, 27 exécutions du banc, médiane de 3 répétitions sauf P2 (5) et P4 (1 par tour, 3 tours). Aucune erreur d'ACK, aucune panique, aucune veille système pendant la campagne (`pmset -g log`).
+
+**Correction du banc.** Deux anomalies historiques du banc (panique `Malformed("unknown response type")` et `StaleReservation` 15/15 sur `AckBatch`) venaient du banc : (1) `run_window`/`run_paced` décodaient `msg_type & 0x7F`, ce qui transformait toute trame d'erreur (`0xFF`) en « unknown response type » ; (2) un ACK refusé après expiration du bail (par exemple si la machine se met en veille plus de 30 s) faisait paniquer le banc. Le banc compte désormais les ACK refusés (`StaleReservation` séparé des autres codes), ne les rejoue pas, conserve les codes exacts et marque la mesure non valide (`BILAN-ACK`). Reproduit avec un `SIGSTOP` de 35 s du serveur ; le moteur rejette bien les réservations expirées. La cause des échecs historiques (veille du Mac) reste probable, non confirmée.
+
+Pipelining, 8 workers, fenêtres 1 / 8 / 32 (jobs/s, 30 000 jobs) :
+
+| cible | fenêtre 1 | fenêtre 8 | fenêtre 32 |
+|---|---:|---:|---:|
+| redis | 43 542 | 216 391 | 349 501 |
+| redis-everysec | 37 514 | 158 145 | 235 859 |
+| redis-always | 486 | 4 883 | 14 672 |
+| redis-lua | 28 296 | 55 905 | 69 584 |
+| redis-lua-everysec | 22 633 | 40 819 | 50 239 |
+| redis-lua-always | 458 | 3 468 | 10 998 |
+| engine-memory | 30 137 | 65 284 | 71 370 |
+| engine-balanced | 1 007 | 4 479 | 22 442 |
+| engine-strict | 366 | 1 784 | 7 027 |
+
+Relance 4 shards, fenêtre 8, 60 000 jobs, médiane de 5 (`BENCH_PARTITION=1`) :
+
+| workers | redis | redis-lua | engine-memory | engine-balanced |
+|---:|---:|---:|---:|---:|
+| 1 | 102 071 | 43 466 | 63 670 | 1 390 |
+| 8 | 220 161 | 56 795 | 69 962 | 4 332 |
+| 32 | 240 466 | 58 666 | 55 275 | 19 320 |
+
+2 M de jobs, 4 shards, fenêtre 1000, 256 B, médiane de 3 (jobs/s) :
+
+| mode | 1 worker | 8 workers |
+|---|---:|---:|
+| redis | 457 308 | 504 348 |
+| Hyperlane memory, 256 crédits | 455 573 | 434 304 |
+| Hyperlane memory, 64 crédits | 426 365 | 402 667 |
+| Hyperlane balanced, 256 crédits | 6 617 | 11 543 |
+| ClaimBatch/AckBatch 100, memory | 79 091 | 88 769 |
+
+Balanced, 1 worker, Hyperlane 256 crédits, fenêtre 1000, 3 tours alternés (jobs/s) : redis 453 091 (médiane ; 448 415 – 454 137) ; SolidEngine balanced 1 producteur 6 300 (6 011 – 6 484) ; 2 producteurs 6 255 (6 118 – 6 331), soit ≈ 0,014× Redis.
+
+Lecture honnête : Hyperlane en `memory` approche Redis (0,93–1,00× à 1 worker, 0,80–0,86× à 8) ; `balanced` reste limité par la preuve durable de chaque `Claim` (AD-4, un `F_FULLFSYNC` de 3,5 à 4 ms sur macOS) : ≈ 0,02–0,05× de Redis en phase 5, ≈ 0,014× en Hyperlane à 1 worker. Face à Redis `always` (durable), `engine-strict` fait 0,75× (fenêtre 1), 0,37× (fenêtre 8) et 0,48× (fenêtre 32). Le gain de `due = None` (+32 % mesuré sur binaires instrumentés, 4 947 → 6 529 jobs/s, Hyperlane balanced, fenêtre 1000) est une observation expérimentale ; aucune comparaison A/D complète sur binaires ordinaires. Réserves : macOS seulement (Linux natif non qualifié), une seule machine, bruit de ±10 %, résultats P4 à un seul run par tour.

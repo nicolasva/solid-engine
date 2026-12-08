@@ -4391,6 +4391,8 @@ impl WalWriter {
                             // Preuve durable acquise (sync réussi, aucune erreur) avant toute libération.
                             if failure.is_none() {
                                 batch.iter_mut().for_each(Responsible::mark_durable);
+                                // Ce sync a rendu durable tout ce qui est écrit : l'échéance périodique n'a plus d'objet.
+                                due = None;
                                 #[cfg(feature = "snapshot-fault-injection")]
                                 if fault::WRITER_PANIC_AFTER_SYNC_OK.swap(false, Ordering::SeqCst) {
                                     panic!("injected writer panic after durable sync, before release");
