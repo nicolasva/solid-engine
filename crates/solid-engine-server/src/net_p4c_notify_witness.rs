@@ -209,10 +209,15 @@ mod slow_client {
         held: Option<Resv>,
         need: usize,
         h: Option<std::thread::JoinHandle<()>>,
+        _serial: std::sync::MutexGuard<'static, ()>,
     }
+
+    /// L'observateur p4c2 est global au processus : un seul rig à la fois.
+    static RIG_SERIAL: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
     /// Push envoyé, réponse partiellement écrite (1 octet), puis Claim dont la réservation ne tient pas : demandeur bloqué.
     fn rig(fail: bool) -> Rig {
+        let serial = RIG_SERIAL.lock().unwrap_or_else(|e| e.into_inner());
         std::env::remove_var("SOLID_ENGINE_REACTOR_DIRECT");
         let mut cfg = Config::default();
         cfg.engine.shards = 1;
@@ -242,7 +247,7 @@ mod slow_client {
         until(|| accepted.load(SeqCst) == 1);
         let c1 = q.bytes.load(SeqCst) - (limit - need);
         assert!(c1 > 0, "la réponse partielle reste imputée");
-        let mut r = Rig { q, engine, tx: Some(tx), go, accepted, held: Some(held), need, h: Some(h) };
+        let mut r = Rig { q, engine, tx: Some(tx), go, accepted, held: Some(held), need, h: Some(h), _serial: serial };
         r.tx.as_ref().unwrap().send(frame(&claim, 2)).unwrap();
         until(|| r.q.stats.blocked.load(SeqCst) >= 1);
         r.need = need;

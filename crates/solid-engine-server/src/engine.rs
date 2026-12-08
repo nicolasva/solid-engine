@@ -7506,6 +7506,7 @@ mod c25c_lost_response_tests {
     /// réservation. Oracle indépendant : somme des tentatives (`get`) = 1 ; pas de révocation rétroactive de S0.
     #[test]
     #[cfg(feature = "snapshot-fault-injection")]
+    #[ignore = "environnement du processus (SOLID_ENGINE_REACTOR_DIRECT) : exécuter seul via scripts/run_isolated_lib_tests.sh"]
     fn c3_multishard_transferred_before_cancel_engaged_after_publication_is_refused() {
         let _s = C3_SERIAL.lock().unwrap_or_else(|p| p.into_inner());
         let e = engine2_with_jobs();
