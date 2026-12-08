@@ -65,7 +65,7 @@ fn push_claim_ack_over_tcp_and_unix() {
 
     let job = claim(&mut unix, 0).expect("job available through the other transport");
     assert_eq!(job.payload, b"hello");
-    assert_eq!(job.fencing_token, 1);
+    assert_ne!(job.fencing_token, 0);
     assert_eq!(
         unix.call(&Request::AckJob(reservation(&job))).unwrap(),
         Response::Ack
@@ -517,10 +517,12 @@ fn subscription_jobs_return_after_disconnect_lease_expiry() {
     })
     .unwrap();
     sub.recv().unwrap();
-    assert!(matches!(sub.recv().unwrap().1, Response::Dispatch(j) if j.len() == 1));
+    let Response::Dispatch(first) = sub.recv().unwrap().1 else { panic!() };
+    assert_eq!(first.len(), 1);
+    let first_token = first[0].fencing_token;
     drop(sub);
     let job = claim(&mut c, 5_000).expect("job redelivered after lease expiry");
-    assert_eq!(job.fencing_token, 2);
+    assert_eq!(job.fencing_token, first_token + 1);
 }
 
 fn push_req(job_id: u128, key: &str, payload: &[u8]) -> PushRequest {

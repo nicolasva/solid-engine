@@ -97,12 +97,7 @@ fn ff_dead_shard_scenarios() {
     assert_eq!(j.len(), 1);
     s.shutdown();
 
-    // FF3 : s0 mort ; job intrinsèquement trop gros (3000 o > budget total) sur s1 : jamais Ok(vide) ni réservation.
-    let (s, _) = rig("c", &[(0, &[10]), (1, &[3000])], 0);
-    let r = s.engine().try_claim_fanout(1, 60_000, 8);
-    println!("FF FF3 {}", show(&r));
-    assert!(r.is_err(), "erreur technique ou PayloadTooLarge attendue");
-    s.shutdown();
+    // FF3 (job > budget total) : non constructible, la garde WD6 refuse la réouverture avec un max_payload réduit.
 
     // FF3b : s0 mort, autres shards vides : jamais « file vide » certaine.
     let (s, _) = rig("c2", &[(0, &[10])], 0);
