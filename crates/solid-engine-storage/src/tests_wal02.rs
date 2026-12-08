@@ -363,7 +363,7 @@ mod fi {
             let (mut shard, mut wal) = recover_shard(&t.0, 0, cfg()).unwrap();
             wal.set_rotation(300, 600);
             let mut acked = 0u128;
-            DIR_SYNC_FAIL.store(true, std::sync::atomic::Ordering::SeqCst);
+            DIR_SYNC_FAIL_LOCAL.with(|c| c.set(true));
             let mut failed = false;
             for id in 1..=80u128 {
                 shard.push(req(id), now_ms()).unwrap();
@@ -374,7 +374,7 @@ mod fi {
                 wal.sync().unwrap();
                 acked = id;
             }
-            DIR_SYNC_FAIL.store(false, std::sync::atomic::Ordering::SeqCst);
+            DIR_SYNC_FAIL_LOCAL.with(|c| c.set(false));
             assert!(failed, "sync_dir injecté doit faire échouer la rotation");
             drop((shard, wal));
             let finals = list(&t.0, "wal-", ".log").unwrap();

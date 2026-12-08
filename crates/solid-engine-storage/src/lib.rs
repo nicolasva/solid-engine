@@ -223,7 +223,7 @@ fn sync_dir(dir: &Path) -> io::Result<()> {
 fn sync_dir_stamped(dir: &Path, clock: &DirSyncClock) -> io::Result<()> {
     let captured = clock.capture();
     #[cfg(feature = "snapshot-fault-injection")]
-    if DIR_SYNC_FAIL.load(std::sync::atomic::Ordering::SeqCst) {
+    if DIR_SYNC_FAIL.load(std::sync::atomic::Ordering::SeqCst) || DIR_SYNC_FAIL_LOCAL.with(|c| c.get()) {
         return Err(io::Error::other("injected sync_dir failure"));
     }
     sync_dir(dir)?;
@@ -598,6 +598,12 @@ pub static GLOBAL_REMOVE_FAIL: std::sync::atomic::AtomicU32 = std::sync::atomic:
 #[cfg(feature = "snapshot-fault-injection")]
 #[doc(hidden)]
 pub static DIR_SYNC_FAIL: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+/// Variante locale au thread : n'affecte pas les tests concurrents du même processus.
+#[cfg(feature = "snapshot-fault-injection")]
+#[doc(hidden)]
+thread_local! {
+    pub static DIR_SYNC_FAIL_LOCAL: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
 
 /// Injection (tests SIGKILL) : `EXPLICIT_BARRIER_HOLD = 1` bloque le writer avant le `sync_dir` d'un barrier explicite,
 /// `= 2` juste après son succès (avant tout traitement de la preuve) ; `EXPLICIT_BARRIER_HELD` signale l'arrêt atteint.

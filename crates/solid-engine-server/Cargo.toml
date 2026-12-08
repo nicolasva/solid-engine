@@ -274,3 +274,7 @@ required-features = ["snapshot-fault-injection"]
 [[test]]
 name = "c2_t20c1c_v3b_wake"
 required-features = ["snapshot-fault-injection"]
+
+[[test]]
+name = "c22_fanout_fail"
+required-features = ["snapshot-fault-injection"]

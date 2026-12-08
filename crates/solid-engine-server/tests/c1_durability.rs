@@ -272,7 +272,7 @@ fn s4_sigkill_after_each_deletion_keeps_a_complete_chain() {
         std::fs::write(
             &toml,
             format!(
-                "[engine]\nshards = 1\n\n[server]\nunix_socket = \"{}\"\n\n[storage]\ndurability = \"{}\"\ndata_dir = \"{}\"\nsnapshot_every_records = 20\n",
+                "[engine]\nshards = 1\n\n[server]\ntcp_addr = \"127.0.0.1:0\"\nunix_socket = \"{}\"\n\n[storage]\ndurability = \"{}\"\ndata_dir = \"{}\"\nsnapshot_every_records = 20\n",
                 sock.display(),
                 if strict() { "strict" } else { "balanced" },
                 dir.join("data").display()

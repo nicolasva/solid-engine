@@ -73,7 +73,7 @@ fn worker_crash_at_each_boundary_recovers_consistently() {
         std::fs::write(
             &toml,
             format!(
-                "[engine]\nshards = 1\n\n[server]\nunix_socket = \"{}\"\n\n[storage]\ndurability = \"{}\"\ndata_dir = \"{}\"\nsnapshot_every_records = 20\n",
+                "[engine]\nshards = 1\n\n[server]\ntcp_addr = \"127.0.0.1:0\"\nunix_socket = \"{}\"\n\n[storage]\ndurability = \"{}\"\ndata_dir = \"{}\"\nsnapshot_every_records = 20\n",
                 sock.display(),
                 if strict() { "strict" } else { "balanced" },
                 dir.join("data").display()
@@ -85,6 +85,7 @@ fn worker_crash_at_each_boundary_recovers_consistently() {
             .arg(&toml)
             .env("SOLID_ENGINE_SNAPSHOT_WORKER", "1")
             .env("SOLID_ENGINE_TEST_SNAPSHOT_CRASH_AT", boundary.to_string())
+            .env("SOLID_ENGINE_TEST_ROTATION_CRASH_NTH", "2")
             .stderr(Stdio::null())
             .spawn()
             .unwrap();

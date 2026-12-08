@@ -138,6 +138,8 @@ impl<T> Producer<T> {
         if PANIC_BEFORE_CAS.load(std::sync::atomic::Ordering::SeqCst) {
             panic!("g3b1: panique injectée entre initialisation et publication");
         }
+        // La boucle ne reboucle que sous la feature mutante `mut_publish_after_seal`.
+        #[allow(clippy::never_loop)]
         loop {
             let new = (((t >> 1) + 1) & lane.mask) << 1 | (t & SEAL);
             match lane.tail.0.compare_exchange(t, new, Ordering::AcqRel, Ordering::Acquire) {

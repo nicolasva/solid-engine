@@ -29,7 +29,7 @@ fn spawn(dir: &Path, envs: &[(&str, &str)]) -> (Child, std::path::PathBuf) {
     std::fs::write(
         &toml,
         format!(
-            "[engine]\nshards = 1\n\n[server]\nunix_socket = \"{}\"\n\n[storage]\ndurability = \"strict\"\ndata_dir = \"{}\"\nsnapshot_every_records = 20\n",
+            "[engine]\nshards = 1\n\n[server]\ntcp_addr = \"127.0.0.1:0\"\nunix_socket = \"{}\"\n\n[storage]\ndurability = \"strict\"\ndata_dir = \"{}\"\nsnapshot_every_records = 20\n",
             sock.display(),
             dir.join("data").display()
         ),
