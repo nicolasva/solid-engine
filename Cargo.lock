@@ -281,7 +281,7 @@ checksum = "3244542535d5de959d90ec55d1b5ff0fd2bb7b1310223907d5f11932847f7b59"
 
 [[package]]
 name = "solid-engine-core"
-version = "1.1.1"
+version = "1.2.0"
 dependencies = [
  "crc32fast",
  "serde",
@@ -291,7 +291,7 @@ dependencies = [
 
 [[package]]
 name = "solid-engine-protocol"
-version = "1.1.1"
+version = "1.2.0"
 dependencies = [
  "crc32fast",
  "solid-engine-core",
@@ -299,7 +299,7 @@ dependencies = [
 
 [[package]]
 name = "solid-engine-server"
-version = "1.1.1"
+version = "1.2.0"
 dependencies = [
  "core_affinity",
  "crc32fast",
@@ -312,14 +312,14 @@ dependencies = [
 
 [[package]]
 name = "solid-engine-spsc"
-version = "1.1.1"
+version = "1.2.0"
 dependencies = [
  "loom",
 ]
 
 [[package]]
 name = "solid-engine-storage"
-version = "1.1.1"
+version = "1.2.0"
 dependencies = [
  "crc32fast",
  "loom",

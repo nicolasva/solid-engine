@@ -18,10 +18,10 @@ path = "src/bin/main.rs"
 
 [dependencies]
 core_affinity = "0.8.3"
-solid-engine-core = { path = "../solid-engine-core", version = "1.1.1", default-features = false }
-solid-engine-protocol = { path = "../solid-engine-protocol", version = "1.1.1" }
-solid-engine-storage = { path = "../solid-engine-storage", version = "1.1.1" }
-solid-engine-spsc = { path = "../solid-engine-spsc", version = "1.1.1" }
+solid-engine-core = { path = "../solid-engine-core", version = "1.2.0", default-features = false }
+solid-engine-protocol = { path = "../solid-engine-protocol", version = "1.2.0" }
+solid-engine-storage = { path = "../solid-engine-storage", version = "1.2.0" }
+solid-engine-spsc = { path = "../solid-engine-spsc", version = "1.2.0" }
 
 [features]
 default = ["split-done"]
