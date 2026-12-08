@@ -6,6 +6,8 @@ set -euo pipefail
 tests=(
   "net::c25_witness::c25_f1_wait_survives_connection_handler"
   "engine::c25c_lost_response_tests::d416_lost_response_after_admission_effect_exists_and_non_admission_effect_absent"
+  "engine::c25c_lost_response_tests::hg1_dispatch_transferred_before_stop_refused_engaged_before_preserved"
+  "engine::c25c_lost_response_tests::hg3_remote_claim_transferred_before_close_is_refused"
 )
 for t in "${tests[@]}"; do
   echo "== $t (processus isolé)"

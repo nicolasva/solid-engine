@@ -7581,6 +7581,7 @@ mod c25c_lost_response_tests {
     /// Oracle indépendant : somme des tentatives (`get`).
     #[test]
     #[cfg(feature = "snapshot-fault-injection")]
+    #[ignore = "environnement du processus (SOLID_ENGINE_REACTOR_DIRECT) : exécuter seul via scripts/run_isolated_lib_tests.sh"]
     fn hg1_dispatch_transferred_before_stop_refused_engaged_before_preserved() {
         let _s = C3_SERIAL.lock().unwrap_or_else(|p| p.into_inner());
         let e = engine2_with_jobs();
@@ -7607,6 +7608,7 @@ mod c25c_lost_response_tests {
     /// réserverait pour une connexion déjà fermée.
     #[test]
     #[cfg(feature = "snapshot-fault-injection")]
+    #[ignore = "environnement du processus (SOLID_ENGINE_REACTOR_DIRECT) : exécuter seul via scripts/run_isolated_lib_tests.sh"]
     fn hg3_remote_claim_transferred_before_close_is_refused() {
         let _s = C3_SERIAL.lock().unwrap_or_else(|p| p.into_inner());
         let e = engine2_with_jobs();

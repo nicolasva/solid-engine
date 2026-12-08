@@ -278,3 +278,7 @@ required-features = ["snapshot-fault-injection"]
 [[test]]
 name = "c22_fanout_fail"
 required-features = ["snapshot-fault-injection"]
+
+[[test]]
+name = "c25d_f9_subscription_panic"
+required-features = ["levelc-fault", "snapshot-fault-injection"]
