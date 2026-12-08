@@ -17,6 +17,8 @@ const CAP: usize = 1400;
 const BUDGET: usize = CAP - CLAIM_BODY_HEADER_BYTES;
 
 fn cfg(d: &std::path::Path) -> Config {
+    std::env::set_var("SOLID_ENGINE_REACTORS", "1");
+    std::env::set_var("SOLID_ENGINE_REACTOR_DIRECT", "1");
     let mut c = Config::default();
     c.server.tcp_addr = Some("127.0.0.1:0".into());
     c.engine.shards = SH;

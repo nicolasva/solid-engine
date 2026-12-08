@@ -197,7 +197,7 @@ fn t15_a5_obsolete_segments_stay_on_disk_after_recovery() {
         wal_total(&t.0)
     );
     assert!(!removed.is_empty(), "fixture : le snapshot doit avoir supprimé des segments");
-    assert_eq!(still, removed.len(), "la recovery ne supprime pas les segments obsolètes : ils comptent comme présents");
+    assert_eq!(still, 0, "la recovery supprime désormais les segments couverts par le snapshot");
     let _ = (after, sh, wal);
 }
 
