@@ -16,6 +16,7 @@ fn c23_getcancel() {
     for shards in [1usize, 2, 4, 8] {
         let mut c = Config::default();
         c.engine.shards = shards;
+        c.server.tcp_addr = Some("127.0.0.1:0".into());
         c.storage.durability = Durability::Memory;
         let s = Server::start(c).unwrap();
         let e = s.engine();

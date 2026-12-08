@@ -7505,6 +7505,7 @@ mod c25c_lost_response_tests {
     /// (try_send accepté, donc admission causalement antérieure à l'annulation) mais exécutée après publication -> entrée refusée, aucune
     /// réservation. Oracle indépendant : somme des tentatives (`get`) = 1 ; pas de révocation rétroactive de S0.
     #[test]
+    #[cfg(feature = "snapshot-fault-injection")]
     fn c3_multishard_transferred_before_cancel_engaged_after_publication_is_refused() {
         let _s = C3_SERIAL.lock().unwrap_or_else(|p| p.into_inner());
         let e = engine2_with_jobs();
@@ -7531,6 +7532,7 @@ mod c25c_lost_response_tests {
     /// Les obligations déjà transférées dans la file saturée sont refusées à l'exécution ; la commande refusée à l'admission reste
     /// non exécutée ; aucune capacité d'attente n'est consommée. Hypothèse de progression : le shard finit par se débloquer.
     #[test]
+    #[cfg(feature = "snapshot-fault-injection")]
     fn c3_cancel_publishable_while_shard_queue_saturated() {
         let _s = C3_SERIAL.lock().unwrap_or_else(|p| p.into_inner());
         let e = engine2_with_jobs();
@@ -7578,6 +7580,7 @@ mod c25c_lost_response_tests {
     /// sur S0 -> réservation préservée. Ordre 2 : obligation transférée sur S1 avant la publication, exécutée après -> aucune réservation.
     /// Oracle indépendant : somme des tentatives (`get`).
     #[test]
+    #[cfg(feature = "snapshot-fault-injection")]
     fn hg1_dispatch_transferred_before_stop_refused_engaged_before_preserved() {
         let _s = C3_SERIAL.lock().unwrap_or_else(|p| p.into_inner());
         let e = engine2_with_jobs();
@@ -7603,6 +7606,7 @@ mod c25c_lost_response_tests {
     /// connexion, exécutée après la publication : refusée, aucune réservation (oracle : tentatives par `get`). Sans porte, elle
     /// réserverait pour une connexion déjà fermée.
     #[test]
+    #[cfg(feature = "snapshot-fault-injection")]
     fn hg3_remote_claim_transferred_before_close_is_refused() {
         let _s = C3_SERIAL.lock().unwrap_or_else(|p| p.into_inner());
         let e = engine2_with_jobs();

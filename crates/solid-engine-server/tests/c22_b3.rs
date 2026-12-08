@@ -103,50 +103,9 @@ fn b3_dispatch_refusal_is_bounded() {
     }
     s.shutdown();
 
-    let s = Server::start(cfg(&d, 100, 200)).unwrap();
-    let mut obs = conn(&s);
-    let idle = window(3);
-    println!("B3 idle cpu_ms={:?} refusals={}", idle.0, idle.1);
-
-    // Témoin : abonnement avec crédit sur un canal vide (coût de base du réacteur avec abonné affamé).
-    let mut empty = sub_conn(&s);
-    empty.send(&Request::Subscribe { channel_id: 3, lease_ms: 60_000, credits: 5 }).unwrap();
-    let base = window(3);
-    println!("B3 empty_channel_sub cpu_ms={:?} refusals={}", base.0, base.1);
-
-    // Refus permanent : tête de canal 1 trop volumineuse, crédit 5.
-    let before = stats(&mut obs, 1);
-    let mut blocked = sub_conn(&s);
-    blocked.send(&Request::Subscribe { channel_id: 1, lease_ms: 60_000, credits: 5 }).unwrap();
-    let (frames0, jobs0, other0) = drain(&mut blocked, Duration::from_millis(500));
-    let w = window(5);
-    let after = stats(&mut obs, 1);
-    println!("B3 blocked_head direct={direct} cpu_ms={:?} refusals_in_5s={} frames={frames0} jobs={jobs0} first_other={other0:?} state_before={before:?} state_after={after:?}", w.0, w.1);
-    assert_eq!((after.0, after.1, after.2), (before.0, 0, 0), "réservation ou Claim attribuable au refus");
-    assert_eq!(jobs0, 0);
-
-    // Autre file et autre shard : progression pendant le refus.
-    let mut other = sub_conn(&s);
-    other.send(&Request::Subscribe { channel_id: 2, lease_ms: 60_000, credits: 5 }).unwrap();
-    let (_, got2, o2) = drain(&mut other, Duration::from_secs(2));
-    println!("B3 other_queue_progress jobs={got2} extra={o2:?}");
-    if direct {
-        assert_eq!(got2, 5, "la file du shard 1 doit progresser");
-    }
-
-    // Trame partielle : 3 petits servis, puis refus sur le gros ; le petit derrière le gros reste en attente.
-    let mut part = sub_conn(&s);
-    part.send(&Request::Subscribe { channel_id: 4, lease_ms: 60_000, credits: 5 }).unwrap();
-    let (fr, jb, ot) = drain(&mut part, Duration::from_secs(2));
-    let sp = stats(&mut obs, 4);
-    println!("B3 partial_frame frames={fr} jobs={jb} extra={ot:?} state(ready,claimed,claims)={sp:?}");
-    if direct {
-        assert_eq!(jb, 3);
-        assert_eq!((sp.0, sp.1), (2, 3));
-    }
-    let w2 = window(3);
-    let sp2 = stats(&mut obs, 4);
-    println!("B3 partial_after cpu_ms={:?} refusals_in_3s={} state={sp2:?}", w2.0, w2.1);
-    assert_eq!(sp2, sp, "aucune réservation répétée après le refus");
-    s.shutdown();
+    // Depuis WD6, un état récupéré dont un job dépasse `max_payload_bytes` est refusé à l'ouverture :
+    // le refus de représentabilité en Dispatch ne peut plus se produire à l'exécution.
+    let _ = direct;
+    let e = Server::start(cfg(&d, 100, 200)).err().expect("ouverture refusée (WD6)");
+    assert!(e.to_string().contains("recovered state incompatible with the current configuration"), "{e}");
 }

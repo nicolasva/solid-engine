@@ -23,6 +23,8 @@ fn cfg(max_payload: usize, cap: usize) -> Config {
 fn claim_next_job_largest_recoverable_payload() {
     let max_cap = 32usize << 20;
     let max_payload = max_cap - CLAIM_BODY_HEADER_BYTES - CLAIMED_JOB_FIXED_BYTES; // plus grand payload accepté par la validation
+    // Le budget de sortie par connexion doit couvrir le plafond de Claim (32 Mio) + marge de trame.
+    std::env::set_var("SOLID_ENGINE_OUT_BYTES", (max_cap + (1 << 20)).to_string());
     // Un octet de plus : configuration refusée au démarrage.
     assert!(Server::start(cfg(max_payload + 1, max_cap)).is_err(), "validation : max_payload + 53 > 32 MiB accepté");
     assert!(Server::start(cfg(max_payload, max_cap + 1)).is_err(), "plafond > 32 MiB accepté");

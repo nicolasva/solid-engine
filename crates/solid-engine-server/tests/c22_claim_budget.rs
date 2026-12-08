@@ -11,6 +11,12 @@ use std::time::Duration;
 
 type Client = Cli<std::net::TcpStream>;
 
+/// Depuis WD6, un état récupéré incompatible avec `max_payload_bytes` est refusé à l'ouverture.
+fn assert_refused_at_open(c: Config) {
+    let e = Server::start(c).err().expect("ouverture refusée (WD6)");
+    assert!(e.to_string().contains("recovered state incompatible with the current configuration"), "{e}");
+}
+
 fn out(w: &str, k: &str, v: impl std::fmt::Debug) {
     println!("C22 {w} {k}={v:?}");
 }
@@ -178,21 +184,8 @@ fn t4_first_job_too_large_single_shard() {
     let d = dir("t4");
     seed(&d, 1, b"", b"");
     // Tête de file : le job de 3000 octets est arrivé en premier (même priorité).
-    let s = Server::start(cfg(Some(&d), 1, 100, 200)).unwrap();
-    let mut cl = conn(&s);
-    let before = stats(&mut cl, 1);
-    let e = batch(&mut cl, 1, 10).unwrap_err();
-    let after = stats(&mut cl, 1);
-    out("t4", "error", (&e.code, &e.message));
-    out("t4", "before", (before.ready, before.claimed, before.claims));
-    out("t4", "after", (after.ready, after.claimed, after.claims));
-    assert_eq!(e.code, ErrorCode::PayloadTooLarge);
-    assert_eq!(e.message, "claim_response_too_large");
-    assert_eq!((after.ready, after.claimed, after.claims), (before.ready, 0, 0));
-    // L'erreur est répétable, sans effet, et ne bloque pas les autres files.
-    assert!(batch(&mut cl, 1, 10).is_err());
-    assert_eq!(batch(&mut cl, 2, 10).unwrap().len(), 1);
-    s.shutdown();
+    // Depuis WD6, la configuration rétrécie est refusée à l'ouverture (le job de 3000 octets n'est ni perdu ni réservé).
+    assert_refused_at_open(cfg(Some(&d), 1, 100, 200));
     // Élargie, la file progresse : le job n'a ni été perdu ni réservé.
     let s = Server::start(cfg(Some(&d), 1, 4096, 8 << 20)).unwrap();
     let mut cl = conn(&s);
@@ -207,26 +200,8 @@ fn t5_multishard_other_shards_progress() {
     let d = dir("t5");
     let (k0, k1) = (key_for(0, 2), key_for(1, 2));
     seed(&d, 2, &k0, &k1);
-    let s = Server::start(cfg(Some(&d), 2, 100, 200)).unwrap();
-    let mut cl = conn(&s);
-    let mut ids = HashSet::new();
-    for _ in 0..6 {
-        match batch(&mut cl, 1, 10) {
-            Ok(got) => {
-                assert!(body_cost(&got) <= 200);
-                for j in got {
-                    assert_ne!(j.job_id, 100);
-                    assert!(ids.insert(j.job_id));
-                }
-            }
-            Err(e) => assert_eq!(e.code, ErrorCode::PayloadTooLarge),
-        }
-    }
-    out("t5", "ids", ids.len());
-    assert_eq!(ids.len(), 4);
-    let st = stats(&mut cl, 1);
-    assert_eq!((st.ready, st.claimed), (1, 4));
-    s.shutdown();
+    // Depuis WD6, la configuration rétrécie est refusée à l'ouverture : aucun shard ne démarre.
+    assert_refused_at_open(cfg(Some(&d), 2, 100, 200));
 }
 
 #[test]
@@ -296,16 +271,8 @@ fn t7_dispatch_frames_within_budget_and_refusal() {
     // Tête de file trop volumineuse, crédit disponible : rien n'est réservé.
     let d = dir("t7");
     seed(&d, 1, b"", b"");
-    let s = Server::start(cfg(Some(&d), 1, 100, 200)).unwrap();
-    let mut sub = conn(&s);
-    let mut obs = conn(&s);
-    let sid = sub.send(&Request::Subscribe { channel_id: 1, lease_ms: 60_000, credits: 5 }).unwrap();
-    assert_eq!(sub.recv().unwrap(), (sid, Response::Subscribed));
-    std::thread::sleep(Duration::from_millis(500));
-    let st = stats(&mut obs, 1);
-    out("t7", "refusal", (st.ready, st.claimed, st.claims));
-    assert_eq!((st.ready, st.claimed, st.claims), (5, 0, 0));
-    s.shutdown();
+    // Depuis WD6, la configuration rétrécie est refusée à l'ouverture : rien n'est réservé.
+    assert_refused_at_open(cfg(Some(&d), 1, 100, 200));
 }
 
 #[test]

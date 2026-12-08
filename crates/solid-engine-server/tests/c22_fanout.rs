@@ -10,6 +10,12 @@ use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 
 type Client = Cli<std::net::TcpStream>;
+
+/// Depuis WD6, un état récupéré incompatible avec `max_payload_bytes` est refusé à l'ouverture.
+fn assert_refused_at_open(c: Config) {
+    let e = Server::start(c).err().expect("ouverture refusée (WD6)");
+    assert!(e.to_string().contains("recovered state incompatible with the current configuration"), "{e}");
+}
 const SH: usize = 4;
 
 fn dir(tag: &str) -> PathBuf {
@@ -151,15 +157,7 @@ fn fan_hyper_claim_fanout() {
     let mut c = conn(&s);
     assert!(matches!(c.call(&push(1, 0, 3000)).unwrap(), Response::Push(_)));
     s.shutdown();
-    let s = Server::start(cfg(Some(&d), 100, 200)).unwrap();
-    let mut c = conn(&s);
-    let before = stats(&mut c);
-    let err = s.engine().try_claim_fanout(1, 60_000, 8).unwrap_err();
-    let after = stats(&mut c);
-    println!("FAN F5 err={:?} before={:?} after={:?}", err.code, (before.ready, before.claimed, before.claims), (after.ready, after.claimed, after.claims));
-    assert_eq!(err.code, ErrorCode::PayloadTooLarge);
-    assert_eq!((after.ready, after.claimed, after.claims), (before.ready, 0, 0));
-    s.shutdown();
+    assert_refused_at_open(cfg(Some(&d), 100, 200));
 }
 
 #[test]
@@ -197,13 +195,7 @@ fn fan_dispatch_fanout() {
     let mut c = conn(&s);
     assert!(matches!(c.call(&push(1, 0, 3000)).unwrap(), Response::Push(_)));
     s.shutdown();
-    let s = Server::start(cfg(Some(&d), 100, 200)).unwrap();
-    let mut c = conn(&s);
-    let r = s.engine().try_claim_dispatch_fanout(1, 60_000, 16);
-    let st = stats(&mut c);
-    println!("FAN D2 result_is_err={} state={:?}", r.is_err(), (st.ready, st.claimed, st.claims));
-    assert_eq!((st.ready, st.claimed, st.claims), (1, 0, 0));
-    s.shutdown();
+    assert_refused_at_open(cfg(Some(&d), 100, 200));
 }
 
 /// F2 : point d'entrée public `claim_stream` avec SOLID_ENGINE_HYPER_FANOUT (variable lue à chaque appel) : même borne.

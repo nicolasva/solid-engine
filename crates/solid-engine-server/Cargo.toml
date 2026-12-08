@@ -250,3 +250,27 @@ required-features = ["snapshot-fault-injection", "wal-fault-injection"]
 [[test]]
 name = "c23_repro"
 required-features = ["test-state-hooks"]
+
+[[test]]
+name = "c2_t20c1b_explicit_sync"
+required-features = ["snapshot-fault-injection"]
+
+[[test]]
+name = "c2_t20c1b_release"
+required-features = ["snapshot-fault-injection"]
+
+[[test]]
+name = "c2_t20c1c_pressure"
+required-features = ["snapshot-fault-injection"]
+
+[[test]]
+name = "c2_t20c1c_v3b_failed_inflight"
+required-features = ["snapshot-fault-injection"]
+
+[[test]]
+name = "c2_t20c1c_v3b_kill"
+required-features = ["snapshot-fault-injection"]
+
+[[test]]
+name = "c2_t20c1c_v3b_wake"
+required-features = ["snapshot-fault-injection"]
