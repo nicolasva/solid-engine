@@ -286,3 +286,7 @@ required-features = ["levelc-fault", "snapshot-fault-injection"]
 [[test]]
 name = "c21_final_fix"
 required-features = ["snapshot-fault-injection"]
+
+[[test]]
+name = "c21_witnesses"
+required-features = ["snapshot-fault-injection"]

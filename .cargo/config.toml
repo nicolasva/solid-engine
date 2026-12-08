@@ -1,0 +1,3 @@
+# Les tests partagent un état global du processus (observateurs, variables d environnement) : exécution séquentielle.
+[env]
+RUST_TEST_THREADS = "1"
