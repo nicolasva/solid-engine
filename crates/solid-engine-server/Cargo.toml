@@ -290,3 +290,7 @@ required-features = ["snapshot-fault-injection"]
 [[test]]
 name = "c21_witnesses"
 required-features = ["snapshot-fault-injection"]
+
+[[test]]
+name = "wal_rotation_threshold"
+required-features = ["snapshot-fault-injection"]

@@ -114,6 +114,11 @@ fn partial_failure(n: usize, bad: usize, base: usize) {
     let corrupt = solid_engine_storage::incarnation::encode(bad as u16, u32::MAX).to_vec();
     std::fs::write(&f, &corrupt).unwrap();
     let err = Engine::start(cfg(&r, n)).err().expect("démarrage refusé");
+    // L'extinction des threads de shard est asynchrone : attendre le retour à la base.
+    let deadline = std::time::Instant::now() + Duration::from_secs(5);
+    while threads() != base && std::time::Instant::now() < deadline {
+        std::thread::sleep(Duration::from_millis(10));
+    }
     let (after, free) = (threads(), lock_free(&r, n));
     println!("WI-P12 multi n={n} bad={bad} : {err} ; threads={after} (base {base}) ; verrou acquérable={free}");
     assert_eq!(after, base, "multi n={n} bad={bad} : aucun thread de shard ne doit survivre à l'échec");
