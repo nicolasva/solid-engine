@@ -7632,6 +7632,7 @@ mod c25c_lost_response_tests {
     /// HG-1 : un job poussé APRÈS la publication de l'arrêt n'est jamais réservé par la boucle d'attente du dispatcher.
     /// Sans la porte, la boucle (jusqu'à `wait_ms`) réserverait ce job après fermeture.
     #[test]
+    #[ignore = "environnement du processus (SOLID_ENGINE_REACTOR_DIRECT) : exécuter seul via scripts/run_isolated_lib_tests.sh"]
     fn hg1_dispatch_stream_never_reserves_after_stop() {
         let _s = C3_SERIAL.lock().unwrap_or_else(|p| p.into_inner());
         let e = engine1();

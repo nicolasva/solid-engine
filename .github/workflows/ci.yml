@@ -55,7 +55,7 @@ jobs:
       - name: tests de snapshot et de durabilité avec la feature
         run: >
           cargo test --release -p solid-engine-server
-          --features snapshot-fault-injection
+          --features snapshot-fault-injection,wal-fault-injection
           --test snapshot_faults --test snapshot_gate
           --test snapshot_single_flight --test durability
       - name: stockage avec la feature
