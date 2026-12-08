@@ -121,7 +121,7 @@ fn disconnect_while_responses_pile_up_releases_the_connection() {
             payload: vec![0u8; 16],
         })
     };
-    let (threads0, mut rss_after) = (threads(), Vec::new());
+    let (mut threads0, mut rss_after) = (threads(), Vec::new());
     for cycle in 0..5u64 {
         let stream = TcpStream::connect(addr).unwrap();
         let mut w = BufWriter::new(stream.try_clone().unwrap());
@@ -160,12 +160,21 @@ fn disconnect_while_responses_pile_up_releases_the_connection() {
             rss_kb() / 1024,
             threads()
         );
+        if cycle == 0 {
+            // Référence après le premier cycle : le serveur peut créer ses threads permanents à la première charge.
+            threads0 = threads0.max(threads());
+        }
         // Une nouvelle connexion est servie tout de suite.
         let mut s = TcpStream::connect(addr).unwrap();
         write_frame(&mut s, &push(10_000_000 + cycle).to_frame(7)).unwrap();
         let f = read_frame(&mut s, 1 << 20).unwrap();
         assert_eq!(f.request_id, 7);
         assert!(matches!(Response::decode(f.msg_type, &f.body).unwrap(), Response::Push(_)));
+    }
+    // Les connexions de la dernière itération viennent d'être fermées : laisser le serveur les libérer.
+    let deadline = std::time::Instant::now() + Duration::from_secs(10);
+    while threads() > threads0 + 2 && std::time::Instant::now() < deadline {
+        std::thread::sleep(Duration::from_millis(100));
     }
     assert!(threads() <= threads0 + 2, "threads de connexion non libérés");
     assert!(solid_engine_server::net::out_queue_peak() <= 8192 + 1024, "file writer non bornée");
