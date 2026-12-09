@@ -9,10 +9,11 @@
 //! (le CRC couvre l'en-tête et le payload).
 //!
 //! Règles de récupération :
-//! - un enregistrement incomplet ou dont le CRC est faux **et qui termine le dernier segment** est une
-//!   écriture déchirée : il est tronqué (il n'a jamais été confirmé en mode strict) ;
-//! - toute autre anomalie (CRC faux suivi de données, trou de séquence, segment ancien corrompu,
-//!   snapshot invalide sans alternative) est une erreur explicite `Corrupt`.
+//! - Q-C10 (option A) : aucune queue douteuse n'est réparée automatiquement. Un enregistrement incomplet,
+//!   un en-tête court, un CRC faux ou un segment dont l'en-tête est tronqué est une erreur explicite
+//!   `Corrupt` ; le démarrage est refusé et le WAL reste intact octet pour octet ;
+//! - toute autre anomalie (trou de séquence, segment ancien corrompu, snapshot invalide sans alternative)
+//!   est également une erreur explicite `Corrupt`.
 
 use solid_engine_core::channel_ref::ChannelRef;
 use solid_engine_core::config::Config;
