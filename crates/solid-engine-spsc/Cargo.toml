@@ -5,7 +5,6 @@ edition.workspace = true
 license.workspace = true
 description = "Primitive SPSC interne (G3-b1, copie octet pour octet de g3b1_spsc) : expérimentale, activée seulement par SOLID_ENGINE_SPSC"
 repository.workspace = true
-publish = false
 
 [target.'cfg(loom)'.dependencies]
 loom = "0.7"
