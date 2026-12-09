@@ -3,6 +3,8 @@
 //! `cargo test --release -p solid-engine-server --features snapshot-fault-injection --test c2_t20c1c_v3c1_worker -- --nocapture --test-threads=1`
 mod v3c1_common;
 use solid_engine_server::engine::fault;
+use solid_engine_server::Engine;
+use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering::SeqCst};
 use v3c1_common::*;
 
@@ -43,7 +45,7 @@ fn scenario_ex(tag: &str, hook: &AtomicBool, published: bool) {
         assert_eq!(snap_files(&root), snaps0, "aucun snapshot publié par le cycle échoué");
     }
 
-    healthy_donor_serves_c(&e, 2);
+    healthy_donor_serves_c_ex(&e, 2, true);
     e.shutdown();
     let e = start(&root, cap);
     assert_eq!(jobs_present(&e), 43, "jobs acquittés conservés");
@@ -110,7 +112,7 @@ fn l5_writer_panic_while_worker_publishes_keeps_the_token_until_the_worker_is_do
     assert_eq!((d.pressure_token_acquired, d.pressure_token_released), (1, 1));
     assert_eq!((d.pressure_failed, d.capacity_snapshots_completed), (1, 0));
     assert_eq!(d.pressure_wanted_timeout, 0, "libéré par le ticket, jamais par timeout");
-    healthy_donor_serves_c(&e, 2);
+    healthy_donor_serves_c_ex(&e, 2, true);
     e.shutdown();
     let e = start(&root, cap);
     assert_eq!(jobs_present(&e), 43, "jobs acquittés conservés");
@@ -132,4 +134,14 @@ fn l5_snapdone_queued_when_the_writer_dies_finalizes_the_cycle() {
     fault::WRITER_PANIC_AFTER_WORKER_SEND_DELAY_MS.store(1000, SeqCst);
     scenario_ex("l5sq", &fault::WRITER_PANIC_AFTER_WORKER_SEND, true);
     fault::WRITER_PANIC_AFTER_WORKER_SEND_DELAY_MS.store(0, SeqCst);
+}
+
+/// Moteur neuf : B (shard 1) reçoit 30 jobs (plus gros `reclaimable`), puis `settle`. Renvoie (moteur, répertoire, capacité, `big`).
+fn rig(tag: &str) -> (Arc<Engine>, std::path::PathBuf, u64, usize) {
+    rig_mode(tag, false)
+}
+
+fn jobs_present(e: &Engine) -> u64 {
+    let s = e.stats(Some(1)).unwrap();
+    s.ready + s.claimed + s.scheduled
 }

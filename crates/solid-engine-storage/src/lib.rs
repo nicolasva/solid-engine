@@ -105,7 +105,7 @@ fn corrupt<T>(msg: impl Into<String>) -> Result<T, StorageError> {
 pub const DIAG_MARKER: &str = "DIAG_NO_DURABILITY";
 
 /// Modes diagnostiques de publication des snapshots (feature `diag-publish`, jamais en production).
-#[allow(dead_code)]
+#[cfg(feature = "diag-publish")]
 const DIAG_NO_CLEANUP: u8 = 1; // publication normale, aucune suppression de segment WAL
 const DIAG_SKIP_FILE_SYNC: u8 = 2; // sans `sync_all` du .tmp
 const DIAG_SKIP_SYNC: u8 = 3; // sans `sync_all` ni `sync_dir`
@@ -599,9 +599,8 @@ pub static GLOBAL_REMOVE_FAIL: std::sync::atomic::AtomicU32 = std::sync::atomic:
 #[cfg(feature = "snapshot-fault-injection")]
 #[doc(hidden)]
 pub static DIR_SYNC_FAIL: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
-/// Variante locale au thread : n'affecte pas les tests concurrents du même processus.
+// Variante locale au thread : n'affecte pas les tests concurrents du même processus.
 #[cfg(feature = "snapshot-fault-injection")]
-#[doc(hidden)]
 thread_local! {
     pub static DIR_SYNC_FAIL_LOCAL: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 }
@@ -681,13 +680,6 @@ fn rot_boundary(_n: u8) -> io::Result<()> {
 fn env_snapshot_delay_ms() -> u64 {
     static ENV_DELAY: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
     *ENV_DELAY.get_or_init(|| std::env::var("SOLID_ENGINE_TEST_SNAPSHOT_DELAY_MS").ok().and_then(|v| v.parse().ok()).unwrap_or(0))
-}
-
-#[cfg(not(feature = "snapshot-fault-injection"))]
-#[inline(always)]
-#[allow(dead_code)]
-fn env_snapshot_delay_ms() -> u64 {
-    0
 }
 
 /// Délai de snapshot effectif : maximum de `SNAPSHOT_DELAY_MS` et de la variable d'environnement de test.
@@ -2026,7 +2018,6 @@ pub fn recover_shard_durable(
     recover_shard_impl(dir, shard_id, cfg, solid_engine_core::now_ms(), two_generations, two_generations && !test_skip_disabled(), Some(auth), None)
 }
 
-#[allow(clippy::too_many_arguments)]
 fn recover_shard_impl(
     dir: &Path,
     shard_id: u16,

@@ -1961,7 +1961,7 @@ mod c1_selection {
             let (mut shard, mut wal) = recover_shard(&t.0, 0, cfg()).unwrap();
             wal.set_rotation(seg_bytes, seg_bytes + seg_bytes / 4);
             wal.set_retain_generations(2);
-            let mut batch = |shard: &mut Shard, wal: &mut Wal, n: u128, total: &mut u128| {
+            let batch = |shard: &mut Shard, wal: &mut Wal, n: u128, total: &mut u128| {
                 for _ in 0..n {
                     *total += 1;
                     let mut req = push(*total);

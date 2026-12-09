@@ -14,7 +14,6 @@ use std::time::{Duration, Instant};
 type Client = Cli<std::net::TcpStream>;
 const SH: usize = 4;
 const CAP: usize = 1400;
-const BUDGET: usize = CAP - CLAIM_BODY_HEADER_BYTES;
 
 fn cfg(d: &std::path::Path) -> Config {
     std::env::set_var("SOLID_ENGINE_REACTORS", "1");

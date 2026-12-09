@@ -50,7 +50,6 @@ fn c25c_connection_survivor_after_shutdown_admits_nothing() {
         Err(e) => format!("refusée: {e}"),
     };
     // Oracle : le moteur redémarré doit servir ses shards lui-même (sans réacteur), donc hors mode direct.
-    #[allow(unused_unsafe)]
     unsafe {
         std::env::remove_var("SOLID_ENGINE_REACTOR_DIRECT");
         std::env::remove_var("SOLID_ENGINE_REACTORS");

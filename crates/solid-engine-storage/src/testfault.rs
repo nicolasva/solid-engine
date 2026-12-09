@@ -35,7 +35,6 @@ pub(crate) fn fault(_: &str) -> io::Result<()> {
 
 #[cfg(not(test))]
 #[inline(always)]
-#[allow(dead_code)]
 pub(crate) fn armed(_: &str) -> bool {
     false
 }

@@ -119,10 +119,25 @@ jobs:
       - uses: Swatinem/rust-cache@v2
         with:
           key: clippy
-      # Les avertissements historiques ne bloquent pas ; seules les erreurs échouent.
+      # Politique : corriger la cause des warnings, jamais les masquer (voir .github/copilot-instructions.md).
+      # Aucun warning rustc (code mort, imports inutiles...) et aucun #[allow]/#![allow] ne sont tolérés.
+      - name: rustc sans warning (standard)
+        run: cargo check --workspace --all-targets
+        env:
+          RUSTFLAGS: -D warnings
+      - name: rustc sans warning (features combinées)
+        run: >
+          cargo check -p solid-engine-storage -p solid-engine-server
+          --all-targets --features snapshot-fault-injection,wal-diagnostics
+        env:
+          RUSTFLAGS: -D warnings
+      # Les avertissements de style historiques de clippy ne bloquent pas ; tout #[allow] bloque.
       - name: clippy standard
-        run: cargo clippy --workspace --all-targets
+        run: >
+          cargo clippy --workspace --all-targets --
+          -D clippy::allow_attributes -D clippy::allow_attributes_without_reason
       - name: clippy features combinées
         run: >
           cargo clippy -p solid-engine-storage -p solid-engine-server
-          --all-targets --features snapshot-fault-injection,wal-diagnostics
+          --all-targets --features snapshot-fault-injection,wal-diagnostics --
+          -D clippy::allow_attributes -D clippy::allow_attributes_without_reason

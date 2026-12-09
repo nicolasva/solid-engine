@@ -1,6 +1,5 @@
 //! E2 (banc OLD/NEW du worker de snapshot, `--ignored`) : comme camp35_writer, avec latences p50/p99/p99.9 des PushJob.
 //! Variables : C35_SNAP, C35_SINGLE, C35_SECS, C35_CLIENTS, C35_LABEL, C35_OUT ; SOLID_ENGINE_SNAPSHOT_WORKER=0|1.
-#![allow(dead_code)]
 use solid_engine_core::*;
 use solid_engine_protocol::client::Client;
 use solid_engine_protocol::{Request, Response};
@@ -264,18 +263,3 @@ fn wall_ns() -> u64 {
     std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_nanos() as u64)
 }
 
-#[cfg(target_os = "macos")]
-unsafe extern "C" {
-    fn clock_gettime_nsec_np(clock_id: u32) -> u64;
-}
-/// Même horloge monotone que le serveur (macOS : CLOCK_UPTIME_RAW), pour rapprocher latences et fenêtres de snapshot.
-fn mono_ns() -> u64 {
-    #[cfg(target_os = "macos")]
-    {
-        unsafe { clock_gettime_nsec_np(8) }
-    }
-    #[cfg(not(target_os = "macos"))]
-    {
-        0
-    }
-}

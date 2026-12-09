@@ -5,6 +5,8 @@
 //! `cargo test --release -p solid-engine-server --features snapshot-fault-injection --test c2_t20c1c_v3c1_finalize -- --nocapture --test-threads=1`
 mod v3c1_common;
 use solid_engine_server::engine::fault;
+use solid_engine_server::Engine;
+use std::sync::Arc;
 use std::sync::atomic::Ordering::SeqCst;
 use v3c1_common::*;
 
@@ -26,7 +28,7 @@ fn l4(direct: bool) {
     assert_eq!(d1.released_bytes, d0.released_bytes, "aucune restitution");
     assert_eq!(d1.pressure_wanted_timeout, 0, "libéré par finish, jamais par timeout");
 
-    healthy_donor_serves_c(&e, 2);
+    healthy_donor_serves_c_ex(&e, 2, true);
     assert_eq!(diag(&e).pressure_failed, 1);
     e.shutdown();
 
@@ -51,7 +53,7 @@ fn c12(direct: bool) {
     assert!(rx.recv_timeout(std::time::Duration::from_secs(10)).expect("Push sur B sans réponse"), "B en échec");
     assert_eq!(fault::PANIC_AT_APPEND.load(SeqCst), usize::MAX, "panique injectée");
 
-    healthy_donor_serves_c(&e, 1);
+    healthy_donor_serves_c_ex(&e, 1, true);
     let d = diag(&e);
     assert_eq!((d.pressure_failed, d.pressure_donor_terminal), (0, 0), "B n'a jamais été sélectionné");
     e.shutdown();
@@ -136,4 +138,15 @@ fn l5_writer_panic_with_reactor_owned_shards() {
 #[test]
 fn l6_shard_panic_between_begin_and_send_with_reactor_owned_shards() {
     l5("l6d", &fault::SHARD_PANIC_AFTER_BEGIN, true, true);
+}
+
+/// Redémarrage : le mode direct (reactor propriétaire des shards) n'est pas conservé.
+fn reopen(root: &std::path::Path, cap: u64) -> Arc<Engine> {
+    std::env::remove_var("SOLID_ENGINE_REACTOR_DIRECT");
+    start(root, cap)
+}
+
+fn jobs_present(e: &Engine) -> u64 {
+    let s = e.stats(Some(1)).unwrap();
+    s.ready + s.claimed + s.scheduled
 }

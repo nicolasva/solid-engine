@@ -15,7 +15,6 @@ struct Seen {
     idx: usize,
     failed: bool,
     lag_synced: u64,
-    syncs: u64,
 }
 type Log = Arc<Mutex<Vec<Seen>>>;
 
@@ -65,7 +64,7 @@ impl H {
         let log = self.log.clone();
         let shard = self.shard;
         let cb: Box<dyn FnOnce(Option<&EngineError>) + Send> = Box::new(move |f| {
-            log.lock().unwrap().push(Seen { idx, failed: f.is_some(), lag_synced: LAG_SYNCED[shard].load(SeqCst), syncs: fault::COMMIT_SYNCS.load(SeqCst) })
+            log.lock().unwrap().push(Seen { idx, failed: f.is_some(), lag_synced: LAG_SYNCED[shard].load(SeqCst) })
         });
         let r = Responsible::new(vec![cb], self.w.as_ref().unwrap().orphans.clone());
         self.sent_records += ids.len() as u64;

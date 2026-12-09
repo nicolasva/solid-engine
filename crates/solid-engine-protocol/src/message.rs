@@ -9,32 +9,6 @@ use solid_engine_core::{
 const DELAY_FROM_POLICY: u64 = u64::MAX;
 const NACK_FAIL: u8 = 1;
 
-/// Erreur de réponse avec la valeur numérique brute du fil. `known` vaut `None` pour un code que cette version ne
-/// connaît pas ; ce n'est alors ni un succès, ni un `NotFound`, ni une preuve de non-exécution.
-#[derive(Clone, Debug, PartialEq, Eq)]
-#[allow(dead_code)]
-pub struct RawError {
-    pub raw_code: u16,
-    pub known: Option<ErrorCode>,
-    pub message: String,
-}
-
-#[allow(dead_code)]
-impl RawError {
-    /// Décode un corps de réponse d'erreur (`msg::ERROR`) sans perdre le code brut ; `None` si le type n'est pas une erreur.
-    pub fn decode_body(msg_type: u8, body: &[u8]) -> Option<Result<Self, ProtocolError>> {
-        if msg_type != msg::ERROR {
-            return None;
-        }
-        let mut r = Reader::new(body);
-        Some((|| {
-            let raw_code = r.u16()?;
-            let message = String::from_utf8_lossy(&r.bytes()?).into_owned();
-            Ok(Self { raw_code, known: ErrorCode::try_from_u16(raw_code), message })
-        })())
-    }
-}
-
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Request {
     Ping,
@@ -821,15 +795,8 @@ mod tests {
         body.extend_from_slice(&777u16.to_le_bytes());
         body.extend_from_slice(&3u32.to_le_bytes());
         body.extend_from_slice(b"new");
-        let e = RawError::decode_body(msg::ERROR, &body).unwrap().unwrap();
-        assert_eq!((e.raw_code, e.known, e.message.as_str()), (777, None, "new"));
         // le décodeur historique conserve son repli documenté
         assert!(matches!(Response::decode(msg::ERROR, &body).unwrap(), Response::Error(x) if x.code == ErrorCode::Internal));
-        let known = Response::Error(EngineError::new(ErrorCode::StaleReservation, "nope")).encode_body();
-        let k = RawError::decode_body(msg::ERROR, &known).unwrap().unwrap();
-        assert_eq!((k.raw_code, k.known), (3, Some(ErrorCode::StaleReservation)));
-        assert!(RawError::decode_body(0x82, &body).is_none());
-        assert!(RawError::decode_body(msg::ERROR, &[1]).unwrap().is_err());
         let mut raws = Vec::new();
         Response::decode_with_raw_codes(msg::ERROR, &body, &mut raws).unwrap();
         assert_eq!(raws, vec![777]);

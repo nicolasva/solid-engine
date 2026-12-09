@@ -1526,7 +1526,6 @@ fn queue_frame(body: solid_engine_protocol::DispatchBody, conn: u64, rid: u64, p
 
 /// Fusion : à chaque tour, chaque abonné reçoit des jobs du shard local (un seul passage par lot) ; si le
 /// shard local est à sec et que d'autres shards existent, une réservation asynchrone groupée les sollicite.
-#[allow(clippy::too_many_arguments)]
 fn dispatch_subs(
     conns: &mut HashMap<u64, Conn>,
     subs: &mut [u64],

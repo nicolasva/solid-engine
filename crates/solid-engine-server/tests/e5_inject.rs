@@ -4,7 +4,6 @@
 //! 6 après rotation (avant suppression), 8 après chaque suppression de segment, 9 après toutes les suppressions de segments,
 //! 10 après suppression des anciens snapshots. Oracle disque indépendant, invariants I1 à I4, continuité de séquence sur disque,
 //! puis reprise d'activité, second SIGKILL et seconde récupération. Variables : E5_OUT, E5_KEEP, E5_SEEDS, E5_ONLY.
-#![allow(dead_code)]
 use solid_engine_core::*;
 use solid_engine_protocol::client::Client;
 use solid_engine_protocol::{Request, Response};
@@ -180,29 +179,6 @@ fn recoverable_from_disk(data: &Path) -> Recoverable {
         }
     }
     r
-}
-
-/// Fichiers présents par shard : (nombre de .tmp, seq du dernier snapshot, premiers seq des segments WAL, nombre de snapshots).
-fn scan(data: &Path) -> Vec<(usize, u64, Vec<u64>, usize)> {
-    (0..ORACLE_SHARDS)
-        .map(|sh| {
-            let (mut tmp, mut snaps, mut segs) = (0usize, Vec::new(), Vec::new());
-            if let Ok(rd) = std::fs::read_dir(data.join(format!("shard-{sh}"))) {
-                for e in rd.flatten() {
-                    let n = e.file_name().to_string_lossy().into_owned();
-                    if n.ends_with(".tmp") {
-                        tmp += 1;
-                    } else if let Some(s) = n.strip_prefix("snap-").and_then(|s| s.strip_suffix(".snap")) {
-                        snaps.push(s.parse::<u64>().unwrap_or(0));
-                    } else if let Some(s) = n.strip_prefix("wal-").and_then(|s| s.strip_suffix(".log")) {
-                        segs.push(s.parse::<u64>().unwrap_or(0));
-                    }
-                }
-            }
-            segs.sort();
-            (tmp, snaps.iter().copied().max().unwrap_or(0), segs, snaps.len())
-        })
-        .collect()
 }
 
 /// Par shard : (seq du dernier snapshot nommé, nombre de jobs qu'il contient, segments (premier seq nommé, dernier seq valide lu)).

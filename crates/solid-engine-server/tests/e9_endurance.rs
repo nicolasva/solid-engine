@@ -3,7 +3,6 @@
 //! (« sentinelles », jamais consommées) : ce sont elles qui servent à vérifier la récupération.
 //! Variables : E9_DUR (memory|balanced|strict), E9_SNAP, E9_SECS, E9_RATE, E9_PAYLOAD, E9_OUT (répertoire),
 //! E9_DATA (répertoire de données), SOLID_ENGINE_SNAPSHOT_WORKER, SOLID_ENGINE_SNAPSHOT_MAX_CONCURRENT.
-#![allow(dead_code)]
 use solid_engine_core::*;
 use solid_engine_protocol::client::Client;
 use solid_engine_protocol::{Request, Response};
@@ -185,14 +184,13 @@ fn stats_of(c: &mut Client<UnixStream>, ch: u16) -> Stats {
 
 #[derive(Default, Debug)]
 struct Verify {
-    expected: usize,
     missing: usize,
     wrong_state: usize,
     wrong_len: usize,
 }
 
 fn verify_get(c: &mut Client<UnixStream>, ids: &[u128], len: usize) -> Verify {
-    let mut v = Verify { expected: ids.len(), ..Default::default() };
+    let mut v = Verify::default();
     for id in ids {
         match c.call(&Request::GetJob { job_id: *id }) {
             Ok(Response::Job(j)) => {

@@ -333,7 +333,7 @@ impl OutMsg {
 /// Réponses en file pour le writer d'une connexion. Le lecteur cesse de lire de nouvelles commandes quand
 /// la file atteint `limit` : un client qui n'écrit sans jamais lire ne fait plus grossir la mémoire, et les
 /// shards ne bloquent jamais (seul le thread lecteur de cette connexion attend).
-struct OutQueue {
+pub(crate) struct OutQueue {
     depth: std::sync::atomic::AtomicUsize,
     /// Octets estimés des réponses en file ou engagées (réservations comprises) ; borne `byte_limit` (P4-c).
     bytes: std::sync::atomic::AtomicUsize,
@@ -430,6 +430,7 @@ pub mod wd6_probe {
         MIN_TOTAL.fetch_min(total, SeqCst);
     }
     /// Réacteur : `out_reserved - somme des réservations de requêtes en cours` (>= 0 : les engagements détenus couvrent chaque réservation).
+    #[cfg(target_os = "linux")]
     pub(crate) fn record_cover(c: i64) {
         MIN_COVER.fetch_min(c, SeqCst);
     }
@@ -1269,7 +1270,6 @@ enum Target {
     Exact(solid_engine_core::channel_ref::ChannelRef),
 }
 
-#[allow(clippy::too_many_arguments)]
 fn start_subscription(
     engine: &Arc<Engine>,
     out: &Out,
@@ -1760,7 +1760,6 @@ mod c25_witness;
 mod c4_witness;
 
 #[cfg(test)]
-#[allow(private_interfaces)]
 pub(crate) mod p4c2_observe {
     use super::OutQueue;
     use std::sync::{Arc, Mutex};

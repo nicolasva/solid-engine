@@ -1,5 +1,4 @@
 //! V3-C1 : infrastructure commune (3 shards ; B = shard 1 remplie puis inactive, A = shard 0, C = shard 2).
-#![allow(dead_code)]
 use solid_engine_core::capacity::{push_cost, Diag};
 use solid_engine_core::config::{Config, Durability};
 use solid_engine_core::*;
@@ -74,22 +73,6 @@ pub fn env_off() {
     std::env::remove_var("SOLID_ENGINE_REACTOR_DIRECT");
 }
 
-/// Redémarrage : le mode direct (reactor propriétaire des shards) n'est pas conservé.
-pub fn reopen(root: &std::path::Path, cap: u64) -> Arc<Engine> {
-    std::env::remove_var("SOLID_ENGINE_REACTOR_DIRECT");
-    start(root, cap)
-}
-
-pub fn jobs_present(e: &Engine) -> u64 {
-    let s = e.stats(Some(1)).unwrap();
-    s.ready + s.claimed + s.scheduled
-}
-
-/// Moteur neuf : B (shard 1) reçoit 30 jobs (plus gros `reclaimable`), puis `settle`. Renvoie (moteur, répertoire, capacité, `big`).
-pub fn rig(tag: &str) -> (Arc<Engine>, std::path::PathBuf, u64, usize) {
-    rig_mode(tag, false)
-}
-
 /// `direct` (Linux) : `SOLID_ENGINE_REACTOR_DIRECT=1`, sans thread de shard : chaque shard est possédé et servi par un reactor
 /// (`flush` appelé depuis `direct_flush`), comme la variante Mailbox de `c2_t20c1c_v3b_wake`. Les Push passent par les mailboxes.
 pub fn rig_mode(tag: &str, direct: bool) -> (Arc<Engine>, std::path::PathBuf, u64, usize) {
@@ -126,10 +109,6 @@ pub fn rig_mode(tag: &str, direct: bool) -> (Arc<Engine>, std::path::PathBuf, u6
 /// Suite commune : B est terminal (fail-stop) ; A reçoit 12 jobs ; un refus sur C doit sélectionner A (donneur sain) malgré
 /// le plus gros `reclaimable` de B, puis C est admis après une récupération réelle. Le total de jobs acquittés ajouté ici
 /// est de 13 (A : 12, C : 1).
-pub fn healthy_donor_serves_c(e: &Engine, expect_cycles: u64) {
-    healthy_donor_serves_c_ex(e, expect_cycles, true)
-}
-
 /// `probe_b = false` : ne pousse pas sur B (reactor propriétaire mort : un `push` vers lui ne rend jamais la main).
 pub fn healthy_donor_serves_c_ex(e: &Engine, expect_cycles: u64, probe_b: bool) {
     if probe_b {

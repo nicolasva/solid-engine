@@ -8,13 +8,12 @@ use solid_engine_protocol::{write_frame, Request};
 use solid_engine_server::net::{out_queue_peak, serve_connection_for_witness, OUT_ABANDONED_PARTIAL, OUT_ABANDONED_QUEUED, OUT_ABANDONED_ZERO};
 use solid_engine_server::Engine;
 use std::io::Write;
-use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 struct Blocked {
     release: Arc<AtomicBool>,
-    accepted: Arc<AtomicUsize>,
     closed: Arc<AtomicBool>,
 }
 
@@ -53,8 +52,8 @@ fn c4_out_saturation_stops_admission_then_closes_with_carriers_present() {
         let p = PushRequest { job_id: 1 + i, channel_id: 1, priority: 0, max_attempts: 0, delay_ms: 0, partition_key: vec![], payload: vec![1] };
         write_frame(&mut req, &Request::PushJob(p).to_frame(i as u64 + 1)).unwrap();
     }
-    let (release, accepted, closed) = (Arc::new(AtomicBool::new(false)), Arc::new(AtomicUsize::new(0)), Arc::new(AtomicBool::new(false)));
-    let w = Blocked { release: release.clone(), accepted: accepted.clone(), closed: closed.clone() };
+    let (release, closed) = (Arc::new(AtomicBool::new(false)), Arc::new(AtomicBool::new(false)));
+    let w = Blocked { release: release.clone(), closed: closed.clone() };
     let e = engine.clone();
     let h = std::thread::spawn(move || serve_connection_for_witness(e, std::io::Cursor::new(req), w));
     let count = || (1..=n).filter(|id| engine.get(*id).is_ok()).count();
@@ -70,7 +69,7 @@ fn c4_out_saturation_stops_admission_then_closes_with_carriers_present() {
         last = c;
     };
     let peak = out_queue_peak();
-    println!("C4 saturation : admis_pendant_blocage={admitted_blocked}/{n} peak_file={peak} limite={limit} octets={}", accepted.load(Ordering::SeqCst));
+    println!("C4 saturation : admis_pendant_blocage={admitted_blocked}/{n} peak_file={peak} limite={limit}");
     // Borne dérivée : à la dernière vérification de `wait_room` la file porte < limite réponses, au plus 256 requêtes (MAX_IN_FLIGHT) sont
     // admises mais non terminées, et le lecteur en admet au plus une de plus avant de revérifier.
     assert!(peak <= limit + 256 + 1, "responsabilités de sortie admises {peak} > limite {limit} + MAX_IN_FLIGHT 256 + 1");
@@ -88,7 +87,6 @@ fn c4_out_saturation_stops_admission_then_closes_with_carriers_present() {
     let (q, z, p) = (after.0 - before.0, after.1 - before.1, after.2 - before.2);
     let jobs = count();
     println!("C4 saturation : fermeture queued={q} zero={z} partial={p} jobs_final={jobs}");
-    assert_eq!(accepted.load(Ordering::SeqCst), 0);
     assert_eq!(p, 0);
     assert_eq!(q + z, jobs as u64, "chaque commande admise a exactement une disposition");
     assert!(jobs >= admitted_blocked);

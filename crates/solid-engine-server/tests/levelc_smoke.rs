@@ -10,7 +10,7 @@ use solid_engine_storage::{HOLD_SYNC, SYNC_BLOCKED};
 use std::net::TcpStream;
 use std::path::PathBuf;
 use std::sync::atomic::Ordering::SeqCst;
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 fn dir(tag: &str) -> PathBuf {
     let d = std::env::temp_dir().join(format!("solid-levelc-{tag}-{}-{}", std::process::id(), now_ms()));

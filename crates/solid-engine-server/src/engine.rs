@@ -169,7 +169,7 @@ fn disarm_recovery(unknown: &EngineError) {
     RECOVERY.with(|c| c.borrow_mut().armed = false);
 }
 
-enum Cmd {
+pub(crate) enum Cmd {
     /// Le booléen marque un identifiant généré par le moteur (jamais un doublon explicite).
     Push(PushRequest, bool, Reply<AutoPush>),
     PushMany(Vec<(PushRequest, bool)>, Reply<Vec<Result<AutoPush>>>),
@@ -623,6 +623,7 @@ impl Notifier {
 }
 
 /// Boîte aux lettres d'un shard possédé par un réacteur (mode direct) : le réacteur la vide à chaque tour.
+#[cfg(any(test, target_os = "linux"))]
 pub(crate) struct Mailbox {
     queue: Mutex<Inner>,
     capacity: usize,
@@ -632,6 +633,7 @@ pub(crate) struct Mailbox {
 }
 
 /// `dead` et la file partagent le même verrou : `dead = true` est le point de linéarisation entre insertion et fermeture.
+#[cfg(any(test, target_os = "linux"))]
 struct Inner {
     cmds: Vec<Cmd>,
     dead: bool,
@@ -640,6 +642,7 @@ struct Inner {
     opened: bool,
 }
 
+#[cfg(any(test, target_os = "linux"))]
 impl Mailbox {
     fn new(capacity: usize) -> Self {
         Self {
@@ -665,7 +668,7 @@ impl Mailbox {
 
     /// Ouvre les admissions ; appelé par le seul reactor propriétaire du shard, depuis l'intérieur du périmètre `catch_unwind`
     /// (thread de récupération armé). À usage unique : sans effet après une ouverture ou une fermeture (`seal`, `close_and_drain`).
-    #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+    #[cfg(any(test, target_os = "linux"))]
     pub(crate) fn open(&self) {
         let mut q = self.queue.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
         if !q.opened {
@@ -674,19 +677,18 @@ impl Mailbox {
         }
     }
 
-    #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+    #[cfg(target_os = "linux")]
     pub(crate) fn set_wake_fd(&self, fd: i32) {
         self.wake_fd.store(fd, Ordering::SeqCst);
     }
 
     /// Interdit toute nouvelle commande ; celles déjà présentes restent récupérables par `close_and_drain`.
     /// Sans callback ni allocation : utilisable depuis un `Drop` pendant un unwind.
-    #[cfg(feature = "snapshot-fault-injection")]
-    #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+    #[cfg(all(feature = "snapshot-fault-injection", target_os = "linux"))]
     pub(crate) fn has_cmds(&self) -> bool {
         !self.queue.lock().unwrap_or_else(std::sync::PoisonError::into_inner).cmds.is_empty()
     }
-    #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+    #[cfg(any(test, target_os = "linux"))]
     pub(crate) fn seal(&self) {
         let mut q = self.queue.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
         q.dead = true;
@@ -695,7 +697,7 @@ impl Mailbox {
 
     /// Scelle la mailbox et rend les commandes qu'elle détient encore, exactement une fois : un second appel rend un
     /// vecteur vide. Les réponses sont à finaliser par l'appelant, hors verrou.
-    #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+    #[cfg(any(test, target_os = "linux"))]
     fn close_and_drain(&self) -> Vec<Cmd> {
         let mut q = self.queue.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
         q.dead = true;
@@ -731,7 +733,7 @@ impl Mailbox {
     }
 
     /// Exécute les commandes reçues sur le shard ; renvoie vrai si un arrêt a été demandé.
-    #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+    #[cfg(any(test, target_os = "linux"))]
     pub(crate) fn apply(
         &self,
         shard: &mut Shard,
@@ -769,6 +771,7 @@ enum ShardTx {
     /// Le second champ est l'estampille de début de lot du thread du shard (ms monotones, 0 = au repos) : lue seulement
     /// avant admission par les balayages de réservation (P3-c, R-P3-1).
     Channel(SyncSender<Cmd>, Arc<AtomicU64>),
+    #[cfg(any(test, target_os = "linux"))]
     Mailbox(Arc<Mailbox>),
 }
 
@@ -776,6 +779,7 @@ impl ShardTx {
     fn try_send(&self, cmd: Cmd) -> std::result::Result<(), TrySendError<Cmd>> {
         match self {
             ShardTx::Channel(tx, _) => tx.try_send(cmd),
+            #[cfg(any(test, target_os = "linux"))]
             ShardTx::Mailbox(m) => m.push(cmd),
         }
     }
@@ -785,6 +789,7 @@ impl ShardTx {
     fn send_routed(&self, shard: usize, cmd: Cmd) -> std::result::Result<(), TrySendError<Cmd>> {
         match self {
             ShardTx::Channel(tx, _) => spsc::send(shard, tx, cmd),
+            #[cfg(any(test, target_os = "linux"))]
             ShardTx::Mailbox(m) => m.push(cmd),
         }
     }
@@ -796,6 +801,7 @@ impl ShardTx {
                 let since = busy.load(Ordering::Relaxed);
                 since != 0 && mono_ms().saturating_sub(since) >= CLAIM_STALL_SKIP_MS.load(Ordering::Relaxed)
             }
+            #[cfg(any(test, target_os = "linux"))]
             ShardTx::Mailbox(_) => false,
         }
     }
@@ -847,7 +853,7 @@ pub struct Engine {
     shutting_down: AtomicBool,
     lock: Mutex<Option<DataDirLock>>,
     /// Prototype Zero-Dispatch : shard 0 (et son WAL) confié au réacteur.
-    #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+    #[cfg(any(test, target_os = "linux"))]
     direct: Mutex<Vec<Option<(Shard, Option<Durable>, Arc<Mailbox>)>>>,
     /// SPSC expérimental : lanes des producteurs (réacteurs) non encore installées ; vide par défaut.
     lane_prods: Mutex<Vec<Option<spsc::ProducerSide>>>,
@@ -857,8 +863,9 @@ pub struct Engine {
     registry: Option<Arc<solid_engine_storage::channels::ChannelRegistry>>,
 }
 
+/// Mode direct (shards confiés aux réacteurs) : Linux uniquement (et tests).
 pub(crate) fn direct_enabled() -> bool {
-    std::env::var("SOLID_ENGINE_REACTOR_DIRECT").is_ok()
+    cfg!(any(test, target_os = "linux")) && std::env::var("SOLID_ENGINE_REACTOR_DIRECT").is_ok()
 }
 
 /// Activation SPSC depuis l'environnement (démarrage uniquement). Défaut : désactivée. Hors Linux : MPSC maintenu.
@@ -1153,8 +1160,7 @@ impl Engine {
         let mut publish_gen = false;
         let mut validator: Option<solid_engine_storage::ExactValidator> = None;
         let mut authority: Option<Arc<solid_engine_core::incarnation::DirAuthority>> = None;
-        #[allow(unused_assignments)]
-        let mut registry: Option<Arc<solid_engine_storage::channels::ChannelRegistry>> = None;
+        let registry: Option<Arc<solid_engine_storage::channels::ChannelRegistry>>;
         let lock = match (&cfg.storage.durability, &cfg.storage.data_dir) {
             // D176 : registre volatile (bijection, quota, non-réutilisation pendant la session), aucun fichier META/CHANNELS.
             (Durability::Memory, _) | (_, None) => {
@@ -1186,7 +1192,9 @@ impl Engine {
         let notifier = Arc::new(Notifier::default());
         let (mut senders, mut threads) = (Vec::new(), Vec::new());
         let (ready_tx, ready_rx) = std::sync::mpsc::channel();
+        #[cfg(any(test, target_os = "linux"))]
         let mut direct = Vec::new();
+        #[cfg(any(test, target_os = "linux"))]
         let spawned = if direct_enabled() {
             for id in 0..cfg.engine.shards {
                 let (shard, durable) = open_shard(id, &cfg, capacity.clone(), validator.clone(), authority.as_deref())?;
@@ -1202,6 +1210,8 @@ impl Engine {
         } else {
             cfg.engine.shards
         };
+        #[cfg(not(any(test, target_os = "linux")))]
+        let spawned = cfg.engine.shards;
         // SPSC : lanes créées avant tout thread de shard ; capacité refusée avant admission. Les mailboxes sont créées ici
         // pour que les producteurs portent le même `SyncSender` que `ShardTx::Channel`.
         let mut chans: Vec<(SyncSender<Cmd>, Receiver<Cmd>)> = (0..spawned).map(|_| sync_channel(cfg.engine.mailbox_capacity)).collect();
@@ -1272,6 +1282,7 @@ impl Engine {
             shutting_down: AtomicBool::new(false),
             lock: Mutex::new(lock),
             registry,
+            #[cfg(any(test, target_os = "linux"))]
             direct: Mutex::new(direct),
             lane_prods: Mutex::new(lane_prods),
             capacity,
@@ -1308,35 +1319,35 @@ impl Engine {
     }
 
     /// Validation uniquement : la Mailbox du shard ne signale plus son eventfd (le réacteur ne se réveille alors que par sondage).
-    #[cfg(feature = "snapshot-fault-injection")]
+    #[cfg(all(feature = "snapshot-fault-injection", target_os = "linux"))]
     pub fn suppress_mailbox_wake_fd(&self, shard: usize, on: bool) {
         if let ShardTx::Mailbox(m) = &self.shards[shard] {
             m.no_wake_fd.store(on, Ordering::SeqCst);
         }
     }
 
-    #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+    #[cfg(any(test, target_os = "linux"))]
     pub(crate) fn take_direct(&self, id: usize) -> Option<(Shard, Option<Durable>, Arc<Mailbox>)> {
         self.direct.lock().unwrap().get_mut(id)?.take()
     }
 
-    #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+    #[cfg(target_os = "linux")]
     pub(crate) fn shard_count(&self) -> usize {
         self.shards.len()
     }
 
-    #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+    #[cfg(target_os = "linux")]
     pub(crate) fn notify_ready(&self) {
         self.notifier.notify();
     }
 
     /// Un réacteur « affamé » (abonnés sans job local) est réveillé quand un job devient prêt ailleurs.
-    #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+    #[cfg(target_os = "linux")]
     pub(crate) fn register_waker(&self, hungry: Arc<AtomicBool>, fd: i32) {
         self.notifier.wakers.write().unwrap().push((hungry, fd));
     }
 
-    #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+    #[cfg(target_os = "linux")]
     pub(crate) fn notify_ticks(&self) -> u64 {
         self.notifier.ticks.load(Ordering::Acquire)
     }
@@ -1440,7 +1451,7 @@ impl Engine {
     /// Fin de vie du consommateur de la mailbox `shard` (réacteur terminé, normalement ou par panique) : scelle,
     /// récupère les commandes encore en file puis les finalise hors verrou, chacune isolée des autres.
     /// Les commandes déjà extraites par le réacteur (pending, waiters) ne sont pas concernées (R1-B).
-    #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+    #[cfg(any(test, target_os = "linux"))]
     pub(crate) fn abandon_mailbox(&self, shard: usize, mb: &Mailbox, panicked: bool) {
         let cmds = mb.close_and_drain();
         let ctl = self.capacity.as_ref();
@@ -2178,7 +2189,7 @@ impl Engine {
 
     /// Hyperlane (réacteurs) : réserve jusqu'à `max` jobs sur les shards autres que `skip`, sans bloquer.
     /// Les shards sont visités l'un après l'autre par chaînage de callbacks.
-    #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+    #[cfg(test)]
     pub(crate) fn claim_many_async(
         self: &Arc<Self>,
         channel_id: u16,
@@ -2192,7 +2203,7 @@ impl Engine {
 
     /// Variante arbitrée par la porte de la connexion (C2.5-d, HG-3) : une obligation transférée avant la fermeture mais
     /// exécutée après la publication de l'annulation est refusée (non exécutée).
-    #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+    #[cfg(any(test, target_os = "linux"))]
     pub(crate) fn claim_many_async_gated(
         self: &Arc<Self>,
         channel_id: u16,
@@ -2221,6 +2232,7 @@ impl Engine {
         );
     }
 
+    #[cfg(any(test, target_os = "linux"))]
     fn claim_many_step(
         self: &Arc<Self>,
         a: ClaimManyArgs,
@@ -2809,10 +2821,12 @@ pub(crate) fn shard_unavailable() -> EngineError {
 
 /// Réponse différée jusqu'à ce que les enregistrements WAL de la fournée soient durables.
 /// Résultat d'un balayage asynchrone de réservation et nombre de réservations à effet non prouvé (charge conservée).
+#[cfg(any(test, target_os = "linux"))]
 type ClaimManyDone = Box<dyn FnOnce(Result<Vec<ClaimedJob>>, usize) + Send>;
 type AckDone = Box<dyn FnOnce(Vec<Option<EngineError>>) + Send>;
 
 #[derive(Clone)]
+#[cfg(any(test, target_os = "linux"))]
 struct ClaimManyArgs {
     channel_id: u16,
     lease_ms: u32,
@@ -3694,10 +3708,10 @@ static WAL_SHARDS_SEEN: std::sync::atomic::AtomicUsize = std::sync::atomic::Atom
 
 /// Vue indexée par shard d'un champ de `ShardCtr` : `LAG_SENT[shard]` reste valable pour tout `shard < 65 536`.
 macro_rules! shard_field {
-    ($name:ident, $t:ty, $($f:ident).+) => {
-        #[allow(non_camel_case_types)]
-        pub struct $name;
-        impl std::ops::Index<usize> for $name {
+    ($name:ident, $ty:ident, $t:ty, $($f:ident).+) => {
+        pub struct $ty;
+        pub const $name: $ty = $ty;
+        impl std::ops::Index<usize> for $ty {
             type Output = $t;
             #[inline]
             fn index(&self, shard: usize) -> &$t {
@@ -3706,15 +3720,15 @@ macro_rules! shard_field {
         }
     };
 }
-shard_field!(SNAP_DEFERRED_BY_SHARD, std::sync::atomic::AtomicUsize, snap.deferred);
-shard_field!(SNAP_BACKLOG_NOW, std::sync::atomic::AtomicU64, snap.backlog_now);
-shard_field!(SNAP_DONE_BY_SHARD, std::sync::atomic::AtomicUsize, snap.done);
-shard_field!(LAG_SENT, std::sync::atomic::AtomicU64, prod.lag_sent);
-shard_field!(BYTES_SENT, std::sync::atomic::AtomicU64, prod.bytes_sent);
-shard_field!(LAG_WRITTEN, std::sync::atomic::AtomicU64, cons.lag_written);
-shard_field!(LAG_SYNCED, std::sync::atomic::AtomicU64, cons.lag_synced);
-shard_field!(LAG_SNAP, std::sync::atomic::AtomicU64, cons.lag_snap);
-shard_field!(BYTES_WRITTEN, std::sync::atomic::AtomicU64, cons.bytes_written);
+shard_field!(SNAP_DEFERRED_BY_SHARD, SnapDeferredByShard, std::sync::atomic::AtomicUsize, snap.deferred);
+shard_field!(SNAP_BACKLOG_NOW, SnapBacklogNow, std::sync::atomic::AtomicU64, snap.backlog_now);
+shard_field!(SNAP_DONE_BY_SHARD, SnapDoneByShard, std::sync::atomic::AtomicUsize, snap.done);
+shard_field!(LAG_SENT, LagSent, std::sync::atomic::AtomicU64, prod.lag_sent);
+shard_field!(BYTES_SENT, BytesSent, std::sync::atomic::AtomicU64, prod.bytes_sent);
+shard_field!(LAG_WRITTEN, LagWritten, std::sync::atomic::AtomicU64, cons.lag_written);
+shard_field!(LAG_SYNCED, LagSynced, std::sync::atomic::AtomicU64, cons.lag_synced);
+shard_field!(LAG_SNAP, LagSnap, std::sync::atomic::AtomicU64, cons.lag_snap);
+shard_field!(BYTES_WRITTEN, BytesWritten, std::sync::atomic::AtomicU64, cons.bytes_written);
 
 fn snapshot_gate_acquire() -> bool {
     use std::sync::atomic::Ordering::SeqCst;
@@ -3767,7 +3781,6 @@ mod diag {
     pub struct DiagRow([AtomicU64; DIAG_FIELDS]);
     static DIAG_ROWS: solid_engine_core::PerShard<DiagRow> = solid_engine_core::PerShard::new();
     /// `DIAG[shard]` : champs du writer du shard, alloués à la demande (aucune limite fixe de shards).
-    #[allow(non_camel_case_types)]
     pub struct DIAG;
     impl std::ops::Index<usize> for DIAG {
         type Output = [AtomicU64; DIAG_FIELDS];
@@ -5122,7 +5135,6 @@ fn ledger_step(ledger: &mut Option<solid_engine_core::capacity::Ledger>, wal: &m
     }
 }
 
-#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
 pub(crate) fn close_durable(d: Durable) {
     if let Some(mut wal) = d.wal {
         let _ = wal.sync();
@@ -5136,7 +5148,7 @@ pub(crate) fn close_durable(d: Durable) {
 /// et hors verrou. `pending` : callbacks détenus par le shard (effet incertain, jamais présumé non exécuté). `drain_recovery` : `Reply`
 /// détruites par l'unwind (lot de `apply`, éléments partiellement consommés). Puis arrêt du writer (`finish`) : aucune reprise
 /// métier, aucune sync ajoutée au WAL.
-#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+#[cfg(target_os = "linux")]
 pub(crate) fn recover_failed_reactor_shard(pending: Pending, durable: Option<Durable>) -> Option<WalWriter> {
     let unknown = io_failure("shard", "reactor panicked; outcome unknown (shard effect may exist, durability not proven)");
     for p in pending {
@@ -5148,7 +5160,7 @@ pub(crate) fn recover_failed_reactor_shard(pending: Pending, durable: Option<Dur
 
 /// Seconde étape : arrêt et jonction du writer, APRÈS `abandon_mailbox` (la jonction peut durer le temps d'un snapshot worker ;
 /// elle ne doit retarder ni le refus des commandes en file ni le retrait du donneur mort). Vide `Orphans`.
-#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+#[cfg(target_os = "linux")]
 pub(crate) fn finish_failed_reactor_writer(writer: Option<WalWriter>) {
     if let Some(w) = writer {
         w.finish();
@@ -5158,12 +5170,12 @@ pub(crate) fn finish_failed_reactor_writer(writer: Option<WalWriter>) {
 }
 
 /// Arme / désarme le bac de récupération du thread appelant (réacteur). Désarmer vide d'abord le bac.
-#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+#[cfg(target_os = "linux")]
 pub(crate) fn arm_thread_recovery() {
     arm_recovery();
 }
 
-#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+#[cfg(target_os = "linux")]
 pub(crate) fn disarm_thread_recovery(why: &str) {
     disarm_recovery(&io_failure("shard", why));
 }
@@ -5590,10 +5602,6 @@ fn apply_cmd(
                     // Budget de ronde épuisé (P4-c) : arrêt sans erreur, rien n'est réservé au-delà.
                     Ok(ClaimStep::OverBudget) if room < cap => {
                         if !body.is_empty() {
-                            #[allow(unused_assignments)]
-                            {
-                                spent += body.len();
-                            }
                             bodies.push(std::mem::take(&mut body));
                         }
                         break;
@@ -7483,7 +7491,7 @@ mod c25c_lost_response_tests {
         e.shutdown();
     }
 
-    #[allow(dead_code)]
+    #[cfg(feature = "snapshot-fault-injection")]
     fn engine2_with_jobs() -> Arc<Engine> {
         let mut cfg = solid_engine_core::config::Config::default();
         cfg.engine.shards = 2;
@@ -7494,7 +7502,7 @@ mod c25c_lost_response_tests {
         e
     }
 
-    #[allow(dead_code)]
+    #[cfg(feature = "snapshot-fault-injection")]
     fn claim_cmd(g: &Arc<CancelGate>) -> (Cmd, std::sync::mpsc::Receiver<Result<Option<ClaimedJob>>>) {
         let (tx, rx) = std::sync::mpsc::channel();
         let reply = Reply::new(move |r| {
@@ -7503,7 +7511,7 @@ mod c25c_lost_response_tests {
         (Cmd::Claim { channel_id: 1, lease_ms: 60_000, gate: Some(g.clone()), reply }, rx)
     }
 
-    #[allow(dead_code)]
+    #[cfg(feature = "snapshot-fault-injection")]
     fn total_attempts(e: &Engine) -> u32 {
         (1..=64u128).map(|id| attempts(e, id)).sum()
     }
@@ -7576,7 +7584,7 @@ mod c25c_lost_response_tests {
         e.shutdown();
     }
 
-    #[allow(dead_code)]
+    #[cfg(feature = "snapshot-fault-injection")]
     fn dispatch_cmd(g: &Arc<CancelGate>) -> (Cmd, std::sync::mpsc::Receiver<Result<Vec<solid_engine_protocol::DispatchBody>>>) {
         let (tx, rx) = std::sync::mpsc::channel();
         let reply = Reply::new(move |r| {
@@ -7826,7 +7834,7 @@ mod c25c_lost_response_tests {
         e.shutdown();
     }
 
-    #[allow(dead_code)]
+    #[cfg(feature = "snapshot-fault-injection")]
     fn wait_until(what: &str, secs: u64, mut c: impl FnMut() -> bool) {
         let t = Instant::now();
         while !c() {

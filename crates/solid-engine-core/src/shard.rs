@@ -439,7 +439,6 @@ impl Shard {
         self.log.push(rec);
     }
 
-    #[allow(clippy::too_many_arguments)]
     fn insert_pushed(&mut self, job_id: u128, channel: ChannelRef, priority: u8, max_attempts: u32, created_at: u64, scheduled_at: u64, payload: Vec<u8>) {
         let birth = self.alloc_birth().expect("birth_counter_exhausted : refusé en amont par admit_push");
         let job = Job {

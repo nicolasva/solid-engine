@@ -7,6 +7,7 @@
 //!   CAS refusé => le producteur reprend exactement son `T` (`Err(Closed(v))`). Panique => la garde détruit `T` une fois.
 //! - Positions modulo `M = 2^pos_bits` (63 au maximum, 1 bit réservé au scellé). Distance `(tail-head) & (M-1)`.
 //! - Endpoints non `Clone`, non `Sync` (`Send` si `T: Send`), usage par `&mut self`.
+//!
 //! Tous les blocs `unsafe` sont marqués `SAFETY:` avec leur précondition.
 
 pub mod capacity;
@@ -104,10 +105,7 @@ struct SlotGuard<'a, T> {
 
 impl<T> Drop for SlotGuard<'_, T> {
     fn drop(&mut self) {
-        #[cfg(feature = "mut_no_guard")]
-        return;
-        #[allow(unreachable_code)]
-        if self.armed {
+        if self.armed && !cfg!(feature = "mut_no_guard") {
             // SAFETY: le slot a été initialisé par ce producteur et n'est pas publié (armed) ; le consommateur n'y touche jamais.
             let v = self.lane.slots[self.idx].with_mut(|p| unsafe { ptr::read(p).assume_init() });
             drop(v);
@@ -139,7 +137,6 @@ impl<T> Producer<T> {
             panic!("g3b1: panique injectée entre initialisation et publication");
         }
         // La boucle ne reboucle que sous la feature mutante `mut_publish_after_seal`.
-        #[allow(clippy::never_loop)]
         loop {
             let new = (((t >> 1) + 1) & lane.mask) << 1 | (t & SEAL);
             match lane.tail.0.compare_exchange(t, new, Ordering::AcqRel, Ordering::Acquire) {
@@ -149,23 +146,15 @@ impl<T> Producer<T> {
                     return Ok(());
                 }
                 Err(cur) => {
-                    #[cfg(feature = "mut_publish_after_seal")]
-                    {
+                    if cfg!(feature = "mut_publish_after_seal") {
                         t = cur; // MUTANT : republie malgré le scellé
                         continue;
                     }
-                    #[allow(unreachable_code)]
-                    {
-                        let _ = (cur, &mut t);
-                        // Seul le scellé peut avoir changé `tail` (le producteur est l'unique écrivain de la position).
-                        guard.armed = false;
-                        // SAFETY: CAS refusé => slot jamais publié, toujours initialisé par nous ; on reprend `T` exactement une fois.
-                        let v = lane.slots[idx].with_mut(|p| unsafe { ptr::read(p).assume_init() });
-                        #[cfg(feature = "mut_wrong_error")]
-                        return Err(PushError::Full(v));
-                        #[allow(unreachable_code)]
-                        return Err(PushError::Closed(v));
-                    }
+                    // Seul le scellé peut avoir changé `tail` (le producteur est l'unique écrivain de la position).
+                    guard.armed = false;
+                    // SAFETY: CAS refusé => slot jamais publié, toujours initialisé par nous ; on reprend `T` exactement une fois.
+                    let v = lane.slots[idx].with_mut(|p| unsafe { ptr::read(p).assume_init() });
+                    return Err(if cfg!(feature = "mut_wrong_error") { PushError::Full(v) } else { PushError::Closed(v) });
                 }
             }
         }

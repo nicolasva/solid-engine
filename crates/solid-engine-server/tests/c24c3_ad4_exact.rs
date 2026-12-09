@@ -68,7 +68,6 @@ fn scenario(mode: Durability, shards: usize, held: u16, cap: usize, batch: bool,
 }
 
 /// `dispatch` : abonnement Exact (`SubscribeExact`, 10 crédits) ; les réservations arrivent en trames `Dispatch`.
-#[allow(clippy::too_many_arguments)]
 fn scenario_k(mode: Durability, shards: usize, held: u16, cap: usize, batch: bool, dispatch: bool, expect: usize, tag: &str) {
     let dir = std::env::temp_dir().join(format!("c3-ad4x-{tag}-{}-{}", std::process::id(), now_ms()));
     let server = Server::start(cfg(mode, shards, cap, &dir)).unwrap();

@@ -86,9 +86,9 @@ pub(super) struct LaneProd {
 impl LaneProd {
     /// Dépose un `Barrier` si des publications ne sont pas couvertes. Échec (mailbox pleine/fermée) : rien n'est publié de plus.
     fn fence(&mut self) -> Result<(), TrySendError<()>> {
-        #[cfg(feature = "mut_spsc_no_barrier")]
-        return Ok(());
-        #[allow(unreachable_code)]
+        if cfg!(feature = "mut_spsc_no_barrier") {
+            return Ok(());
+        }
         let f = self.p.published_total();
         if f <= self.barriered {
             return Ok(());

@@ -1,9 +1,9 @@
 // Généré par c24c1/gen_unicode_ranges.py : ne pas modifier à la main.
 // Source : UnicodeData.txt, Unicode 16.0.0, catégories générales Cc, Cf, Zl, Zp.
 // SHA256 de UnicodeData.txt : ff58e5823bd095166564a006e47d111130813dcf8bf234ef79fa51a870edb48f
-#[allow(dead_code)]
+#[cfg(test)]
 pub(crate) const UNICODE_UCD_SHA256: &str = "ff58e5823bd095166564a006e47d111130813dcf8bf234ef79fa51a870edb48f";
-#[allow(dead_code)]
+#[cfg(test)]
 pub(crate) const FORBIDDEN_CODE_POINTS: usize = 237;
 pub(crate) const FORBIDDEN: &[(u32, u32)] = &[
     (0x0000, 0x001F),

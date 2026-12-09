@@ -7,7 +7,6 @@ use solid_engine_core::*;
 use solid_engine_storage::recover_shard_durable;
 use std::sync::Arc;
 
-const T0: u64 = 1_700_000_000_000;
 
 fn cfg(d: Durability) -> Arc<Config> {
     let mut c = Config::default();
