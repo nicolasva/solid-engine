@@ -308,7 +308,7 @@ fn c1c_w9_pressure() {
     let rss0 = rss_kb();
     out(w, "rss_kb_before", rss0);
     out(w, "stats_before", stats(&mut ctl));
-    let (mut sc, eff) = slow_conn(s.tcp_addr().unwrap(), 4096);
+    let (sc, eff) = slow_conn(s.tcp_addr().unwrap(), 4096);
     sc.set_nodelay(true).unwrap();
     let port = sc.local_addr().unwrap().port();
     out(w, "client_rcvbuf_effective", eff);

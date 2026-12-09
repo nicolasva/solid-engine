@@ -52,6 +52,7 @@ fn conn(s: &Server) -> Client {
     Client::connect_tcp(s.tcp_addr().unwrap()).unwrap()
 }
 
+#[allow(dead_code)]
 fn stats(c: &mut Client) -> Stats {
     match c.call(&Request::GetQueueStats { channel_id: Some(1) }).unwrap() {
         Response::Stats(s) => s,

@@ -211,6 +211,7 @@ fn c21x_b_migration_matrix() {
     for scen in ["push_only", "claim_unacked", "claim_ack_retained", "claim_ack_purged"] {
         let d = dir(&format!("b-{scen}"));
         let ret = if scen == "claim_ack_purged" { Some(1) } else { None };
+        #[allow(unused_variables, unused_assignments)]
         let mut t1: Option<ClaimedJob> = None;
         {
             let s = start(&d, Durability::Balanced, ret).unwrap();
@@ -221,7 +222,10 @@ fn c21x_b_migration_matrix() {
                 if scen.starts_with("claim_ack") {
                     assert_eq!(ack(&mut c, &t), "OK");
                 }
-                t1 = Some(t);
+                #[allow(unused_assignments)]
+                {
+                    t1 = Some(t);
+                }
             }
             drop(c);
             s.shutdown();

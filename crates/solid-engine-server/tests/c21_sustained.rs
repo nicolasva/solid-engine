@@ -8,7 +8,6 @@ use solid_engine_core::*;
 use solid_engine_protocol::client::Client;
 use solid_engine_protocol::{Request, Response};
 use solid_engine_server::Server;
-use std::net::TcpStream;
 use std::path::Path;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Barrier, Mutex};

@@ -34,9 +34,8 @@ fn build(root: &PathBuf, published: &[&str], extra: u32) {
     let reg = Arc::new(ChannelRegistry::open(&lock, root, 1, 100).unwrap());
     let mut first = None;
     for n in published {
-        if let Resolved::Created(r) | Resolved::Existing(r) = reg.resolve_or_create(n).unwrap() {
-            first.get_or_insert(r);
-        }
+        let (Resolved::Created(r) | Resolved::Existing(r)) = reg.resolve_or_create(n).unwrap();
+        first.get_or_insert(r);
     }
     let ids = [1u32, extra];
     let v: ExactValidator = Arc::new(move |c| ids.iter().any(|&i| ChannelRef::exact(i).unwrap() == c));

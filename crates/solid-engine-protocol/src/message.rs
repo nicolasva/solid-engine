@@ -12,12 +12,14 @@ const NACK_FAIL: u8 = 1;
 /// Erreur de réponse avec la valeur numérique brute du fil. `known` vaut `None` pour un code que cette version ne
 /// connaît pas ; ce n'est alors ni un succès, ni un `NotFound`, ni une preuve de non-exécution.
 #[derive(Clone, Debug, PartialEq, Eq)]
+#[allow(dead_code)]
 pub struct RawError {
     pub raw_code: u16,
     pub known: Option<ErrorCode>,
     pub message: String,
 }
 
+#[allow(dead_code)]
 impl RawError {
     /// Décode un corps de réponse d'erreur (`msg::ERROR`) sans perdre le code brut ; `None` si le type n'est pas une erreur.
     pub fn decode_body(msg_type: u8, body: &[u8]) -> Option<Result<Self, ProtocolError>> {

@@ -163,7 +163,6 @@ fn c25_f3_mutation_admitted_after_writer_termination() {
     println!("C25-F3 reader_blocked_when_writer_died={reader_still_waiting} mutation2_executed_after_writer_end={executed} job1_state={claimed_1:?} write_attempts={} frames_delivered={}", rig.w.attempts.load(Ordering::SeqCst), rig.frames().len());
     assert!(reader_still_waiting, "précondition : lecteur bloqué quand le writer est mort");
     assert!(executed, "F-3 non manifesté : la mutation après terminaison du writer n'a pas été exécutée");
-    drop(rig.tx.as_ref());
     rig.engine.shutdown();
 }
 

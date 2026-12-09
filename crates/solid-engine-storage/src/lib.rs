@@ -105,6 +105,7 @@ fn corrupt<T>(msg: impl Into<String>) -> Result<T, StorageError> {
 pub const DIAG_MARKER: &str = "DIAG_NO_DURABILITY";
 
 /// Modes diagnostiques de publication des snapshots (feature `diag-publish`, jamais en production).
+#[allow(dead_code)]
 const DIAG_NO_CLEANUP: u8 = 1; // publication normale, aucune suppression de segment WAL
 const DIAG_SKIP_FILE_SYNC: u8 = 2; // sans `sync_all` du .tmp
 const DIAG_SKIP_SYNC: u8 = 3; // sans `sync_all` ni `sync_dir`
@@ -684,6 +685,7 @@ fn env_snapshot_delay_ms() -> u64 {
 
 #[cfg(not(feature = "snapshot-fault-injection"))]
 #[inline(always)]
+#[allow(dead_code)]
 fn env_snapshot_delay_ms() -> u64 {
     0
 }

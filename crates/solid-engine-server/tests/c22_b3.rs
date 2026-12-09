@@ -1,5 +1,6 @@
 //! C2.2 B3 : un refus permanent de représentabilité en Dispatch ne doit pas produire de boucle active non bornée.
 //! Sortie : `B3 <clé>=<valeur>`. Le CPU est lu dans /proc/self/stat (Linux) ; ailleurs « n/a ».
+#![allow(dead_code)]
 use solid_engine_core::config::{Config, Durability};
 use solid_engine_core::*;
 use solid_engine_protocol::client::Client as Cli;
@@ -84,7 +85,7 @@ fn b3_dispatch_refusal_is_bounded() {
     let s = Server::start(cfg(&d, 4096, 8 << 20)).unwrap();
     let mut c = conn(&s);
     let mut id = 1u128;
-    let mut p = |req: Request, c: &mut Client| assert!(matches!(c.call(&req).unwrap(), Response::Push(_)));
+    let p = |req: Request, c: &mut Client| assert!(matches!(c.call(&req).unwrap(), Response::Push(_)));
     // Canal 1, shard 0 : tête trop volumineuse suivie de 4 petits jobs.
     p(push(id, 1, 0, 3000), &mut c);
     for _ in 0..4 {

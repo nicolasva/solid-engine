@@ -1760,6 +1760,7 @@ mod c25_witness;
 mod c4_witness;
 
 #[cfg(test)]
+#[allow(private_interfaces)]
 pub(crate) mod p4c2_observe {
     use super::OutQueue;
     use std::sync::{Arc, Mutex};

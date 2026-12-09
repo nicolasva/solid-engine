@@ -1153,6 +1153,7 @@ impl Engine {
         let mut publish_gen = false;
         let mut validator: Option<solid_engine_storage::ExactValidator> = None;
         let mut authority: Option<Arc<solid_engine_core::incarnation::DirAuthority>> = None;
+        #[allow(unused_assignments)]
         let mut registry: Option<Arc<solid_engine_storage::channels::ChannelRegistry>> = None;
         let lock = match (&cfg.storage.durability, &cfg.storage.data_dir) {
             // D176 : registre volatile (bijection, quota, non-réutilisation pendant la session), aucun fichier META/CHANNELS.
@@ -5589,7 +5590,10 @@ fn apply_cmd(
                     // Budget de ronde épuisé (P4-c) : arrêt sans erreur, rien n'est réservé au-delà.
                     Ok(ClaimStep::OverBudget) if room < cap => {
                         if !body.is_empty() {
-                            spent += body.len();
+                            #[allow(unused_assignments)]
+                            {
+                                spent += body.len();
+                            }
                             bodies.push(std::mem::take(&mut body));
                         }
                         break;
@@ -7479,6 +7483,7 @@ mod c25c_lost_response_tests {
         e.shutdown();
     }
 
+    #[allow(dead_code)]
     fn engine2_with_jobs() -> Arc<Engine> {
         let mut cfg = solid_engine_core::config::Config::default();
         cfg.engine.shards = 2;
@@ -7489,6 +7494,7 @@ mod c25c_lost_response_tests {
         e
     }
 
+    #[allow(dead_code)]
     fn claim_cmd(g: &Arc<CancelGate>) -> (Cmd, std::sync::mpsc::Receiver<Result<Option<ClaimedJob>>>) {
         let (tx, rx) = std::sync::mpsc::channel();
         let reply = Reply::new(move |r| {
@@ -7497,6 +7503,7 @@ mod c25c_lost_response_tests {
         (Cmd::Claim { channel_id: 1, lease_ms: 60_000, gate: Some(g.clone()), reply }, rx)
     }
 
+    #[allow(dead_code)]
     fn total_attempts(e: &Engine) -> u32 {
         (1..=64u128).map(|id| attempts(e, id)).sum()
     }
@@ -7569,6 +7576,7 @@ mod c25c_lost_response_tests {
         e.shutdown();
     }
 
+    #[allow(dead_code)]
     fn dispatch_cmd(g: &Arc<CancelGate>) -> (Cmd, std::sync::mpsc::Receiver<Result<Vec<solid_engine_protocol::DispatchBody>>>) {
         let (tx, rx) = std::sync::mpsc::channel();
         let reply = Reply::new(move |r| {
@@ -7818,6 +7826,7 @@ mod c25c_lost_response_tests {
         e.shutdown();
     }
 
+    #[allow(dead_code)]
     fn wait_until(what: &str, secs: u64, mut c: impl FnMut() -> bool) {
         let t = Instant::now();
         while !c() {

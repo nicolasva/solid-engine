@@ -1,5 +1,6 @@
 //! E2 (banc OLD/NEW du worker de snapshot, `--ignored`) : comme camp35_writer, avec latences p50/p99/p99.9 des PushJob.
 //! Variables : C35_SNAP, C35_SINGLE, C35_SECS, C35_CLIENTS, C35_LABEL, C35_OUT ; SOLID_ENGINE_SNAPSHOT_WORKER=0|1.
+#![allow(dead_code)]
 use solid_engine_core::*;
 use solid_engine_protocol::client::Client;
 use solid_engine_protocol::{Request, Response};

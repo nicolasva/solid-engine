@@ -62,7 +62,7 @@ fn wi_p12_engine_authority_outlives_every_shard_thread() {
     if free_now && after > base {
         println!("WI-P12 A CLASSE=violation d'exclusivité : verrou acquis alors que {} thread(s) de shard vivent", after - base);
     }
-    drop(free_now);
+    let _ = free_now;
     assert_eq!(after, base, "A : aucun thread de shard ne doit survivre à l'échec du démarrage (verrou libéré ?)");
     assert!(lock_free(&r, 3), "A : le verrou doit être acquérable après l'échec");
     assert_eq!(std::fs::read(&inc1).unwrap(), corrupt, "A : le fichier n'est ni réparé ni supprimé");

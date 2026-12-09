@@ -4,6 +4,7 @@
 //! 6 après rotation (avant suppression), 8 après chaque suppression de segment, 9 après toutes les suppressions de segments,
 //! 10 après suppression des anciens snapshots. Oracle disque indépendant, invariants I1 à I4, continuité de séquence sur disque,
 //! puis reprise d'activité, second SIGKILL et seconde récupération. Variables : E5_OUT, E5_KEEP, E5_SEEDS, E5_ONLY.
+#![allow(dead_code)]
 use solid_engine_core::*;
 use solid_engine_protocol::client::Client;
 use solid_engine_protocol::{Request, Response};

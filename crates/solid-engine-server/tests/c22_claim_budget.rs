@@ -7,7 +7,6 @@ use solid_engine_protocol::{msg, DispatchBody, Request, Response};
 use solid_engine_server::Server;
 use std::collections::HashSet;
 use std::path::{Path, PathBuf};
-use std::time::Duration;
 
 type Client = Cli<std::net::TcpStream>;
 

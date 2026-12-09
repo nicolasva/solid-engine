@@ -82,6 +82,7 @@ fn state(dir: &Path, first: u64) -> St {
 }
 
 /// État disque attendu après une interruption (erreur injectée ou abort) à la frontière `n`.
+#[allow(dead_code)]
 fn check_state(dir: &Path, first: u64, n: u8, ctx: &str) {
     let s = state(dir, first);
     let (t, f): (Option<usize>, Option<usize>) = match n {
