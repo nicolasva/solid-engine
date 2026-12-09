@@ -67,7 +67,7 @@ impl Model {
         if u > self.l {
             self.violations += 1;
         }
-        assert_eq!(self.per_shard.iter().sum::<u64>(), u, "ventilation par shard");
+        assert_eq!(self.per_shard.iter().fold(0u64, |a, b| a.wrapping_add(*b)), u, "ventilation par shard");
     }
     fn snapshot(&self) -> (u64, u64, u64, u64, Vec<Job>) {
         (self.p, self.w, self.o, self.r, self.jobs.clone())
@@ -79,7 +79,7 @@ impl Model {
             return Err(Overloaded);
         }
         self.r += n;
-        self.per_shard[shard] += n;
+        self.per_shard[shard] = self.per_shard[shard].wrapping_add(n);
         self.check();
         Ok(())
     }
@@ -112,7 +112,8 @@ impl Model {
         self.w -= reserved;
         self.p += real;
         self.log_bytes += real;
-        self.per_shard[shard] -= reserved - real;
+        // La ventilation est un compteur modulaire : release_p d'un autre shard peut la vider avant ce retour de surplus.
+        self.per_shard[shard] = self.per_shard[shard].wrapping_sub(reserved - real);
         self.surplus_released += reserved - real;
         self.check();
     }
@@ -120,7 +121,7 @@ impl Model {
     fn forced_write(&mut self, real: u64, shard: usize) {
         self.p += real;
         self.log_bytes += real;
-        self.per_shard[shard] += real;
+        self.per_shard[shard] = self.per_shard[shard].wrapping_add(real);
         self.check();
     }
     fn release_p(&mut self, n: u64, shard_hint: usize) {
@@ -131,7 +132,7 @@ impl Model {
         for i in 0..k {
             let s = (shard_hint + i) % k;
             let t = left.min(self.per_shard[s]);
-            self.per_shard[s] -= t;
+            self.per_shard[s] = self.per_shard[s].wrapping_sub(t);
             left -= t;
         }
         self.p -= n - left;
