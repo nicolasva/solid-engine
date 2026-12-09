@@ -314,3 +314,114 @@ impl WakeGate {
         self.pending.store(false, Ordering::Release);
     }
 }
+
+#[cfg(all(test, not(loom)))]
+mod tests {
+    use super::*;
+    use std::sync::atomic::AtomicUsize;
+
+    #[derive(Debug)]
+    struct Tracked(Arc<AtomicUsize>);
+    impl Drop for Tracked {
+        fn drop(&mut self) {
+            self.0.fetch_add(1, Ordering::SeqCst);
+        }
+    }
+
+    #[test]
+    fn invalid_configuration_is_rejected() {
+        assert_eq!(channel::<u8>(0).err(), Some(ConfigError::CapacityNotPowerOfTwo));
+        assert_eq!(channel::<u8>(3).err(), Some(ConfigError::CapacityNotPowerOfTwo));
+        assert_eq!(channel_with::<u8>(4, 2).err(), Some(ConfigError::PosBits));
+        assert_eq!(channel_with::<u8>(4, 64).err(), Some(ConfigError::PosBits));
+    }
+
+    #[test]
+    fn fifo_and_full_return_the_value() {
+        let (mut p, mut c) = channel::<u32>(2).unwrap();
+        p.try_push(1).unwrap();
+        p.try_push(2).unwrap();
+        assert_eq!(p.try_push(3), Err(PushError::Full(3)));
+        assert_eq!((c.try_pop(), c.try_pop(), c.try_pop()), (Some(1), Some(2), None));
+        p.try_push(3).unwrap();
+        assert_eq!(c.try_pop(), Some(3));
+    }
+
+    #[test]
+    fn positions_wrap_around_with_small_pos_bits() {
+        let (mut p, mut c) = channel_with::<u64>(2, 2).unwrap();
+        for i in 0..100 {
+            p.try_push(i).unwrap();
+            assert!(c.has_work());
+            assert_eq!(c.try_pop(), Some(i));
+        }
+        assert_eq!((p.published_total(), c.popped_total()), (100, 100));
+    }
+
+    #[test]
+    fn close_and_drain_resolves_in_order_then_refuses_pushes() {
+        let (mut p, mut c) = channel::<u32>(4).unwrap();
+        for i in 0..3 {
+            p.try_push(i).unwrap();
+        }
+        let mut seen = Vec::new();
+        c.close_and_drain(|v| seen.push(v));
+        assert_eq!(seen, [0, 1, 2]);
+        assert_eq!(p.try_push(9), Err(PushError::Closed(9)));
+    }
+
+    #[test]
+    fn drain_until_stops_at_the_frontier() {
+        let (mut p, mut c) = channel::<u32>(4).unwrap();
+        for i in 0..3 {
+            p.try_push(i).unwrap();
+        }
+        let mut seen = Vec::new();
+        assert_eq!(c.drain_until(2, |v| seen.push(v)), 2);
+        assert_eq!(seen, [0, 1]);
+        assert_eq!(c.try_pop(), Some(2));
+    }
+
+    #[test]
+    fn dropping_the_endpoints_destroys_each_pending_value_once() {
+        let drops = Arc::new(AtomicUsize::new(0));
+        let (mut p, mut c) = channel::<Tracked>(4).unwrap();
+        for _ in 0..3 {
+            p.try_push(Tracked(drops.clone())).unwrap();
+        }
+        drop(c.try_pop());
+        assert_eq!(drops.load(Ordering::SeqCst), 1);
+        assert!(!c.producer_gone());
+        drop(p);
+        assert!(c.producer_gone());
+        drop(c);
+        assert_eq!(drops.load(Ordering::SeqCst), 3);
+    }
+
+    #[test]
+    fn rejected_push_after_seal_gives_the_value_back_without_dropping_it() {
+        let drops = Arc::new(AtomicUsize::new(0));
+        let (mut p, mut c) = channel::<Tracked>(2).unwrap();
+        c.close_and_drain(drop);
+        let Err(PushError::Closed(v)) = p.try_push(Tracked(drops.clone())) else { panic!("attendu Closed") };
+        assert_eq!(drops.load(Ordering::SeqCst), 0);
+        drop(v);
+        assert_eq!(drops.load(Ordering::SeqCst), 1);
+    }
+
+    #[cfg(feature = "test-hooks")]
+    #[test]
+    fn panic_between_init_and_publish_destroys_the_value_once() {
+        let drops = Arc::new(AtomicUsize::new(0));
+        let (mut p, c) = channel::<Tracked>(2).unwrap();
+        PANIC_BEFORE_CAS.store(true, Ordering::SeqCst);
+        let d = drops.clone();
+        let r = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let _ = p.try_push(Tracked(d));
+        }));
+        PANIC_BEFORE_CAS.store(false, Ordering::SeqCst);
+        assert!(r.is_err());
+        assert_eq!(drops.load(Ordering::SeqCst), 1);
+        assert!(!c.has_work());
+    }
+}
