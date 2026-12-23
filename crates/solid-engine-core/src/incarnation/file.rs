@@ -181,7 +181,10 @@ pub fn establish(auth: &DirAuthority, dir: &Path, shard_state: &Shard) -> Result
     let (prev, origin) = match fs::read(&path) {
         Ok(data) => match decode(shard, &data) {
             Ok(inc) => (inc, Origin::Reopen),
-            Err(e) => return fail(format!("{FILE} du shard {shard} corrompu ou ambigu ({e}) : fichier conservé, shard fermé")),
+            Err(e) => {
+                let msg = format!("{FILE} du shard {shard} corrompu ou ambigu ({e}) : fichier conservé, shard fermé");
+                return fail(msg);
+            }
         },
         Err(e) if e.kind() == io::ErrorKind::NotFound => {
             if ev.max_fence_inc >= 1 {
