@@ -1,6 +1,6 @@
-//! R1 : origine des jobs `ready` résiduels observés à la fin des bancs d'endurance, sans crash.
-//! A : pousseurs et workers arrêtés simultanément (comme le banc) -> `ready` > 0 attendu, puis consommés par un worker resté actif.
-//! B : pousseurs arrêtés d'abord, workers actifs jusqu'au drainage -> `ready` doit valoir 0 à chaque tour.
+//! R1: origin of the residual `ready` jobs observed at the end of the endurance benches, without a crash.
+//! A: pushers and workers stopped simultaneously (like the bench) -> `ready` > 0 expected, then consumed by a worker that stayed active.
+//! B: pushers stopped first, workers active until drained -> `ready` must be 0 on every round.
 use solid_engine_core::config::{Config, Durability};
 use solid_engine_core::*;
 use solid_engine_protocol::client::Client;
@@ -93,7 +93,7 @@ fn round(variant_b: bool, rounds: u32) -> Vec<(u64, u64, u64)> {
             h.join().unwrap();
         }
         let (ready, claimed) = stats(&mut mon);
-        // Un worker qui reste actif consomme le résiduel.
+        // A worker that stays active consumes the residual.
         let (mut drained, t) = (0, Instant::now());
         while drained < ready && t.elapsed() < Duration::from_secs(2) {
             drained += claim_ack(&mut mon, 20);

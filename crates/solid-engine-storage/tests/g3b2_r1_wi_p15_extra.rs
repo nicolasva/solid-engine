@@ -1,5 +1,5 @@
-//! D1348, D1351 : témoins complémentaires de provenance de l'incarnation après la décision G3 (option D).
-//! Chaque refus doit laisser le répertoire octet pour octet inchangé. Un seul test (état global : aucun, mais sorties comparées).
+//! D1348, D1351: complementary witnesses of incarnation provenance after the G3 decision (option D).
+//! Each refusal must leave the directory byte-for-byte unchanged. A single test (global state: none, but outputs compared).
 use solid_engine_core::config::{Config, Durability};
 use solid_engine_core::incarnation::file::{bind_recovery, establish};
 use solid_engine_core::incarnation::DirAuthority;
@@ -38,7 +38,7 @@ fn fresh(tag: &str, dur: Durability) -> (PathBuf, PathBuf) {
     (root, dir)
 }
 
-/// Deux incarnations ; `ack_all` : tous les jobs terminaux ; `snapshot` : snapshot final (le WAL antérieur peut être purgé).
+/// Two incarnations; `ack_all`: all jobs terminal; `snapshot`: final snapshot (the earlier WAL may be purged).
 fn history(root: &Path, dir: &Path, dur: Durability, ack_all: bool, snapshot: bool) -> Vec<Reservation> {
     let now = solid_engine_core::now_ms();
     let auth = DirAuthority::acquire(root).unwrap();
@@ -72,7 +72,7 @@ fn history(root: &Path, dir: &Path, dur: Durability, ack_all: bool, snapshot: bo
     old
 }
 
-/// Récupération : (résultat, fichier avant/après, répertoire inchangé).
+/// Recovery: (result, file before/after, directory unchanged).
 fn try_recover(root: &Path, dir: &Path, dur: Durability) -> (Result<u32, String>, bool) {
     let before = image(dir);
     let auth = DirAuthority::acquire(root).unwrap();
@@ -87,7 +87,7 @@ fn wi_p15_extra_witnesses() {
     std::env::remove_var(solid_engine_core::incarnation::file::MIGRATE_ENV);
     for dur in [Durability::Strict, Durability::Balanced] {
         let now = solid_engine_core::now_ms();
-        // X1/X2/X3 : état historique sans INCARNATION (jobs terminaux ; snapshot ; snapshot sans job actif) : refus sûr, rien écrit.
+        // X1/X2/X3: historical state without INCARNATION (terminal jobs; snapshot; snapshot without active job): safe refusal, nothing written.
         for (tag, ack_all, snap) in [("x1_terminaux", true, false), ("x2_snapshot_purge", false, true), ("x3_snapshot_sans_actifs", true, true)] {
             let (root, dir) = fresh(tag, dur);
             history(&root, &dir, dur, ack_all, snap);
@@ -100,7 +100,7 @@ fn wi_p15_extra_witnesses() {
             }
             let _ = std::fs::remove_dir_all(&root);
         }
-        // X5 : INCARNATION valide, récupération normale ; X6 : INCARNATION corrompu.
+        // X5: valid INCARNATION, normal recovery; X6: corrupted INCARNATION.
         let (root, dir) = fresh("x5", dur);
         history(&root, &dir, dur, false, false);
         let (r, _) = try_recover(&root, &dir, dur);
@@ -118,18 +118,18 @@ fn wi_p15_extra_witnesses() {
         }
         let _ = std::fs::remove_dir_all(&root);
 
-        // X7 (D1348) : INCARNATION valide mais inférieure aux jetons historiques (écrasement externe par une valeur plus ancienne).
+        // X7 (D1348): valid INCARNATION but lower than the historical tokens (external overwrite with an older value).
         let (root, dir) = fresh("x7", dur);
         let old = history(&root, &dir, dur, false, false);
         std::fs::write(dir.join("INCARNATION"), incarnation::encode(0, 1)).unwrap();
         let backup = image(&dir);
-        // (i) récupération honnête
+        // (i) honest recovery
         let (r, _) = try_recover(&root, &dir, dur);
         println!("{dur:?} x7(i) INCARNATION=1 < jetons 2, récupération honnête : {r:?} fichier={:?}", inc_file(&dir));
         if !matches!(r, Ok(i) if i > 2) {
             ecarts.push(format!("{dur:?} x7(i) incarnation non supérieure aux jetons"));
         }
-        // (ii) shard minoré fabriqué face à ce fichier inférieur
+        // (ii) lowered shard fabricated against this lower file
         for f in ["INCARNATION"] {
             std::fs::write(dir.join(f), incarnation::encode(0, 1)).unwrap();
         }
@@ -143,7 +143,7 @@ fn wi_p15_extra_witnesses() {
             ecarts.push(format!("{dur:?} x7(ii) ANOMALIE ouverte : incarnation persistante {written:?} <= jetons historiques 2 (nécessite un écrasement externe de INCARNATION ET un Shard fabriqué)"));
         }
         drop(auth);
-        // conséquences : récupération honnête ensuite, anciens identifiants
+        // consequences: honest recovery afterwards, old identifiers
         let auth = DirAuthority::acquire(&root).unwrap();
         let (mut s, _w) = recover_shard_durable(&auth, &dir, 0, cfg(dur)).unwrap();
         println!("{dur:?} x7(ii) récupération honnête ensuite : inc={}", s.incarnation());
@@ -156,7 +156,7 @@ fn wi_p15_extra_witnesses() {
         drop((s, auth));
         let _ = std::fs::remove_dir_all(&root);
 
-        // X8 : première initialisation interrompue (tmp résiduel, en-tête de segment seul) : première initialisation légitime.
+        // X8: first initialization interrupted (leftover tmp, segment header only): legitimate first initialization.
         let (root, dir) = fresh("x8", dur);
         std::fs::write(dir.join("INCARNATION.tmp"), b"residu").unwrap();
         let (r, _) = try_recover(&root, &dir, dur);
@@ -167,7 +167,7 @@ fn wi_p15_extra_witnesses() {
         let _ = std::fs::remove_dir_all(&root);
     }
     println!("ECARTS : {ecarts:?}");
-    // x7(ii) : témoin D1348 préservé, anomalie ouverte en attente d'arbitrage (non masquée : imprimée ci-dessus).
+    // x7(ii): D1348 witness preserved, anomaly left open pending arbitration (not masked: printed above).
     let blocking: Vec<_> = ecarts.iter().filter(|e| !e.contains("x7(ii) ANOMALIE ouverte")).collect();
     assert!(blocking.is_empty(), "{blocking:?}");
 }

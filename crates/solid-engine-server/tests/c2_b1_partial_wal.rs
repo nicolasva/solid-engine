@@ -1,7 +1,7 @@
-//! C2-F cas B, campagne B1 : écriture WAL partielle (ENOSPC réel sur tmpfs jetable, moteur non modifié).
-//! Question : une opération ayant reçu Internal peut-elle être retrouvée après redémarrage, et une opération
-//! confirmée en strict peut-elle disparaître ? Le WAL est inspecté octet par octet (préfixe valide, queue partielle).
-//! Ignoré par défaut ; exige `SE_T7_DIR` et `SE_ISO_SMALL` sur des tmpfs <= 64 MiB (conteneur Linux).
+//! C2-F case B, campaign B1: partial WAL write (real ENOSPC on a disposable tmpfs, engine unmodified).
+//! Question: can an operation that received Internal be found after restart, and can an operation
+//! confirmed in strict mode disappear? The WAL is inspected byte by byte (valid prefix, partial tail).
+//! Ignored by default; requires `SE_T7_DIR` and `SE_ISO_SMALL` on tmpfs <= 64 MiB (Linux container).
 use solid_engine_core::config::{Config, Durability};
 use solid_engine_core::*;
 use solid_engine_protocol::client::Client;
@@ -56,7 +56,7 @@ fn preq(id: u128, payload: usize) -> PushRequest {
     PushRequest { job_id: id, channel_id: 1, priority: 0, max_attempts: 0, delay_ms: 0, partition_key: vec![], payload: vec![9; payload] }
 }
 
-/// Contenu du WAL de s0 : enregistrements complets valides (seq, type, job) et octets de queue invalides.
+/// Contents of s0's WAL: valid complete records (seq, type, job) and invalid tail bytes.
 struct Wal {
     recs: Vec<(u64, u8, u128)>,
     tail: usize,
@@ -160,7 +160,7 @@ fn scenario(base: &Path, small: &Path, nb: usize, pl: usize, leave: u64) -> Repo
         }
         assert!(next < 200_000, "pas de saturation");
     }
-    // Après la panne : une nouvelle écriture doit rester refusée.
+    // After the failure: a new write must remain refused.
     let probe = next;
     let after = push_batch(&mut c, &[probe], 10, true)[0];
     outcome.insert(probe, after);
@@ -176,13 +176,13 @@ fn scenario(base: &Path, small: &Path, nb: usize, pl: usize, leave: u64) -> Repo
     let p0 = pushed(&w0);
     let batch_present = last_batch.iter().filter(|i| outcome[i] == Out::Refused && p0.contains(i)).count();
     let batch_refused = last_batch.iter().filter(|i| outcome[i] == Out::Refused).count();
-    // I-conf : tout confirmé est dans le préfixe valide du WAL.
+    // I-conf: everything confirmed is in the WAL's valid prefix.
     for id in &confirmed {
         if !p0.contains(id) {
             fail(format!("job confirmé {id} absent du WAL"));
         }
     }
-    // I-dup : seq strictement croissantes et contiguës, aucun job poussé en double.
+    // I-dup: strictly increasing and contiguous seqs, no job pushed twice.
     if w0.recs.windows(2).any(|p| p[1].0 != p[0].0 + 1) {
         fail("seq non contiguës dans le WAL".into());
     }
@@ -201,7 +201,7 @@ fn scenario(base: &Path, small: &Path, nb: usize, pl: usize, leave: u64) -> Repo
         batch_present
     );
 
-    // Redémarrage 1 avec de l'espace : la queue partielle est traitée, rien de confirmé ne disparaît.
+    // Restart 1 with space: the partial tail is handled, nothing confirmed disappears.
     let _ = std::fs::remove_file(small.join("ballast"));
     let mut states: Vec<BTreeSet<u128>> = vec![];
     for round in 1..=2 {

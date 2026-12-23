@@ -1,14 +1,14 @@
-//! C2.4-c1 / D63 : marqueur de compatibilité du format persistant dans `META`.
+//! C2.4-c1 / D63: persistent-format compatibility marker in `META`.
 //!
-//! `META` ne contient JAMAIS le mapping des channels (il appartient à `CHANNELS`). Il porte seulement la version minimale du format :
+//! `META` NEVER contains the channel mapping (it belongs to `CHANNELS`). It only carries the minimum format version:
 //!
-//! - historique : `format=1\nshards=N\n` ;
-//! - avec identités Exact : `format=1\nshards=N\nrequires=channels-exact-1\n`.
+//! - historical: `format=1\nshards=N\n`;
+//! - with Exact identities: `format=1\nshards=N\nrequires=channels-exact-1\n`.
 //!
-//! Les moteurs antérieurs (7078db5, 2caa421) comparent `META` par **égalité stricte** avec la forme historique et refusent tout autre contenu
-//! (`Corrupt`, « META mismatch ») avant toute lecture de segment ou de snapshot : le marqueur est donc effectivement fail-closed pour eux
-//! (démontré par exécution du binaire 7078db5, voir le rapport de compatibilité). Un contenu `requires=` inconnu est refusé par ce moteur.
-//! Le marqueur n'est installé qu'à la première création d'une identité Exact ; jamais retiré automatiquement.
+//! Earlier engines (7078db5, 2caa421) compare `META` by **strict equality** with the historical form and refuse any other content
+//! (`Corrupt`, "META mismatch") before reading any segment or snapshot: the marker is therefore effectively fail-closed for them
+//! (demonstrated by running the 7078db5 binary, see the compatibility report). Unknown `requires=` content is refused by this engine.
+//! The marker is only installed on the first creation of an Exact identity; never removed automatically.
 
 use super::{sync_dir, StorageError};
 use std::fs::{self, File};
@@ -43,7 +43,7 @@ pub(crate) fn classify(found: &str, shards: usize) -> Option<MetaState> {
     }
 }
 
-/// Lecture stricte : tout contenu inattendu est `Corrupt`.
+/// Strict read: any unexpected content is `Corrupt`.
 pub fn read_state(dir: &Path, shards: usize) -> Result<MetaState, StorageError> {
     let found = fs::read_to_string(dir.join(FILE))?;
     classify(&found, shards).ok_or_else(|| {
@@ -54,8 +54,8 @@ pub fn read_state(dir: &Path, shards: usize) -> Result<MetaState, StorageError> 
     })
 }
 
-/// Installe durablement le marqueur : `META.tmp` écrit, `sync_all`, `rename`, `sync_dir`. Ne retourne `Ok` qu'après la preuve de persistance
-/// (y compris l'entrée de répertoire). Idempotent. L'appelant détient le verrou du répertoire et n'a encore écrit aucune donnée Exact.
+/// Durably installs the marker: `META.tmp` written, `sync_all`, `rename`, `sync_dir`. Returns `Ok` only after proof of persistence
+/// (including the directory entry). Idempotent. The caller holds the directory lock and has not yet written any Exact data.
 pub fn install_exact_marker(dir: &Path, shards: usize) -> Result<(), StorageError> {
     if read_state(dir, shards)? == MetaState::ExactRequired {
         return Ok(());

@@ -16,7 +16,7 @@ concurrency:
 env:
   CARGO_TERM_COLOR: always
   RUST_BACKTRACE: 1
-  # Version explicite ; à relever volontairement.
+  # Explicit version; to be bumped deliberately.
   RUST_TOOLCHAIN: "1.97.1"
 
 jobs:
@@ -119,8 +119,8 @@ jobs:
       - uses: Swatinem/rust-cache@v2
         with:
           key: clippy
-      # Politique : corriger la cause des warnings, jamais les masquer (voir .github/copilot-instructions.md).
-      # Aucun warning rustc (code mort, imports inutiles...) et aucun #[allow]/#![allow] ne sont tolérés.
+      # Policy: fix the cause of warnings, never mask them (see .github/copilot-instructions.md).
+      # No rustc warning (dead code, unused imports...) and no #[allow]/#![allow] is tolerated.
       - name: rustc sans warning (standard)
         run: cargo check --workspace --all-targets
         env:
@@ -131,7 +131,7 @@ jobs:
           --all-targets --features snapshot-fault-injection,wal-diagnostics
         env:
           RUSTFLAGS: -D warnings
-      # Les avertissements de style historiques de clippy ne bloquent pas ; tout #[allow] bloque.
+      # Historical clippy style warnings do not block; any #[allow] does.
       - name: clippy standard
         run: >
           cargo clippy --workspace --all-targets --

@@ -1,8 +1,8 @@
-//! C-2.3 Linux — témoins déterministes WD-03 (reactor propriétaire du shard) sur la correction B.
+//! C-2.3 Linux — deterministic WD-03 witnesses (shard-owning reactor) on fix B.
 //! `cargo test -p solid-engine-server --features levelc-fault,snapshot-fault-injection --test levelc_c23f -- --test-threads=1 --nocapture`
-//! Oracles indépendants, PAR IDENTITÉ : chaque `job_id` soumis reçoit exactement une réponse ; le contenu distingue Ok (Known),
-//! Unknown (« outcome unknown ») et NotExec (« command not executed », réservé aux commandes jamais extraites) ; les compteurs
-//! du moteur (callback depuis Drop / pendant unwind, `Orphans` perdu, `Reply` sans propriétaire, échec de transfert) restent à 0.
+//! Independent oracles, BY IDENTITY: each submitted `job_id` receives exactly one response; the content distinguishes Ok (Known),
+//! Unknown ("outcome unknown") and NotExec ("command not executed", reserved for commands never extracted); the engine
+//! counters (callback from Drop / during unwind, lost `Orphans`, `Reply` without owner, transfer failure) stay at 0.
 #![cfg(target_os = "linux")]
 use solid_engine_core::config::{Config, Durability};
 use solid_engine_core::*;
@@ -71,7 +71,7 @@ fn responses(log: &Log, id: u128) -> Vec<K> {
     log.lock().unwrap().iter().filter(|(j, _)| *j == id).map(|(_, k)| k.clone()).collect()
 }
 
-/// Attend une réponse par identité, puis laisse le temps à une éventuelle seconde réponse (double finalisation) de se manifester.
+/// Waits for a response per identity, then leaves time for a possible second response (double finalization) to show up.
 fn wait_all(log: &Log, ids: &[u128]) {
     let t = Instant::now();
     while t.elapsed() < Duration::from_secs(20) && !ids.iter().all(|i| !responses(log, *i).is_empty()) {
@@ -136,10 +136,10 @@ fn o() -> O {
     }
 }
 
-/// Invariants communs, vérifiés après l'arrêt complet du moteur.
+/// Common invariants, checked after the engine has fully stopped.
 fn clean(b: O, tag: &str) {
     let a = o();
-    // Activation observable (C2.5-d, D546) : un témoin à transferred=0 ne qualifie pas la récupération.
+    // Observable activation (C2.5-d, D546): a witness with transferred=0 does not qualify the recovery.
     println!("ACT {tag} transferred={} recovered={} unowned={} transfer_failed={}", a.transferred - b.transferred, a.recovered - b.recovered, a.unowned - b.unowned, a.transfer_failed - b.transfer_failed);
     assert_eq!(a.from_drop - b.from_drop, 0, "{tag}: callback depuis Drop");
     assert_eq!(a.while_panicking - b.while_panicking, 0, "{tag}: callback pendant unwind");
@@ -168,7 +168,7 @@ fn healthy_shard_serves(e: &Engine) {
     }
 }
 
-/// W-1 : panique avec des responsabilités dans `Direct.pending` (après `apply`, avant toute finalisation).
+/// W-1: panic with responsibilities in `Direct.pending` (after `apply`, before any finalization).
 #[test]
 fn w1_panic_with_direct_pending() {
     let _g = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
@@ -195,7 +195,7 @@ fn w1_panic_with_direct_pending() {
     clean(b, "w1");
 }
 
-/// W-2 : panique au milieu de la consommation d'un lot `apply` (deux commandes appliquées, quatre détruites par l'unwind).
+/// W-2: panic in the middle of consuming an `apply` batch (two commands applied, four destroyed by the unwind).
 #[test]
 fn w2_panic_in_the_middle_of_an_apply_batch() {
     let _g = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
@@ -225,7 +225,7 @@ fn w2_panic_in_the_middle_of_an_apply_batch() {
     clean(b, "w2");
 }
 
-/// W-3 : fermeture de la mailbox pendant que des producteurs concurrents soumettent.
+/// W-3: mailbox closure while concurrent producers are submitting.
 #[test]
 fn w3_concurrent_producers_during_close() {
     let _g = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
@@ -259,7 +259,7 @@ fn w3_concurrent_producers_during_close() {
     clean(b, "w3");
 }
 
-/// W-4 : writer déjà mort (SendError réel) puis panique du reactor.
+/// W-4: writer already dead (real SendError) then reactor panic.
 #[test]
 fn w4_writer_already_dead_then_reactor_panic() {
     let _g = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
@@ -291,7 +291,7 @@ fn w4_writer_already_dead_then_reactor_panic() {
     clean(b, "w4");
 }
 
-/// W-5 : writer vivant (lot retenu) pendant la panique du reactor : le lot déjà écrit est finalisé durablement (Known).
+/// W-5: live writer (batch held) during the reactor panic: the already-written batch is durably finalized (Known).
 #[test]
 fn w5_writer_alive_during_reactor_panic() {
     let _g = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
@@ -318,10 +318,10 @@ fn w5_writer_alive_during_reactor_panic() {
     clean(b, "w5");
 }
 
-/// W-10 (MR6) : cycle de vie du writer. Un lot A est retenu par le writer vivant, un lot B attend dans sa file, puis le reactor
-/// meurt. Oracles indépendants des réponses client : (1) le writer s'éteint effectivement (`WRITER_FINALIZED`) alors que le
-/// moteur tourne encore (aucun `shutdown`) ; (2) il est éteint AVANT que la récupération se déclare terminée
-/// (`SHARD_RECOVERED`) ; (3) A et B finalisés Known (responsabilités conservées jusqu'au bout), exactement une fois chacun.
+/// W-10 (MR6): writer lifecycle. A batch A is held by the live writer, a batch B waits in its queue, then the reactor
+/// dies. Oracles independent of the client responses: (1) the writer actually shuts down (`WRITER_FINALIZED`) while the
+/// engine is still running (no `shutdown`); (2) it is shut down BEFORE the recovery declares itself finished
+/// (`SHARD_RECOVERED`); (3) A and B finalized Known (responsibilities kept to the end), exactly once each.
 #[test]
 fn w10_writer_is_extinguished_before_recovery_completes_and_keeps_its_responsibilities() {
     let _g = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
@@ -362,7 +362,7 @@ fn w10_writer_is_extinguished_before_recovery_completes_and_keeps_its_responsibi
     clean(b, "w10");
 }
 
-/// W-6 : arrêt normal avec des responsabilités encore détenues par le writer.
+/// W-6: normal shutdown with responsibilities still held by the writer.
 #[test]
 fn w6_normal_shutdown_with_pending_responsibilities() {
     let _g = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
@@ -383,7 +383,7 @@ fn w6_normal_shutdown_with_pending_responsibilities() {
     clean(b, "w6");
 }
 
-/// W-7 : callback qui panique et callback réentrant pendant la récupération (lot `pending` entier).
+/// W-7: panicking callback and reentrant callback during recovery (entire `pending` batch).
 #[test]
 fn w7_panicking_and_reentrant_callbacks_during_recovery() {
     let _g = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
@@ -423,7 +423,7 @@ fn w7_panicking_and_reentrant_callbacks_during_recovery() {
     clean(b, "w7");
 }
 
-/// W-8 : réponse déjà autorisée (durable) mais non transmise (writer mort après sync) : le contenu Known est conservé.
+/// W-8: response already authorized (durable) but not transmitted (writer dead after sync): the Known content is kept.
 #[test]
 fn w8_authorized_response_not_yet_transmitted() {
     let _g = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
@@ -450,8 +450,8 @@ fn w8_authorized_response_not_yet_transmitted() {
     clean(b, "w8");
 }
 
-/// Observation indépendante : le callback capture lui-même sa pile d'appel et l'état d'unwind. Aucun compteur du moteur.
-/// Un frame `Drop::drop`/`drop_in_place` d'un type dont le nom contient `needle` signifie « exécuté depuis la destruction de ce type ».
+/// Independent observation: the callback itself captures its call stack and the unwind state. No engine counter.
+/// A `Drop::drop`/`drop_in_place` frame of a type whose name contains `needle` means "executed from the destruction of that type".
 #[inline(never)]
 fn run_from_drop_of(needle: &str) -> (bool, bool) {
     let bt = std::backtrace::Backtrace::force_capture().to_string();
@@ -467,15 +467,15 @@ impl Drop for DropProbe {
     }
 }
 
-/// W-9 (réserve MB4) : aucun callback n'est exécuté depuis `Reply::drop` ni pendant un unwind, observé depuis le callback.
+/// W-9 (reserve MB4): no callback is executed from `Reply::drop` nor during an unwind, observed from the callback.
 #[test]
 fn w9_no_callback_runs_from_reply_drop_or_during_unwind() {
     let _g = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
-    // Contrôle positif de la méthode : un callback exécuté depuis un Drop est bien reconnu.
+    // Positive control of the method: a callback executed from a Drop is indeed recognized.
     let seen = Arc::new(Mutex::new(None));
     drop(DropProbe(seen.clone()));
     assert_eq!(*seen.lock().unwrap(), Some((true, false)), "la méthode d'observation doit reconnaître un callback depuis Drop");
-    // Scénario W-2 : 4 Reply détruites par l'unwind du reactor ; chaque callback observe sa propre pile.
+    // Scenario W-2: 4 Replies destroyed by the reactor unwind; each callback observes its own stack.
     let (e, root) = rig("w9");
     let obs: Arc<Mutex<Vec<(u128, bool, bool)>>> = Default::default();
     let log: Log = Default::default();
@@ -512,7 +512,7 @@ fn mem_engine() -> Arc<Engine> {
     Engine::start(cfg).unwrap()
 }
 
-/// Q-START, phase A : commande admise AVANT le démarrage du reactor, puis reactor démarré. La responsabilité doit être honorée une fois.
+/// Q-START, phase A: command admitted BEFORE the reactor starts, then reactor started. The responsibility must be honored once.
 #[test]
 #[ignore = "témoin HISTORIQUE (comportement avant Q-START : admission avant démarrage) ; remplacé par qs_* actifs"]
 fn q_start_a_admitted_before_reactor_start_is_honoured_when_reactor_starts() {
@@ -520,17 +520,17 @@ fn q_start_a_admitted_before_reactor_start_is_honoured_when_reactor_starts() {
     let e = mem_engine();
     let log: Log = Default::default();
     let u0 = REPLY_DROPPED_UNOWNED.load(SeqCst);
-    submit(&e, &log, 9001); // soumise ; admise (aucune réponse synchrone : pas de refus)
+    submit(&e, &log, 9001); // submitted; admitted (no synchronous response: no refusal)
     assert!(responses(&log, 9001).is_empty(), "pas de refus synchrone : la commande est admise et la responsabilité transférée au moteur");
     let live = Arc::new(AtomicUsize::new(0));
-    let (h, t) = solid_engine_server::reactor::start(&e, &live, 1, None); // reactor démarré
+    let (h, t) = solid_engine_server::reactor::start(&e, &live, 1, None); // reactor started
     std::mem::forget((h, t, live));
     wait_all(&log, &[9001]);
     assert_eq!(responses(&log, 9001), vec![K::Ok]);
     assert_eq!(REPLY_DROPPED_UNOWNED.load(SeqCst) - u0, 0);
 }
 
-/// Q-START, phase B : commande admise, reactor JAMAIS démarré, destruction de l'engine. Caractérisation : observe le sort de la responsabilité.
+/// Q-START, phase B: command admitted, reactor NEVER started, engine destroyed. Characterization: observes the fate of the responsibility.
 #[test]
 #[ignore = "témoin HISTORIQUE AN-C-WD-05 (échouait avant Q-START : finalisations=0, unowned=1) ; remplacé par qs_* actifs"]
 fn q_start_b_admitted_never_started_then_engine_destroyed_characterization() {
@@ -540,7 +540,7 @@ fn q_start_b_admitted_never_started_then_engine_destroyed_characterization() {
     let u0 = REPLY_DROPPED_UNOWNED.load(SeqCst);
     submit(&e, &log, 9002);
     let admitted = responses(&log, 9002).is_empty();
-    drop(e); // destruction de l'engine, sans reactor
+    drop(e); // engine destroyed, without a reactor
     std::thread::sleep(Duration::from_millis(300));
     let fin = responses(&log, 9002);
     let un = REPLY_DROPPED_UNOWNED.load(SeqCst) - u0;
@@ -549,8 +549,8 @@ fn q_start_b_admitted_never_started_then_engine_destroyed_characterization() {
     assert_eq!(fin.len(), 1, "responsabilité admise détruite sans finalisation (finalisations={}, unowned={un})", fin.len());
 }
 
-/// Q-OOM, enfant : échec de `try_reserve(1)` injecté (jamais d'OOM réel) pendant la destruction de `Reply` par l'unwind du reactor.
-/// Ne s'exécute que lancé par le parent (`C23F_OOM_CHILD=1`).
+/// Q-OOM, child: injected `try_reserve(1)` failure (never a real OOM) during the destruction of `Reply` by the reactor unwind.
+/// Only runs when launched by the parent (`C23F_OOM_CHILD=1`).
 #[test]
 #[ignore = "sous-processus de q_oom_fail_stop_in_supervised_subprocess"]
 fn q_oom_child() {
@@ -575,7 +575,7 @@ fn q_oom_child() {
     println!("SURVIVED");
 }
 
-/// Q-OOM : le fail-stop est déclenché (abort du processus), sans poursuite silencieuse ni callback depuis Drop.
+/// Q-OOM: the fail-stop is triggered (process abort), with no silent continuation nor callback from Drop.
 #[test]
 fn q_oom_fail_stop_in_supervised_subprocess() {
     use std::os::unix::process::ExitStatusExt;
@@ -593,7 +593,7 @@ fn q_oom_fail_stop_in_supervised_subprocess() {
     assert!(!so.contains("from_drop=true") && !so.contains("unwinding=true"), "callback depuis Drop ou pendant unwind : {so}");
 }
 
-/// Contrôle négatif de Q-OOM : sans injection, le même scénario ne se termine PAS par abort (le fail-stop vient bien de l'injection).
+/// Negative control of Q-OOM: without injection, the same scenario does NOT end with an abort (the fail-stop does come from the injection).
 #[test]
 fn q_oom_control_without_injection_does_not_abort() {
     use std::os::unix::process::ExitStatusExt;
@@ -610,7 +610,7 @@ fn q_oom_control_without_injection_does_not_abort() {
     assert!(so.matches("CB id=").count() >= 1 && !so.contains("from_drop=true") && !so.contains("unwinding=true"), "{so}");
 }
 
-// ---- Témoins Q-START pour le diff proposé (mailbox fermée jusqu'à `open` par le reactor armé) ----
+// ---- Q-START witnesses for the proposed diff (mailbox closed until `open` by the armed reactor) ----
 
 fn start_reactor_1(e: &Arc<Engine>) {
     let live = Arc::new(AtomicUsize::new(0));
@@ -618,7 +618,7 @@ fn start_reactor_1(e: &Arc<Engine>) {
     std::mem::forget((h, t, live));
 }
 
-/// Soumission avant démarrage : refusée une fois, aucun effet ; démarrage normal ; la même identité est ensuite acceptée (aucun effet résiduel).
+/// Submission before startup: refused once, no effect; normal startup; the same identity is then accepted (no residual effect).
 #[test]
 fn qs_submit_before_start_is_refused_without_effect_then_normal_start() {
     let _g = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
@@ -629,7 +629,7 @@ fn qs_submit_before_start_is_refused_without_effect_then_normal_start() {
     let r = responses(&log, 9101);
     assert!(matches!(r.as_slice(), [K::NotExec]) || matches!(r.as_slice(), [K::Refused(_)]), "refus synchrone attendu : {r:?}");
     start_reactor_1(&e);
-    submit(&e, &log, 9101); // même identité : si un effet résiduel existait, ce serait un doublon
+    submit(&e, &log, 9101); // same identity: if a residual effect existed, this would be a duplicate
     wait_all(&log, &[9101]);
     let all = responses(&log, 9101);
     assert_eq!(all.len(), 2, "{all:?}");
@@ -637,7 +637,7 @@ fn qs_submit_before_start_is_refused_without_effect_then_normal_start() {
     assert_eq!(REPLY_DROPPED_UNOWNED.load(SeqCst) - u0, 0);
 }
 
-/// Destruction sans démarrage : la commande est refusée (finalisée une fois), jamais détruite silencieusement.
+/// Destruction without startup: the command is refused (finalized once), never silently destroyed.
 #[test]
 fn qs_destroy_without_start_loses_nothing() {
     let _g = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
@@ -651,7 +651,7 @@ fn qs_destroy_without_start_loses_nothing() {
     assert_eq!(REPLY_DROPPED_UNOWNED.load(SeqCst) - u0, 0);
 }
 
-/// Soumission concurrente avec le démarrage : exactement une réponse par identité (Ok ou refus), jamais de perte ; les Ok sont des effets réels.
+/// Submission concurrent with startup: exactly one response per identity (Ok or refusal), never a loss; the Oks are real effects.
 #[test]
 fn qs_concurrent_submission_with_start_one_response_per_identity() {
     let _g = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
@@ -692,7 +692,7 @@ fn qs_concurrent_submission_with_start_one_response_per_identity() {
     assert_eq!(REPLY_DROPPED_UNOWNED.load(SeqCst) - u0, 0);
 }
 
-/// Soumet des identités jusqu'à en voir une ADMISE (aucun refus synchrone) ; renvoie son identité.
+/// Submits identities until one is ADMITTED (no synchronous refusal); returns its identity.
 fn submit_until_admitted(e: &Engine, log: &Log, from: u128) -> u128 {
     let t = Instant::now();
     let mut id = from;
@@ -707,7 +707,7 @@ fn submit_until_admitted(e: &Engine, log: &Log, from: u128) -> u128 {
     panic!("aucune admission observée");
 }
 
-/// Échec du démarrage AVANT `open` : `reactor::start` échoue (pas d'attente indéfinie), la mailbox reste fermée et refuse.
+/// Startup failure BEFORE `open`: `reactor::start` fails (no indefinite wait), the mailbox stays closed and refuses.
 #[test]
 fn qs_start_failure_before_open_leaves_the_mailbox_closed() {
     let _g = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
@@ -727,7 +727,7 @@ fn qs_start_failure_before_open_leaves_the_mailbox_closed() {
     assert_eq!(REPLY_DROPPED_UNOWNED.load(SeqCst) - u0, 0);
 }
 
-/// Panique APRÈS `open`, AVANT `ready` : une commande admise dans la fenêtre est récupérée (une seule réponse), jamais exécutée.
+/// Panic AFTER `open`, BEFORE `ready`: a command admitted in the window is recovered (a single response), never executed.
 #[test]
 fn qs_panic_after_open_before_ready_recovers_the_admitted_command() {
     let _g = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
@@ -742,7 +742,7 @@ fn qs_panic_after_open_before_ready_recovers_the_admitted_command() {
     fault::START_WINDOW_ADMITTED.store(true, SeqCst);
     assert!(starter.join().is_err(), "ready jamais envoyé : le démarrage échoue");
     wait_all(&log, &[id]);
-    // Jamais extraite de la mailbox (la panique précède `run`) : refus « not executed », pas Unknown.
+    // Never extracted from the mailbox (the panic precedes `run`): "not executed" refusal, not Unknown.
     assert_eq!(responses(&log, id), vec![K::NotExec]);
     submit(&e, &log, 9499);
     assert_eq!(responses(&log, 9499).len(), 1, "mailbox définitivement fermée : refus synchrone");
@@ -750,7 +750,7 @@ fn qs_panic_after_open_before_ready_recovers_the_admitted_command() {
     assert_eq!(REPLY_TRANSFERRED.load(SeqCst) - t0, REPLY_RECOVERED.load(SeqCst) - r0);
 }
 
-/// Soumission concurrente avec la fermeture : une réponse par identité, aucune perte.
+/// Submission concurrent with closure: one response per identity, no loss.
 #[test]
 fn qs_concurrent_submission_with_close_one_response_per_identity() {
     let _g = SERIAL.lock().unwrap_or_else(|e| e.into_inner());

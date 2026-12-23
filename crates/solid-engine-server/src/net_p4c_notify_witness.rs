@@ -1,6 +1,6 @@
-//! Témoins déterministes du correctif de notification de `wait_reserve` (D1642) : une restitution suffisante pour le demandeur
-//! mais qui ne franchit pas l'ancien seuil `OUT_SLACK` doit le réveiller avant l'expiration du timeout de 50 ms.
-//! Contrôle négatif : `--features mut_p4c_old_notify` (ancienne condition) fait échouer `restitution_suffisante_reveille_sans_timeout`.
+//! Deterministic witnesses of the `wait_reserve` notification fix (D1642): a return sufficient for the requester
+//! but not crossing the old `OUT_SLACK` threshold must wake it before the 50 ms timeout expires.
+//! Negative control: `--features mut_p4c_old_notify` (old condition) makes `restitution_suffisante_reveille_sans_timeout` fail.
 use super::*;
 use std::sync::atomic::Ordering::SeqCst;
 
@@ -35,7 +35,7 @@ fn until(f: impl Fn() -> bool) {
     }
 }
 
-/// Budget saturé : 3 réservations de NEED (libre = LIMIT - 3 NEED < NEED), demandeur bloqué.
+/// Saturated budget: 3 reservations of NEED (free = LIMIT - 3 NEED < NEED), requester blocked.
 fn saturated() -> (Arc<OutQueue>, Out, Vec<Resv>, std::thread::JoinHandle<Option<Resv>>) {
     let q = queue();
     let out = out_of(&q);
@@ -53,11 +53,11 @@ fn saturated() -> (Arc<OutQueue>, Out, Vec<Resv>, std::thread::JoinHandle<Option
 #[test]
 fn restitution_suffisante_reveille_sans_timeout() {
     let (q, _out, mut held, h) = saturated();
-    // Restitution trop petite : pas de notification (pas de tempête de réveils).
+    // Return too small: no notification (no wake-up storm).
     q.release(1);
     q.bytes.fetch_add(1, SeqCst);
     assert_eq!(q.stats.notif_sent.load(SeqCst), 0);
-    // Restitution suffisante, mais ne franchit pas l'ancien seuil : avant = 3 NEED + 64 Kio < LIMIT - OUT_SLACK.
+    // Sufficient return, but does not cross the old threshold: before = 3 NEED + 64 KiB < LIMIT - OUT_SLACK.
     assert!(3 * NEED + OUT_SLACK < LIMIT);
     drop(held.remove(0));
     let r = h.join().unwrap().expect("admis");
@@ -84,7 +84,7 @@ fn fermeture_pendant_l_attente() {
 #[test]
 fn restitution_par_done_reveille_aussi() {
     let (q, _out, mut held, h) = saturated();
-    // La réservation est « transférée » au writer (consommée par l'envoi) ; `done` restitue ses octets une fois la réponse écrite.
+    // The reservation is "transferred" to the writer (consumed by the send); `done` returns its bytes once the response is written.
     std::mem::forget(held.remove(0));
     q.depth.fetch_add(1, SeqCst);
     q.done(1, NEED);
@@ -130,11 +130,11 @@ fn saturation_concurrente_sans_attente_injustifiee_ni_depassement() {
     assert!(peak.load(SeqCst) <= LIMIT, "budget physique dépassé");
     assert_eq!(q.bytes.load(SeqCst), 0);
     assert_eq!(q.need.load(SeqCst), 0);
-    // Le budget n'est pas saturé en moyenne (3 × 1 Mio + NEED < LIMIT) : aucune attente ne doit durer un timeout.
+    // The budget is not saturated on average (3 × 1 MiB + NEED < LIMIT): no wait should last a full timeout.
     assert!(el < std::time::Duration::from_secs(2), "{el:?}");
 }
 
-/// D1643 : client lent, réponse partiellement écrite, demandeur bloqué sur le budget (chemin réel `serve_connection`).
+/// D1643: slow client, partially written response, requester blocked on the budget (real `serve_connection` path).
 mod slow_client {
     use super::*;
     use solid_engine_core::config::Config;
@@ -167,7 +167,7 @@ mod slow_client {
         }
     }
 
-    /// Accepte exactement 1 octet de la première écriture (réponse partielle), puis bloque jusqu'à `go` ; échoue ensuite si `fail`.
+    /// Accepts exactly 1 byte of the first write (partial response), then blocks until `go`; fails afterwards if `fail`.
     struct SlowWriter {
         go: Arc<AtomicBool>,
         fail: Arc<AtomicBool>,
@@ -212,10 +212,10 @@ mod slow_client {
         _serial: std::sync::MutexGuard<'static, ()>,
     }
 
-    /// L'observateur p4c2 est global au processus : un seul rig à la fois.
+    /// The p4c2 observer is process-global: one rig at a time.
     static RIG_SERIAL: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
-    /// Push envoyé, réponse partiellement écrite (1 octet), puis Claim dont la réservation ne tient pas : demandeur bloqué.
+    /// Push sent, response partially written (1 byte), then a Claim whose reservation does not fit: requester blocked.
     fn rig(fail: bool) -> Rig {
         let serial = RIG_SERIAL.lock().unwrap_or_else(|e| e.into_inner());
         std::env::remove_var("SOLID_ENGINE_REACTOR_DIRECT");
@@ -239,7 +239,7 @@ mod slow_client {
             assert!(t.elapsed() < std::time::Duration::from_secs(5));
             std::thread::sleep(std::time::Duration::from_millis(1));
         };
-        // Occupation étrangère : libre = besoin exactement, donc toute réponse en file en plus empêche l'admission du Claim.
+        // Foreign occupation: free = need exactly, so any extra queued response prevents the Claim's admission.
         assert!(q.try_reserve(limit - need));
         let held = Resv { q: q.clone(), n: limit - need };
         let push = Request::PushJob(PushRequest { job_id: 1, channel_id: 1, priority: 0, max_attempts: 0, delay_ms: 0, partition_key: vec![], payload: vec![1] });
@@ -264,13 +264,13 @@ mod slow_client {
         std::thread::sleep(std::time::Duration::from_millis(100));
         assert_eq!(r.q.bytes.load(SeqCst), before, "1 octet transmis ≠ octets libérés : la charge reste imputée tant que l'écriture n'est pas terminée");
         assert!(before > held_n && before <= limit);
-        // Les expirations pendant le blocage sont le filet normal (aucune restitution) ; seules celles après la restitution comptent.
-        // On libère juste après une expiration : la prochaine est à 50 ms, très au-delà du délai de la notification.
+        // Expirations during the block are the normal safety net (no return); only those after the return count.
+        // We release right after an expiration: the next one is at 50 ms, far beyond the notification delay.
         let t0 = r.q.stats.timeouts.load(SeqCst);
         until(|| r.q.stats.timeouts.load(SeqCst) > t0);
         let timeouts_before = r.q.stats.timeouts.load(SeqCst);
         r.go.store(true, SeqCst);
-        // Fin de l'écriture : `done` restitue la charge (une fois), le prédicat devient vrai (libre = besoin), le demandeur est notifié.
+        // End of the write: `done` returns the load (once), the predicate becomes true (free = need), the requester is notified.
         until(|| r.q.stats.notified.load(SeqCst) >= 1);
         assert_eq!(r.q.stats.timeouts.load(SeqCst), timeouts_before, "réveil par notification, pas par expiration");
         until(|| r.q.bytes.load(SeqCst) == held_n && r.accepted.load(SeqCst) > 1 && r.q.depth.load(SeqCst) == 0);
@@ -289,7 +289,7 @@ mod slow_client {
         let limit = out_bytes_limit();
         let held_n = limit - r.need;
         r.go.store(true, SeqCst);
-        // Le writer échoue après 1 octet : sa charge est restituée une fois, la connexion se ferme, le demandeur termine.
+        // The writer fails after 1 byte: its load is returned once, the connection closes, the requester finishes.
         drop(r.tx.take());
         let h = r.h.take().unwrap();
         let t = std::time::Instant::now();

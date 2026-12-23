@@ -1,5 +1,5 @@
-//! E9-H3 C2-T12-c : obligations de lease avant / après `finish_recovery`, sur plusieurs cycles claim -> redémarrage.
-//! Moteur inchangé, aucun contrôleur. Vérifie le modèle D7 : O(lease) = 52 par job Claimed, 0 pour un job Ready.
+//! E9-H3 C2-T12-c : lease obligations before / after `finish_recovery`, over several claim -> restart cycles.
+//! Engine unchanged, no controller. Checks the D7 model: O(lease) = 52 per Claimed job, 0 for a Ready job.
 //! `cargo test --release -p solid-engine-server --test c2_t12c_lease_obligations -- --ignored --nocapture --test-threads=1`
 use solid_engine_core::config::{Config, Durability};
 use solid_engine_core::*;
@@ -28,7 +28,7 @@ fn start(root: &Path, shards: usize) -> (Server, C) {
     (s, c)
 }
 
-/// Compte les records par type et les octets de fichiers WAL.
+/// Counts records by type and WAL file bytes.
 fn walk(root: &Path, shards: usize) -> ([u64; 8], u64) {
     let (mut n, mut bytes) = ([0u64; 8], 0u64);
     for sh in 0..shards {
@@ -77,7 +77,7 @@ fn run(tag: &str, shards: usize, jobs: u128) {
     let mut id = 1u128;
     while id <= jobs {
         let hi = (id + 255).min(jobs + 1);
-        // max_attempts : 1 (10 %), 2 (10 %), 3 (80 %) : trois cycles épuisent tous les jobs
+        // max_attempts : 1 (10 %), 2 (10 %), 3 (80 %) : three cycles exhaust all jobs
         let b: Vec<_> = (id..hi).map(|i| preq(i, if i % 10 == 0 { 1 } else if i % 10 == 5 { 2 } else { 3 })).collect();
         assert!(matches!(c.call(&Request::PushBatch(b)), Ok(Response::PushBatch(_))));
         id = hi;
@@ -89,7 +89,7 @@ fn run(tag: &str, shards: usize, jobs: u128) {
         let (n1, b1) = walk(&root, shards);
         let claim_recs = n1[2] - n0[2];
         let claim_bytes = b1 - b0;
-        let o_before = 52 * claimed; // modèle D7 : crédit de lease de 52 o par job Claimed
+        let o_before = 52 * claimed; // D7 model: lease credit of 52 B per Claimed job
         drop(c);
         srv.shutdown();
         let (s2, mut c2) = start(&root, shards);
@@ -100,8 +100,8 @@ fn run(tag: &str, shards: usize, jobs: u128) {
         let st = states(&mut c2, jobs);
         let ready = st.get("Ready").copied().unwrap_or(0) + st.get("Scheduled").copied().unwrap_or(0);
         let claimed_after = st.get("Claimed").copied().unwrap_or(0);
-        let o_after = 52 * claimed_after; // D7 : aucun crédit pour un job Ready
-        let o_prefund = 112 * ready; // contre-exemple : claim 60 + lease 52 préfinancés par job Ready
+        let o_after = 52 * claimed_after; // D7: no credit for a Ready job
+        let o_prefund = 112 * ready; // counter-example: claim 60 + lease 52 prefunded per Ready job
         let once = dr + dd == claimed;
         let inv_d7 = phase_b + o_after <= o_before;
         let inv_prefund = phase_b + o_prefund <= o_before;

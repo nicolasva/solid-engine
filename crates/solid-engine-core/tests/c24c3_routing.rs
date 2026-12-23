@@ -1,4 +1,4 @@
-//! C2.4-c3 / D130, D133, D134 : routage par référence. Legacy inchangé ; Exact stable ; collision de placement sans fusion d'identités.
+//! C2.4-c3 / D130, D133, D134 : routing by reference. Legacy unchanged; Exact stable; placement collision without identity merging.
 use solid_engine_core::channel_ref::ChannelRef;
 use solid_engine_core::config::{Config, Durability};
 use solid_engine_core::shard::Shard;
@@ -30,7 +30,7 @@ fn exact_routing_is_deterministic_in_range_and_not_the_legacy_placement() {
         }
     }
     assert!(differs > 0, "espaces de placement séparés");
-    // valeurs figées : toute modification du hash change le placement des données existantes
+    // frozen values: any change to the hash changes the placement of existing data
     let got: Vec<usize> = (1..=6u32).map(|i| shard_for_ref(ChannelRef::exact(i).unwrap(), b"key", 16)).collect();
     assert_eq!(got, FROZEN_EXACT_PLACEMENT, "placement Exact modifié : {got:?}");
 }

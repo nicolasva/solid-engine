@@ -1,5 +1,5 @@
-//! camp34 phase 3 : la limitation globale de snapshots simultanés est respectée, équitable, sans blocage,
-//! et la récupération après les snapshots reportés est complète. Fichier dédié : la limite est lue une fois par processus.
+//! camp34 phase 3: the global limit on simultaneous snapshots is respected, fair, without blocking,
+//! and recovery after the deferred snapshots is complete. Dedicated file: the limit is read once per process.
 use solid_engine_core::config::{Config, Durability};
 use solid_engine_core::*;
 use solid_engine_protocol::client::Client;
@@ -50,7 +50,7 @@ fn global_snapshot_limit_is_respected_fair_and_recoverable() {
     server.shutdown();
     let _ = std::fs::remove_dir_all(&dir);
 
-    // Erreur d'écriture pendant des snapshots lents : toutes les autorisations doivent être rendues, sans blocage.
+    // Write error during slow snapshots: all permits must be returned, without blocking.
     let dir = std::env::temp_dir().join(format!("solid-engine-gate-err-{}-{}", std::process::id(), now_ms()));
     std::fs::create_dir_all(&dir).unwrap();
     let server = Server::start(config(&dir)).unwrap();

@@ -1,6 +1,6 @@
-//! C2.2 B1 : témoin AD-4 indépendant. Le fsync du shard est retenu (HOLD_SYNC) ; aucune réservation (ClaimBatch, Dispatch)
-//! ne doit être rendue avant sa libération, en Balanced et Strict. Memory sert de contrôle volatil.
-//! Un seul test : les points de blocage sont globaux au processus. Sortie : `AD4 <scénario> <clé>=<valeur>`.
+//! C2.2 B1: independent AD-4 witness. The shard fsync is held (HOLD_SYNC); no reservation (ClaimBatch, Dispatch)
+//! must be returned before its release, in Balanced and Strict. Memory serves as the volatile control.
+//! A single test: the blocking points are process-global. Output: `AD4 <scenario> <key>=<value>`.
 use solid_engine_core::config::{Config, Durability};
 use solid_engine_core::*;
 use solid_engine_protocol::{read_frame, write_frame, Request, Response};
@@ -75,7 +75,7 @@ fn dispatch_supported() -> bool {
     !(std::env::var("SOLID_ENGINE_REACTORS").is_ok() && std::env::var("SOLID_ENGINE_REACTOR_DIRECT").is_err())
 }
 
-/// ClaimBatch avec fsync retenu sur `held` : silence tant que retenu, puis la réponse complète. Retourne le nombre de jobs.
+/// ClaimBatch with fsync held on `held`: silence while held, then the full response. Returns the number of jobs.
 fn claim_scenario(mode: Durability, shards: usize, held: u16, cap: usize, expect: usize, tag: &str) {
     let (server, mut s) = start(mode, shards, cap, tag);
     let jobs: Vec<(u128, Vec<u8>)> = (0..6u128).map(|i| (i + 1, key_for((i as usize) % shards, shards))).collect();
@@ -157,11 +157,11 @@ fn dispatch_scenario(mode: Durability, tag: &str) {
 fn m6_ad4_reservations_never_released_before_their_own_fsync() {
     for mode in [Durability::Balanced, Durability::Strict] {
         let m = format!("{mode:?}").to_lowercase();
-        // Un shard, 6 réservations dans une réponse.
+        // One shard, 6 reservations in one response.
         claim_scenario(mode, 1, 0, 8 << 20, 6, &format!("{m}_single"));
-        // Résultat partiel : 3 jobs seulement tiennent (4 + 3 * 58 = 178).
+        // Partial result: only 3 jobs fit (4 + 3 * 58 = 178).
         claim_scenario(mode, 1, 0, 178, 3, &format!("{m}_partial3"));
-        // Deux shards, preuves locales distinctes : le fsync de l'autre shard ne libère rien.
+        // Two shards, distinct local proofs: the other shard's fsync releases nothing.
         claim_scenario(mode, 2, 0, 8 << 20, 6, &format!("{m}_two_shards_hold0"));
         claim_scenario(mode, 2, 1, 8 << 20, 6, &format!("{m}_two_shards_hold1"));
         if dispatch_supported() {
@@ -170,7 +170,7 @@ fn m6_ad4_reservations_never_released_before_their_own_fsync() {
             println!("AD4 {m}_dispatch IGNORE (REACTORS=1 sans mode direct : Dispatch non pris en charge)");
         }
     }
-    // Contrôle Memory : réponse immédiate, pas de WAL.
+    // Memory control: immediate response, no WAL.
     claim_scenario(Durability::Memory, 1, 0, 8 << 20, 6, "memory_single");
     if dispatch_supported() {
         dispatch_scenario(Durability::Memory, "memory_dispatch");

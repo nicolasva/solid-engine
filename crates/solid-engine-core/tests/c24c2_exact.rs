@@ -1,5 +1,5 @@
-//! C2.4-c2 / D92, D117 : record type 8 (encodage explicite), identité Legacy/Exact, passage de toutes les créations par la borne F-R2.
-//! Temps contrôlé. Témoins sur le modèle du shard ; pas de qualification physique.
+//! C2.4-c2 / D92, D117: record type 8 (explicit encoding), Legacy/Exact identity, all creations going through the F-R2 bound.
+//! Controlled time. Witnesses modeled on the shard; no physical qualification.
 use solid_engine_core::channel_ref::ChannelRef;
 use solid_engine_core::config::{Config, Durability};
 use solid_engine_core::record::Record;
@@ -47,7 +47,7 @@ fn record_type_8_wire_layout_is_explicit_and_type_1_is_unchanged() {
     let e = Record::PushExact { job_id: X, channel: ex(0x0102_0304), priority: 9, max_attempts: 5, created_at: 0x11, scheduled_at: 0x22, payload: vec![0xAB, 0xCD] };
     let p = e.encode_payload();
     assert_eq!(e.record_type(), 8);
-    // u32 LE du ChannelRef (bit 31 = 1), priorité, max_attempts u32 LE, deux u64 LE, puis le payload préfixé par sa longueur.
+    // u32 LE of the ChannelRef (bit 31 = 1), priority, max_attempts u32 LE, two u64 LE, then the payload prefixed by its length.
     assert_eq!(&p[..4], &(0x8102_0304u32).to_le_bytes());
     assert_eq!(p[4], 9);
     assert_eq!(&p[5..9], &5u32.to_le_bytes());
@@ -79,16 +79,16 @@ fn record_type_8_refuses_invalid_references() {
 fn legacy_and_exact_identities_are_disjoint_for_one_job_id() {
     let mut s = live();
     assert!(!s.push_ref(ex(5), req(1), 1000).unwrap().duplicate);
-    // même job_id, même référence : doublon ; autre référence (même valeur numérique 5 en Legacy) : conflit
+    // same job_id, same reference: duplicate; other reference (same numeric value 5 in Legacy): conflict
     assert!(s.push_ref(ex(5), req(1), 1001).unwrap().duplicate);
     assert!(s.push_ref(ChannelRef::legacy(5), req(1), 1001).is_err());
     assert!(s.push_ref(ex(6), req(1), 1001).is_err());
-    // un job Exact n'est jamais réservé par un claim Legacy de même numéro
+    // an Exact job is never reserved by a Legacy claim of the same number
     assert!(s.claim_ref(ChannelRef::legacy(5), 150, 1002).unwrap().is_none());
     assert!(s.claim_ref(ex(5), 150, 1002).unwrap().is_some());
 }
 
-/// Rejeu complet, préfixes (avec tick de reprise) et snapshot + suffixe : état identique au vivant.
+/// Full replay, prefixes (with resume tick) and snapshot + suffix: state identical to the live one.
 fn replay_all(log: &[Record], snaps: &[(Vec<u8>, usize)], marks: &[(usize, u64, String)], s: &mut Shard, end: u64) {
     let c = cfg();
     let mut full = Shard::new(0, c.clone());
@@ -115,18 +115,18 @@ fn replay_all(log: &[Record], snaps: &[(Vec<u8>, usize)], marks: &[(usize, u64, 
     }
 }
 
-/// F-R2 sur le chemin Exact : A (Legacy ou Exact) terminé et purgé, horloge reculée sous `purge_at`, B (Legacy ou Exact) créé.
+/// F-R2 on the Exact path: A (Legacy or Exact) finished and purged, clock moved back below `purge_at`, B (Legacy or Exact) created.
 fn regress(a: ChannelRef, b: ChannelRef) {
     let mut s = live();
     let (mut log, mut snaps, mut marks) = (vec![], vec![], vec![]);
     s.push_ref(a, req(1), 1000).unwrap();
     finish(&mut s, a, 1000);
     log.extend(s.take_log());
-    snaps.push((s.encode_snapshot(), log.len())); // snapshot avant purge (trace terminale)
+    snaps.push((s.encode_snapshot(), log.len())); // snapshot before purge (terminal trace)
     let purge_at = 1002 + RET;
     s.tick(purge_at + 3);
     assert!(s.get_ref(X, purge_at + 3).is_err(), "trace purgée");
-    let back = 1010; // recul sous purge_at
+    let back = 1010; // moved back below purge_at
     s.push_ref(b, req(2), back).unwrap();
     log.extend(s.take_log());
     let pushed = log.iter().rev().find_map(|r| match r {
@@ -135,7 +135,7 @@ fn regress(a: ChannelRef, b: ChannelRef) {
     });
     assert_eq!(pushed, Some(purge_at), "tous les chemins de création portent la borne F-R2 (created_at = purge_at)");
     marks.push((log.len(), back, view(&mut s, back)));
-    snaps.push((s.encode_snapshot(), log.len())); // snapshot après la création de B
+    snaps.push((s.encode_snapshot(), log.len())); // snapshot after the creation of B
     finish(&mut s, b, back);
     log.extend(s.take_log());
     marks.push((log.len(), back + 3, view(&mut s, back + 3)));

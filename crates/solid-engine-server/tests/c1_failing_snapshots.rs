@@ -1,9 +1,9 @@
-//! E9-H3 C1 : snapshots défaillants ou retardés.
-//! F-A/F-B : échecs répétés (frontière 2 = avant `sync_all(tmp)`, frontière 9 = avant `sync_dir`) avec redémarrages
-//! pendant la panne, puis rétablissement (F-D). F-C : publications retardées, croissance du WAL mesurée.
-//! Pilotage par l'environnement du processus : SOLID_ENGINE_SNAPSHOT_WORKER (0/1), SOLID_ENGINE_SNAPSHOT_RETAIN_GENERATIONS
-//! (1/2), SE_TEST_STRICT (0/1). Les lignes `FC ...` imprimées (--nocapture) alimentent l'analyse.
-//! Les erreurs sont synthétiques (pas de vrai EIO noyau).
+//! E9-H3 C1: failing or delayed snapshots.
+//! F-A/F-B: repeated failures (boundary 2 = before `sync_all(tmp)`, boundary 9 = before `sync_dir`) with restarts
+//! during the outage, then recovery (F-D). F-C: delayed publications, WAL growth measured.
+//! Driven by the process environment: SOLID_ENGINE_SNAPSHOT_WORKER (0/1), SOLID_ENGINE_SNAPSHOT_RETAIN_GENERATIONS
+//! (1/2), SE_TEST_STRICT (0/1). The printed `FC ...` lines (--nocapture) feed the analysis.
+//! Errors are synthetic (no real kernel EIO).
 use solid_engine_core::config::{Config, Durability};
 use solid_engine_core::*;
 use solid_engine_protocol::client::Client;
@@ -101,7 +101,7 @@ fn disk(dir: &Path) -> Disk {
     d
 }
 
-// Pousse jusqu'à l'erreur (ou `cap`) ; retourne le dernier id acquitté.
+// Pushes until the error (or `cap`); returns the last acknowledged id.
 fn push_until_error(c: &mut Conn, from: u128, cap: u128, acked: &mut u128) {
     for id in from..from + cap {
         match c.call(&push_req(id)) {
@@ -133,7 +133,7 @@ fn copy_dir(from: &Path, to: &Path) {
     }
 }
 
-// Désarme les injections même si le test échoue (SNAPSHOT_FAIL_AT est global au processus).
+// Disarms the injections even if the test fails (SNAPSHOT_FAIL_AT is process-global).
 struct Disarm;
 impl Drop for Disarm {
     fn drop(&mut self) {
@@ -142,7 +142,7 @@ impl Drop for Disarm {
     }
 }
 
-// Un shard en échec refuse les lectures : l'état figé de la panne est vérifié sur une copie, injection désarmée.
+// A failed shard refuses reads: the frozen outage state is checked on a copy, injection disarmed.
 fn verify_on_copy(dir: &Path, acked: u128, tag: &str) {
     let saved = SNAPSHOT_FAIL_AT.swap(0, Ordering::SeqCst);
     let copy = fresh_dir("copy");
@@ -174,7 +174,7 @@ fn healthy(dir: &Path, from: u128, n: u128) -> (u128, State) {
     (acked, st)
 }
 
-// F-A (boundary 2) / F-B (boundary 9) puis F-D : échecs répétés avec redémarrages pendant la panne.
+// F-A (boundary 2) / F-B (boundary 9) then F-D: repeated failures with restarts during the outage.
 fn repeated_failures(boundary: u8, tag: &str) {
     let _g = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
     let _d = Disarm;
@@ -188,7 +188,7 @@ fn repeated_failures(boundary: u8, tag: &str) {
     let mut prev_wal = wal0.clone();
     for cycle in 1..=5u32 {
         SNAPSHOT_FAIL_AT.store(boundary, Ordering::SeqCst);
-        // Redémarrage pendant la panne : récupération exacte, aucun ACK perdu.
+        // Restart during the outage: exact recovery, no lost ACK.
         match Server::start(config(&dir)) {
             Ok(server) => {
                 let mut c = Client::connect_tcp(server.tcp_addr().unwrap()).unwrap();
@@ -209,13 +209,13 @@ fn repeated_failures(boundary: u8, tag: &str) {
         let wal = seqs(&dir, "wal-", ".log");
         let snaps = seqs(&dir, "snap-", ".snap");
         println!("FC {tag} cycle={cycle} acked={acked} wal_bytes={} segs={} snaps={} snap_seqs={snaps:?}", d.wal_bytes, d.segs, d.snaps);
-        // Aucune suppression pendant la panne : les segments et snapshots d'avant l'injection subsistent.
+        // No deletion during the outage: segments and snapshots from before the injection remain.
         assert!(wal0.iter().all(|s| wal.contains(s)), "{tag} cycle {cycle}: segment supprimé {wal0:?} -> {wal:?}");
         assert!(snaps0.iter().all(|s| snaps.contains(s)), "{tag} cycle {cycle}: snapshot supprimé {snaps0:?} -> {snaps:?}");
         assert!(prev_wal.iter().all(|s| wal.contains(s)), "{tag} cycle {cycle}: perte de segment");
         prev_wal = wal;
     }
-    // F-D : rétablissement. Récupération exacte, publications reprises, nettoyage complet.
+    // F-D: recovery. Exact recovery, publications resumed, full cleanup.
     SNAPSHOT_FAIL_AT.store(0, Ordering::SeqCst);
     let t = Instant::now();
     let server = Server::start(config(&dir)).unwrap();
@@ -233,7 +233,7 @@ fn repeated_failures(boundary: u8, tag: &str) {
     println!("FC {tag} phase=recovered rec_ms={rec_ms} wal_bytes={} segs={} snaps={} snap_seqs={snaps:?}", after.wal_bytes, after.segs, after.snaps);
     assert!(snaps.len() <= gens() + 1 && snaps.len() >= gens().min(2), "{tag}: générations après nettoyage {snaps:?}");
     contiguous_gen_chain(&dir, &format!("{tag} F-D"));
-    // Idempotence : un nouveau cycle récupère exactement le même état.
+    // Idempotence: a new cycle recovers exactly the same state.
     let server = Server::start(config(&dir)).unwrap();
     let mut c = Client::connect_tcp(server.tcp_addr().unwrap()).unwrap();
     assert_eq!(views(&mut c, next), st, "{tag}: récupération non exacte après nettoyage");
@@ -251,7 +251,7 @@ fn fb_repeated_sync_dir_failures_then_recovery() {
     repeated_failures(9, "fb");
 }
 
-// F-C : publications retardées. Mesure la croissance du WAL pendant l'absence de snapshot durable, puis le retour au régime stable (F-D).
+// F-C: delayed publications. Measures WAL growth while there is no durable snapshot, then the return to steady state (F-D).
 #[test]
 fn fc_delayed_publications_measure_wal_growth_and_recovery() {
     let _g = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
@@ -329,7 +329,7 @@ fn fc_delayed_publications_measure_wal_growth_and_recovery() {
         println!("FC fc_sample t_ms={t} wal_bytes={} segs={} snaps={}", d.wal_bytes, d.segs, d.snaps);
     }
     drop(s);
-    // Récupération après la période de retard : exacte, aucun ACK perdu.
+    // Recovery after the delay period: exact, no lost ACK.
     let t = Instant::now();
     let server = Server::start(config(&dir)).unwrap();
     let rec_ms = t.elapsed().as_millis();

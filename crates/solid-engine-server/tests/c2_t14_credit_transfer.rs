@@ -1,9 +1,9 @@
-//! E9-H3 C2-T14 : modèle indépendant du transfert de propriété des crédits WAL (aucun code moteur utilisé).
-//! Chaque crédit a UN propriétaire à la fois : Admitted (R) -> InLog -> InFlight -> InWriter (W) -> Physical (P),
-//! ou Frozen (immobilisé : résultat d'I/O inconnu) jusqu'à `reconcile`. Chaque crédit porte une marge `allow` de 8 o (en-tête de
-//! rotation) : la rotation la consomme (W -> P), le reste est rendu à l'écriture ; une réserve permanente par shard ne suffit pas.
-//! Invariants vérifiés à chaque pas : U <= L et U >= taille physique réelle des fichiers (la comptabilité domine la réalité).
-//! Contrôles négatifs : chaque `Bug` doit être détecté.
+//! E9-H3 C2-T14: independent model of WAL credit ownership transfer (no engine code used).
+//! Each credit has ONE owner at a time: Admitted (R) -> InLog -> InFlight -> InWriter (W) -> Physical (P),
+//! or Frozen (immobilized: unknown I/O result) until `reconcile`. Each credit carries an `allow` margin of 8 bytes (rotation
+//! header): rotation consumes it (W -> P), the rest is returned to the writer; a permanent per-shard reserve is not enough.
+//! Invariants checked at every step: U <= L and U >= actual physical file size (accounting dominates reality).
+//! Negative controls: each `Bug` must be detected.
 //! `cargo test --release -p solid-engine-server --test c2_t14_credit_transfer -- --nocapture --test-threads=1`
 
 const HDR: u64 = 8;
@@ -134,7 +134,7 @@ impl M {
         self.step(id, Own::Admitted, Own::InLog)
     }
 
-    /// `take_log` : les enregistrements quittent le shard. Après fail-stop ils sont jetés : crédits gelés, pas libérés.
+    /// `take_log`: the records leave the shard. After fail-stop they are discarded: credits frozen, not released.
     fn take_log(&mut self, shard: usize) {
         let failed = self.sh[shard].failed;
         for i in 0..self.res.len() {
@@ -163,7 +163,7 @@ impl M {
         b
     }
 
-    /// Thread writer : rotation de sécurité (financée par la réserve), puis écriture selon `outcome`.
+    /// Writer thread: safety rotation (funded by the reserve), then write according to `outcome`.
     fn write(&mut self, shard: usize, outcome: Write) {
         let b = self.batch(shard);
         if b.is_empty() {
@@ -220,7 +220,7 @@ impl M {
         }
     }
 
-    /// `sync_data` échoué : les octets sont peut-être sur disque. Les crédits Physical ne sont jamais libérés.
+    /// `sync_data` failed: the bytes may be on disk. Physical credits are never released.
     fn sync_fail(&mut self, shard: usize) {
         if self.bug == Bug::ReleaseOnSyncFail {
             for i in 0..self.res.len() {
@@ -242,7 +242,7 @@ impl M {
         }
     }
 
-    /// Recovery : les enregistrements non complets sont absents du WAL ; les octets partiels restent comptés (conservateur).
+    /// Recovery: incomplete records are absent from the WAL; partial bytes remain counted (conservative).
     fn reconcile(&mut self, shard: usize) {
         for r in self.res.iter_mut().filter(|r| r.shard == shard) {
             if matches!(r.own, Own::Frozen | Own::Admitted | Own::InLog | Own::InFlight | Own::InWriter) {
@@ -261,7 +261,7 @@ impl M {
         self.sh[shard].snap = seq;
     }
 
-    /// Supprime le plus ancien segment couvert par le snapshot durable. `unlink_ok = false` : l'échec ne libère rien.
+    /// Removes the oldest segment covered by the durable snapshot. `unlink_ok = false`: the failure releases nothing.
     fn remove_segment(&mut self, shard: usize, unlink_ok: bool) -> Result<bool, Err> {
         let s = &self.sh[shard];
         if s.segs.len() < 2 {
@@ -278,7 +278,7 @@ impl M {
         for r in self.res.iter_mut().filter(|r| r.shard == shard && r.own == Own::Physical && r.seg == g.first) {
             r.own = Own::Released;
         }
-        // Un segment retiré avant le snapshot rend le WAL irrécupérable : détecté ici.
+        // A segment removed before the snapshot makes the WAL unrecoverable: detected here.
         if g.first > self.sh[shard].snap + 1 || self.sh[shard].segs[0].first > self.sh[shard].snap + 1 {
             return Err(Err::Violation(format!("segment {} retiré avant snapshot durable (snap={})", g.first, self.sh[shard].snap)));
         }
@@ -296,7 +296,7 @@ impl Lcg {
 
 const SIZES: [u64; 4] = [95, 60, 52, 44];
 
-/// Pilote aléatoire ; `faults` active écritures partielles, échecs d'envoi/sync/unlink suivis d'un reconcile.
+/// Random driver; `faults` enables partial writes, send/sync/unlink failures followed by a reconcile.
 fn drive(bug: Bug, faults: bool, steps: usize, seed: u64) -> Result<M, Err> {
     let shards = 3;
     let mut m = M::new(6_000, shards, 700, bug);
@@ -365,7 +365,7 @@ fn t14_1_nominal_lifecycle_unique_owner_and_dominance() {
     let mut worst = (0u64, 0u64);
     for seed in 1..=20 {
         let mut m = drive(Bug::None, false, 20_000, seed).unwrap_or_else(|e| panic!("seed {seed} : {e:?}"));
-        // Quiescence : tout est écrit ; U = P + réserves, et P = physique exactement.
+        // Quiescence: everything is written; U = P + reserves, and P = physical exactly.
         for sh in 0..3 {
             let open: Vec<usize> = (0..m.res.len()).filter(|&i| m.res[i].shard == sh && m.res[i].own == Own::Admitted).collect();
             for id in open {
@@ -402,7 +402,7 @@ fn t14_3_partial_write_deterministic() {
     assert_eq!(frozen, 3);
     assert!(m.used() >= m.phys());
     m.check().unwrap();
-    // Aucune nouvelle admission tant que le shard est en échec ; aucune libération avant reconcile.
+    // No new admission while the shard is failed; no release before reconcile.
     m.notice(0);
     assert_eq!(m.admit(0, 44), Err(Err::ShardFailed));
     let before = m.used();

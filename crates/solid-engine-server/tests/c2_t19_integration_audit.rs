@@ -1,5 +1,5 @@
-//! E9-H3 C2-T19 : hypothèses d'intégration confrontées au stockage réel (fixtures jetables, moteur inchangé).
-//! Q1 rotations par `append` ; Q2 résidu physique d'une publication de snapshot échouée ; Q3 pic physique avec 1 ou 2 générations.
+//! E9-H3 C2-T19: integration hypotheses confronted with real storage (disposable fixtures, engine unchanged).
+//! Q1 rotations by `append`; Q2 physical residue of a failed snapshot publication; Q3 physical peak with 1 or 2 generations.
 //! `cargo test --release -p solid-engine-server --test c2_t19_integration_audit -- --nocapture --test-threads=1`
 use solid_engine_core::config::Config;
 use solid_engine_core::shard::Shard;
@@ -93,7 +93,7 @@ fn t19_q2_failed_publish_leaves_physical_tmp_until_recovery() {
     fill(&mut sh, &mut wal, 1, 30);
     let state = sh.encode_snapshot();
     let job = wal.snapshot_begin(wal.last_seq()).unwrap().unwrap();
-    // Un répertoire au nom final fait échouer le rename après l'écriture et le sync du .tmp.
+    // A directory with the final name makes the rename fail after the .tmp write and sync.
     fs::create_dir(t.0.join(format!("snap-{:020}.snap", job.seq))).unwrap();
     let before = total(&t.0);
     let r = job.publish(&state);

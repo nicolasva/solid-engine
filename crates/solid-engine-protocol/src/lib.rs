@@ -1,9 +1,9 @@
-//! Protocole binaire SolidEngine v1.
+//! SolidEngine binary protocol v1.
 //!
-//! Enveloppe (little-endian) :
+//! Envelope (little-endian):
 //! `MAGIC u32 | VERSION u8 | TYPE u8 | FLAGS u16 | REQUEST_ID u64 | BODY_LEN u32 | BODY | CRC32 u32`
-//! Le CRC32 couvre l'en-tête et le corps. Les réponses reprennent le `REQUEST_ID` de la requête
-//! et ont pour type `TYPE_REQUETE | 0x80` (ou `0xFF` pour une erreur).
+//! The CRC32 covers the header and the body. Responses reuse the request's `REQUEST_ID`
+//! and have type `TYPE_REQUETE | 0x80` (or `0xFF` for an error).
 
 pub mod client;
 mod codec;
@@ -28,17 +28,17 @@ pub mod msg {
     pub const ACK_BATCH: u8 = 13;
     pub const SUBSCRIBE: u8 = 14;
     pub const CREDIT: u8 = 15;
-    /// Trame poussée par le serveur : jobs attribués à un abonnement (`request_id` = celui du Subscribe).
+    /// Frame pushed by the server: jobs assigned to a subscription (`request_id` = that of the Subscribe).
     pub const DISPATCH: u8 = 16;
-    /// Publie plusieurs jobs en une requête ; un résultat par job dans la réponse.
+    /// Publishes several jobs in one request; one result per job in the response.
     pub const PUSH_BATCH: u8 = 17;
-    /// C2.4-b : lecture pure des capacités annoncées par le serveur pour cette connexion (corps de requête vide).
+    /// C2.4-b: pure read of the capabilities announced by the server for this connection (empty request body).
     pub const GET_CAPABILITIES: u8 = 18;
-    /// C2.4-c3-e (additif, trame v1 inchangée) : résolution d'un nom en lecture seule, ne crée jamais de mapping.
+    /// C2.4-c3-e (additive, v1 frame unchanged): read-only resolution of a name, never creates a mapping.
     pub const RESOLVE_CHANNEL: u8 = 19;
-    /// Création explicite (idempotente) d'un nom ; seule requête qui peut publier une identité Exact.
+    /// Explicit (idempotent) creation of a name; the only request that can publish an Exact identity.
     pub const CREATE_CHANNEL: u8 = 20;
-    /// Variantes Exact : le corps porte une `ChannelRef` (u32 de fil, Exact uniquement) à la place du `channel_id` u16.
+    /// Exact variants: the body carries a `ChannelRef` (wire u32, Exact only) in place of the u16 `channel_id`.
     pub const PUSH_JOB_EXACT: u8 = 21;
     pub const PUSH_BATCH_EXACT: u8 = 22;
     pub const CLAIM_NEXT_JOB_EXACT: u8 = 23;
@@ -46,7 +46,7 @@ pub mod msg {
     pub const GET_JOB_EXACT: u8 = 25;
     pub const CANCEL_JOB_EXACT: u8 = 26;
     pub const GET_QUEUE_STATS_EXACT: u8 = 27;
-    /// Liaison de la connexion à l'instance attendue (c3-g, R12-1). Obligatoire avant toute trame Exact.
+    /// Binding of the connection to the expected instance (c3-g, R12-1). Mandatory before any Exact frame.
     pub const BIND_EXACT_INSTANCE: u8 = 28;
     pub const SUBSCRIBE_EXACT: u8 = 29;
     pub const RESPONSE_BIT: u8 = 0x80;

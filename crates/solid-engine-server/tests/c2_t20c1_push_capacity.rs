@@ -1,7 +1,7 @@
-//! C2-T20-C1 : contrôle expérimental Push-only de l'admission (désactivé par défaut). Ne garantit PAS un plafond WAL
-//! global : Claim/Ack/Nack/tick/recovery écrivent sans réservation (`uncovered` exposé).
+//! C2-T20-C1: experimental Push-only admission control (disabled by default). Does NOT guarantee a global WAL
+//! ceiling: Claim/Ack/Nack/tick/recovery write without reservation (`uncovered` exposed).
 //! `cargo test --release -p solid-engine-server --features snapshot-fault-injection --test c2_t20c1_push_capacity -- --nocapture --test-threads=1`
-//! Variables d'environnement et `INJECT_IO_ERROR` globaux : `--test-threads=1`.
+//! Environment variables and `INJECT_IO_ERROR` are global: `--test-threads=1`.
 use solid_engine_core::capacity::Diag;
 use solid_engine_core::config::{Config, Durability};
 use solid_engine_core::*;
@@ -45,7 +45,7 @@ fn is_cap_refusal(e: &EngineError) -> bool {
     e.code == ErrorCode::Overloaded && e.to_string().contains("wal_capacity_exhausted")
 }
 
-/// Contrôle de la limite : on mesure d'abord `initial` avec un contrôleur très large, puis on cible `initial + k`.
+/// Limit control: first measure `initial` with a very large controller, then target `initial + k`.
 fn initial_bytes(tag: &str, mode: Durability) -> u64 {
     let root = dir(tag);
     let e = start(&root, mode, Some(u64::MAX / 2));
@@ -59,14 +59,14 @@ fn initial_bytes(tag: &str, mode: Durability) -> u64 {
 fn c1_1_exact_cap_and_refusal_before_mutation() {
     for mode in [Durability::Strict, Durability::Balanced] {
         let init = initial_bytes("probe", mode);
-        // Le k-ième Push est admis si 95·(k-1) + 103 <= limite (marges des Push confirmés déjà rendues).
-        // Limite exacte pour le 2e Push (198), puis insuffisante d'un octet (197) ; le Push suivant est refusé.
+        // The k-th Push is admitted if 95·(k-1) + 103 <= limit (margins of confirmed Pushes already returned).
+        // Exact limit for the 2nd Push (198), then one byte short (197); the next Push is refused.
         for (limit, admitted) in [(init + 198, 2u128), (init + 197, 1)] {
             let root = dir("exact");
             let e = start(&root, mode, Some(limit));
             for id in 1..=admitted {
                 e.push(req(id, 32)).unwrap();
-                // Balanced : le coût est confirmé par le writer après la réponse ; la marge reste conservée d'ici là.
+                // Balanced: the cost is confirmed by the writer after the response; the margin stays held until then.
                 let t = std::time::Instant::now();
                 while diag(&e).u_push != 95 * id as u64 {
                     assert!(t.elapsed().as_secs() < 5, "confirmation attendue");
@@ -96,7 +96,7 @@ fn c1_2_duplicate_reserves_nothing_and_pushmany_partial() {
     let u = diag(&e).used;
     assert!(e.push(req(1, 32)).unwrap().duplicate);
     assert_eq!(diag(&e).used, u, "un doublon ne réserve rien, même plafond presque atteint");
-    // PushMany : contrat actuel = résultat par élément ; 1 admis (place pour un seul), les suivants refusés.
+    // PushMany: current contract = per-element result; 1 admitted (room for only one), the rest refused.
     let rs = e.push_many(vec![req(2, 32), req(3, 32), req(4, 32)]);
     let ok = rs.iter().filter(|r| r.is_ok()).count();
     let refused = rs.iter().filter(|r| r.as_ref().is_err_and(is_cap_refusal)).count();
@@ -132,16 +132,16 @@ fn c1_4_rotation_consumes_margin_and_premature_refund_would_fail() {
             e.push(req(i, 32)).unwrap();
         }
         if mode == Durability::Balanced {
-            std::thread::sleep(std::time::Duration::from_millis(300)); // confirmations des appends asynchrones
+            std::thread::sleep(std::time::Duration::from_millis(300)); // confirmations of the asynchronous appends
         }
         let d = diag(&e);
         let phys = p_wal(&root);
         println!("{mode:?} : used {} P_WAL {phys} rotations consommées {} marges rendues {}", d.used, d.rotation_consumed, d.refunded_margin);
         assert!(d.rotation_consumed >= 16, "des rotations ont eu lieu");
-        // Charge Push seule : tout octet écrit est financé, donc la couverture est exacte.
+        // Push-only load: every byte written is funded, so coverage is exact.
         assert_eq!(d.used, phys, "{mode:?}");
-        // Contrôle négatif : restituer aussi la marge de rotation (restitution prématurée) laisserait des octets
-        // physiques sans couverture comptable.
+        // Negative control: also returning the rotation margin (premature return) would leave physical bytes
+        // without accounting coverage.
         assert!(d.used - d.rotation_consumed < phys, "une restitution prématurée de 8 o par rotation serait détectée");
         assert_eq!(d.frozen_margin, 0);
         e.shutdown();
@@ -164,8 +164,8 @@ fn c1_5_write_error_freezes_without_refund_and_failstop_reserves_nothing() {
     let d = diag(&e);
     assert_eq!(d.used, ok.used + 103, "la réservation complète du Push perdu reste conservée");
     assert_eq!((d.frozen_margin, d.refunded_margin), (8, ok.refunded_margin), "marge gelée, jamais restituée");
-    // Le writer signale l'échec au flush suivant : ce Push-là est encore exécuté puis perdu (même scénario B :
-    // réservation conservée, marge gelée). Ensuite le shard est en fail-stop et refuse sans rien réserver.
+    // The writer reports the failure at the next flush: that Push is still executed then lost (same scenario B:
+    // reservation kept, margin frozen). Then the shard is in fail-stop and refuses without reserving anything.
     let err = e.push(req(3, 32)).unwrap_err();
     assert_eq!(err.code, ErrorCode::Internal, "{err}");
     let d3 = diag(&e);
@@ -187,7 +187,7 @@ fn c1_6_restart_counts_existing_bytes_and_never_truncates() {
     e.shutdown();
     let existing = p_wal(&root);
     let names_before = files(&root.join("shard-0"));
-    // Plafond inférieur aux octets déjà présents : tous les Push refusés, rien n'est tronqué ni supprimé.
+    // Ceiling below the bytes already present: all Pushes refused, nothing truncated or deleted.
     let e = start(&root, Durability::Strict, Some(existing - 1));
     let d = diag(&e);
     assert!(d.initial >= existing && d.used == d.initial);
@@ -196,7 +196,7 @@ fn c1_6_restart_counts_existing_bytes_and_never_truncates() {
     e.shutdown();
     assert_eq!(files(&root.join("shard-0")).iter().filter(|(n, _)| n.starts_with("wal-")).count(), names_before.keys().filter(|n| n.starts_with("wal-")).count());
     assert!(p_wal(&root) >= existing);
-    // Un plafond juste suffisant au-dessus des octets présents admet exactement un Push.
+    // A ceiling just sufficient above the bytes present admits exactly one Push.
     let probe = start(&root, Durability::Strict, Some(u64::MAX / 2));
     let init = diag(&probe).initial;
     probe.shutdown();
@@ -209,7 +209,7 @@ fn c1_6_restart_counts_existing_bytes_and_never_truncates() {
 
 #[test]
 fn c1_7_disabled_and_memory_are_unchanged() {
-    // Désactivé : pas de contrôleur ; WAL identique à celui d'un contrôleur actif très large (sans rotation).
+    // Disabled: no controller; WAL identical to that of a very large active controller (no rotation).
     let (a, b) = (dir("off"), dir("on"));
     let off = start(&a, Durability::Strict, None);
     let on = start(&b, Durability::Strict, Some(1 << 30));
@@ -221,7 +221,7 @@ fn c1_7_disabled_and_memory_are_unchanged() {
     off.shutdown();
     on.shutdown();
     assert_eq!(files(&a.join("shard-0")), files(&b.join("shard-0")));
-    // Memory : aucun contrôleur même demandé.
+    // Memory: no controller even when requested.
     let mut cfg = Config::default();
     cfg.engine.shards = 1;
     let m = Engine::start_with_capacity(cfg, Some(1)).unwrap();
@@ -241,14 +241,14 @@ fn c1_8_unfunded_writes_are_exposed_as_uncovered() {
     assert_eq!(diag(&e).uncovered(p_wal(&root)), 0);
     assert!(e.try_claim(1, 60_000).unwrap().is_some());
     let d = diag(&e);
-    // Le Claim (60 o) n'est pas financé : la part non couverte est exposée, jamais masquée ni remboursée.
+    // The Claim (60 B) is not funded: the uncovered part is exposed, never masked or refunded.
     assert_eq!(d.uncovered(p_wal(&root)), 60);
     e.shutdown();
     let _ = std::fs::remove_dir_all(&root);
 }
 
-/// Chemin réseau (classique ; avec `SOLID_ENGINE_REACTORS=2` sous Linux : réacteur) : même refus Overloaded avant
-/// mutation, via `Server::start` et la variable d'environnement d'activation.
+/// Network path (classic; with `SOLID_ENGINE_REACTORS=2` on Linux: reactor): same Overloaded refusal before
+/// mutation, via `Server::start` and the activation environment variable.
 #[test]
 fn c1_9_network_path_refuses_overloaded() {
     use solid_engine_protocol::client::Client;
@@ -260,7 +260,7 @@ fn c1_9_network_path_refuses_overloaded() {
     cfg.storage.durability = Durability::Strict;
     cfg.storage.snapshot_every_records = 0;
     cfg.storage.data_dir = Some(root.to_string_lossy().into());
-    std::env::set_var("SOLID_ENGINE_WAL_CAPACITY_BYTES", "206"); // 8 (en-tête) + 198 : deux Push de 32 o
+    std::env::set_var("SOLID_ENGINE_WAL_CAPACITY_BYTES", "206"); // 8 (header) + 198: two 32 B Pushes
     let server = solid_engine_server::Server::start(cfg).unwrap();
     std::env::remove_var("SOLID_ENGINE_WAL_CAPACITY_BYTES");
     let mut c = Client::connect_tcp(server.tcp_addr().unwrap()).unwrap();
@@ -291,8 +291,8 @@ fn p_wal_all(root: &Path, shards: usize) -> u64 {
     (0..shards).map(|i| files(&root.join(format!("shard-{i}"))).iter().filter(|(n, _)| n.starts_with("wal-")).map(|(_, l)| *l).sum::<u64>()).sum()
 }
 
-/// Concurrence : un seul contrôleur pour 4 shards, 12 producteurs lâchés par une barrière, plafond ~1/3 de la demande.
-/// Aucune sur-admission (`used <= L` à tout instant échantillonné), comptabilité exacte à l'arrêt, refusés sans job.
+/// Concurrency: a single controller for 4 shards, 12 producers released by a barrier, ceiling ~1/3 of the demand.
+/// No over-admission (`used <= L` at every sampled instant), exact accounting at shutdown, refused ones without a job.
 #[test]
 fn c1_10_concurrent_shards_never_over_admit() {
     const SHARDS: usize = 4;
@@ -343,7 +343,7 @@ fn c1_10_concurrent_shards_never_over_admit() {
             let max_used = max_used.join().unwrap();
             let admitted: Vec<u128> = results.iter().filter(|(_, ok)| *ok).map(|(i, _)| *i).collect();
             let sum_admitted: u64 = admitted.iter().map(|i| 63 + payload(*i) as u64).sum();
-            // Balanced : attendre la confirmation des appends asynchrones (marges rendues).
+            // Balanced: wait for confirmation of the asynchronous appends (margins returned).
             let t = std::time::Instant::now();
             while diag(&e).u_push != sum_admitted {
                 assert!(t.elapsed().as_secs() < 10, "settle : {:?} vs {sum_admitted}", diag(&e));
@@ -381,8 +381,8 @@ fn free_bytes(dir: &Path) -> u64 {
     v[0] * v[1]
 }
 
-/// ENOSPC réel (tmpfs jetable, Linux) avec C1 actif : écriture partielle, crédits gelés sans remboursement,
-/// chronologie de la propagation du fail-stop, reconstruction au redémarrage depuis le WAL réellement présent.
+/// Real ENOSPC (disposable tmpfs, Linux) with C1 active: partial write, credits frozen without refund,
+/// timeline of the fail-stop propagation, reconstruction at restart from the WAL actually present.
 /// `docker run ... --tmpfs /small:rw,size=2m -e SE_ISO_SMALL=/small ... -- --ignored`
 #[test]
 #[ignore]
@@ -399,7 +399,7 @@ fn c1_11_enospc_partial_write_with_controller() {
     if free > 10_000 + 4096 {
         std::fs::write(small.join("ballast"), vec![0u8; ((free - 10_000) / 4096 * 4096) as usize]).unwrap();
     }
-    // Chronologie : (index, résultat, used, refunded, frozen, p_wal) après chaque Push.
+    // Timeline: (index, result, used, refunded, frozen, p_wal) after each Push.
     let t0 = std::time::Instant::now();
     let mut log: Vec<(u128, &'static str, Diag, u64)> = vec![];
     let mut first_err: Option<usize> = None;
@@ -424,7 +424,7 @@ fn c1_11_enospc_partial_write_with_controller() {
         println!("t+{:?} push {i}: {kind:<8} used {} refunded {} frozen {} P_WAL {p}", t0.elapsed(), d.used, d.refunded_margin, d.frozen_margin);
         let _ = k;
     }
-    // Aucun remboursement après la première erreur ; used n'a jamais baissé ; couverture conservatrice.
+    // No refund after the first error; used never decreased; conservative coverage.
     let at_err = log[f].2;
     for w in log.windows(2) {
         assert!(w[1].2.used >= w[0].2.used, "used ne baisse jamais");
@@ -434,8 +434,8 @@ fn c1_11_enospc_partial_write_with_controller() {
         assert!(d.used >= *p, "Push-only : used couvre les octets écrits, partiels compris");
     }
     assert_eq!(at_err.frozen_margin, 8, "le lot échoué gèle sa marge");
-    // Fenêtre de propagation : au plus UN Push est encore exécuté après l'erreur (le shard ne connaît pas encore
-    // l'échec) ; ensuite le fail-stop refuse sans réserver. Une réservation plus tardive serait une violation.
+    // Propagation window: at most ONE Push is still executed after the error (the shard does not yet know
+    // about the failure); then the fail-stop refuses without reserving. A later reservation would be a violation.
     let after: Vec<_> = log.iter().skip(f + 1).collect();
     let reserved_after: Vec<bool> = std::iter::once(&log[f]).chain(after.iter().copied()).collect::<Vec<_>>().windows(2).map(|w| w[1].2.used > w[0].2.used).collect();
     println!("réservations après la 1re erreur : {reserved_after:?}");
@@ -446,12 +446,12 @@ fn c1_11_enospc_partial_write_with_controller() {
     let present = last.3;
     e.shutdown();
     let _ = std::fs::remove_file(small.join("ballast"));
-    // Redémarrage : reconstruction depuis les octets réellement présents, plus aucun crédit gelé.
+    // Restart: reconstruction from the bytes actually present, no more frozen credit.
     let e = start(&root, Durability::Strict, Some(1 << 30));
     let d = diag(&e);
     println!("restart : initial {} (WAL présent avant {present}), gelé {}", d.initial, d.frozen_margin);
-    // La recovery tronque la queue partielle (comportement existant) : on repart des octets réellement présents
-    // après recovery, entre le dernier état durable et ce qui était sur disque avant le redémarrage.
+    // Recovery truncates the partial tail (existing behavior): we restart from the bytes actually present
+    // after recovery, between the last durable state and what was on disk before the restart.
     assert!(d.initial <= present && d.initial >= log[f - 1].3 && d.frozen_margin == 0 && d.used == d.initial);
     assert_eq!(d.initial, p_wal(&root));
     assert!(e.get(1).is_ok());

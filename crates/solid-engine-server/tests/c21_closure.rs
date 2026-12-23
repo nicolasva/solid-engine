@@ -1,5 +1,5 @@
-//! C2.1 complément final : oracle d'ordre (A), Q-C10 queue déchirée (D), migration INCARNATION (B), `recover_shard` (C).
-//! Faits imprimés `C21X <témoin> <clé>=<valeur>`. Feature `snapshot-fault-injection`. Aucune modification de `src/`.
+//! C2.1 final addendum: ordering oracle (A), Q-C10 torn tail (D), INCARNATION migration (B), `recover_shard` (C).
+//! Facts printed as `C21X <witness> <key>=<value>`. Feature `snapshot-fault-injection`. No modification of `src/`.
 
 use solid_engine_core::config::{Config, Durability};
 use solid_engine_core::*;
@@ -126,7 +126,7 @@ fn spawn(d: &Path, port: u16) -> std::process::Child {
         .unwrap()
 }
 
-/// A : oracle indépendant d'ordre par échantillonnage fin (taille du WAL + connexion TCP), décodage des octets ajoutés.
+/// A: independent ordering oracle by fine sampling (WAL size + TCP connection), decoding the appended bytes.
 #[test]
 fn c21x_a_recovery_write_precedes_admissions() {
     let d = dir("a");
@@ -169,7 +169,7 @@ fn c21x_a_recovery_write_precedes_admissions() {
     let added = &after[before.len()..];
     out("A", "added_bytes", added.len());
     out("A", "added_hex", added.iter().map(|b| format!("{b:02x}")).collect::<String>());
-    // trame : len u32 | version | type | shard u16 | seq u64 | job_id u128 | payload | crc32
+    // frame: len u32 | version | type | shard u16 | seq u64 | job_id u128 | payload | crc32
     let plen = u32::from_le_bytes(added[0..4].try_into().unwrap()) as usize;
     let crc = u32::from_le_bytes(added[added.len() - 4..].try_into().unwrap());
     out("A", "frame(payload_len, version, type, seq, job_id_low, crc_ok)", (plen, added[4], added[5], u64::from_le_bytes(added[8..16].try_into().unwrap()), added[16], crc32(&added[..added.len() - 4]) == crc));
@@ -179,7 +179,7 @@ fn c21x_a_recovery_write_precedes_admissions() {
     assert_eq!(crc32(&added[..added.len() - 4]), crc, "trame valide");
 }
 
-/// D : queue WAL déchirée => refus, INCARNATION inchangé, octets conservés (Q-C10, comportement P2-c).
+/// D: torn WAL tail => refusal, INCARNATION unchanged, bytes preserved (Q-C10, P2-c behavior).
 #[test]
 fn c21x_d_torn_tail_refused_before_incarnation() {
     let d = dir("d");
@@ -203,10 +203,10 @@ fn c21x_d_torn_tail_refused_before_incarnation() {
     assert_eq!(std::fs::read(&last).unwrap(), b, "octets conservés");
 }
 
-/// B : matrice de migration. Les faits sont imprimés ; les assertions ne portent que sur ce qui est garanti.
+/// B: migration matrix. The facts are printed; the assertions only cover what is guaranteed.
 #[test]
 fn c21x_b_migration_matrix() {
-    // un seul test : l'environnement du processus est modifié séquentiellement
+    // a single test: the process environment is modified sequentially
     std::env::remove_var("SOLID_ENGINE_INCARNATION_MIGRATE");
     for scen in ["push_only", "claim_unacked", "claim_ack_retained", "claim_ack_purged"] {
         let d = dir(&format!("b-{scen}"));
@@ -226,7 +226,7 @@ fn c21x_b_migration_matrix() {
         }
         if scen == "claim_ack_purged" {
             std::thread::sleep(Duration::from_millis(50));
-            // un redémarrage laisse la rétention purger l'entrée terminée
+            // a restart lets retention purge the terminated entry
             let s = start(&d, Durability::Balanced, ret).unwrap();
             std::thread::sleep(Duration::from_millis(1500));
             s.shutdown();
@@ -241,7 +241,7 @@ fn c21x_b_migration_matrix() {
         out(&w, "file_recreated_by_refusal", file_after_refusal);
         std::env::set_var("SOLID_ENGINE_INCARNATION_MIGRATE", "1");
         let r_env = start(&d, Durability::Balanced, ret);
-        // G3 (D1345) : la migration attestée est refusée ; ancienne version archivée dans g3b2_r1_qual/tests_src.
+        // G3 (D1345): the attested migration is refused; old version archived in g3b2_r1_qual/tests_src.
         match r_env {
             Err(e) => out(&w, "deleted_file.env1", format!("REFUS {}", e.chars().take(110).collect::<String>())),
             Ok(s) => {
@@ -256,8 +256,8 @@ fn c21x_b_migration_matrix() {
     }
 }
 
-/// C : `recover_shard` public (sans incarnation). Après la correction finale C2.1, le Claim est refusé (voir
-/// `c21_final_fix.rs`) : le témoin enregistre le refus au lieu de l'attribution historique d'un token d'incarnation 0.
+/// C: public `recover_shard` (without incarnation). After the final C2.1 fix, the Claim is refused (see
+/// `c21_final_fix.rs`): the witness records the refusal instead of the historical assignment of an incarnation-0 token.
 #[test]
 fn c21x_c_recover_shard_without_incarnation() {
     let d = dir("c");

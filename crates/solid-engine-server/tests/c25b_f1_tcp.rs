@@ -1,8 +1,8 @@
-//! C2.5-b : témoin F-1 par TCP, identique pour les trois chemins (le chemin est choisi par l'environnement :
-//! classique par défaut ; réacteur : SOLID_ENGINE_REACTORS=1 (Linux) ; direct : + SOLID_ENGINE_REACTOR_DIRECT=1 avec 2 shards).
-//! Barrière d'enregistrement : un Ping sur la même connexion répond après le décodage de la claim d'attente.
-//! Barrière de déconnexion : fermeture du socket puis écoulement d'un délai (observation, PAS une preuve d'ordre ; le témoin
-//! déterministe du classique est `net::c25_witness::c25_f1_wait_survives_connection_handler`).
+//! C2.5-b: F-1 witness over TCP, identical for the three paths (the path is chosen by the environment:
+//! classic by default; reactor: SOLID_ENGINE_REACTORS=1 (Linux); direct: + SOLID_ENGINE_REACTOR_DIRECT=1 with 2 shards).
+//! Registration barrier: a Ping on the same connection answers after decoding the waiting claim.
+//! Disconnection barrier: socket close then elapse of a delay (observation, NOT an ordering proof; the classic
+//! deterministic witness is `net::c25_witness::c25_f1_wait_survives_connection_handler`).
 //! `cargo test --release -p solid-engine-server --test c25b_f1_tcp -- --nocapture`
 use solid_engine_core::config::Config;
 use solid_engine_core::*;
@@ -35,7 +35,7 @@ fn c25_f1_disconnected_waiter_tcp() {
     run(false);
 }
 
-/// D458 : attente `ClaimBatch` exécutée par le thread de la connexion classique (chemin `net::handle`).
+/// D458: `ClaimBatch` wait executed by the classic connection thread (`net::handle` path).
 #[test]
 fn c25_f1_disconnected_batch_waiter_tcp() {
     run(true);
@@ -55,7 +55,7 @@ fn run(batch: bool) {
     let mut gone = TcpStream::connect(&addr).unwrap();
     if batch {
         write_frame(&mut gone, &Request::ClaimBatch { channel_id: 1, lease_ms: 400, max: 4, wait_ms: 20_000 }.to_frame(1)).unwrap();
-        // Pas de barrière Ping : un chemin synchrone ne répondrait pas avant la fin de l'attente.
+        // No Ping barrier: a synchronous path would not answer before the wait ends.
         std::thread::sleep(Duration::from_millis(300));
     } else {
         write_frame(&mut gone, &Request::ClaimNextJob { channel_id: 1, lease_ms: 400, wait_ms: 20_000 }.to_frame(1)).unwrap();

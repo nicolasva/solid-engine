@@ -1,6 +1,6 @@
-//! C2-T20-C1c-I : snapshot sous pression de capacité (I1-I12), expérimental, mono-shard, désactivé par défaut.
+//! C2-T20-C1c-I: snapshot under capacity pressure (I1-I12), experimental, single-shard, disabled by default.
 //! `cargo test --release -p solid-engine-server --features snapshot-fault-injection --test c2_t20c1c_pressure -- --nocapture --test-threads=1`
-//! Variables d'environnement globales : `--test-threads=1`.
+//! Global environment variables: `--test-threads=1`.
 use solid_engine_core::capacity::Diag;
 use solid_engine_core::config::{Config, Durability};
 use solid_engine_core::*;
@@ -46,7 +46,7 @@ fn diag(e: &Engine) -> Diag {
     e.capacity_diag().expect("contrôleur actif")
 }
 
-/// Attend que le writer ait vidé son backlog : le diag doit rester identique sur plusieurs échantillons.
+/// Waits for the writer to drain its backlog: the diag must stay identical across several samples.
 fn settle(e: &Engine) {
     let key = |d: &Diag| (d.used, d.credited_live, d.released_bytes, d.pending_sync_bytes, d.u_push, d.capacity_snapshots_completed, d.pressure_failed);
     let (mut last, mut stable) = (key(&diag(e)), 0);
@@ -81,7 +81,7 @@ impl Drop for EnvGuard {
     }
 }
 
-/// `pressure` : C1c ; implique C1b-A/B (restitution et sync explicite), comme l'exige le moteur.
+/// `pressure`: C1c; implies C1b-A/B (restitution and explicit sync), as the engine requires.
 fn with_env<F: FnOnce()>(pressure: bool, f: F) {
     let _g = EnvGuard;
     std::env::set_var("SOLID_ENGINE_WAL_ROTATE_BYTES", "8192");
@@ -113,7 +113,7 @@ fn no_accounting_anomaly(d: &Diag) {
     assert_eq!(d.release_rejected + d.double_release_rejected + d.illegal_transition, 0, "{d:?}");
 }
 
-/// Pousse jusqu'à ce que le contrôleur ait enregistré une demande de snapshot sous pression ; renvoie le nombre d'admis.
+/// Pushes until the controller has recorded a snapshot request under pressure; returns the number admitted.
 fn push_until_requested(e: &Engine, first_id: u128) -> usize {
     let mut admitted = 0;
     let t = Instant::now();
@@ -130,7 +130,7 @@ fn push_until_requested(e: &Engine, first_id: u128) -> usize {
     panic!("plafond jamais atteint ({admitted} admis)");
 }
 
-/// Rafale de 600 Push, 2 s d'inactivité, puis 200 nouvelles tentatives (60 ms entre deux refus).
+/// Burst of 600 Push, 2 s idle, then 200 new attempts (60 ms between two refusals).
 fn burst_then_retries(tag: &str, mode: Durability, n: u64, every: u64) -> (usize, usize, Diag) {
     let init = init_bytes(tag);
     let root = dir(tag);
@@ -155,8 +155,8 @@ fn burst_then_retries(tag: &str, mode: Durability, n: u64, every: u64) -> (usize
     (a, b, d)
 }
 
-/// I1 : sans aucun snapshot ordinaire (every = 0), le plafond 260 Strict bloque ; le seul snapshot est celui de la
-/// pression, et les admissions reprennent après une restitution prouvée.
+/// I1: with no ordinary snapshot at all (every = 0), the 260 Strict ceiling blocks; the only snapshot is the
+/// pressure one, and admissions resume after a proven restitution.
 #[test]
 fn i1_strict_260_resumes_admissions() {
     with_env(true, || {
@@ -183,7 +183,7 @@ fn i1_strict_260_resumes_admissions() {
     });
 }
 
-/// I2 : plafond 210 Strict, C1b-B actif dans les deux bras ; C1c ajoute une récupération complémentaire.
+/// I2: 210 Strict ceiling, C1b-B active in both arms; C1c adds a complementary recovery.
 #[test]
 fn i2_strict_210_after_c1b_gains_more_admissions() {
     let off = with_env_ret(false, || burst_then_retries("i2off", Durability::Strict, 210, 200));
@@ -195,7 +195,7 @@ fn i2_strict_210_after_c1b_gains_more_admissions() {
     assert!(on.0 + on.1 > off.0 + off.1, "C1c doit admettre plus que C1b-B seul");
 }
 
-/// I3 : après la première demande, plus aucun Push n'est envoyé ; le snapshot a lieu quand même.
+/// I3: after the first request, no more Push is sent; the snapshot still happens.
 #[test]
 fn i3_wanted_progresses_without_any_further_admission() {
     with_env(true, || {
@@ -204,7 +204,7 @@ fn i3_wanted_progresses_without_any_further_admission() {
         let e = start(&root, Durability::Strict, init + 95 * 210, 0);
         push_until_requested(&e, 1);
         let used_at_request = diag(&e).used;
-        // Aucune autre commande : seul le chemin `flush` de la commande refusée peut faire avancer le cycle.
+        // No other command: only the refused command's `flush` path can advance the cycle.
         settle(&e);
         let d = diag(&e);
         println!("I3 : {d:?}");
@@ -217,7 +217,7 @@ fn i3_wanted_progresses_without_any_further_admission() {
     });
 }
 
-/// I4 : le WAL tient dans un seul segment (rien de supprimable) : refus normaux, aucun snapshot inutile.
+/// I4: the WAL fits in a single segment (nothing deletable): normal refusals, no useless snapshot.
 #[test]
 fn i4_nothing_reclaimable_triggers_no_snapshot() {
     with_env(true, || {
@@ -236,7 +236,7 @@ fn i4_nothing_reclaimable_triggers_no_snapshot() {
     });
 }
 
-/// I5 : deux générations conservées : aucune restitution prématurée, comptabilité cohérente.
+/// I5: two generations kept: no premature restitution, consistent accounting.
 #[test]
 fn i5_two_generations_never_release_prematurely() {
     with_env(true, || {
@@ -266,7 +266,7 @@ fn i5_two_generations_never_release_prematurely() {
     });
 }
 
-/// I6 : snapshot échoué (écriture) : le shard passe en échec, aucun crédit n'est rendu.
+/// I6: failed snapshot (write): the shard goes into failure, no credit is returned.
 #[test]
 fn i6_failed_snapshot_releases_nothing() {
     with_env(true, || {
@@ -288,10 +288,10 @@ fn i6_failed_snapshot_releases_nothing() {
     });
 }
 
-/// I7 : unlink échoué, puis `sync_dir` échoué : aucun remboursement sans preuve.
+/// I7: failed unlink, then failed `sync_dir`: no refund without proof.
 #[test]
 fn i7_failed_unlink_or_sync_never_refunds() {
-    // `DIR_SYNC_FAIL` casse aussi la rotation ordinaire : l'échec du seul barrier n'est pas isolable ici.
+    // `DIR_SYNC_FAIL` also breaks the ordinary rotation: a failure of the barrier alone cannot be isolated here.
     for case in ["unlink"] {
         with_env(true, || {
             let init = init_bytes("i7");
@@ -323,8 +323,8 @@ fn i7_failed_unlink_or_sync_never_refunds() {
     }
 }
 
-/// I7b : snapshot réussi, unlinks réussis, `sync_dir_barrier` explicite en échec : crédits conservés en attente,
-/// puis une preuve ultérieure valide restitue exactement une fois, sans boucle de snapshots.
+/// I7b: successful snapshot, successful unlinks, explicit `sync_dir_barrier` failing: credits kept pending,
+/// then a later valid proof restitutes exactly once, with no snapshot loop.
 #[test]
 fn i7b_barrier_failure_after_successful_snapshot_keeps_credits_pending() {
     with_env(true, || {
@@ -364,7 +364,7 @@ fn i7b_barrier_failure_after_successful_snapshot_keeps_credits_pending() {
     });
 }
 
-/// I8 : 1000 refus concurrents : un seul cycle de snapshot, le reste est coalescé.
+/// I8: 1000 concurrent refusals: a single snapshot cycle, the rest is coalesced.
 #[test]
 fn i8_concurrent_refusals_run_one_snapshot() {
     with_env(true, || {
@@ -397,7 +397,7 @@ fn i8_concurrent_refusals_run_one_snapshot() {
     });
 }
 
-/// I9 : redémarrage après un cycle : la comptabilité est reconstruite depuis les fichiers.
+/// I9: restart after a cycle: accounting is rebuilt from the files.
 #[test]
 fn i9_restart_rebuilds_accounting() {
     with_env(true, || {
@@ -420,7 +420,7 @@ fn i9_restart_rebuilds_accounting() {
     });
 }
 
-/// I10 : sans pression de capacité (plafond large) ou sans flag, aucun snapshot supplémentaire.
+/// I10: without capacity pressure (large ceiling) or without the flag, no additional snapshot.
 #[test]
 fn i10_normal_mode_adds_no_snapshot() {
     for (pressure, n) in [(true, 1_000_000u64), (false, 210)] {
@@ -441,7 +441,7 @@ fn i10_normal_mode_adds_no_snapshot() {
     }
 }
 
-/// I11 : Balanced : progrès mesuré, sans nombre exact d'admissions.
+/// I11: Balanced: measured progress, without an exact number of admissions.
 #[test]
 fn i11_balanced_measured_progress() {
     let off = with_env_ret(false, || burst_then_retries("i11off", Durability::Balanced, 210, 200));
@@ -457,7 +457,7 @@ fn i11_balanced_measured_progress() {
     assert!(d.capacity_snapshot_released_bytes <= d.released_bytes);
 }
 
-/// I12 : plus d'un shard, ou prérequis absents : le snapshot sous pression est inactif, sans effet.
+/// I12: more than one shard, or missing prerequisites: the snapshot under pressure is inactive, no effect.
 #[test]
 fn i12_inactive_beyond_one_shard_or_without_prerequisites() {
     with_env(true, || {
@@ -481,8 +481,8 @@ fn i12_inactive_beyond_one_shard_or_without_prerequisites() {
     });
 }
 
-/// V2 : rétention de `gens` générations, cycles successifs sous pression : caractérise snapshots, unlinks, crédits
-/// restitués et admissions par cycle. Conservation : jamais plus rendu que compté ; pas de boucle de snapshots.
+/// V2: retention of `gens` generations, successive cycles under pressure: characterizes snapshots, unlinks, credits
+/// restituted and admissions per cycle. Conservation: never more returned than counted; no snapshot loop.
 fn v2_run(gens: &str, n: u64, cycles: usize) -> Vec<(usize, Diag)> {
     with_env_ret(true, || {
         std::env::set_var("SOLID_ENGINE_SNAPSHOT_RETAIN_GENERATIONS", gens);
@@ -540,9 +540,9 @@ fn v2_retention_generations_characterisation() {
             assert_eq!(last.pressure_plans_started, 0, "1 génération : chemin C1c existant, aucun plan R_2");
             assert!(r.iter().all(|(a, _)| *a > 0) && last.released_bytes > r[0].1.released_bytes, "1 génération : progression continue");
         } else {
-            // 2 générations sans snapshot ordinaire : le 2e snapshot ne rendrait rien de nouveau (borne = snapshot 1),
-            // donc il est refusé (insuffisant) : blocage caractérisé, sans boucle ni restitution supplémentaire.
-            // R_2 : S2 est exécuté (plan), puis attente d'un record neuf (aucun Claim/Ack ici) : pas de S3.
+            // 2 generations without an ordinary snapshot: the 2nd snapshot would return nothing new (bound = snapshot 1),
+            // so it is refused (insufficient): characterized blocking, with no loop or additional restitution.
+            // R_2: S2 is executed (plan), then waits for a new record (no Claim/Ack here): no S3.
             assert_eq!((last.capacity_snapshots_completed, last.pressure_plans_started, last.pressure_s3_started), (2, 1, 0));
             assert_eq!(last.released_bytes, r[0].1.released_bytes, "aucune restitution après le premier cycle");
             assert!(r[1..].iter().all(|(a, _)| *a == 0) && last.pressure_coalesced > 0, "refus coalescés pendant l'attente du record neuf");
@@ -552,10 +552,10 @@ fn v2_retention_generations_characterisation() {
 }
 
 // ---------------------------------------------------------------------------------------------------------------
-// R2 : plan borné S2 -> (record neuf) -> S3 pour retain_generations=2.
+// R2: bounded plan S2 -> (new record) -> S3 for retain_generations=2.
 
-/// Pousse jusqu'à ce que le plan R_2 ait exécuté S2 (2 snapshots, 0 restitution supplémentaire), puis quelques refus
-/// supplémentaires : le déficit persiste, S3 attend un record neuf.
+/// Pushes until the R_2 plan has executed S2 (2 snapshots, 0 additional restitution), then a few more
+/// refusals: the deficit persists, S3 waits for a new record.
 fn drive_to_waiting(e: &Engine, next: &mut u128) {
     let t = Instant::now();
     loop {
@@ -595,8 +595,8 @@ fn r2_env<T>(f: impl FnOnce() -> T) -> T {
     })
 }
 
-/// R2-1 / R2-2 : un record réel (Claim, Ack ou Fail) permet S3 ; la restitution n'a lieu qu'après preuve ; les
-/// octets WAL non financés ne sont pas comptés comme crédits récupérés.
+/// R2-1 / R2-2: a real record (Claim, Ack or Fail) enables S3; restitution only happens after proof; unfunded
+/// WAL bytes are not counted as recovered credits.
 #[test]
 fn r2_real_record_enables_s3() {
     for kind in ["claim", "ack", "fail"] {
@@ -625,7 +625,7 @@ fn r2_real_record_enables_s3() {
             assert_eq!((d.pressure_s3_started, d.capacity_snapshots_completed, d.pressure_plans_blocked), (1, 3, 0));
             assert!(d.released_bytes > before.released_bytes && d.capacity_snapshot_released_bytes > 0);
             assert!(d.capacity_snapshot_released_bytes <= d.released_bytes && d.pending_sync_bytes == 0);
-            // les octets du record non financé (quelques dizaines d'octets) ne figurent pas dans les crédits rendus
+            // the unfunded record's bytes (a few dozen bytes) do not appear in the returned credits
             assert!(d.released_bytes - before.released_bytes <= before.credited_live, "jamais plus rendu que crédité");
             let wal_after = p_wal(&root);
             assert!(wal_after < wal_before, "gain net positif : {wal_before} -> {wal_after}");
@@ -638,8 +638,8 @@ fn r2_real_record_enables_s3() {
     }
 }
 
-/// R2-12 : Claim, Ack et Fail produisent des records WAL (octets physiques) mais aucun crédit ; la restitution de S3
-/// correspond exclusivement aux crédits des segments Push supprimés (conservation du ledger, pas de `used` = taille WAL).
+/// R2-12: Claim, Ack and Fail produce WAL records (physical bytes) but no credit; S3's restitution
+/// corresponds exclusively to the credits of the deleted Push segments (ledger conservation, no `used` = WAL size).
 #[test]
 fn r2_12_unfunded_records_create_no_credit_and_refund_only_funded_bytes() {
     r2_env(|| {
@@ -658,7 +658,7 @@ fn r2_12_unfunded_records_create_no_credit_and_refund_only_funded_bytes() {
         let before = diag(&e);
         let wal_before = p_wal(&root);
         assert_eq!((before.pressure_plans_started, before.pressure_s3_started), (1, 0));
-        // Records non financés : le premier lance S3, les suivants arrivent pendant ou après.
+        // Unfunded records: the first launches S3, the following ones arrive during or after.
         e.ack(held[0]).unwrap();
         e.nack(held[1], NackKind::Fail).unwrap();
         e.ack(held[2]).unwrap();
@@ -669,13 +669,13 @@ fn r2_12_unfunded_records_create_no_credit_and_refund_only_funded_bytes() {
         println!("R2-12 avant {before:?}\nR2-12 après {d2:?}");
         let refunded = d2.released_bytes - before.released_bytes;
         assert!(refunded > 0 && d.capacity_snapshot_released_bytes > 0);
-        // aucun crédit créé par les opérations non-Push, la restitution est exactement ce qui sort du ledger
+        // no credit created by non-Push operations, the restitution is exactly what leaves the ledger
         assert_eq!(before.credited_live - d2.credited_live, refunded, "crédits sortis = crédits rendus");
         assert!(d2.credited_live <= before.credited_live);
         assert!(refunded <= before.credited_live, "jamais plus rendu que crédité");
         assert_eq!(d2.capacity_snapshot_released_bytes - before.capacity_snapshot_released_bytes, refunded, "restitution due au plan uniquement");
         assert_eq!(d2.double_release_rejected + d2.release_rejected, 0);
-        // l'occupation physique inclut des octets non financés : elle ne se confond pas avec les crédits
+        // physical occupancy includes unfunded bytes: it is not the same as credits
         let wal_after = p_wal(&root);
         assert!(wal_after < wal_before);
         let again = diag(&e);
@@ -686,8 +686,8 @@ fn r2_12_unfunded_records_create_no_credit_and_refund_only_funded_bytes() {
     });
 }
 
-/// R2 blocage structurel : S3 sans récupération -> plan bloqué ; 100 nouveaux refus ne relancent aucun plan ;
-/// seul un record réel neuf (changement de progression du ledger) rouvre un cycle.
+/// R2 structural blocking: S3 without recovery -> plan blocked; 100 new refusals relaunch no plan;
+/// only a new real record (change in ledger progress) reopens a cycle.
 #[test]
 fn r2_structural_block_stops_new_plans_for_same_deficit() {
     r2_env(|| {
@@ -719,8 +719,8 @@ fn r2_structural_block_stops_new_plans_for_same_deficit() {
     });
 }
 
-/// R2-3 / R2-8 : sans record neuf (y compris un Claim sans job), attente non bloquante, un seul plan malgré des
-/// refus concurrents, aucun snapshot supplémentaire.
+/// R2-3 / R2-8: without a new record (including a Claim with no job), non-blocking wait, a single plan despite
+/// concurrent refusals, no additional snapshot.
 #[test]
 fn r2_no_new_record_waits_without_blocking_or_looping() {
     r2_env(|| {
@@ -752,7 +752,7 @@ fn r2_no_new_record_waits_without_blocking_or_looping() {
     });
 }
 
-/// R2-7 : le barrier explicite de S3 échoue : aucune restitution immédiate ; une preuve ultérieure restitue une fois.
+/// R2-7: S3's explicit barrier fails: no immediate restitution; a later proof restitutes once.
 #[test]
 fn r2_barrier_failure_on_s3_never_refunds_early() {
     r2_env(|| {
@@ -785,7 +785,7 @@ fn r2_barrier_failure_on_s3_never_refunds_early() {
     });
 }
 
-/// R2-9 : image disque (équivalent d'un SIGKILL) entre S2 et S3 : la reprise est cohérente et le plan peut repartir.
+/// R2-9: disk image (equivalent of a SIGKILL) between S2 and S3: recovery is consistent and the plan can restart.
 #[test]
 fn r2_crash_image_between_s2_and_s3_recovers() {
     r2_env(|| {
@@ -817,8 +817,8 @@ fn r2_crash_image_between_s2_and_s3_recovers() {
         assert_eq!(e2.stats(Some(1)).unwrap().ready, ready, "aucun job perdu ni dupliqué");
         assert!(d.used <= cap);
         no_accounting_anomaly(&d);
-        // Limite documentée : après reprise, tout le WAL est du « initial » (aucun crédit récupérable par le plan).
-        // Le moteur refuse proprement, sans snapshot ni boucle, et reste cohérent.
+        // Documented limit: after recovery, the whole WAL is "initial" (no credit recoverable by the plan).
+        // The engine refuses cleanly, with no snapshot or loop, and stays consistent.
         assert_eq!(d.credited_live, d.used);
         let mut refused = 0;
         for i in 0..200u128 {
@@ -839,7 +839,7 @@ fn r2_crash_image_between_s2_and_s3_recovers() {
     });
 }
 
-/// R2-10 : fonctionnalité désactivée avec 2 générations : aucun snapshot de pression ni plan.
+/// R2-10: feature disabled with 2 generations: no pressure snapshot or plan.
 #[test]
 fn r2_flag_off_changes_nothing() {
     with_env(false, || {
@@ -858,8 +858,8 @@ fn r2_flag_off_changes_nothing() {
     });
 }
 
-/// V3-T2 : S3 réussit réellement et restitue un montant POSITIF mais inférieur au déficit d'un gros Push. Caractérise
-/// la classification réelle (`finish` : `released > 0` => plan terminé, pas bloqué) et l'absence de boucle ensuite.
+/// V3-T2: S3 really succeeds and restitutes a POSITIVE amount but below a large Push's deficit. Characterizes
+/// the real classification (`finish`: `released > 0` => plan finished, not blocked) and the absence of a loop afterwards.
 #[test]
 fn r2_s3_succeeds_but_recovery_insufficient_for_big_push() {
     r2_env(|| {
@@ -877,7 +877,7 @@ fn r2_s3_succeeds_but_recovery_insufficient_for_big_push() {
         let before = diag(&e);
         let deficit = before.used + solid_engine_core::capacity::push_cost(30_000) - before.limit;
         assert_eq!((before.pressure_plans_started, before.pressure_s3_started, before.capacity_snapshots_completed), (1, 0, 2));
-        e.ack(res).unwrap(); // record réel (non financé) : débloque S3
+        e.ack(res).unwrap(); // real (unfunded) record: unblocks S3
         let d = wait_for(&e, "plan non terminé", |d| d.pressure_plans_completed + d.pressure_plans_blocked >= 1);
         let got = d.released_bytes - before.released_bytes;
         println!("V3-T2 déficit {deficit}, restitué {got}, {d:?}");
@@ -894,7 +894,7 @@ fn r2_s3_succeeds_but_recovery_insufficient_for_big_push() {
         assert_eq!(refused, 100);
         assert_eq!(d2.pressure_plans_started, d.pressure_plans_started, "aucun nouveau plan R2");
         assert_eq!((d2.pressure_s3_started, d2.capacity_snapshots_completed, d2.released_bytes), (d.pressure_s3_started, d.capacity_snapshots_completed, d.released_bytes));
-        // les workers progressent : un Claim sur un job prêt écrit un record, puis de nouveaux refus ne relancent rien
+        // workers make progress: a Claim on a ready job writes a record, then new refusals relaunch nothing
         assert!(e.claim(1, 600_000, 0).unwrap().is_some(), "le worker progresse et écrit un record réel");
         let refused = (0..100u128).filter(|i| e.push(big(7_000_000 + i)).is_err()).count();
         std::thread::sleep(Duration::from_millis(300));

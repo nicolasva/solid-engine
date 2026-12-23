@@ -1,6 +1,6 @@
-//! C2-T20-C1b-A : restitution expérimentale des crédits WAL après suppression durable des segments (sans I/O ajoutée).
+//! C2-T20-C1b-A: experimental release of WAL credits after durable segment removal (no added I/O).
 //! `cargo test --release -p solid-engine-server --features snapshot-fault-injection --test c2_t20c1b_release -- --nocapture --test-threads=1`
-//! Variables d'environnement globales : `--test-threads=1`.
+//! Global environment variables: `--test-threads=1`.
 use solid_engine_core::capacity::Diag;
 use solid_engine_core::config::{Config, Durability};
 use solid_engine_core::*;
@@ -38,7 +38,7 @@ fn diag(e: &Engine) -> Diag {
     e.capacity_diag().expect("contrôleur actif")
 }
 
-/// Attend que le writer ait vidé son backlog : le diag doit rester identique sur plusieurs échantillons.
+/// Waits until the writer has drained its backlog: the diag must stay identical across several samples.
 fn settle(e: &Engine) {
     let key = |d: &Diag| (d.used, d.credited_live, d.released_bytes, d.pending_sync_bytes, d.u_push);
     let (mut last, mut stable) = (key(&diag(e)), 0);
@@ -71,8 +71,8 @@ fn with_env<F: FnOnce()>(release: bool, f: F) {
     f();
 }
 
-/// Push seul : chaque octet physique est financé. Après suppression durable, `used` suit exactement P_WAL (restitution
-/// unique, jamais de double remboursement), et I6 : released ≤ octets effectivement supprimés.
+/// Push only: every physical byte is funded. After durable removal, `used` tracks P_WAL exactly (single release,
+/// never a double refund), and I6: released ≤ bytes actually removed.
 #[test]
 fn b1_release_tracks_physical_bytes_exactly_once() {
     with_env(true, || {
@@ -97,7 +97,7 @@ fn b1_release_tracks_physical_bytes_exactly_once() {
             assert!(d.released_bytes > 0, "{mode:?} : des octets doivent être restitués");
             assert!(d.released_bytes <= init + total_pushed + d.rotation_consumed, "I6");
             assert_eq!(d.release_rejected + d.double_release_rejected + d.illegal_transition, 0);
-            // used = physique + crédits en attente de preuve (supprimés mais non encore durables) ; jamais en dessous.
+            // used = physical + credits pending proof (removed but not yet durable); never below.
             assert!(d.used >= phys, "I7 : used ({}) ne peut être inférieur au physique ({phys})", d.used);
             assert_eq!(d.used, phys + d.pending_sync_bytes + d.quarantined_bytes, "{mode:?} : conservation U = P + en attente");
             assert_eq!(d.released_bytes + phys + d.pending_sync_bytes + d.quarantined_bytes, init + total_pushed + d.rotation_consumed);
@@ -107,7 +107,7 @@ fn b1_release_tracks_physical_bytes_exactly_once() {
     });
 }
 
-/// Restitution désactivée (défaut) : le registre suit mais rien n'est restitué, comportement C1 inchangé.
+/// Release disabled (default): the registry tracks but nothing is released, C1 behavior unchanged.
 #[test]
 fn b2_release_disabled_by_default_never_releases() {
     with_env(false, || {
@@ -124,7 +124,7 @@ fn b2_release_disabled_by_default_never_releases() {
     });
 }
 
-/// I7 : sous plafond serré, la capacité restituée est réutilisable, et `used` ne dépasse jamais la limite.
+/// I7: under a tight ceiling, the released capacity is reusable, and `used` never exceeds the limit.
 #[test]
 fn b3_tight_cap_reuses_released_capacity_without_overshoot() {
     with_env(true, || {
@@ -151,7 +151,7 @@ fn b3_tight_cap_reuses_released_capacity_without_overshoot() {
         e.shutdown();
         let _ = std::fs::remove_dir_all(&root);
     });
-    // Contrôle négatif : sans restitution, le même plafond finit par refuser.
+    // Negative control: without release, the same ceiling eventually refuses.
     with_env(false, || {
         let root = dir("b3n");
         let probe = start(&root, Durability::Strict, u64::MAX / 2, 20);
@@ -166,7 +166,7 @@ fn b3_tight_cap_reuses_released_capacity_without_overshoot() {
     });
 }
 
-/// Recovery : les compteurs sont reconstruits depuis les fichiers présents, sans remboursement historique.
+/// Recovery: the counters are rebuilt from the files present, without historical refund.
 #[test]
 fn b4_restart_rebuilds_counters_from_physical_files() {
     with_env(true, || {
@@ -194,8 +194,8 @@ fn push_all(e: &Engine, from: u128, to: u128) -> usize {
     (from..=to).filter(|i| e.push(req(*i)).is_ok()).count()
 }
 
-/// T20-C1b-V1 : unlink échoué dans le thread writer (fail-stop) : aucune restitution pour le segment concerné,
-/// aucune sous-comptabilisation (used >= P_WAL), aucun rejet du contrôleur.
+/// T20-C1b-V1: unlink failed in the writer thread (fail-stop): no release for the segment concerned,
+/// no under-accounting (used >= P_WAL), no controller rejection.
 #[test]
 fn v1_failed_unlink_in_writer_releases_nothing_for_that_segment() {
     with_env(true, || {
@@ -210,14 +210,14 @@ fn v1_failed_unlink_in_writer_releases_nothing_for_that_segment() {
         assert!(ok < 300, "l'échec injecté doit avoir été atteint (fail-stop)");
         assert!(d.used >= phys, "jamais de sous-comptabilisation");
         assert_eq!(d.release_rejected + d.double_release_rejected + d.illegal_transition, 0);
-        // Aucun crédit libéré au-delà de ce qui a été effectivement supprimé et prouvé.
+        // No credit released beyond what was actually removed and proven.
         assert!(d.released_bytes + phys <= d.initial + d.u_push + d.rotation_consumed);
         e.shutdown();
         let _ = std::fs::remove_dir_all(&root);
     });
 }
 
-/// T20-C1b-V2 : sync_dir en échec : aucune preuve, donc aucun crédit supplémentaire restitué.
+/// T20-C1b-V2: sync_dir failed: no proof, hence no additional credit released.
 #[test]
 fn v2_failed_sync_dir_never_releases() {
     with_env(true, || {
@@ -240,7 +240,7 @@ fn v2_failed_sync_dir_never_releases() {
     });
 }
 
-/// T20-C1b-V3 (mesure) : crédits en attente sur campagne prolongée, selon la cadence de snapshot.
+/// T20-C1b-V3 (measurement): pending credits over an extended campaign, depending on the snapshot cadence.
 /// `cargo test ... v3 -- --ignored --nocapture`
 #[test]
 #[ignore]

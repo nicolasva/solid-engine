@@ -1,19 +1,19 @@
-//! Persistance d'un shard : WAL segmenté, snapshots atomiques et récupération après crash.
+//! Persistence of a shard: segmented WAL, atomic snapshots and crash recovery.
 //!
-//! Disposition d'un répertoire de shard :
-//! - `wal-<premier_seq>.log` : segments (en-tête `SEWAL`, puis enregistrements) ;
-//! - `snap-<dernier_seq>.snap` : snapshots (checksum CRC32 final), écrits via fichier temporaire + rename.
+//! Layout of a shard directory:
+//! - `wal-<first_seq>.log`: segments (`SEWAL` header, then records);
+//! - `snap-<last_seq>.snap`: snapshots (final CRC32 checksum), written via temporary file + rename.
 //!
-//! Format d'un enregistrement (little-endian) :
+//! Record format (little-endian):
 //! `payload_length u32 | record_version u8 | record_type u8 | shard_id u16 | sequence u64 | job_id u128 | payload | crc32 u32`
-//! (le CRC couvre l'en-tête et le payload).
+//! (the CRC covers the header and the payload).
 //!
-//! Règles de récupération :
-//! - Q-C10 (option A) : aucune queue douteuse n'est réparée automatiquement. Un enregistrement incomplet,
-//!   un en-tête court, un CRC faux ou un segment dont l'en-tête est tronqué est une erreur explicite
-//!   `Corrupt` ; le démarrage est refusé et le WAL reste intact octet pour octet ;
-//! - toute autre anomalie (trou de séquence, segment ancien corrompu, snapshot invalide sans alternative)
-//!   est également une erreur explicite `Corrupt`.
+//! Recovery rules:
+//! - Q-C10 (option A): no doubtful tail is repaired automatically. An incomplete record,
+//!   a short header, a wrong CRC or a segment whose header is truncated is an explicit
+//!   `Corrupt` error; startup is refused and the WAL stays intact byte for byte;
+//! - any other anomaly (sequence gap, corrupted old segment, invalid snapshot without alternative)
+//!   is also an explicit `Corrupt` error.
 
 use solid_engine_core::channel_ref::ChannelRef;
 use solid_engine_core::config::Config;
@@ -35,18 +35,18 @@ pub(crate) mod testfault;
 use dirsync::DirSyncClock;
 use solid_engine_core::capacity::SyncProof;
 
-/// Incarnation de `Wal` : compteur du processus (jamais persisté), lié aux preuves de synchronisation.
+/// Incarnation of `Wal`: process counter (never persisted), tied to the synchronization proofs.
 static WAL_GEN: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
 
-/// Événement de segment consigné pour le registre de capacité (C1b-A), seulement si `enable_segment_events`.
+/// Segment event recorded for the capacity registry (C1b-A), only if `enable_segment_events`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum SegEvent {
     Created { first_seq: u64, ident: Option<(u64, u64)> },
-    /// `ident` et `len` viennent d'un `stat` pris juste avant l'unlink ; `stamp` = rang de l'unlink (DirSyncClock).
+    /// `ident` and `len` come from a `stat` taken just before the unlink; `stamp` = rank of the unlink (DirSyncClock).
     Unlinked { first_seq: u64, stamp: u64, ident: Option<(u64, u64)>, len: Option<u64> },
 }
 
-/// Segment WAL présent sur disque (ouverture du registre).
+/// WAL segment present on disk (registry opening).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SegmentFact {
     pub first_seq: u64,
@@ -72,10 +72,10 @@ const FORMAT_VERSION: u32 = 1;
 #[derive(Debug)]
 pub enum StorageError {
     Io(io::Error),
-    /// Corruption irrécupérable : jamais de récupération silencieuse avec perte de jobs.
+    /// Unrecoverable corruption: never a silent recovery with job loss.
     Corrupt(String),
-    /// P4-c2 (D862) : état récupéré valide mais incompatible avec les limites courantes (ce n'est pas une corruption).
-    /// Ouverture refusée avant toute écriture ; WAL et snapshot restent intacts et récupérables sous une configuration compatible.
+    /// P4-c2 (D862): recovered state valid but incompatible with the current limits (this is not a corruption).
+    /// Opening refused before any write; WAL and snapshot stay intact and recoverable under a compatible configuration.
     ConfigIncompatible(String),
 }
 
@@ -101,16 +101,16 @@ fn corrupt<T>(msg: impl Into<String>) -> Result<T, StorageError> {
     Err(StorageError::Corrupt(msg.into()))
 }
 
-/// Marqueur d'un répertoire produit par un run diagnostique (E9-H2) : sa durabilité n'est pas garantie.
-/// Le chemin d'ouverture normal refuse toujours un tel répertoire, même sans la feature `diag-publish`.
+/// Marker of a directory produced by a diagnostic run (E9-H2): its durability is not guaranteed.
+/// The normal opening path always refuses such a directory, even without the `diag-publish` feature.
 pub const DIAG_MARKER: &str = "DIAG_NO_DURABILITY";
 
-/// Modes diagnostiques de publication des snapshots (feature `diag-publish`, jamais en production).
+/// Diagnostic snapshot publication modes (feature `diag-publish`, never in production).
 #[cfg(feature = "diag-publish")]
-const DIAG_NO_CLEANUP: u8 = 1; // publication normale, aucune suppression de segment WAL
-const DIAG_SKIP_FILE_SYNC: u8 = 2; // sans `sync_all` du .tmp
-const DIAG_SKIP_SYNC: u8 = 3; // sans `sync_all` ni `sync_dir`
-const DIAG_SKIP_ALL: u8 = 4; // aucune écriture physique (en-tête et CRC calculés)
+const DIAG_NO_CLEANUP: u8 = 1; // normal publication, no WAL segment removal
+const DIAG_SKIP_FILE_SYNC: u8 = 2; // without `sync_all` of the .tmp
+const DIAG_SKIP_SYNC: u8 = 3; // without `sync_all` nor `sync_dir`
+const DIAG_SKIP_ALL: u8 = 4; // no physical write (header and CRC computed)
 
 #[cfg(feature = "diag-publish")]
 mod diagpub {
@@ -155,8 +155,8 @@ fn diag_mode() -> u8 {
     0
 }
 
-/// Mode diagnostique : le répertoire doit être vide ; le marqueur est écrit et synchronisé (fichier, répertoire,
-/// parent) avant tout autre fichier, donc avant la première écriture.
+/// Diagnostic mode: the directory must be empty; the marker is written and synced (file, directory,
+/// parent) before any other file, hence before the first write.
 fn diag_prepare_dir(dir: &Path) -> Result<(), StorageError> {
     fs::create_dir_all(dir)?;
     if fs::read_dir(dir)?.next().is_some() {
@@ -175,13 +175,13 @@ fn diag_prepare_dir(dir: &Path) -> Result<(), StorageError> {
     Ok(())
 }
 
-/// Verrou exclusif du répertoire de données + vérification du nombre de shards.
+/// Exclusive lock on the data directory + shard count verification.
 pub struct DataDirLock {
     auth: Arc<solid_engine_core::incarnation::DirAuthority>,
 }
 
 impl DataDirLock {
-    /// Capacité d'exclusivité requise pour établir une incarnation durable ; partager le `Arc` prolonge le verrou.
+    /// Exclusivity capability required to establish a durable incarnation; sharing the `Arc` extends the lock.
     pub fn authority(&self) -> Arc<solid_engine_core::incarnation::DirAuthority> {
         self.auth.clone()
     }
@@ -221,7 +221,7 @@ fn sync_dir(dir: &Path) -> io::Result<()> {
     File::open(dir)?.sync_all()
 }
 
-/// `sync_dir` qui prouve la couverture des unlinks déjà publiés : capture AVANT, publication APRÈS succès.
+/// `sync_dir` that proves coverage of the already published unlinks: capture BEFORE, publication AFTER success.
 fn sync_dir_stamped(dir: &Path, clock: &DirSyncClock) -> io::Result<()> {
     let captured = clock.capture();
     #[cfg(feature = "snapshot-fault-injection")]
@@ -237,8 +237,8 @@ fn segment_name(first_seq: u64) -> String {
     format!("wal-{first_seq:020}.log")
 }
 
-/// Temporaire d'initialisation d'un segment (AN-C-WAL-02) : réservé au protocole de `create_segment`, hors de l'espace
-/// `wal-*.log` (suffixe `.init`) et hors de la purge `*.tmp` des snapshots.
+/// Segment initialization temporary file (AN-C-WAL-02): reserved to the `create_segment` protocol, outside the
+/// `wal-*.log` space (`.init` suffix) and outside the snapshots' `*.tmp` purge.
 fn segment_init_name(first_seq: u64) -> String {
     format!("wal-{first_seq:020}.log.init")
 }
@@ -263,29 +263,29 @@ fn list(dir: &Path, prefix: &str, suffix: &str) -> io::Result<Vec<(u64, PathBuf)
     Ok(out)
 }
 
-/// Injection de panne pour les tests : tant qu'il est à `true`, toute écriture ou fsync du WAL échoue.
-/// Compilé uniquement avec la feature `wal-fault-injection` (désactivée par défaut, jamais en production).
+/// Fault injection for tests: while `true`, every WAL write or fsync fails.
+/// Compiled only with the `wal-fault-injection` feature (disabled by default, never in production).
 #[cfg(feature = "wal-fault-injection")]
 #[doc(hidden)]
 pub static INJECT_IO_ERROR: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
-/// Tests : bitmask des shards dont le fsync est retenu tant que le bit reste levé (feature `wal-fault-injection`).
+/// Tests: bitmask of the shards whose fsync is held while the bit stays raised (`wal-fault-injection` feature).
 #[cfg(feature = "wal-fault-injection")]
 #[doc(hidden)]
 pub static HOLD_SYNC: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
-/// Tests : bitmask des shards dont le writer est arrêté sur le point de blocage (feature `wal-fault-injection`).
+/// Tests: bitmask of the shards whose writer is stopped at the blocking point (`wal-fault-injection` feature).
 #[cfg(feature = "wal-fault-injection")]
 #[doc(hidden)]
 pub static SYNC_BLOCKED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
-/// Tests : délai (ms) ajouté à chaque écriture de snapshot, pour simuler un disque lent.
-/// Compilé uniquement avec la feature `snapshot-fault-injection`.
+/// Tests: delay (ms) added to each snapshot write, to simulate a slow disk.
+/// Compiled only with the `snapshot-fault-injection` feature.
 #[cfg(feature = "snapshot-fault-injection")]
 #[doc(hidden)]
 pub static SNAPSHOT_DELAY_MS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
 
-/// Niveau C (C-1b) : injection ciblée et journal indépendant. Compilé uniquement avec la feature `levelc-fault`.
+/// Level C (C-1b): targeted injection and independent journal. Compiled only with the `levelc-fault` feature.
 #[cfg(feature = "levelc-fault")]
 #[doc(hidden)]
 pub mod levelc {
@@ -303,8 +303,8 @@ pub mod levelc {
         Eio,
         Panic,
     }
-    /// Position de la faute par rapport à l'effet : avant tout effet, après effet partiel (`Partial(n)` octets
-    /// écrits, Append seulement), ou après effet complet mais avant le retour de succès.
+    /// Position of the fault relative to the effect: before any effect, after a partial effect (`Partial(n)` bytes
+    /// written, Append only), or after the full effect but before the success return.
     #[derive(Clone, Copy, Debug, PartialEq, Eq)]
     pub enum Phase {
         Before,
@@ -328,9 +328,9 @@ pub mod levelc {
     }
     #[derive(Clone, Debug, PartialEq, Eq)]
     pub enum Ev {
-        /// Retour de `Wal::append` : octets effectivement écrits (partiels en cas d'échec).
+        /// Return of `Wal::append`: bytes actually written (partial on failure).
         AppendRet { first_seq: u64, last_seq: u64, bytes: usize, written: usize, ok: bool },
-        /// Appel de `sync_data` (SyncCall) puis son retour ; `upto` = dernière séquence écrite au moment de l'appel.
+        /// Call to `sync_data` (SyncCall) then its return; `upto` = last sequence written at the time of the call.
         SyncCall { upto: u64 },
         SyncRet { upto: u64, performed: bool, ok: bool },
         Fault { op: Op, kind: Kind, phase: Phase },
@@ -355,7 +355,7 @@ pub mod levelc {
         RULES.lock().unwrap().clear();
         EVENTS.lock().unwrap().clear();
     }
-    /// Active le journal et ajoute une règle (le compteur d'occurrences démarre à l'armement).
+    /// Enables the journal and adds a rule (the occurrence counter starts at arming).
     pub fn arm(rule: Rule) {
         RULES.lock().unwrap().push(rule);
         ARMED.store(true, SeqCst);
@@ -430,7 +430,7 @@ fn injected() -> io::Result<()> {
     Ok(())
 }
 
-/// Tests SIGKILL multi-shards : arrêt (et non arrêt brutal) à la frontière indiquée ; `SNAPSHOT_HELD` signale l'arrivée.
+/// Multi-shard SIGKILL tests: stop (not abrupt termination) at the given boundary; `SNAPSHOT_HELD` signals arrival.
 #[cfg(feature = "snapshot-fault-injection")]
 #[doc(hidden)]
 pub static SNAPSHOT_HOLD_AT: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(0);
@@ -438,13 +438,13 @@ pub static SNAPSHOT_HOLD_AT: std::sync::atomic::AtomicU8 = std::sync::atomic::At
 #[doc(hidden)]
 pub static SNAPSHOT_HELD: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
-/// Tests (camp35-E, chemin `snapshot_begin`/`publish`/`snapshot_finish`) : frontière (1..=6) où une erreur d'I/O est injectée.
-/// Compilé uniquement avec la feature `snapshot-fault-injection`.
+/// Tests (camp35-E, `snapshot_begin`/`publish`/`snapshot_finish` path): boundary (1..=6) where an I/O error is injected.
+/// Compiled only with the `snapshot-fault-injection` feature.
 #[cfg(feature = "snapshot-fault-injection")]
 #[doc(hidden)]
 pub static SNAPSHOT_FAIL_AT: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(0);
 
-// Variante par thread de `SNAPSHOT_FAIL_AT` : sûre avec des tests exécutés en parallèle.
+// Per-thread variant of `SNAPSHOT_FAIL_AT`: safe with tests run in parallel.
 #[cfg(feature = "snapshot-fault-injection")]
 thread_local! {
     static LOCAL_FAIL_AT: std::cell::Cell<u8> = const { std::cell::Cell::new(0) };
@@ -456,15 +456,15 @@ pub fn set_local_snapshot_fail_at(n: u8) {
     LOCAL_FAIL_AT.with(|c| c.set(n));
 }
 
-/// Frontières de publication d'un snapshot : 1 avant création du .tmp, 2 après écriture, 3 après sync_all,
-/// 4 après rename, 5 avant rotation du segment, 6 après rotation et avant nettoyage.
-/// Avec la feature `snapshot-fault-injection`, `SOLID_ENGINE_TEST_SNAPSHOT_CRASH_AT=n` arrête brutalement le
-/// processus (équivalent d'un SIGKILL) à la frontière n. Sans la feature, c'est un no-op : aucune variable
-/// d'environnement n'est lue.
+/// Snapshot publication boundaries: 1 before creating the .tmp, 2 after writing, 3 after sync_all,
+/// 4 after rename, 5 before segment rotation, 6 after rotation and before cleanup.
+/// With the `snapshot-fault-injection` feature, `SOLID_ENGINE_TEST_SNAPSHOT_CRASH_AT=n` abruptly terminates the
+/// process (equivalent to a SIGKILL) at boundary n. Without the feature, it is a no-op: no environment
+/// variable is read.
 #[cfg(feature = "snapshot-fault-injection")]
 fn boundary(n: u8) -> io::Result<()> {
     use std::sync::atomic::Ordering::SeqCst;
-    // Tests SIGKILL : le thread appelant s'arrête à la frontière `n` tant que `SNAPSHOT_HOLD_AT == n`.
+    // SIGKILL tests: the calling thread stops at boundary `n` while `SNAPSHOT_HOLD_AT == n`.
     if SNAPSHOT_HOLD_AT.load(SeqCst) == n {
         SNAPSHOT_HELD.store(true, SeqCst);
         while SNAPSHOT_HOLD_AT.load(SeqCst) == n {
@@ -488,9 +488,9 @@ fn boundary(_n: u8) -> io::Result<()> {
     Ok(())
 }
 
-// E9-B6G : frontières 7 (avant `sync_all` du nouveau segment) et 8 (avant `sync_dir`) de `create_segment`.
-// Erreur injectée par thread (`set_rotation_fail_at`) ; arrêt brutal avec `SOLID_ENGINE_TEST_SNAPSHOT_CRASH_AT=7|8`
-// à la N-ième occurrence (`SOLID_ENGINE_TEST_ROTATION_CRASH_NTH`, défaut 1). No-op sans la feature.
+// E9-B6G: boundaries 7 (before `sync_all` of the new segment) and 8 (before `sync_dir`) of `create_segment`.
+// Error injected per thread (`set_rotation_fail_at`); abrupt termination with `SOLID_ENGINE_TEST_SNAPSHOT_CRASH_AT=7|8`
+// at the N-th occurrence (`SOLID_ENGINE_TEST_ROTATION_CRASH_NTH`, default 1). No-op without the feature.
 #[cfg(feature = "snapshot-fault-injection")]
 thread_local! {
     static ROT_FAIL_AT: std::cell::Cell<u8> = const { std::cell::Cell::new(0) };
@@ -502,11 +502,11 @@ pub fn set_rotation_fail_at(n: u8) {
     ROT_FAIL_AT.with(|c| c.set(n));
 }
 
-// WAL-02 : frontières de `create_segment` : 5 avant création du temporaire, 6 après création avant en-tête, 7 après
-// en-tête avant `sync_all`, 11 après `sync_all` avant `hard_link`, 12 après `hard_link` avant suppression du
-// temporaire, 8 après suppression avant `sync_dir`, 13 après `sync_dir`. Erreur injectée : `set_rotation_fail_at`
-// (+ `set_rotation_fail_errno` pour ENOSPC/EIO). Pause pour SIGKILL externe : `SOLID_ENGINE_TEST_ROTATION_PAUSE_AT`
-// et `..._PAUSE_FILE` (le marqueur écrit prouve l'atteinte de la frontière).
+// WAL-02: `create_segment` boundaries: 5 before creating the temporary file, 6 after creating it before the header, 7 after
+// the header before `sync_all`, 11 after `sync_all` before `hard_link`, 12 after `hard_link` before removing the
+// temporary file, 8 after removal before `sync_dir`, 13 after `sync_dir`. Injected error: `set_rotation_fail_at`
+// (+ `set_rotation_fail_errno` for ENOSPC/EIO). Pause for external SIGKILL: `SOLID_ENGINE_TEST_ROTATION_PAUSE_AT`
+// and `..._PAUSE_FILE` (the written marker proves the boundary was reached).
 #[cfg(feature = "snapshot-fault-injection")]
 thread_local! {
     static ROT_FAIL_ERRNO: std::cell::Cell<i32> = const { std::cell::Cell::new(0) };
@@ -519,7 +519,7 @@ pub fn set_rotation_fail_errno(errno: i32) {
     ROT_FAIL_ERRNO.with(|c| c.set(errno));
 }
 
-/// Ordre des opérations de `create_segment` (et de la sync de l'ancien segment en rotation) du thread courant.
+/// Order of the `create_segment` operations (and of the sync of the old segment on rotation) of the current thread.
 #[cfg(feature = "snapshot-fault-injection")]
 #[doc(hidden)]
 pub fn take_create_trace() -> Vec<&'static str> {
@@ -546,7 +546,7 @@ fn rot_boundary(n: u8) -> io::Result<()> {
         });
     }
     let env_u = |k: &str| std::env::var(k).ok().and_then(|v| v.parse::<u32>().ok()).unwrap_or(0);
-    // Injection par environnement (processus serveur) : `..._FAIL_AT=n`, `..._FAIL_ERRNO`, `..._FAIL_NTH` (défaut 1).
+    // Injection by environment (server process): `..._FAIL_AT=n`, `..._FAIL_ERRNO`, `..._FAIL_NTH` (default 1).
     if env_u("SOLID_ENGINE_TEST_ROTATION_FAIL_AT") == n as u32 {
         static FCALLS: [AtomicU32; 16] = [const { AtomicU32::new(0) }; 16];
         let nth = env_u("SOLID_ENGINE_TEST_ROTATION_FAIL_NTH").max(1);
@@ -580,7 +580,7 @@ fn rot_boundary(n: u8) -> io::Result<()> {
     Ok(())
 }
 
-// F2 : `REMOVE_FAIL_NTH = n` fait échouer (EIO simulé) la n-ième suppression de `remove_covered` du thread courant.
+// F2: `REMOVE_FAIL_NTH = n` makes the n-th removal of `remove_covered` on the current thread fail (simulated EIO).
 #[cfg(feature = "snapshot-fault-injection")]
 thread_local! {
     static REMOVE_FAIL_NTH: std::cell::Cell<u32> = const { std::cell::Cell::new(0) };
@@ -592,22 +592,22 @@ pub fn set_remove_fail_nth(n: u32) {
     REMOVE_FAIL_NTH.with(|c| c.set(n));
 }
 
-/// Injection tous threads (writer inclus) : `GLOBAL_REMOVE_FAIL = n` fait échouer la n-ième suppression suivante.
+/// All-thread injection (writer included): `GLOBAL_REMOVE_FAIL = n` makes the n-th following removal fail.
 #[cfg(feature = "snapshot-fault-injection")]
 #[doc(hidden)]
 pub static GLOBAL_REMOVE_FAIL: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
-/// Injection : tout `sync_dir` instrumenté (rotation, publish, snapshot) échoue tant que ce drapeau est levé.
+/// Injection: any instrumented `sync_dir` (rotation, publish, snapshot) fails while this flag is raised.
 #[cfg(feature = "snapshot-fault-injection")]
 #[doc(hidden)]
 pub static DIR_SYNC_FAIL: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
-// Variante locale au thread : n'affecte pas les tests concurrents du même processus.
+// Thread-local variant: does not affect concurrent tests of the same process.
 #[cfg(feature = "snapshot-fault-injection")]
 thread_local! {
     pub static DIR_SYNC_FAIL_LOCAL: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 }
 
-/// Injection (tests SIGKILL) : `EXPLICIT_BARRIER_HOLD = 1` bloque le writer avant le `sync_dir` d'un barrier explicite,
-/// `= 2` juste après son succès (avant tout traitement de la preuve) ; `EXPLICIT_BARRIER_HELD` signale l'arrêt atteint.
+/// Injection (SIGKILL tests): `EXPLICIT_BARRIER_HOLD = 1` blocks the writer before the `sync_dir` of an explicit barrier,
+/// `= 2` right after its success (before any processing of the proof); `EXPLICIT_BARRIER_HELD` signals the stop was reached.
 #[cfg(feature = "snapshot-fault-injection")]
 #[doc(hidden)]
 pub static EXPLICIT_BARRIER_HOLD: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(0);
@@ -626,7 +626,7 @@ fn hold_barrier(at: u8) {
     }
 }
 
-/// Injection ciblée : `n` > 0 fait échouer les `n` prochains `sync_dir_barrier` explicites qui devraient faire une I/O.
+/// Targeted injection: `n` > 0 makes the next `n` explicit `sync_dir_barrier` calls that would do I/O fail.
 #[cfg(feature = "snapshot-fault-injection")]
 #[doc(hidden)]
 pub static EXPLICIT_BARRIER_FAIL: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
@@ -654,7 +654,7 @@ fn remove_file_inj(path: &Path) -> io::Result<()> {
         return Err(io::Error::other("injected remove failure"));
     }
     fs::remove_file(path)?;
-    // Arrêt brutal après la n-ième suppression réussie (`SOLID_ENGINE_TEST_REMOVE_CRASH_NTH`, 0 = jamais).
+    // Abrupt termination after the n-th successful removal (`SOLID_ENGINE_TEST_REMOVE_CRASH_NTH`, 0 = never).
     static DONE: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
     static NTH: std::sync::OnceLock<u32> = std::sync::OnceLock::new();
     let nth = *NTH.get_or_init(|| std::env::var("SOLID_ENGINE_TEST_REMOVE_CRASH_NTH").ok().and_then(|v| v.parse().ok()).unwrap_or(0));
@@ -676,14 +676,14 @@ fn rot_boundary(_n: u8) -> io::Result<()> {
     Ok(())
 }
 
-/// Délai de snapshot (ms) imposé par `SOLID_ENGINE_TEST_SNAPSHOT_DELAY_MS` (feature `snapshot-fault-injection`).
+/// Snapshot delay (ms) imposed by `SOLID_ENGINE_TEST_SNAPSHOT_DELAY_MS` (`snapshot-fault-injection` feature).
 #[cfg(feature = "snapshot-fault-injection")]
 fn env_snapshot_delay_ms() -> u64 {
     static ENV_DELAY: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
     *ENV_DELAY.get_or_init(|| std::env::var("SOLID_ENGINE_TEST_SNAPSHOT_DELAY_MS").ok().and_then(|v| v.parse().ok()).unwrap_or(0))
 }
 
-/// Délai de snapshot effectif : maximum de `SNAPSHOT_DELAY_MS` et de la variable d'environnement de test.
+/// Effective snapshot delay: maximum of `SNAPSHOT_DELAY_MS` and the test environment variable.
 #[cfg(feature = "snapshot-fault-injection")]
 fn snapshot_delay_ms() -> u64 {
     SNAPSHOT_DELAY_MS.load(std::sync::atomic::Ordering::Relaxed).max(env_snapshot_delay_ms())
@@ -695,18 +695,18 @@ fn snapshot_delay_ms() -> u64 {
     0
 }
 
-/// Publication d'un snapshot hors du thread du writer (camp35-E). Le writer garde la frontière WAL (`seq`),
-/// la rotation et la suppression des segments ; le worker ne touche qu'au fichier de snapshot.
+/// Snapshot publication off the writer thread (camp35-E). The writer keeps the WAL boundary (`seq`),
+/// rotation and segment removal; the worker only touches the snapshot file.
 pub struct SnapshotJob {
     dir: PathBuf,
     shard_id: u16,
     pub seq: u64,
-    /// Horloge de preuve du `Wal` d'origine (même répertoire) : le `sync_dir` du worker peut servir de preuve.
+    /// Proof clock of the originating `Wal` (same directory): the worker's `sync_dir` can serve as proof.
     clock: Arc<DirSyncClock>,
 }
 
 impl SnapshotJob {
-    /// Écrit `snap-{seq}.snap` de façon atomique (tmp, sync_all, rename, sync du répertoire).
+    /// Atomically writes `snap-{seq}.snap` (tmp, sync_all, rename, directory sync).
     pub fn publish(&self, state: &[u8]) -> io::Result<()> {
         let delay = snapshot_delay_ms();
         if delay > 0 {
@@ -726,8 +726,8 @@ impl SnapshotJob {
         let crc = hasher.finalize();
         let diag = diag_mode();
         if diag == DIAG_SKIP_ALL {
-            // Frontières logiques conservées : seule la publication physique est omise (résultat diagnostique,
-            // jamais une publication durable ; remove_covered ne supprime aucun segment dans ce mode).
+            // Logical boundaries kept: only the physical publication is omitted (diagnostic result,
+            // never a durable publication; remove_covered removes no segment in this mode).
             lap.lap(phase_trace::PUB_WRITE);
             span.finish();
             return Ok(());
@@ -749,7 +749,7 @@ impl SnapshotJob {
         fs::rename(&tmp, self.dir.join(snapshot_name(self.seq)))?;
         lap.lap(phase_trace::PUB_RENAME);
         boundary(4)?;
-        // Frontière 9 : échec du `sync_dir` lui-même (nom visible, entrée de répertoire non confirmée).
+        // Boundary 9: failure of the `sync_dir` itself (name visible, directory entry not confirmed).
         boundary(9)?;
         let sev = phase_trace::sev_start();
         if diag != DIAG_SKIP_SYNC {
@@ -762,8 +762,8 @@ impl SnapshotJob {
     }
 }
 
-/// C2.4-c2 / D119 : prédicat « cette référence Exact est publiée dans CHANNELS ». Sans validateur, toute référence Exact est refusée
-/// (aucune reconstruction implicite du registre).
+/// C2.4-c2 / D119: predicate "this Exact reference is published in CHANNELS". Without a validator, every Exact reference is refused
+/// (no implicit reconstruction of the registry).
 pub type ExactValidator = Arc<dyn Fn(ChannelRef) -> bool + Send + Sync>;
 
 fn exact_refused(c: ChannelRef) -> String {
@@ -780,17 +780,17 @@ pub struct Wal {
     snapshot_seq: u64,
     since_snapshot: u64,
     unsynced: bool,
-    /// Octets du segment actif (en-tête compris).
+    /// Bytes of the active segment (header included).
     segment_bytes: u64,
-    /// E9-B6G (expérimental) : seuil de rotation au `snapshot_finish`, 0 = rotation à chaque snapshot (historique).
+    /// E9-B6G (experimental): rotation threshold at `snapshot_finish`, 0 = rotation on every snapshot (historical).
     rotate_bytes: u64,
-    /// Plafond du segment actif : rotation de sécurité avant `append`, 0 = désactivé.
+    /// Active segment ceiling: safety rotation before `append`, 0 = disabled.
     hard_bytes: u64,
-    /// E9-H3 C1 (expérimental) : nombre de générations de snapshots conservées, 1 (historique) ou 2.
+    /// E9-H3 C1 (experimental): number of snapshot generations kept, 1 (historical) or 2.
     retain_generations: u8,
-    /// Rotations de segment réalisées par cette instance (lecture seule, aucun effet sur la rotation).
+    /// Segment rotations performed by this instance (read-only, no effect on rotation).
     rotations: WalRotations,
-    /// C1b-A : incarnation, horloge de preuve, rang des unlinks de segments et événements consignés.
+    /// C1b-A: incarnation, proof clock, rank of segment unlinks and recorded events.
     gen: u64,
     clock: Arc<DirSyncClock>,
     unlinks_done: u64,
@@ -798,9 +798,9 @@ pub struct Wal {
     events: Vec<SegEvent>,
 }
 
-/// Compteurs monotones de segments créés par rotation, par origine : `append` (rotation de sécurité dans `append`,
-/// en-tête imputable au lot) et `snapshot` (rotation de `snapshot_finish`, imputable à la maintenance).
-/// Incrémentés après le succès complet de `create_segment`. La création initiale (récupération) n'est pas comptée.
+/// Monotonic counters of segments created by rotation, by origin: `append` (safety rotation in `append`,
+/// header attributable to the batch) and `snapshot` (rotation of `snapshot_finish`, attributable to maintenance).
+/// Incremented after the full success of `create_segment`. The initial creation (recovery) is not counted.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct WalRotations {
     pub append: u64,
@@ -809,11 +809,11 @@ pub struct WalRotations {
 
 #[cfg(test)]
 thread_local! {
-    /// Tests : simule `SOLID_ENGINE_SNAPSHOT_RETAIN_GENERATIONS` pour ce seul thread (l'environnement est partagé).
+    /// Tests: simulates `SOLID_ENGINE_SNAPSHOT_RETAIN_GENERATIONS` for this thread only (the environment is shared).
     static TEST_RETAIN: std::cell::Cell<Option<u8>> = const { std::cell::Cell::new(None) };
 }
 
-/// `SOLID_ENGINE_SNAPSHOT_RETAIN_GENERATIONS` : absent = 1 ; seules les valeurs 1 et 2 sont acceptées.
+/// `SOLID_ENGINE_SNAPSHOT_RETAIN_GENERATIONS`: absent = 1; only the values 1 and 2 are accepted.
 fn retain_generations_from_env() -> io::Result<u8> {
     #[cfg(test)]
     if let Some(n) = TEST_RETAIN.with(|c| c.get()) {
@@ -832,14 +832,14 @@ fn retain_generations_from_env() -> io::Result<u8> {
     }
 }
 
-/// Compteurs de rotation (observables ; incrémentés seulement lors d'une rotation ou d'une exception).
+/// Rotation counters (observable; incremented only on a rotation or an exception).
 pub static WAL_ROTATIONS_SNAPSHOT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 pub static WAL_ROTATIONS_HARD: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
-/// Lots plus grands que le plafond, écrits seuls dans un segment vide (exception bornée à un lot).
+/// Batches larger than the ceiling, written alone in an empty segment (exception bounded to one batch).
 pub static WAL_OVERSIZE_BATCHES: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
-/// `SOLID_ENGINE_WAL_ROTATE_BYTES` (0/absent = historique) et `SOLID_ENGINE_WAL_SEGMENT_HARD_BYTES`
-/// (défaut 2 × seuil, jamais inférieur au seuil). Retourne (seuil, plafond).
+/// `SOLID_ENGINE_WAL_ROTATE_BYTES` (0/absent = historical) and `SOLID_ENGINE_WAL_SEGMENT_HARD_BYTES`
+/// (default 2 × threshold, never below the threshold). Returns (threshold, ceiling).
 fn rotation_from_env() -> (u64, u64) {
     let get = |k: &str| std::env::var(k).ok().and_then(|v| v.trim().parse::<u64>().ok());
     let rotate = get("SOLID_ENGINE_WAL_ROTATE_BYTES").unwrap_or(0);
@@ -850,16 +850,16 @@ fn rotation_from_env() -> (u64, u64) {
     (rotate, hard)
 }
 
-/// Diagnostic du WAL (camp35). Compilé uniquement avec la feature `wal-diagnostics` ; sans elle, les minuteurs
-/// ci-dessous sont des types vides dont les méthodes sont des no-op (aucun coût sur le chemin de production).
+/// WAL diagnostics (camp35). Compiled only with the `wal-diagnostics` feature; without it, the timers
+/// below are empty types whose methods are no-ops (no cost on the production path).
 #[cfg(feature = "wal-diagnostics")]
 mod diag {
     use std::sync::atomic::{AtomicBool, AtomicU64, Ordering::Relaxed};
     use std::time::Instant;
 
-    /// Activé par le serveur quand `SOLID_ENGINE_WAL_LAG` est défini.
+    /// Enabled by the server when `SOLID_ENGINE_WAL_LAG` is set.
     pub static DIAG_ON: AtomicBool = AtomicBool::new(false);
-    /// Temps d'encodage et de `write_all` par shard, cumulés en ns.
+    /// Encoding and `write_all` time per shard, accumulated in ns.
     #[derive(Default)]
     struct EncodeWriteNs {
         encode: AtomicU64,
@@ -872,8 +872,8 @@ mod diag {
     pub fn diag_write_ns(shard: usize) -> u64 {
         ENCODE_WRITE_NS.peek(shard).map_or(0, |c| c.write.load(Relaxed))
     }
-    /// Phases d'un snapshot (µs) : sync WAL préalable, création+écriture, sync_all, rename, sync répertoire,
-    /// nouveau segment, nettoyage. (shard, début µs, phases)
+    /// Snapshot phases (µs): prior WAL sync, creation+write, sync_all, rename, directory sync,
+    /// new segment, cleanup. (shard, start µs, phases)
     pub static DIAG_SNAP: std::sync::Mutex<Vec<(u8, u64, [u64; 7])>> = std::sync::Mutex::new(Vec::new());
 
     pub fn diag_epoch() -> Instant {
@@ -952,9 +952,9 @@ mod diag {
 pub use diag::{diag_encode_ns, diag_epoch, diag_write_ns, DIAG_ON, DIAG_SNAP};
 use diag::{AppendTimer, SnapTimer};
 
-/// Diagnostic des phases de snapshot (E9-B6A). Actif seulement si `SOLID_ENGINE_DISPATCH_TRACE` est défini ;
-/// sinon chaque appel se réduit à un test de booléen. Histogrammes globaux (tous shards), même échelle que
-/// `claim_trace::Hist` (log2 × 4). Ne modifie ni l'ordre des opérations ni leurs erreurs.
+/// Snapshot phase diagnostics (E9-B6A). Active only if `SOLID_ENGINE_DISPATCH_TRACE` is set;
+/// otherwise each call reduces to a boolean test. Global histograms (all shards), same scale as
+/// `claim_trace::Hist` (log2 × 4). Changes neither the order of operations nor their errors.
 pub mod phase_trace {
     use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
     use std::time::Instant;
@@ -970,14 +970,14 @@ pub mod phase_trace {
     pub const FIN_ROTATE: usize = 8;
     pub const FIN_CLEANUP: usize = 9;
     pub const FIN_TOTAL: usize = 10;
-    /// Chemin synchrone (worker OFF) : `Wal::snapshot` de bout en bout.
+    /// Synchronous path (worker OFF): `Wal::snapshot` end to end.
     pub const OLD_TOTAL: usize = 11;
-    /// E9-B6D : décomposition de `create_segment` (toutes les rotations, recovery compris).
+    /// E9-B6D: breakdown of `create_segment` (all rotations, recovery included).
     pub const SEG_CREATE: usize = 12;
     pub const SEG_SYNC: usize = 13;
     pub const SEG_DIRSYNC: usize = 14;
     pub const SEG_REOPEN: usize = 15;
-    /// E9-B6G : rotation de sécurité dans `append` (sync de l'ancien segment + `create_segment`).
+    /// E9-B6G: safety rotation in `append` (sync of the old segment + `create_segment`).
     pub const HARD_ROTATE: usize = 16;
     const N: usize = 17;
     const NAMES: [&str; N] = [
@@ -1021,7 +1021,7 @@ pub mod phase_trace {
         h.max_ns.fetch_max(ns, Relaxed);
     }
 
-    /// Durée d'une phase, de `Lap::start` ou du `lap` précédent jusqu'au `lap` courant.
+    /// Duration of a phase, from `Lap::start` or the previous `lap` to the current `lap`.
     pub struct Lap(Option<Instant>);
     impl Lap {
         pub fn start() -> Self {
@@ -1036,7 +1036,7 @@ pub mod phase_trace {
         }
     }
 
-    /// Durée totale d'une opération. Un `Span` abandonné sans `finish` (sortie par erreur) compte un échec.
+    /// Total duration of an operation. A `Span` dropped without `finish` (error exit) counts as a failure.
     pub struct Span(Option<(Instant, usize)>);
     impl Span {
         pub fn start(i: usize) -> Self {
@@ -1056,9 +1056,9 @@ pub mod phase_trace {
         }
     }
 
-    /// E9-B6B : rotations de segment lentes (`SOLID_ENGINE_ROTATE_EVENTS_US=<seuil µs>`, désactivé sinon).
-    /// Un buffer borné reçoit (shard, début en µs d'horloge murale, durée µs) ; un thread dédié l'exporte
-    /// sur stderr toutes les 2 s (`rot_ev <shard> <début> <durée>`), hors du chemin du writer.
+    /// E9-B6B: slow segment rotations (`SOLID_ENGINE_ROTATE_EVENTS_US=<threshold µs>`, disabled otherwise).
+    /// A bounded buffer receives (shard, start in wall-clock µs, duration µs); a dedicated thread exports it
+    /// to stderr every 2 s (`rot_ev <shard> <start> <duration>`), off the writer path.
     fn rot_threshold_us() -> Option<u64> {
         static T: std::sync::OnceLock<Option<u64>> = std::sync::OnceLock::new();
         *T.get_or_init(|| std::env::var("SOLID_ENGINE_ROTATE_EVENTS_US").ok().and_then(|v| v.parse().ok()).filter(|v| *v > 0))
@@ -1106,9 +1106,9 @@ pub mod phase_trace {
         });
     }
 
-    /// E9-H2-A : synchronisations lentes (`SOLID_ENGINE_SYNC_EVENTS_US=<seuil µs>`, désactivé sinon) :
-    /// 0 = `sync_all` du snapshot, 1 = `sync_dir` du snapshot, 2 = `sync_data` du WAL. Buffer borné, export
-    /// par un thread dédié (`sync_ev <type> <shard> <début µs murale> <durée µs>`), hors du chemin critique.
+    /// E9-H2-A: slow synchronizations (`SOLID_ENGINE_SYNC_EVENTS_US=<threshold µs>`, disabled otherwise):
+    /// 0 = snapshot `sync_all`, 1 = snapshot `sync_dir`, 2 = WAL `sync_data`. Bounded buffer, export
+    /// by a dedicated thread (`sync_ev <type> <shard> <wall-clock start µs> <duration µs>`), off the critical path.
     fn sev_threshold_us() -> Option<u64> {
         static T: std::sync::OnceLock<Option<u64>> = std::sync::OnceLock::new();
         *T.get_or_init(|| std::env::var("SOLID_ENGINE_SYNC_EVENTS_US").ok().and_then(|v| v.parse().ok()).filter(|v| *v > 0))
@@ -1156,7 +1156,7 @@ pub mod phase_trace {
         });
     }
 
-    /// Une entrée par phase observée : nombre, durée cumulée (ms), moyenne, p50/p95/p99, maximum (µs), échecs.
+    /// One entry per observed phase: count, cumulative duration (ms), mean, p50/p95/p99, maximum (µs), failures.
     pub fn report() -> String {
         let mut out = format!(
             " wal_rot[snapshot={} hard={} oversize={}]",
@@ -1212,7 +1212,7 @@ impl Wal {
         self.unsynced
     }
 
-    /// Ajoute un lot d'enregistrements en une seule écriture (group commit).
+    /// Appends a batch of records in a single write (group commit).
     pub fn append(&mut self, records: &[Record]) -> io::Result<()> {
         injected()?;
         for rec in records {
@@ -1245,7 +1245,7 @@ impl Wal {
             self.rotate_if_over_hard(first_seq, buf.len() as u64)?;
         }
         self.next_seq = seq;
-        // En cas d'échec d'I/O, le WAL est considéré comme défaillant et n'est plus utilisé.
+        // On an I/O failure, the WAL is considered failed and is no longer used.
         #[cfg(feature = "levelc-fault")]
         {
             let (fs, ls) = (first_seq, seq - 1);
@@ -1280,51 +1280,51 @@ impl Wal {
         self.rotate_bytes == 0 || self.segment_bytes >= self.rotate_bytes
     }
 
-    /// Configuration expérimentale de la rotation (tests ; la production lit l'environnement à la récupération).
+    /// Experimental rotation configuration (tests; production reads the environment at recovery).
     pub fn set_rotation(&mut self, rotate_bytes: u64, hard_bytes: u64) {
         self.rotate_bytes = rotate_bytes;
         self.hard_bytes = if rotate_bytes == 0 { 0 } else { hard_bytes.max(rotate_bytes) };
     }
 
-    /// Tests : nombre de générations de snapshots conservées (1 ou 2).
+    /// Tests: number of snapshot generations kept (1 or 2).
     pub fn set_retain_generations(&mut self, n: u8) {
         assert!(n == 1 || n == 2);
         self.retain_generations = n;
     }
 
-    /// Compteurs de rotations de cette instance. `append`, `snapshot_finish` et la création de segments s'exécutent
-    /// sur le même thread (writer) : la différence de `append` avant/après un appel est imputable à cet appel.
+    /// Rotation counters of this instance. `append`, `snapshot_finish` and segment creation run
+    /// on the same thread (writer): the difference of `append` before/after a call is attributable to that call.
     pub fn rotations(&self) -> WalRotations {
         self.rotations
     }
 
-    /// C1b-A : active la consignation des événements de segment (désactivée par défaut, sans effet sur le WAL).
+    /// C1b-A: enables segment event recording (disabled by default, no effect on the WAL).
     pub fn enable_segment_events(&mut self) {
         self.track_events = true;
     }
 
-    /// Événements de segment consignés depuis le dernier appel (créations et unlinks réussis, dans l'ordre).
+    /// Segment events recorded since the last call (successful creations and unlinks, in order).
     pub fn drain_segment_events(&mut self) -> Vec<SegEvent> {
         std::mem::take(&mut self.events)
     }
 
-    /// Incarnation de cette instance (lie les preuves et les jetons ; compteur du processus, jamais persisté).
+    /// Incarnation of this instance (binds proofs and tokens; process-wide counter, never persisted).
     pub fn gen(&self) -> u64 {
         self.gen
     }
 
-    /// `first_seq` du segment actif.
+    /// `first_seq` of the active segment.
     pub fn active_segment_first_seq(&self) -> u64 {
         self.segment_first_seq
     }
 
-    /// Preuve courante : tous les unlinks de stamp <= `stamp` précèdent le début d'un `sync_dir` réussi.
+    /// Current proof: all unlinks with stamp <= `stamp` precede the start of a successful `sync_dir`.
     pub fn sync_proof(&self) -> SyncProof {
         SyncProof::new(self.gen, self.shard_id, self.clock.synced())
     }
 
-    /// C1b-B : `sync_dir` explicite sur le répertoire des segments, uniquement s'il reste des unlinks non couverts par
-    /// une preuve (`published > synced`). Capture AVANT, publication du stamp capturé APRÈS succès. `Ok(false)` : aucune I/O.
+    /// C1b-B: explicit `sync_dir` on the segments directory, only if unlinks remain that are not covered by
+    /// a proof (`published > synced`). Capture BEFORE, publication of the captured stamp AFTER success. `Ok(false)`: no I/O.
     pub fn sync_dir_barrier(&self) -> io::Result<bool> {
         if self.clock.published() <= self.clock.synced() {
             return Ok(false);
@@ -1344,7 +1344,7 @@ impl Wal {
         Ok(true)
     }
 
-    /// Segments WAL présents (longueur, identité physique), pour initialiser le registre après la récupération.
+    /// WAL segments present (length, physical identity), to initialize the registry after recovery.
     pub fn segment_facts(&self) -> io::Result<Vec<SegmentFact>> {
         let mut out = Vec::new();
         for (first_seq, path) in list(&self.dir, "wal-", ".log")? {
@@ -1361,8 +1361,8 @@ impl Wal {
         }
     }
 
-    /// Unlink d'un segment WAL. Le stamp n'est attribué et publié qu'APRÈS le succès de l'unlink, par ce seul
-    /// propriétaire de `&mut Wal` : l'ordre numérique des stamps est l'ordre effectif des suppressions.
+    /// Unlink of a WAL segment. The stamp is assigned and published only AFTER the unlink succeeds, by this sole
+    /// owner of `&mut Wal`: the numeric order of stamps is the effective order of removals.
     fn remove_segment(&mut self, first_seq: u64, path: &Path) -> io::Result<()> {
         let md = if self.track_events { fs::metadata(path).ok() } else { None };
         remove_file_inj(path)?;
@@ -1379,13 +1379,13 @@ impl Wal {
         Ok(())
     }
 
-    /// Octets du segment actif (en-tête compris).
+    /// Bytes of the active segment (header included).
     pub fn active_segment_bytes(&self) -> u64 {
         self.segment_bytes
     }
 
-    /// Ancien segment synchronisé, puis nouveau segment créé et activé à `first_seq`. `self.file`,
-    /// `segment_first_seq` et `segment_bytes` ne changent qu'après le succès complet de `create_segment`.
+    /// Old segment synchronized, then new segment created and activated at `first_seq`. `self.file`,
+    /// `segment_first_seq` and `segment_bytes` change only after `create_segment` fully succeeds.
     fn rotate_segment(&mut self, first_seq: u64) -> io::Result<()> {
         self.sync()?;
         trace_op("sync_prev");
@@ -1397,8 +1397,8 @@ impl Wal {
         Ok(())
     }
 
-    /// Rotation de sécurité : avant d'attribuer les séquences du lot, si son ajout dépasserait le plafond.
-    /// Un lot plus grand que le plafond est écrit seul dans un segment vide (exception bornée à un lot).
+    /// Safety rotation: before assigning the batch's sequences, if appending it would exceed the cap.
+    /// A batch larger than the cap is written alone in an empty segment (exception bounded to one batch).
     fn rotate_if_over_hard(&mut self, first_seq: u64, batch_len: u64) -> io::Result<()> {
         use std::sync::atomic::Ordering::Relaxed;
         let magic = SEGMENT_MAGIC.len() as u64;
@@ -1417,8 +1417,8 @@ impl Wal {
         Ok(())
     }
 
-    /// Suppression des segments entièrement couverts par le snapshot `seq` (durable) et des anciens snapshots.
-    /// Segment i supprimé ssi `first(i+1) <= seq+1` : jamais le segment actif, jamais un record `> seq`.
+    /// Removal of segments entirely covered by the (durable) snapshot `seq` and of old snapshots.
+    /// Segment i is removed iff `first(i+1) <= seq+1`: never the active segment, never a record `> seq`.
     fn remove_covered(&mut self, seq: u64) -> io::Result<()> {
         if self.retain_generations >= 2 && diag_mode() == 0 {
             return self.remove_covered_two_generations(seq);
@@ -1431,7 +1431,7 @@ impl Wal {
                 }
             }
         } else {
-            // Diagnostic : jamais de suppression de segment WAL ; le volume est borné (arrêt contrôlé du shard).
+            // Diagnostic: WAL segments are never removed; the volume is bounded (controlled shard stop).
             #[cfg(feature = "diag-publish")]
             {
                 let total: u64 = segments.iter().filter_map(|(_, p)| fs::metadata(p).ok()).map(|m| m.len()).sum();
@@ -1448,10 +1448,10 @@ impl Wal {
         Ok(())
     }
 
-    /// C1 : conserve le snapshot `seq` (confirmé durable) et la génération précédente `prev`. Les snapshots de
-    /// seq > `seq` (publiés mais non confirmés) ne sont jamais touchés. Un `sync_dir` réussi pour `seq` rend aussi
-    /// durable toute entrée antérieure du répertoire, donc `prev` est durable. Ordre : anciens snapshots, puis
-    /// segments couverts par `prev` ; à chaque étape la chaîne depuis `prev` (et celle depuis `seq`) reste complète.
+    /// C1: keeps snapshot `seq` (confirmed durable) and the previous generation `prev`. Snapshots with
+    /// seq > `seq` (published but unconfirmed) are never touched. A successful `sync_dir` for `seq` also makes
+    /// every earlier directory entry durable, so `prev` is durable. Order: old snapshots, then
+    /// segments covered by `prev`; at each step the chain from `prev` (and the one from `seq`) stays complete.
     fn remove_covered_two_generations(&mut self, seq: u64) -> io::Result<()> {
         let snaps = list(&self.dir, "snap-", ".snap")?;
         let prev = snaps.iter().map(|(s, _)| *s).filter(|s| *s < seq).max();
@@ -1470,11 +1470,11 @@ impl Wal {
         Ok(())
     }
 
-    /// Récupération : achève le nettoyage interrompu par un arrêt entre la durabilité du snapshot et `remove_covered`.
-    /// Une génération uniquement (le mode 2 générations conserve son invariant « aucun nettoyage sans confirmation »).
-    /// Seuls les segments initiaux dont la borne haute est PROUVÉE `<= snapshot_seq` par le contenu (`classify_segment`
-    /// = `Skippable`) sont supprimés ; jamais le dernier, aucun snapshot, aucun record écrit. `sync_dir` AVANT rend
-    /// durable l'entrée du snapshot ; `sync_dir` APRÈS rend durables les unlinks. Idempotent.
+    /// Recovery: completes the cleanup interrupted by a shutdown between snapshot durability and `remove_covered`.
+    /// Single generation only (the 2-generation mode keeps its invariant "no cleanup without confirmation").
+    /// Only leading segments whose upper bound is PROVEN `<= snapshot_seq` by their content (`classify_segment`
+    /// = `Skippable`) are removed; never the last one, no snapshot, no record written. `sync_dir` BEFORE makes
+    /// the snapshot entry durable; `sync_dir` AFTER makes the unlinks durable. Idempotent.
     fn finish_covered_cleanup(&mut self, max_payload: usize) -> io::Result<()> {
         let seq = self.snapshot_seq;
         if seq == 0 || diag_mode() != 0 || self.retain_generations >= 2 {
@@ -1499,10 +1499,10 @@ impl Wal {
         sync_dir_stamped(&self.dir, &self.clock)
     }
 
-    /// C1c : borne de séquence qu'utiliserait `remove_covered` après un nouveau snapshot, estimée de façon conservatrice
-    /// (une borne trop basse ne fait que sous-estimer les segments supprimables). `None` : aucune suppression
-    /// (mode diagnostic). Une génération : la séquence du nouveau snapshot, au moins `last_seq` ; deux générations :
-    /// le snapshot précédent, ou le nouveau s'il n'y en a pas.
+    /// C1c: sequence bound that `remove_covered` would use after a new snapshot, conservatively estimated
+    /// (a bound that is too low only underestimates the removable segments). `None`: no removal
+    /// (diagnostic mode). One generation: the new snapshot's sequence, at least `last_seq`; two generations:
+    /// the previous snapshot, or the new one if there is none.
     pub fn reclaim_bound(&self) -> Option<u64> {
         if diag_mode() != 0 {
             return None;
@@ -1513,8 +1513,8 @@ impl Wal {
         Some(self.last_seq())
     }
 
-    /// R_2 : borne après deux snapshots supplémentaires (S2 puis S3). Avec deux générations et un snapshot existant,
-    /// S3 aurait pour borne S2, dont la séquence est au moins `last_seq` actuel ; sinon identique à `reclaim_bound`.
+    /// R_2: bound after two additional snapshots (S2 then S3). With two generations and an existing snapshot,
+    /// S3 would have S2 as its bound, whose sequence is at least the current `last_seq`; otherwise identical to `reclaim_bound`.
     pub fn reclaim_bound_two_steps(&self) -> Option<u64> {
         if diag_mode() != 0 {
             return None;
@@ -1522,7 +1522,7 @@ impl Wal {
         Some(self.last_seq())
     }
 
-    /// Séquence du dernier snapshot dont la publication a été confirmée (`snapshot_finish`).
+    /// Sequence of the last snapshot whose publication was confirmed (`snapshot_finish`).
     pub fn durable_snapshot_seq(&self) -> u64 {
         self.snapshot_seq
     }
@@ -1559,10 +1559,10 @@ impl Wal {
         Ok(())
     }
 
-    /// Début d'un snapshot publié par un worker : synchronise le WAL jusqu'à la frontière puis la fixe.
-    /// `None` si l'état courant est déjà couvert par le dernier snapshot. Un seul snapshot à la fois par WAL.
-    /// `upto` est le dernier seq écrit au moment où l'état du snapshot a été reçu par le writer : un état
-    /// encodé plus tôt ne couvre jamais les records ajoutés depuis (cas d'un snapshot mis en attente).
+    /// Start of a snapshot published by a worker: syncs the WAL up to the boundary, then fixes it.
+    /// `None` if the current state is already covered by the last snapshot. Only one snapshot at a time per WAL.
+    /// `upto` is the last seq written at the moment the snapshot state was received by the writer: a state
+    /// encoded earlier never covers the records appended since (case of a snapshot held pending).
     pub fn snapshot_begin(&mut self, upto: u64) -> io::Result<Option<SnapshotJob>> {
         let span = phase_trace::Span::start(phase_trace::BEGIN_TOTAL);
         let mut lap = phase_trace::Lap::start();
@@ -1577,17 +1577,17 @@ impl Wal {
         Ok(Some(SnapshotJob { dir: self.dir.clone(), shard_id: self.shard_id, seq, clock: self.clock.clone() }))
     }
 
-    /// Fin d'un snapshot dont `publish` a réussi : rotation du segment actif puis suppression des segments
-    /// entièrement couverts. Les records écrits après la frontière restent dans leur segment tant que
-    /// le snapshot suivant ne les couvre pas.
+    /// End of a snapshot whose `publish` succeeded: rotation of the active segment, then removal of the
+    /// fully covered segments. Records written after the boundary stay in their segment until
+    /// the next snapshot covers them.
     pub fn snapshot_finish(&mut self, seq: u64) -> io::Result<()> {
-        // Seuil de rotation (E9-B6G) : sans seuil, rotation à chaque snapshot finalisé (comportement historique).
+        // Rotation threshold (E9-B6G): without a threshold, rotate on every finalized snapshot (historical behavior).
         let span = phase_trace::Span::start(phase_trace::FIN_TOTAL);
         let mut lap = phase_trace::Lap::start();
         boundary(5)?;
         let new_first = self.next_seq;
         if new_first != self.segment_first_seq && self.rotation_due() {
-            // Les records écrits après la frontière sont synchronisés avant d'abandonner le segment.
+            // Records written after the boundary are synchronized before abandoning the segment.
             self.sync()?;
             lap.lap(phase_trace::FIN_SYNC);
             let rot = phase_trace::rot_start();
@@ -1609,8 +1609,8 @@ impl Wal {
         Ok(())
     }
 
-    /// Écrit un snapshot de l'état courant (tous les enregistrements déjà ajoutés y sont inclus),
-    /// ouvre un nouveau segment puis supprime l'historique devenu inutile.
+    /// Writes a snapshot of the current state (all records already appended are included),
+    /// opens a new segment, then removes the history that has become useless.
     pub fn snapshot(&mut self, state: &[u8]) -> io::Result<()> {
         if diag_mode() != 0 {
             return Err(io::Error::other("diagnostic : le snapshot synchrone n'est pas pris en charge (worker requis)"));
@@ -1642,7 +1642,7 @@ impl Wal {
 
         let tmp = self.dir.join(format!("{}.tmp", snapshot_name(seq)));
         let mut f = File::create(&tmp)?;
-        // Même contenu octet pour octet que l'ancien buffer unique, sans copie de `state`.
+        // Same byte-for-byte content as the former single buffer, without copying `state`.
         f.write_all(&head)?;
         f.write_all(state)?;
         f.write_all(&crc.to_le_bytes())?;
@@ -1671,7 +1671,7 @@ impl Wal {
         }
         timer.lap(5);
         lap.lap(phase_trace::FIN_ROTATE);
-        boundary(10)?; // snapshot durable et segment tourné ; aucun segment encore supprimé (tests SIGKILL, chemin synchrone)
+        boundary(10)?; // snapshot durable and segment rotated; no segment removed yet (SIGKILL tests, synchronous path)
         self.remove_covered(seq)?;
         timer.lap(6);
         lap.lap(phase_trace::FIN_CLEANUP);
@@ -1683,11 +1683,11 @@ impl Wal {
     }
 }
 
-/// AN-C-WAL-02 : le nom définitif n'est publié qu'une fois l'en-tête complet et synchronisé.
-/// Séquence : création exclusive du temporaire, en-tête, `sync_all`, `hard_link` vers le nom définitif (jamais
-/// d'écrasement : `EEXIST`), suppression du temporaire, `sync_dir`. Aucun repli vers `rename`. Après une erreur, tout
-/// fichier dont l'état est indéterminé est conservé ; seul un `EEXIST` de `link` (aucun effet) supprime le temporaire
-/// créé par cet appel.
+/// AN-C-WAL-02: the final name is published only once the header is complete and synchronized.
+/// Sequence: exclusive creation of the temporary file, header, `sync_all`, `hard_link` to the final name (never
+/// overwriting: `EEXIST`), removal of the temporary file, `sync_dir`. No fallback to `rename`. After an error, any
+/// file whose state is indeterminate is kept; only an `EEXIST` from `link` (no effect) removes the temporary file
+/// created by this call.
 fn create_segment(dir: &Path, first_seq: u64, clock: Option<&DirSyncClock>) -> io::Result<File> {
     let mut lap = phase_trace::Lap::start();
     let path = dir.join(segment_name(first_seq));
@@ -1736,7 +1736,7 @@ fn create_segment(dir: &Path, first_seq: u64, clock: Option<&DirSyncClock>) -> i
     Ok(f)
 }
 
-/// Vrai si `tmp` est, par périphérique et inode, le fichier que cet appel vient de créer (et lui seul).
+/// True if `tmp` is, by device and inode, the file this call just created (and only that one).
 fn same_regular_file(f: &File, tmp: &Path) -> bool {
     let (Ok(a), Ok(b)) = (f.metadata(), fs::symlink_metadata(tmp)) else { return false };
     b.file_type().is_file() && ident_of(&a).is_some() && ident_of(&a) == ident_of(&b) && nlink_of(&b) == 1
@@ -1752,12 +1752,12 @@ fn nlink_of(_: &fs::Metadata) -> u64 {
     1
 }
 
-/// Un temporaire d'initialisation de même `first_seq` ne peut être supprimé que si TOUTES les conditions sont prouvées :
-/// nom réservé au protocole (`.log.init`) et dérivé de la génération attendue ; fichier régulier (pas de lien
-/// symbolique) ; aucun autre lien physique (pas de jumeau d'un segment publié) ; aucun segment définitif de même nom ;
-/// contenu = préfixe exact de l'en-tête (le protocole n'écrit que l'en-tête avant publication : aucune donnée métier
-/// possible). Le propriétaire unique est garanti par le verrou du répertoire de données et un seul `Wal` par shard.
-/// Sinon : conservation et refus (`AlreadyExists`).
+/// An initialization temporary file with the same `first_seq` may be removed only if ALL conditions are proven:
+/// name reserved to the protocol (`.log.init`) and derived from the expected generation; regular file (no
+/// symlink); no other hard link (no twin of a published segment); no definitive segment of the same name;
+/// content = exact prefix of the header (the protocol writes only the header before publication: no business data
+/// possible). The sole owner is guaranteed by the data-directory lock and a single `Wal` per shard.
+/// Otherwise: keep it and refuse (`AlreadyExists`).
 fn reclaim_init_temp(tmp: &Path, fin: &Path) -> io::Result<()> {
     let refuse = |why: &str| io::Error::new(io::ErrorKind::AlreadyExists, format!("residual segment init file {} kept: {why}", tmp.display()));
     let md = fs::symlink_metadata(tmp)?;
@@ -1795,7 +1795,7 @@ fn parse_segment(
     name: &str,
 ) -> Result<ParsedSegment, StorageError> {
     if data.len() < SEGMENT_MAGIC.len() {
-        // Q-C10 : un segment créé puis interrompu et un segment utilisé puis tronqué sont indiscernables ; refus conservatif.
+        // Q-C10: a segment created then interrupted and a segment used then truncated are indistinguishable; conservative refusal.
         return corrupt(format!("{name}: truncated segment header ({} bytes), repair not proven safe", data.len()));
     }
     if &data[..8] != SEGMENT_MAGIC {
@@ -1859,32 +1859,32 @@ fn read_snapshot(path: &Path, shard_id: u16) -> Result<(u64, Vec<u8>), StorageEr
     Ok((seq, body[26..].to_vec()))
 }
 
-/// Récupère l'état d'un shard : dernier snapshot valide, puis replay des enregistrements WAL valides.
-/// Retourne le shard (journalisation activée) et le WAL prêt à recevoir de nouvelles écritures.
+/// Recovers a shard's state: last valid snapshot, then replay of the valid WAL records.
+/// Returns the shard (logging enabled) and the WAL ready to accept new writes.
 ///
-/// C2.1 / AD-5 : le shard rendu est un état **reconstruit non opérationnel** (aucune incarnation établie) : `claim`,
-/// `ack`, `nack` et `extend_lease` sont refusés (`Internal`, `shard_not_operational`) avant tout effet, jusqu'à une
-/// transition explicite `Shard::set_incarnation(>= 1)`. Le moteur passe par `recover_shard_durable`, qui établit
-/// durablement l'incarnation.
+/// C2.1 / AD-5: the returned shard is a **reconstructed, non-operational** state (no incarnation established): `claim`,
+/// `ack`, `nack` and `extend_lease` are refused (`Internal`, `shard_not_operational`) before any effect, until an
+/// explicit `Shard::set_incarnation(>= 1)` transition. The engine goes through `recover_shard_durable`, which durably
+/// establishes the incarnation.
 ///
-/// G3 (rupture de compatibilité volontaire, `docs/INCARNATION.md`) : en mode durable (`balanced`, `strict`), ce shard de récupération
-/// refuse aussi `push` et `cancel` (`shard_not_established`) avant tout effet ; seul un shard établi par `recover_shard_durable` admet des
-/// mutations métier. En mode `memory`, `push` et `cancel` restent acceptés (`claim`, `ack`, `nack`, `extend_lease` restent refusés).
+/// G3 (deliberate compatibility break, `docs/INCARNATION.md`): in durable mode (`balanced`, `strict`), this recovery shard
+/// also refuses `push` and `cancel` (`shard_not_established`) before any effect; only a shard established by `recover_shard_durable` admits
+/// business mutations. In `memory` mode, `push` and `cancel` remain accepted (`claim`, `ack`, `nack`, `extend_lease` remain refused).
 pub fn recover_shard(dir: &Path, shard_id: u16, cfg: Arc<Config>) -> Result<(Shard, Wal), StorageError> {
     recover_shard_at(dir, shard_id, cfg, solid_engine_core::now_ms())
 }
 
-/// Comme `recover_shard`, avec l'instant de fin de récupération (ms UTC) fourni par l'appelant :
-/// il pilote l'invalidation des réservations et la purge des jobs terminés. Les tests l'utilisent
-/// avec une horloge virtuelle ; la production passe par `recover_shard` et l'horloge murale.
+/// Like `recover_shard`, with the recovery end instant (ms UTC) supplied by the caller:
+/// it drives the invalidation of reservations and the purge of terminal jobs. Tests use it
+/// with a virtual clock; production goes through `recover_shard` and the wall clock.
 pub fn recover_shard_at(dir: &Path, shard_id: u16, cfg: Arc<Config>, now: u64) -> Result<(Shard, Wal), StorageError> {
-    // Repli sur la génération précédente après échec de décodage : réservé à la rétention C1 (2 générations).
+    // Fallback to the previous generation after a decode failure: reserved to C1 retention (2 generations).
     let two_generations = retain_generations_from_env()? >= 2;
     recover_shard_with(dir, shard_id, cfg, now, two_generations, two_generations && !test_skip_disabled())
 }
 
-/// Banc A/B uniquement (feature `snapshot-fault-injection`) : `SOLID_ENGINE_TEST_WAL_SKIP=0` désactive S4-B
-/// en conservant deux générations. Sans la feature : toujours faux, aucun réglage de production.
+/// A/B bench only (feature `snapshot-fault-injection`): `SOLID_ENGINE_TEST_WAL_SKIP=0` disables S4-B
+/// while keeping two generations. Without the feature: always false, no production setting.
 #[cfg(feature = "snapshot-fault-injection")]
 fn test_skip_disabled() -> bool {
     std::env::var("SOLID_ENGINE_TEST_WAL_SKIP").is_ok_and(|v| v == "0")
@@ -1896,19 +1896,19 @@ fn test_skip_disabled() -> bool {
     false
 }
 
-/// Classe d'un segment WAL pour la génération de snapshot sélectionnée (S4-B3).
+/// Class of a WAL segment for the selected snapshot generation (S4-B3).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum SegClass {
-    /// Borne haute démontrée `<= snapshot_seq` : aucun record nécessaire ; non lu.
+    /// Upper bound proven `<= snapshot_seq`: no record needed; not read.
     Skippable,
-    /// Peut contenir des records `> snapshot_seq` : validation stricte.
+    /// May contain records `> snapshot_seq`: strict validation.
     Required,
-    /// Borne non démontrée (nom ou structure incohérents) : validation stricte.
+    /// Bound not proven (inconsistent name or structure): strict validation.
     Unknown,
 }
 
-/// Parcours structurel d'un segment (longueurs et séquences, sans CRC ni décodage) : `(premier, dernier)` seq.
-/// `None` au moindre doute : magie, shard, longueur hors bornes, séquences non consécutives, record tronqué, segment vide.
+/// Structural walk of a segment (lengths and sequences, no CRC or decoding): `(first, last)` seq.
+/// `None` at the slightest doubt: magic, shard, length out of bounds, non-consecutive sequences, truncated record, empty segment.
 fn walk_segment_bounds(data: &[u8], shard_id: u16, max_payload: usize) -> Option<(u64, u64)> {
     if data.len() < SEGMENT_MAGIC.len() || &data[..SEGMENT_MAGIC.len()] != SEGMENT_MAGIC {
         return None;
@@ -1935,7 +1935,7 @@ fn walk_segment_bounds(data: &[u8], shard_id: u16, max_payload: usize) -> Option
     first.map(|f| (f, prev))
 }
 
-/// Seq du premier record d'un segment, lu dans son seul en-tête.
+/// Seq of a segment's first record, read from its header alone.
 fn segment_first_record_seq(path: &Path, shard_id: u16) -> Option<u64> {
     use std::io::Read;
     let mut buf = [0u8; 8 + RECORD_HEADER_LEN];
@@ -1946,9 +1946,9 @@ fn segment_first_record_seq(path: &Path, shard_id: u16) -> Option<u64> {
     Some(u64::from_le_bytes(buf[16..24].try_into().unwrap()))
 }
 
-/// Un segment n'est `Skippable` que si sa borne haute (`first(successeur) - 1`) est démontrée par la rotation ET par
-/// le contenu : premier record du segment et du successeur conformes à leur nom, parcours structurel exactement
-/// `first ..= first(successeur) - 1`. Le dernier segment n'est jamais ignoré. Toute incertitude : `Unknown`.
+/// A segment is `Skippable` only if its upper bound (`first(successor) - 1`) is demonstrated by the rotation AND by
+/// the content: first record of the segment and of the successor match their names, structural walk exactly
+/// `first ..= first(successor) - 1`. The last segment is never ignored. Any uncertainty: `Unknown`.
 fn classify_segment(segments: &[(u64, PathBuf)], i: usize, data: Option<&[u8]>, snapshot_seq: u64, shard_id: u16, max_payload: usize) -> SegClass {
     let Some((succ_first, succ_path)) = segments.get(i + 1) else { return SegClass::Required };
     let Some(bound) = succ_first.checked_sub(1) else { return SegClass::Unknown };
@@ -1966,11 +1966,11 @@ fn classify_segment(segments: &[(u64, PathBuf)], i: usize, data: Option<&[u8]>, 
     }
 }
 
-/// `skip_unneeded` (S4-B3, C1 deux générations) : les segments classés `Skippable` pour la génération retenue ne sont
-/// pas parsés ; une corruption de leur payload n'y est donc détectée qu'au repli sur une génération qui en a besoin.
-/// `decode_fallback` : un snapshot au CRC valide mais dont l'état est indécodable (erreur structurelle) est écarté
-/// au profit de la génération précédente ; sinon l'échec est explicite. Les erreurs d'I/O ne déclenchent jamais de repli,
-/// et la chaîne WAL de la génération retenue est de toute façon vérifiée (sinon échec avec tous les diagnostics).
+/// `skip_unneeded` (S4-B3, C1 two generations): segments classified `Skippable` for the retained generation are
+/// not parsed; corruption of their payload is therefore detected only on fallback to a generation that needs them.
+/// `decode_fallback`: a snapshot with a valid CRC but an undecodable state (structural error) is discarded
+/// in favor of the previous generation; otherwise the failure is explicit. I/O errors never trigger a fallback,
+/// and the WAL chain of the retained generation is verified anyway (otherwise failure with all diagnostics).
 pub(crate) fn recover_shard_with(
     dir: &Path,
     shard_id: u16,
@@ -1982,7 +1982,7 @@ pub(crate) fn recover_shard_with(
     recover_shard_impl(dir, shard_id, cfg, now, decode_fallback, skip_unneeded, None, None)
 }
 
-/// Comme `recover_shard_at`, avec un validateur de références Exact (registre CHANNELS déjà ouvert).
+/// Like `recover_shard_at`, with an Exact references validator (CHANNELS registry already open).
 pub fn recover_shard_exact_at(
     dir: &Path,
     shard_id: u16,
@@ -1994,7 +1994,7 @@ pub fn recover_shard_exact_at(
     recover_shard_impl(dir, shard_id, cfg, now, two_generations, two_generations && !test_skip_disabled(), None, Some(validator))
 }
 
-/// Comme `recover_shard_durable`, avec un validateur de références Exact.
+/// Like `recover_shard_durable`, with an Exact references validator.
 pub fn recover_shard_durable_exact(
     auth: &solid_engine_core::incarnation::DirAuthority,
     dir: &Path,
@@ -2006,9 +2006,9 @@ pub fn recover_shard_durable_exact(
     recover_shard_impl(dir, shard_id, cfg, solid_engine_core::now_ms(), two_generations, two_generations && !test_skip_disabled(), Some(auth), Some(validator))
 }
 
-/// Chemin du moteur (AD-5) : comme `recover_shard`, mais établit durablement l'incarnation du shard (fichier
-/// `INCARNATION`) après la lecture de l'état et avant toute écriture de récupération. Le shard retourné porte une
-/// incarnation >= 1 ; toute erreur laisse le shard fermé.
+/// Engine path (AD-5): like `recover_shard`, but durably establishes the shard's incarnation (`INCARNATION`
+/// file) after reading the state and before any recovery write. The returned shard carries an
+/// incarnation >= 1; any error leaves the shard closed.
 pub fn recover_shard_durable(
     auth: &solid_engine_core::incarnation::DirAuthority,
     dir: &Path,
@@ -2030,8 +2030,8 @@ fn recover_shard_impl(
     exact_validator: Option<ExactValidator>,
 ) -> Result<(Shard, Wal), StorageError> {
     fs::create_dir_all(dir)?;
-    // Borne structurelle d'un record, indépendante de la configuration courante : la compatibilité des payloads avec
-    // `max_payload_bytes` est jugée sur l'état final récupéré (ci-dessous), pas par record (D862/D863).
+    // Structural bound of a record, independent of the current configuration: payload compatibility with
+    // `max_payload_bytes` is judged on the final recovered state (below), not per record (D862/D863).
     let max_payload = solid_engine_core::config::MAX_CLAIM_RESPONSE_MAX_BYTES + 4096;
     let configured_max = cfg.limits.max_payload_bytes;
 
@@ -2039,7 +2039,7 @@ fn recover_shard_impl(
     let mut snapshot_errors = Vec::new();
     for (_, path) in list(dir, "snap-", ".snap")?.into_iter().rev() {
         match read_snapshot(&path, shard_id) {
-            // Chaque tentative part d'un état vierge : `from_snapshot` construit un nouveau shard.
+            // Each attempt starts from a blank state: `from_snapshot` builds a new shard.
             Ok((seq, data)) => match Shard::from_snapshot(shard_id, cfg.clone(), &data) {
                 Ok(sh) => {
                     chosen = Some((seq, sh));
@@ -2058,14 +2058,14 @@ fn recover_shard_impl(
         Some((_, sh)) => sh,
         None => Shard::new(shard_id, cfg.clone()),
     };
-    // G3-b2-R1 : lie le shard au répertoire et à l'autorité de CETTE récupération avant tout rejeu.
+    // G3-b2-R1: binds the shard to the directory and to the authority of THIS recovery before any replay.
     if let Some(auth) = authority {
         incarnation::bind_recovery(auth, dir, &mut shard).map_err(|e| match e {
             incarnation::EstablishError::Io(e) => StorageError::Io(e),
             incarnation::EstablishError::Corrupt(m) => StorageError::Corrupt(m),
         })?;
     }
-    // Références Exact du snapshot (jobs actifs et traces terminales) : chacune doit être publiée dans CHANNELS.
+    // Exact references of the snapshot (active jobs and terminal traces): each must be published in CHANNELS.
     for c in shard.exact_channels() {
         if !exact_validator.as_ref().is_some_and(|v| v(c)) {
             return corrupt(format!("snapshot: {}", exact_refused(c)));
@@ -2075,7 +2075,7 @@ fn recover_shard_impl(
     let segments = list(dir, "wal-", ".log")?;
     let mut expected = snapshot_seq + 1;
     let mut last_valid: Option<(PathBuf, usize, u64, bool)> = None;
-    // Compteurs de récupération (hors chemin ACK) : classes, octets parcourus par le walk, temps de classification.
+    // Recovery counters (off the ACK path): classes, bytes walked, classification time.
     let (mut n_skip, mut n_req, mut n_unk, mut walk_bytes, mut classify_ns) = (0u32, 0u32, 0u32, 0u64, 0u128);
     let t_replay = Instant::now();
     for (i, (first, path)) in segments.iter().enumerate() {
@@ -2102,7 +2102,7 @@ fn recover_shard_impl(
         let parsed = parse_segment(&data, shard_id, is_last, max_payload, &name)?;
         for (seq, rec) in &parsed.records {
             if *seq < expected {
-                continue; // déjà inclus dans le snapshot
+                continue; // already included in the snapshot
             }
             if *seq != expected {
                 return corrupt(format!("{name}: sequence gap (expected {expected}, found {seq}){skipped}"));
@@ -2112,7 +2112,7 @@ fn recover_shard_impl(
                     return corrupt(format!("{name}: sequence {seq}: {}", exact_refused(*channel)));
                 }
             }
-            // Incohérence nécessaire : ouverture refusée, WAL et snapshot intacts (aucune réparation destructive).
+            // Necessary inconsistency: open refused, WAL and snapshot intact (no destructive repair).
             if let Err(e) = shard.apply(rec) {
                 return corrupt(format!("{name}: replay refused at sequence {seq}: {e}{skipped}"));
             }
@@ -2132,7 +2132,7 @@ fn recover_shard_impl(
     );
     #[cfg(not(feature = "snapshot-fault-injection"))]
     let _ = (n_skip, n_req, n_unk, walk_bytes, classify_ns, t_replay);
-    // Un snapshot corrompu n'est toléré que si le WAL restant couvre tout l'historique nécessaire.
+    // A corrupted snapshot is tolerated only if the remaining WAL covers the whole necessary history.
     match segments.first() {
         Some((first, _)) if *first > snapshot_seq + 1 => {
             return corrupt(format!("WAL starts at sequence {first} but recovery needs {}{skipped}", snapshot_seq + 1))
@@ -2143,7 +2143,7 @@ fn recover_shard_impl(
         _ => {}
     }
 
-    // D862 : refus avant toute écriture de récupération et avant toute admission métier. Aucune donnée n'est modifiée.
+    // D862: refusal before any recovery write and before any business admission. No data is modified.
     if let Some((job_id, size)) = shard.largest_job_payload() {
         if size > configured_max {
             return Err(StorageError::ConfigIncompatible(format!(
@@ -2153,14 +2153,14 @@ fn recover_shard_impl(
         }
     }
 
-    // AD-5 / E.3 : l'état est lu et validé ; l'incarnation est établie durablement avant la moindre écriture de
-    // récupération (nettoyage des .tmp, réparation de queue, ouverture du WAL, invalidation des réservations).
+    // AD-5 / E.3: the state is read and validated; the incarnation is durably established before any recovery
+    // write (cleanup of .tmp files, tail repair, WAL opening, invalidation of reservations).
     if let Some(auth) = authority {
         let (grant, origin) = incarnation::establish(auth, dir, &shard).map_err(|e| match e {
             incarnation::EstablishError::Io(e) => StorageError::Io(e),
             incarnation::EstablishError::Corrupt(m) => StorageError::Corrupt(m),
         })?;
-        // Preuve durable publiée (fichier synchronisé) : l'autorité n'a pu être construite qu'au sein de `establish` (crate core).
+        // Durable proof published (file synced): the authority could only be built inside `establish` (core crate).
         let inc = grant.incarnation();
         shard
             .establish_incarnation(grant)
@@ -2169,7 +2169,7 @@ fn recover_shard_impl(
     } else {
         shard.mark_recovered_only();
     }
-    // Les `.tmp` sont des snapshots interrompus : ils n'ont jamais été visibles.
+    // `.tmp` files are interrupted snapshots: they were never visible.
     for entry in fs::read_dir(dir)? {
         let path = entry?.path();
         if path.extension().is_some_and(|e| e == "tmp") {
@@ -2218,13 +2218,13 @@ fn recover_shard_impl(
         events: Vec::new(),
     };
 
-    // Invalidation durable des réservations de l'ancienne incarnation avant toute attribution.
+    // Durable invalidation of the previous incarnation's reservations before any assignment.
     shard.set_logging(true);
     shard.finish_recovery(now);
     let records = shard.take_log();
     wal.append(&records)?;
     wal.sync()?;
-    // Le nettoyage est facultatif : un échec laisse les segments en place (rejoué au prochain démarrage).
+    // Cleanup is optional: a failure leaves the segments in place (replayed at the next startup).
     if snapshot_errors.is_empty() {
         if let Err(e) = wal.finish_covered_cleanup(max_payload) {
             eprintln!("wal shard {shard_id}: nettoyage des segments couverts reporté : {e}");

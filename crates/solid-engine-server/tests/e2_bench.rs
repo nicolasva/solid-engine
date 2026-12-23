@@ -1,4 +1,4 @@
-//! E2 (banc OLD/NEW du worker de snapshot, `--ignored`) : comme camp35_writer, avec latences p50/p99/p99.9 des PushJob.
+//! E2 (OLD/NEW snapshot worker bench, `--ignored`): like camp35_writer, with p50/p99/p99.9 PushJob latencies.
 //! Variables : C35_SNAP, C35_SINGLE, C35_SECS, C35_CLIENTS, C35_LABEL, C35_OUT ; SOLID_ENGINE_SNAPSHOT_WORKER=0|1.
 use solid_engine_core::*;
 use solid_engine_protocol::client::Client;
@@ -11,7 +11,7 @@ fn envn(k: &str, d: u64) -> u64 {
     std::env::var(k).ok().and_then(|v| v.parse().ok()).unwrap_or(d)
 }
 
-/// Temps CPU de `ps -o time=` : `M:SS.cc` (macOS), `HH:MM:SS` ou `J-HH:MM:SS` (Linux).
+/// CPU time from `ps -o time=`: `M:SS.cc` (macOS), `HH:MM:SS` or `D-HH:MM:SS` (Linux).
 fn cpu_secs(t: &str) -> f64 {
     let t = t.trim().replace(',', ".");
     let (days, rest) = t.split_once('-').map_or((0.0, t.as_str()), |(d, r)| (d.parse().unwrap_or(0.0), r));
@@ -36,7 +36,7 @@ fn e2_bench() {
     let (snap, single) = (envn("C35_SNAP", 0), envn("C35_SINGLE", 0));
     let (secs, clients) = (envn("C35_SECS", 6), envn("C35_CLIENTS", 4));
     let label = std::env::var("C35_LABEL").unwrap_or_else(|_| "x".into());
-    // E11-C : C35_SHARDS (défaut 2) et C35_DUR=memory|balanced|strict (défaut balanced).
+    // E11-C : C35_SHARDS (default 2) and C35_DUR=memory|balanced|strict (default balanced).
     let shards = envn("C35_SHARDS", 2) as usize;
     let dur = std::env::var("C35_DUR").unwrap_or_else(|_| "balanced".into());
     let dir = std::env::temp_dir().join(format!("se-c35-{}-{}", std::process::id(), now_ms()));
@@ -55,7 +55,7 @@ fn e2_bench() {
     .unwrap();
     let mut cmd = Command::new(env!("CARGO_BIN_EXE_solid-engine-server"));
     cmd.arg("--config").arg(&cfg).stderr(Stdio::piped());
-    // C35_NODIAG=1 : instrumentation désactivée, pour mesurer son coût sur le débit.
+    // C35_NODIAG=1 : instrumentation disabled, to measure its cost on throughput.
     if std::env::var("C35_NODIAG").is_err() {
         cmd.env("SOLID_ENGINE_WAL_LAG", "1");
     }
@@ -124,8 +124,8 @@ fn e2_bench() {
         })
         .collect();
     let pid = child.id();
-    // E8-C2 : échantillonneur /proc des threads du serveur (C35_PROC=Hz). Chaque ligne :
-    // ts_ns tid comm run_ns wait_ns slices vol invol utime stime ; "#pass" = durée moyenne d'une passe.
+    // E8-C2 : /proc sampler of the server threads (C35_PROC=Hz). Each line:
+    // ts_ns tid comm run_ns wait_ns slices vol invol utime stime ; "#pass" = average duration of a pass.
     let proc_hz = envn("C35_PROC", 0);
     let proc_stop = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
     let proc_flag = proc_stop.clone();
@@ -258,7 +258,7 @@ fn e2_bench() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
-/// E8-B : horloge murale commune avec le serveur (`wal_epoch` = UNIX ns de l'époque du diagnostic).
+/// E8-B : wall clock shared with the server (`wal_epoch` = UNIX ns of the diagnostic epoch).
 fn wall_ns() -> u64 {
     std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_nanos() as u64)
 }

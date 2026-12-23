@@ -1,6 +1,6 @@
-//! camp34 phase 1B : fautes autour des snapshots à travers le serveur réel (TCP, shards, writer partagé).
-//! Fichier dédié : les drapeaux d'injection sont globaux au processus. En Strict, tout Push acquitté
-//! doit être retrouvé après redémarrage ; un Push refusé peut exister ou non.
+//! camp34 phase 1B: faults around snapshots through the real server (TCP, shards, shared writer).
+//! Dedicated file: injection flags are process-global. In Strict, every acknowledged Push
+//! must be found after restart; a refused Push may or may not exist.
 use solid_engine_core::config::{Config, Durability};
 use solid_engine_core::*;
 use solid_engine_protocol::client::Client;
@@ -59,7 +59,7 @@ fn snapshot_faults_keep_acked_jobs() {
     let mut acked: Vec<u128> = vec![];
     let mut next = 1u128;
 
-    // 1. snapshots nominaux fréquents
+    // 1. frequent nominal snapshots
     {
         let server = Server::start(config(&dir)).unwrap();
         let mut c = Client::connect_tcp(server.tcp_addr().unwrap()).unwrap();
@@ -74,7 +74,7 @@ fn snapshot_faults_keep_acked_jobs() {
     assert!(snaps >= 1, "aucun snapshot publié");
     assert_all_present(&dir, &acked, "nominal");
 
-    // 2. erreur d'I/O (écriture, fsync) pendant la phase des snapshots, avec snapshots lents
+    // 2. I/O error (write, fsync) during the snapshot phase, with slow snapshots
     {
         let server = Server::start(config(&dir)).unwrap();
         let mut c = Client::connect_tcp(server.tcp_addr().unwrap()).unwrap();
@@ -98,7 +98,7 @@ fn snapshot_faults_keep_acked_jobs() {
     }
     assert_all_present(&dir, &acked, "après erreur d'I/O");
 
-    // 3. arrêt pendant un snapshot lent
+    // 3. shutdown during a slow snapshot
     {
         let server = Server::start(config(&dir)).unwrap();
         let mut c = Client::connect_tcp(server.tcp_addr().unwrap()).unwrap();
@@ -114,7 +114,7 @@ fn snapshot_faults_keep_acked_jobs() {
     }
     assert_all_present(&dir, &acked, "arrêt pendant snapshot lent");
 
-    // 4. snapshot interrompu : fichier temporaire tronqué et snapshot final tronqué non publié
+    // 4. interrupted snapshot: truncated temporary file and unpublished truncated final snapshot
     let mut cut = 0;
     for p in files(&dir) {
         let name = p.file_name().unwrap().to_string_lossy().to_string();

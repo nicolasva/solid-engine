@@ -33,17 +33,17 @@ fn unauthorized(r: std::result::Result<Response, ProtocolError>) -> bool {
 fn tcp_requires_the_token_before_any_command() {
     let (server, addr) = start(|c| c.server.auth_token = Some("s3cret".into()));
 
-    // Commande sans AUTH : refusée, connexion fermée.
+    // Command without AUTH: refused, connection closed.
     let mut c = Client::connect_tcp(&addr).unwrap();
     assert!(unauthorized(c.call(&push(1))));
     assert!(c.call(&Request::Ping).is_err());
 
-    // Mauvais jeton : refusé, connexion fermée, et rien n'a été exécuté.
+    // Wrong token: refused, connection closed, and nothing was executed.
     let mut c = Client::connect_tcp(&addr).unwrap();
     assert!(unauthorized(c.authenticate(b"wrong")));
     assert!(c.call(&Request::Ping).is_err());
 
-    // Bon jeton : les commandes passent.
+    // Correct token: commands go through.
     let mut c = Client::connect_tcp(&addr).unwrap();
     assert_eq!(c.authenticate(b"s3cret").unwrap(), Response::Authed);
     assert!(matches!(c.call(&push(2)).unwrap(), Response::Push(_)));
@@ -110,7 +110,7 @@ fn commands_pipelined_in_the_same_packet_never_run_before_a_valid_auth() {
         }
         codes
     };
-    // PUSH puis AUTH valide dans le même paquet, et AUTH invalide puis PUSH : le PUSH n'est jamais exécuté.
+    // PUSH then valid AUTH in the same packet, and invalid AUTH then PUSH: the PUSH is never executed.
     assert!(matches!(probe(push(76))[..], [Response::Error(_)]));
     assert!(matches!(probe(Request::Auth(b"bad".to_vec()))[..], [Response::Error(_)]));
     let mut c = Client::connect_tcp(&addr).unwrap();
@@ -118,7 +118,7 @@ fn commands_pipelined_in_the_same_packet_never_run_before_a_valid_auth() {
     for id in [76u128, 77] {
         assert!(matches!(c.call(&Request::GetJob { job_id: id }).unwrap(), Response::Error(e) if e.code == ErrorCode::NotFound));
     }
-    // AUTH valide suivi de PUSH dans le même paquet : les deux sont traités dans l'ordre.
+    // Valid AUTH followed by PUSH in the same packet: both are processed in order.
     let ok = probe(Request::Auth(b"s3cret".to_vec()));
     assert!(matches!(ok[..], [Response::Authed, Response::Push(_)]), "{ok:?}");
     server.shutdown();

@@ -1,9 +1,9 @@
-//! E9-H3 C2-T12-b : récupération après interruption de la phase B de `finish_recovery`.
-//! Fixtures WAL jetables fabriquées par copie/troncature de fichiers (pas de crash réel, pas de fsync simulé,
-//! pas d'ENOSPC, pas de dm-error). Le moteur n'est pas modifié.
-//! Classes : EXACT (démarrage Ok, états == référence, 1 transition par job, 2e redémarrage = 0 octet),
-//!           ERREUR (démarrage refusé, fichiers inchangés, erreur reproductible),
-//!           DIVERGENT (démarrage Ok mais état différent) = NO GO.
+//! E9-H3 C2-T12-b: recovery after interruption of phase B of `finish_recovery`.
+//! Disposable WAL fixtures built by copying/truncating files (no real crash, no simulated fsync,
+//! no ENOSPC, no dm-error). The engine is not modified.
+//! Classes: EXACT (startup Ok, states == reference, 1 transition per job, 2nd restart = 0 bytes),
+//!          ERROR (startup refused, files unchanged, reproducible error),
+//!          DIVERGENT (startup Ok but different state) = NO GO.
 //! `cargo test --release -p solid-engine-server --test c2_t12b_partial_recovery_append -- --ignored --nocapture --test-threads=1`
 use solid_engine_core::config::{Config, Durability};
 use solid_engine_core::*;
@@ -71,12 +71,12 @@ fn wal_files(root: &Path, sh: usize) -> Vec<PathBuf> {
     v
 }
 
-/// Octets de tous les segments WAL d'un shard, pour comparer « inchangé ».
+/// Bytes of all WAL segments of a shard, to compare "unchanged".
 fn shard_bytes(root: &Path, sh: usize) -> Vec<Vec<u8>> {
     wal_files(root, sh).iter().map(|p| std::fs::read(p).unwrap()).collect()
 }
 
-/// (nombre de Retry, nombre de Dead, octets WAL) sur tous les shards.
+/// (number of Retry, number of Dead, WAL bytes) over all shards.
 fn count(root: &Path, shards: usize) -> (u64, u64, u64) {
     let (mut r, mut d, mut b) = (0, 0, 0);
     for sh in 0..shards {
@@ -125,7 +125,7 @@ fn states(c: &mut C, jobs: u128) -> Map {
     m
 }
 
-/// Segment contenant la phase B d'un shard : (chemin, offset de début de phase B, fins de records).
+/// Segment containing phase B of a shard: (path, start offset of phase B, record ends).
 fn phase_b(pre: &Path, post: &Path, sh: usize) -> (PathBuf, usize, Vec<usize>) {
     let last = wal_files(post, sh).pop().unwrap();
     let data = std::fs::read(&last).unwrap();
@@ -150,7 +150,7 @@ enum Class {
     Divergent(String),
 }
 
-/// Démarre sur `dir`, classe, puis vérifie le second redémarrage. `intact` : shards dont les fichiers doivent rester identiques.
+/// Starts on `dir`, classifies, then checks the second restart. `intact`: shards whose files must remain identical.
 fn verify(dir: &Path, shards: usize, jobs: u128, reference: &Map, expect_rd: (u64, u64), intact: &[(usize, Vec<Vec<u8>>)]) -> Class {
     let before: Vec<_> = (0..shards).map(|s| shard_bytes(dir, s)).collect();
     let (srv, mut c) = match start_dir(dir, shards) {
@@ -160,7 +160,7 @@ fn verify(dir: &Path, shards: usize, jobs: u128, reference: &Map, expect_rd: (u6
             if before != after {
                 return Class::Divergent("démarrage refusé mais fichiers modifiés".into());
             }
-            // reproductibilité
+            // reproducibility
             let again = start_dir(dir, shards).err().map(|e| e.to_string());
             if again.as_deref() != Some(&e.to_string()) {
                 return Class::Divergent(format!("erreur non reproductible : {e} / {again:?}"));
@@ -230,7 +230,7 @@ fn build(tag: &str, shards: usize, jobs: u128, rotate: Option<(u64, u64)>) -> Fi
     srv.shutdown();
     let pre = root.join("pre");
     copy_dir(&base, &pre);
-    // Récupération non perturbée = référence ; son WAL est la fixture « phase B complète ».
+    // Undisturbed recovery = reference; its WAL is the "complete phase B" fixture.
     let (srv, mut c) = start_dir(&base, shards).unwrap();
     let reference = states(&mut c, jobs);
     drop(c);
@@ -291,13 +291,13 @@ fn scenario(tag: &str, shards: usize, jobs: u128, rotate: Option<(u64, u64)>, ta
     let at = |d: &Path| d.join("data").join(format!("shard-{target}")).join(&seg_name);
     let rec_start = |k: usize| if k == 0 { start } else { ends[k - 1] };
 
-    // T12-b1 : interruption avant l'append (WAL = pre).
+    // T12-b1: interruption before the append (WAL = pre).
     let d = f.root.join("v-b1");
     let _ = std::fs::remove_dir_all(&d);
     copy_dir(&f.pre, &d);
     check(&f, tag, "b1  avant append (WAL=pre)", &d, usize::MAX, "EXACT", fails);
 
-    // T12-b2 : append partiel.
+    // T12-b2: partial append.
     let cuts: Vec<(String, usize, &str)> = vec![
         ("b2a coupe dans l'en-tête du 1er record (+10)".into(), rec_start(0) + 10, "EXACT"),
         ("b2b coupe dans le payload du 1er record (+34)".into(), rec_start(0) + 34, "EXACT"),
@@ -316,7 +316,7 @@ fn scenario(tag: &str, shards: usize, jobs: u128, rotate: Option<(u64, u64)>, ta
         check(&f, tag, &name, &d, target, exp, fails);
     }
 
-    // Corruptions : CRC du dernier record (fin de fichier = traitée comme queue incomplète), milieu de phase B, zéros.
+    // Corruptions: CRC of the last record (end of file = treated as incomplete tail), middle of phase B, zeros.
     let d = variant_dir(&f, "flip-last");
     let mut data = std::fs::read(at(&d)).unwrap();
     let l = data.len();
@@ -347,11 +347,11 @@ fn scenario(tag: &str, shards: usize, jobs: u128, rotate: Option<(u64, u64)>, ta
 #[ignore]
 fn c2_t12b_partial_recovery_append() {
     let mut fails = vec![];
-    // 1 shard, 400 jobs Claimed (360 Retry + 40 Dead).
+    // 1 shard, 400 Claimed jobs (360 Retry + 40 Dead).
     scenario("S1", 1, 400, None, 0, &mut fails);
-    // 1 shard, rotation fine : la phase B est dans un segment dédié (8 o d'en-tête de segment).
+    // 1 shard, fine rotation: phase B is in a dedicated segment (8 B segment header).
     scenario("R1", 1, 400, Some((4 * 1024, 8 * 1024)), 0, &mut fails);
-    // 4 shards, un seul shard (2) reçoit l'append partiel ; les autres doivent rester identiques.
+    // 4 shards, a single shard (2) receives the partial append; the others must remain identical.
     scenario("S4", 4, 2_000, None, 2, &mut fails);
     assert!(fails.is_empty(), "NO GO : récupération déclarée réussie avec divergence ou erreur non propre : {fails:?}");
 }

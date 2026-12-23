@@ -1,4 +1,4 @@
-//! C2-T20-C1c-V2-P : sémantique de `retain_generations=2` et progression sur 2-3 snapshots (stockage réel, moteur inchangé).
+//! C2-T20-C1c-V2-P: semantics of `retain_generations=2` and progression over 2-3 snapshots (real storage, engine unchanged).
 //! `cargo test --release -p solid-engine-server --test c2_t20c1c_v2p_generations -- --nocapture --test-threads=1`
 use solid_engine_core::config::Config;
 use solid_engine_core::shard::Shard;
@@ -58,7 +58,7 @@ fn fill(sh: &mut Shard, wal: &mut Wal, from: u128, n: u128) {
     wal.sync().unwrap();
 }
 
-/// Snapshot du moteur : renvoie (seq, octets WAL libérés) ou None si déjà couvert (même seq).
+/// Engine snapshot: returns (seq, WAL bytes freed) or None if already covered (same seq).
 fn snap(sh: &Shard, wal: &mut Wal, d: &Path) -> Option<(u64, u64)> {
     let before = wal_bytes(d);
     let state = sh.encode_snapshot();
@@ -80,8 +80,8 @@ fn recovered_last_seq(d: &Path) -> u64 {
     recover_shard_at(d, 0, cfg(), T0).unwrap().1.last_seq()
 }
 
-/// Trois snapshots successifs, même seq : le 2e et le 3e sont refusés par `snapshot_begin` (pas de nouvelle génération).
-/// Avec de nouveaux records, la frontière de suppression avance d'un snapshot à la fois (borne = snapshot précédent).
+/// Three successive snapshots, same seq: the 2nd and 3rd are refused by `snapshot_begin` (no new generation).
+/// With new records, the deletion boundary advances one snapshot at a time (bound = previous snapshot).
 #[test]
 fn v2p_same_seq_is_not_a_generation_and_boundary_advances_one_distinct_snapshot_at_a_time() {
     let t = Tmp::new("main");
@@ -99,7 +99,7 @@ fn v2p_same_seq_is_not_a_generation_and_boundary_advances_one_distinct_snapshot_
     assert!(s2 > s1);
     assert_eq!(f2, 0, "S2 : borne = S1, déjà purgée jusqu'à S1 → rien de nouveau");
 
-    // même seq : refus, aucun effet disque
+    // same seq: refused, no disk effect
     let (w0, n0) = (wal_bytes(&t.0), ls(&t.0, "snap-"));
     for k in 0..3 {
         assert!(snap(&sh, &mut wal, &t.0).is_none(), "re-snapshot au même seq #{k}");
@@ -107,7 +107,7 @@ fn v2p_same_seq_is_not_a_generation_and_boundary_advances_one_distinct_snapshot_
     assert_eq!((wal_bytes(&t.0), ls(&t.0, "snap-")), (w0, n0), "aucun effet disque");
     assert_eq!(ls(&t.0, "snap-").len(), 2, "exactement deux générations (S1, S2)");
 
-    // un seul record neuf permet S3 : borne = S2 → purge jusqu'à S2
+    // a single new record enables S3: bound = S2 → purge up to S2
     fill(&mut sh, &mut wal, 1000, 1);
     println!("reclaim_bound avant S3 = {:?}", wal.reclaim_bound());
     let (s3, f3) = snap(&sh, &mut wal, &t.0).unwrap();
@@ -115,7 +115,7 @@ fn v2p_same_seq_is_not_a_generation_and_boundary_advances_one_distinct_snapshot_
     assert!(s3 == s2 + 1 && f3 > 0, "S3 (1 record neuf) libère les segments couverts par S2");
     assert_eq!(ls(&t.0, "snap-").len(), 2, "générations S2, S3");
 
-    // redémarrage : sélection normale, puis repli sur S2 si S3 corrompu
+    // restart: normal selection, then fallback to S2 if S3 is corrupted
     let a = clone_dir(&t.0, "a");
     assert_eq!(recovered_last_seq(&a.0), s3);
     let b = clone_dir(&t.0, "b");
@@ -127,7 +127,7 @@ fn v2p_same_seq_is_not_a_generation_and_boundary_advances_one_distinct_snapshot_
     assert_eq!(recovered_last_seq(&b.0), s3, "repli sur S2 + WAL complet");
 }
 
-/// Zéro nouveau record : aucune séquence de snapshots ne peut libérer davantage après S2 (S3 est impossible).
+/// Zero new records: no snapshot sequence can free more after S2 (S3 is impossible).
 #[test]
 fn v2p_without_new_records_no_snapshot_sequence_frees_more() {
     let t = Tmp::new("zero");

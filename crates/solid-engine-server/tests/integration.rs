@@ -71,7 +71,7 @@ fn push_claim_ack_over_tcp_and_unix() {
         Response::Ack
     );
 
-    // Un ACK rejoué est rejeté.
+    // A replayed ACK is rejected.
     let Response::Error(e) = unix.call(&Request::AckJob(reservation(&job))).unwrap() else {
         panic!()
     };
@@ -209,7 +209,7 @@ fn lease_expiry_redelivers_and_fences_old_worker() {
     else {
         panic!()
     };
-    // Le worker 2 attend : l'expiration du bail réveille l'attente sans polling.
+    // Worker 2 waits: lease expiry wakes the wait without polling.
     let new = claim(&mut w2, 3_000).expect("redelivered after lease expiry");
     assert!(new.fencing_token > old.fencing_token);
     assert_eq!(new.attempts, 2);
@@ -289,7 +289,7 @@ fn invalid_frames_are_rejected() {
     raw.write_all(&[0xAB; 32]).unwrap();
     let mut buf = Vec::new();
     raw.set_read_timeout(Some(Duration::from_secs(2))).unwrap();
-    let _ = raw.read_to_end(&mut buf); // le serveur répond une erreur puis ferme
+    let _ = raw.read_to_end(&mut buf); // the server replies with an error then closes
 
     let mut c = Client::connect_tcp(&addr).unwrap();
     let Response::Error(e) = c
@@ -367,7 +367,7 @@ fn batch_claim_and_ack_check_each_reservation() {
     };
     assert!(none.is_empty());
 
-    // Un jeton de fencing faux est rejeté sans empêcher les autres ACK du lot.
+    // A wrong fencing token is rejected without preventing the other ACKs in the batch.
     let mut reservations: Vec<_> = first.iter().map(reservation).collect();
     reservations[1].fencing_token += 100;
     let Response::AckBatch(results) = c.call(&Request::AckBatch(reservations)).unwrap() else {
@@ -419,7 +419,7 @@ fn batch_claim_waits_for_first_job() {
 
 #[test]
 fn subscription_pushes_jobs_within_credits() {
-    // Hyperlane n'est pris en charge par le réacteur que dans le mode direct (Fusion).
+    // Hyperlane is only supported by the reactor in direct mode (Fusion).
     if std::env::var("SOLID_ENGINE_REACTORS").is_ok() && std::env::var("SOLID_ENGINE_REACTOR_DIRECT").is_err() {
         return;
     }
@@ -447,7 +447,7 @@ fn subscription_pushes_jobs_within_credits() {
     }
     assert_eq!(got.len(), 4);
 
-    // Crédits épuisés : rien de plus n'est poussé.
+    // Credits exhausted: nothing more is pushed.
     std::thread::sleep(Duration::from_millis(300));
     let Response::Stats(s) = producer
         .call(&Request::GetQueueStats {
@@ -502,7 +502,7 @@ fn subscription_delivers_every_large_job_across_coalesced_writes() {
 
 #[test]
 fn subscription_jobs_return_after_disconnect_lease_expiry() {
-    // Hyperlane n'est pris en charge par le réacteur que dans le mode direct (Fusion).
+    // Hyperlane is only supported by the reactor in direct mode (Fusion).
     if std::env::var("SOLID_ENGINE_REACTORS").is_ok() && std::env::var("SOLID_ENGINE_REACTOR_DIRECT").is_err() {
         return;
     }
@@ -557,7 +557,7 @@ fn push_batch_reports_each_job_and_replays_idempotently() {
         let o = r.as_ref().unwrap();
         assert_eq!((o.job_id, o.duplicate), (i as u128 + 1, false));
     }
-    // Un rejeu complet ne duplique rien.
+    // A full replay duplicates nothing.
     let Response::PushBatch(again) = c.call(&Request::PushBatch(jobs)).unwrap() else {
         panic!()
     };
@@ -670,7 +670,7 @@ fn acknowledged_batch_survives_restart_in_strict_mode() {
             panic!()
         };
         assert_eq!(jobs.len(), 3);
-        // La réponse n'arrive qu'après la durabilité : un ACK confirmé doit survivre au redémarrage.
+        // The response only arrives after durability: a confirmed ACK must survive the restart.
         let acks = jobs.iter().filter(|j| j.job_id != 3).map(reservation).collect();
         let Response::AckBatch(r) = c.call(&Request::AckBatch(acks)).unwrap() else { panic!() };
         assert!(r.iter().all(Option::is_none));

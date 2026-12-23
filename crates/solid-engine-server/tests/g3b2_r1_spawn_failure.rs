@@ -1,6 +1,6 @@
-//! D1354/D1355 : échec de `thread::spawn` pendant le démarrage (injection déterministe, feature `spawn-fault-injection`).
-//! Oracles observés hors du moteur : threads vivants du processus (comparés à la ligne de base), verrou du stockage, réouvertures.
-//! Un seul `#[test]` : les threads sont comptés pour le processus entier.
+//! D1354/D1355: `thread::spawn` failure during startup (deterministic injection, feature `spawn-fault-injection`).
+//! Oracles observed outside the engine: live threads of the process (compared to the baseline), storage lock, reopenings.
+//! A single `#[test]`: threads are counted for the whole process.
 #![cfg(feature = "spawn-fault-injection")]
 use solid_engine_core::config::{Config, Durability};
 use solid_engine_server::engine::set_spawn_fail_at;
@@ -43,12 +43,12 @@ fn spawn_failure_stops_started_shards_before_releasing_the_lock() {
     println!("SPAWN ligne de base threads={base}");
     let mut violations: Vec<String> = Vec::new();
     for dur in [Durability::Strict, Durability::Balanced, Durability::Memory] {
-        // « après 0 / 1 / 3 spawns réussis » : premier, deuxième et dernier des 4 shards
+        // "after 0 / 1 / 3 successful spawns": first, second and last of the 4 shards
         for fail_at in [0usize, 1, 3] {
             let r = root(&format!("{dur:?}-{fail_at}"));
             let w = format!("{dur:?} échec@{fail_at} ({fail_at} spawn(s) réussi(s))");
             if dur != Durability::Memory {
-                // stockage établi (ENGINE_GEN publié) : une réouverture normale doit ensuite être possible
+                // storage established (ENGINE_GEN published): a normal reopening must then be possible
                 Engine::start(cfg(&r, 4, dur)).expect("précondition : démarrage sain").shutdown();
             }
             let before = threads();
@@ -70,14 +70,14 @@ fn spawn_failure_stops_started_shards_before_releasing_the_lock() {
             if free && after > base && dur != Durability::Memory {
                 violations.push(format!("{w} : verrou acquérable alors que des threads de shard vivent (violation d'exclusivité)"));
             }
-            // réouverture après extinction (hook retiré)
+            // reopening after shutdown (hook removed)
             let again = Engine::start(cfg(&r, 4, dur));
             match &again {
                 Ok(_) => println!("SPAWN {w} : réouverture après extinction OK"),
                 Err(e) => println!("SPAWN {w} : réouverture refusée : {e}"),
             }
             if let Ok(e) = again {
-                // réouverture concurrente : refusée tant que l'instance vit (stockage durable)
+                // concurrent reopening: refused while the instance is alive (durable storage)
                 if dur != Durability::Memory && Engine::start(cfg(&r, 4, dur)).is_ok() {
                     violations.push(format!("{w} : réouverture concurrente acceptée"));
                 }

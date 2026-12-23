@@ -1,4 +1,4 @@
-//! C2.2 : borne en octets des réponses ClaimBatch / Dispatch. Faits imprimés `C22 <témoin> <clé>=<valeur>`.
+//! C2.2: byte bound on ClaimBatch / Dispatch responses. Facts printed as `C22 <witness> <key>=<value>`.
 
 use solid_engine_core::config::{Config, Durability};
 use solid_engine_core::*;
@@ -10,7 +10,7 @@ use std::path::{Path, PathBuf};
 
 type Client = Cli<std::net::TcpStream>;
 
-/// Depuis WD6, un état récupéré incompatible avec `max_payload_bytes` est refusé à l'ouverture.
+/// Since WD6, a recovered state incompatible with `max_payload_bytes` is refused at open.
 fn assert_refused_at_open(c: Config) {
     let e = Server::start(c).err().expect("ouverture refusée (WD6)");
     assert!(e.to_string().contains("recovered state incompatible with the current configuration"), "{e}");
@@ -98,7 +98,7 @@ fn t1_cost_matches_encoded_bytes() {
         assert_eq!(real, body_cost(&jobs));
         assert_eq!(d.len(), body_cost(&jobs));
     }
-    // Un seul Claim : 1 octet de discriminant + 48 + payload (hors ClaimBatch, non budgété).
+    // A single Claim: 1 discriminant byte + 48 + payload (excluding ClaimBatch, not budgeted).
     assert_eq!(Response::Claim(Some(job(10))).to_frame(msg::CLAIM_NEXT_JOB, 1).body.len(), 1 + 48 + 10);
     assert_eq!(claimed_job_cost(usize::MAX), None);
     assert_eq!(claimed_job_cost(usize::MAX - 48), Some(usize::MAX));
@@ -122,7 +122,7 @@ fn t2_exact_budget_minus_and_plus_one() {
             assert_eq!(got.len(), expect);
             assert!(body_cost(&got) <= cap);
             assert_eq!((st.ready as usize, st.claimed as usize), (3 - expect, expect));
-            // Réponses partielles successives : le reste est servi au tour suivant.
+            // Successive partial responses: the rest is served on the next turn.
             let mut total = got.len();
             while total < 3 {
                 let more = batch(&mut cl, 1, 10).unwrap();
@@ -159,7 +159,7 @@ fn t3_w6_replay_large_payloads() {
     s.shutdown();
 }
 
-/// Démarre avec une grande config, pousse, arrête ; le répertoire est ensuite rouvert avec une config étroite.
+/// Starts with a large config, pushes, stops; the directory is then reopened with a narrow config.
 fn seed(d: &Path, shards: usize, big_key: &[u8], small_key: &[u8]) {
     let s = Server::start(cfg(Some(d), shards, 4096, 8 << 20)).unwrap();
     let mut cl = conn(&s);
@@ -182,10 +182,10 @@ fn key_for(shard: usize, shards: usize) -> Vec<u8> {
 fn t4_first_job_too_large_single_shard() {
     let d = dir("t4");
     seed(&d, 1, b"", b"");
-    // Tête de file : le job de 3000 octets est arrivé en premier (même priorité).
-    // Depuis WD6, la configuration rétrécie est refusée à l'ouverture (le job de 3000 octets n'est ni perdu ni réservé).
+    // Queue head: the 3000-byte job arrived first (same priority).
+    // Since WD6, the narrowed configuration is refused at open (the 3000-byte job is neither lost nor reserved).
     assert_refused_at_open(cfg(Some(&d), 1, 100, 200));
-    // Élargie, la file progresse : le job n'a ni été perdu ni réservé.
+    // Once widened, the queue progresses: the job was neither lost nor reserved.
     let s = Server::start(cfg(Some(&d), 1, 4096, 8 << 20)).unwrap();
     let mut cl = conn(&s);
     let got = batch(&mut cl, 1, 10).unwrap();
@@ -199,7 +199,7 @@ fn t5_multishard_other_shards_progress() {
     let d = dir("t5");
     let (k0, k1) = (key_for(0, 2), key_for(1, 2));
     seed(&d, 2, &k0, &k1);
-    // Depuis WD6, la configuration rétrécie est refusée à l'ouverture : aucun shard ne démarre.
+    // Since WD6, the narrowed configuration is refused at open: no shard starts.
     assert_refused_at_open(cfg(Some(&d), 2, 100, 200));
 }
 
@@ -249,7 +249,7 @@ fn t7_dispatch_frames_within_budget_and_refusal() {
     if !dispatch_supported() {
         return;
     }
-    // Un seul job par trame : cap = 4 + 48 + 1000.
+    // A single job per frame: cap = 4 + 48 + 1000.
     let s = Server::start(cfg(None, 1, 1000, 1052)).unwrap();
     let mut p = conn(&s);
     for i in 1..=3u128 {
@@ -267,10 +267,10 @@ fn t7_dispatch_frames_within_budget_and_refusal() {
     out("t7", "dispatched", got);
     s.shutdown();
 
-    // Tête de file trop volumineuse, crédit disponible : rien n'est réservé.
+    // Queue head too large, credit available: nothing is reserved.
     let d = dir("t7");
     seed(&d, 1, b"", b"");
-    // Depuis WD6, la configuration rétrécie est refusée à l'ouverture : rien n'est réservé.
+    // Since WD6, the narrowed configuration is refused at open: nothing is reserved.
     assert_refused_at_open(cfg(Some(&d), 1, 100, 200));
 }
 

@@ -1,8 +1,8 @@
-//! E9-H3 C2-T10-c : modèle indépendant du financement « à la transition » (D7). Aucun code moteur utilisé.
-//! Tailles mesurées : push 63+len (95 pour 32 o), claim 60, retry 52, dead/ack/extend/cancel 44.
-//! Claim réserve 60 + 52 (crédit de lease, grandeur O). Expiration / nack / ack consomment ce crédit (O->W->P), surplus rendu.
-//! Push, claim, extend et cancel d'un job Ready sont refusés (Overloaded) avant toute mutation si la capacité manque.
-//! Contrôle négatif : `credit = false` (claim ne réserve que 60) doit être détecté comme dépassement de L.
+//! E9-H3 C2-T10-c: independent model of per-transition funding (D7). No engine code is used.
+//! Measured sizes: push 63+len (95 for 32 B), claim 60, retry 52, dead/ack/extend/cancel 44.
+//! Claim reserves 60 + 52 (lease credit, quantity O). Expiration / nack / ack consume this credit (O->W->P), surplus refunded.
+//! Push, claim, extend and cancel of a Ready job are refused (Overloaded) before any mutation if capacity is lacking.
+//! Negative control: `credit = false` (claim reserves only 60) must be detected as exceeding L.
 //! `cargo test --release -p solid-engine-server --test c2_t10c_funding_model -- --nocapture --test-threads=1`
 use std::sync::{Arc, Mutex};
 use std::thread;
@@ -72,7 +72,7 @@ impl Model {
     fn snapshot(&self) -> (u64, u64, u64, u64, Vec<Job>) {
         (self.p, self.w, self.o, self.r, self.jobs.clone())
     }
-    // Réservation atomique : rien ne change si elle échoue (I1).
+    // Atomic reservation: nothing changes if it fails (I1).
     fn reserve(&mut self, n: u64, shard: usize) -> Result<(), Overloaded> {
         if self.used() + n > self.l {
             self.refusals += 1;
@@ -83,7 +83,7 @@ impl Model {
         self.check();
         Ok(())
     }
-    // R -> W : used inchangé.
+    // R -> W: used unchanged.
     fn commit(&mut self, n: u64) {
         self.r -= n;
         self.w += n;
@@ -91,13 +91,13 @@ impl Model {
         self.check();
         assert_eq!(u, self.used());
     }
-    // R -> O : crédit de lease.
+    // R -> O: lease credit.
     fn deposit(&mut self, n: u64) {
         self.r -= n;
         self.o += n;
         self.check();
     }
-    // O -> W : used inchangé.
+    // O -> W: used unchanged.
     fn engage(&mut self, n: u64, shard: usize) {
         let before = self.used();
         self.w += n;
@@ -106,18 +106,18 @@ impl Model {
         let _ = shard;
         self.check();
     }
-    // W -> P : surplus (réservé - réel) rendu ; réel > réservé interdit.
+    // W -> P: surplus (reserved - actual) refunded; actual > reserved forbidden.
     fn written(&mut self, reserved: u64, real: u64, shard: usize) {
         assert!(real <= reserved, "réel > réservé");
         self.w -= reserved;
         self.p += real;
         self.log_bytes += real;
-        // La ventilation est un compteur modulaire : release_p d'un autre shard peut la vider avant ce retour de surplus.
+        // The breakdown is a modular counter: release_p from another shard may drain it before this surplus return.
         self.per_shard[shard] = self.per_shard[shard].wrapping_sub(reserved - real);
         self.surplus_released += reserved - real;
         self.check();
     }
-    // Écriture non financée (variante sans crédit) : impossible à refuser, donc compte en dépassement.
+    // Unfunded write (no-credit variant): cannot be refused, so it counts as an overrun.
     fn forced_write(&mut self, real: u64, shard: usize) {
         self.p += real;
         self.log_bytes += real;
@@ -126,7 +126,7 @@ impl Model {
     }
     fn release_p(&mut self, n: u64, shard_hint: usize) {
         let n = n.min(self.p);
-        // retire sur la ventilation d'un shard qui peut absorber
+        // withdraw from the breakdown of a shard that can absorb
         let mut left = n;
         let k = self.per_shard.len();
         for i in 0..k {
@@ -151,7 +151,7 @@ impl Model {
         let sh = self.jobs[id].shard;
         assert_eq!(self.jobs[id].st, St::Ready);
         let need = if self.credit_on { CLAIM + CREDIT } else { CLAIM };
-        self.reserve(need, sh)?; // avant toute mutation
+        self.reserve(need, sh)?; // before any mutation
         self.commit(CLAIM);
         self.written(CLAIM, CLAIM, sh);
         if self.credit_on {
@@ -165,20 +165,20 @@ impl Model {
         j.credit = if self.credit_on { CREDIT } else { 0 };
         Ok(())
     }
-    // Consomme le crédit d'une lease pour écrire `real` (expiration, nack, ack, cancel d'un Claimed).
+    // Consumes a lease's credit to write `real` (expiration, nack, ack, cancel of a Claimed job).
     fn consume_credit(&mut self, id: usize, real: u64) {
         let sh = self.jobs[id].shard;
         let c = self.jobs[id].credit;
         if c == 0 {
-            self.forced_write(real, sh); // variante sans crédit
+            self.forced_write(real, sh); // no-credit variant
         } else {
             assert!(real <= c);
             self.engage(c, sh);
             self.written(c, real, sh);
-            self.jobs[id].credit = 0; // une seule consommation
+            self.jobs[id].credit = 0; // single consumption
         }
     }
-    // Expiration autonome : jamais refusée.
+    // Autonomous expiration: never refused.
     fn expire(&mut self, id: usize) {
         if self.jobs[id].st != St::Claimed {
             return;
@@ -195,7 +195,7 @@ impl Model {
         self.jobs[id].st = St::Done;
         true
     }
-    // Extend : nouveau débit de 44, refusé avant mutation (lease et fencing inchangés).
+    // Extend: new debit of 44, refused before mutation (lease and fencing unchanged).
     fn extend(&mut self, id: usize) -> Result<(), Overloaded> {
         let sh = self.jobs[id].shard;
         assert_eq!(self.jobs[id].st, St::Claimed);
@@ -214,7 +214,7 @@ impl Model {
         self.jobs[id].st = St::Cancelled;
         Ok(())
     }
-    // Oracle indépendant au repos : P, O reconstruits depuis les jobs et le journal.
+    // Independent oracle at rest: P, O rebuilt from the jobs and the journal.
     fn oracle(&self) -> bool {
         let o: u64 = self.jobs.iter().filter(|j| j.st == St::Claimed).map(|j| j.credit).sum();
         self.w == 0 && self.r == 0 && self.o == o && self.p == self.log_bytes - self.released_p && self.used() == self.p + o
@@ -251,24 +251,24 @@ fn c2_t10c1_push_refused_no_mutation() {
 
 #[test]
 fn c2_t10c2_c3_claim_threshold_112() {
-    // L = 95 + 111 : claim refusé
+    // L = 95 + 111: claim refused
     let mut m = Model::new(PUSH + 111, 1, true);
     let id = m.push(0, 3).unwrap();
     let s = m.snapshot();
     assert_eq!(m.claim(id), Err(Overloaded));
     assert_eq!(s, m.snapshot());
     assert_eq!(m.jobs[id].st, St::Ready);
-    // L = 95 + 112 : claim accepté, used = L exactement
+    // L = 95 + 112: claim accepted, used = L exactly
     let mut m = Model::new(PUSH + 112, 1, true);
     let id = m.push(0, 3).unwrap();
     assert_eq!(m.claim(id), Ok(()));
     assert_eq!(m.used(), m.l);
     assert_eq!((m.o, m.jobs[id].credit), (52, 52));
-    // T10-c4 simple : expiration à saturation, financée
+    // T10-c4 simple: expiration at saturation, funded
     m.expire(id);
     assert_eq!(m.violations, 0);
     assert_eq!((m.jobs[id].st, m.o, m.used()), (St::Ready, 0, PUSH + CLAIM + RETRY));
-    // le job Ready ne porte aucun crédit : nouveau claim refusé (used = 207, besoin 112)
+    // the Ready job carries no credit: new claim refused (used = 207, need 112)
     assert_eq!(m.claim(id), Err(Overloaded));
     assert!(m.oracle());
     println!("C2T10c2/c3 : 111 o libres -> refus sans mutation ; 112 o -> admis (used = L) ; expiration à saturation financée (O 52->0, Retry 52), job Ready sans crédit, reclaim refusé : OK");
@@ -279,7 +279,7 @@ fn saturate(credit_on: bool, shards: usize) -> Model {
     for n in 0..60 {
         m.push(n % shards, 2).unwrap();
     }
-    // claim jusqu'au refus ; en variante sans crédit, la capacité n'est pas réservée
+    // claim until refusal; in the no-credit variant, capacity is not reserved
     for id in 0..m.jobs.len() {
         if m.claim(id).is_err() {
             break;
@@ -301,7 +301,7 @@ fn c2_t10c4_expiry_at_saturation_and_negative_control() {
     assert!(m.oracle());
     println!("C2T10c4 avec crédit : {claimed} Claimed à used={used_before}/{} ; {claimed} expirations autonomes toutes écrites, max used={} ≤ L, violations 0 : OK", m.l, m.max_used);
 
-    // contrôle négatif : sans la réservation de 52 o le même scénario dépasse L
+    // negative control: without the 52 B reservation the same scenario exceeds L
     let mut n = saturate(false, 1);
     for id in 0..n.jobs.len() {
         n.expire(id);
@@ -326,12 +326,12 @@ fn c2_t10c5_extend_until_cap() {
             }
         }
     }
-    // le crédit de lease reste intact même à capacité nulle
+    // the lease credit stays intact even at zero capacity
     assert_eq!(m.jobs[id].credit, 52);
     assert_eq!(m.o, 52);
     let free = m.l - m.used();
     assert!(free < EXTEND);
-    m.expire(id); // l'expiration reste financée
+    m.expire(id); // expiration stays funded
     assert_eq!(m.violations, 0);
     assert!(m.oracle());
     println!("C2T10c5 : {n} extends admis (44 o chacun), refus suivant sans mutation (échéance {}, fencing {} inchangés), crédit 52 conservé, libre={free} < 44, expiration ensuite financée : OK", m.jobs[id].deadline, m.jobs[id].fencing);
@@ -357,7 +357,7 @@ fn c2_t10c6_c7_cycles_and_dead() {
     let j = d.push(0, 1).unwrap();
     d.claim(j).unwrap();
     d.expire(j);
-    d.expire(j); // second appel : sans effet, pas de double libération
+    d.expire(j); // second call: no effect, no double release
     assert_eq!(d.jobs[j].st, St::Dead);
     assert_eq!(d.surplus_released, 8);
     assert_eq!((d.o, d.used()), (0, PUSH + CLAIM + DEAD));
@@ -408,7 +408,7 @@ fn c8(credit_on: bool) -> (u64, u64, u64, bool) {
                             let _ = g.cancel_ready(id);
                         }
                         (90..=99, _) => {
-                            // libération de P (compaction/snapshot) par blocs
+                            // release of P (compaction/snapshot) in blocks
                             let n = rnd(&mut seed) % 400;
                             g.release_p(n, s);
                         }
@@ -422,7 +422,7 @@ fn c8(credit_on: bool) -> (u64, u64, u64, bool) {
         h.join().unwrap();
     }
     let g = m.lock().unwrap();
-    // au repos : toutes les écritures finies
+    // at rest: all writes finished
     let oracle = g.oracle();
     (g.violations, g.max_used, g.refusals, oracle)
 }

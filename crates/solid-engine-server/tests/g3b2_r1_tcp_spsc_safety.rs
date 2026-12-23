@@ -1,5 +1,5 @@
-//! G3-b2-R1 / D1302 : AD4, AD5, saturation et extinction sur de vraies connexions TCP (Linux, réacteurs epoll).
-//! `G3B2_TCP_MODE=on` (défaut) : SPSC activé au démarrage ; `off` : MPSC seul (comparaison). Les points de blocage WAL sont globaux : tests sérialisés.
+//! G3-b2-R1 / D1302: AD4, AD5, saturation and shutdown over real TCP connections (Linux, epoll reactors).
+//! `G3B2_TCP_MODE=on` (default): SPSC enabled at startup; `off`: MPSC only (comparison). WAL blocking points are global: tests are serialized.
 #![cfg(target_os = "linux")]
 mod g3b2_tcp_common;
 use g3b2_tcp_common as c;
@@ -27,7 +27,7 @@ fn wait_blocked(shard: u16) {
         std::thread::sleep(Duration::from_millis(1));
     }
 }
-/// Fichiers réguliers du répertoire de données (segments WAL compris), récursivement.
+/// Regular files of the data directory (WAL segments included), recursively.
 fn wal_files(dir: &std::path::Path) -> Vec<std::path::PathBuf> {
     let mut out = Vec::new();
     let mut stack = vec![dir.to_path_buf()];
@@ -53,7 +53,7 @@ fn is_err(r: &Response) -> bool {
     matches!(r, Response::Error(_))
 }
 
-/// AD4 + AD5 pour un mode de durabilité ; le premier ClaimNextJob passe par SPSC lorsqu'il est activé.
+/// AD4 + AD5 for one durability mode; the first ClaimNextJob goes through SPSC when it is enabled.
 fn ad4_ad5(mode: Durability) {
     let durable = mode != Durability::Memory;
     let tag = format!("{mode:?}").to_lowercase();
@@ -90,16 +90,16 @@ fn ad4_ad5(mode: Durability) {
     let old = rsv(&j);
 
     if durable {
-        // D1413 : corrélation de l'identité exacte de la réservation autorisée avec son enregistrement WAL (job, réservation, fencing,
-        // échéance de bail). La présence dans les segments est établie par relecture binaire ; elle ne prouve pas à elle seule le fsync,
-        // établi par ailleurs par le silence client pendant la retenue (HOLD_SYNC) puis l'ordre application < autorisation < réception.
+        // D1413: correlation of the exact identity of the authorized reservation with its WAL record (job, reservation, fencing,
+        // lease deadline). Presence in the segments is established by binary re-read; it does not by itself prove the fsync,
+        // which is established separately by client silence during the hold (HOLD_SYNC) and then the order application < authorization < reception.
         let payload = solid_engine_core::record::Record::Claim { job_id: j.job_id, reservation_id: j.reservation_id, fencing_token: j.fencing_token, lease_deadline: j.lease_deadline }.encode_payload();
         let found = wal_files(&d).iter().filter(|f| std::fs::read(f).is_ok_and(|b| b.windows(payload.len()).any(|w| w == payload.as_slice()))).count();
         println!("AD4 {tag} WAL : enregistrement Claim exact (job={}, reservation={}, fencing={}, échéance={}) présent dans {found} segment(s)", j.job_id, j.reservation_id, j.fencing_token, j.lease_deadline);
         assert_eq!(found, 1, "AD4 {tag} : l'enregistrement de la réservation autorisée doit figurer exactement dans un segment WAL");
     }
     if !durable {
-        // Memory : contrat volatil intra-incarnation uniquement (aucune continuité inter-redémarrage garantie).
+        // Memory: volatile intra-incarnation contract only (no continuity guaranteed across restarts).
         assert!(matches!(cn.call(3, &Request::ExtendLease { reservation: old, lease_ms: 60_000 }).0, Response::ExtendLease { .. }));
         assert!(matches!(cn.call(4, &Request::AckJob(old)).0, Response::Ack));
         for (rid, r) in [(5, Request::AckJob(old)), (6, Request::NackJob { reservation: old, kind: NackKind::Retry { delay_ms: None } }), (7, Request::ExtendLease { reservation: old, lease_ms: 1 })] {
@@ -113,7 +113,7 @@ fn ad4_ad5(mode: Durability) {
     drop(cn);
     server.shutdown();
 
-    // AD5 : redémarrage normal ; l'ancienne réservation ne doit plus rien pouvoir muter.
+    // AD5: normal restart; the old reservation must no longer be able to mutate anything.
     let server = c::start(1, mode, Some(&d));
     let mut cn = c::Conn::new(&server);
     let view = |cn: &mut c::Conn, rid| match cn.call(rid, &Request::GetJob { job_id: job }).0 {
@@ -129,9 +129,9 @@ fn ad4_ad5(mode: Durability) {
         let (lane, mbx) = (ev(kind, job, t0, c::STAGE_PUB_LANE).len(), ev(kind, job, t0, c::STAGE_PUB_MAILBOX).len());
         assert_eq!((lane, mbx), if on() { (1, 0) } else { (0, 1) }, "AD5 {tag} : voie");
         assert_eq!(ev(kind, job, t0, c::STAGE_APPLY).len(), 1);
-        // AUTH autorise l'envoi de la réponse (ici : l'erreur) ; l'absence de mutation est vérifiée par la relecture du job.
+        // AUTH authorizes sending the response (here: the error); the absence of mutation is checked by re-reading the job.
         assert_eq!(ev(kind, job, t0, c::STAGE_AUTH).len(), 1);
-        // D1413 : état métier inchangé après CHAQUE ancienne opération (relecture immédiate, pas seulement à la fin).
+        // D1413: business state unchanged after EACH old operation (immediate re-read, not only at the end).
         assert_eq!(view(&mut cn, 20 + rid), before, "AD5 {tag} : l'ancienne opération {r:?} a muté l'état métier");
         println!("AD5 {tag} {r:?} -> {resp:?} (voie={}, t1={t1})", if on() { "SPSC" } else { "MPSC" });
     }
@@ -145,7 +145,7 @@ fn ad4_ad5(mode: Durability) {
     let _ = std::fs::remove_dir_all(&d);
 }
 
-/// AD4 : erreur de synchronisation pendant le retard d'un claim SPSC ; aucune réservation exploitable ne doit être rendue.
+/// AD4: sync error during the delay of an SPSC claim; no usable reservation must be returned.
 fn ad4_sync_error(mode: Durability) {
     let tag = format!("{mode:?}_sync_error").to_lowercase();
     let d = dir(&tag);
@@ -186,8 +186,8 @@ fn key_for(shard: usize, shards: usize, ch: u16) -> Vec<u8> {
     (0u32..).map(|i| i.to_le_bytes().to_vec()).find(|k| shard_for(ch, k, shards) == shard).unwrap()
 }
 
-/// D1390 : producteurs concurrents saturants sur le shard 0 retenu au fsync, avec un producteur indépendant sur le shard 1.
-/// La saturation de lane via TCP dépend de l'arrêt du thread de shard : la mesure rapporte honnêtement si elle a été atteinte.
+/// D1390: concurrent saturating producers on shard 0 held at fsync, with an independent producer on shard 1.
+/// Lane saturation over TCP depends on the shard thread being stopped: the measurement honestly reports whether it was reached.
 #[test]
 fn d1390_saturation_and_isolation() {
     let _g = c::serial();
@@ -271,8 +271,8 @@ fn d1390_saturation_and_isolation() {
     let _ = std::fs::remove_dir_all(&d);
 }
 
-/// D1463 (D1411/D1412) : saturation réelle d'une lane via TCP. Le consommateur du shard 0 est suspendu (hook de test) ;
-/// capacités nominales (256) et admission réseau (256 par connexion) inchangées.
+/// D1463 (D1411/D1412): real saturation of a lane over TCP. The shard 0 consumer is suspended (test hook);
+/// nominal capacities (256) and network admission (256 per connection) unchanged.
 #[test]
 fn d1463_real_lane_saturation_via_tcp() {
     let _g = c::serial();
@@ -283,7 +283,7 @@ fn d1463_real_lane_saturation_via_tcp() {
     let mut other = c::Conn::new(&server);
     h::events_clear();
     h::consumer_hold(0, true);
-    // Requête d'éveil : elle sort le shard de son attente ; le tour suivant se suspend au portail.
+    // Wake-up request: it takes the shard out of its wait; the next turn suspends at the gate.
     let (r, ..) = conns[0].call(1, &Request::PushJob(c::pr(900_000, ch, &k0)));
     assert!(matches!(r, Response::Push(_)));
     h::consumer_wait_held(0);
@@ -295,7 +295,7 @@ fn d1463_real_lane_saturation_via_tcp() {
             cn.send(100 + i as u64, &Request::PushJob(c::pr(id_of(p, i), ch, &k0)));
         }
     }
-    // Les refus (Overloaded) sont rendus pendant que le shard est suspendu ; les requêtes admises restent en attente.
+    // Refusals (Overloaded) are returned while the shard is suspended; admitted requests stay pending.
     let mut got: HashMap<u128, Response> = HashMap::new();
     for (p, cn) in conns.iter_mut().enumerate() {
         while let Some((rid, r, _)) = cn.recv(Duration::from_millis(400)) {
@@ -319,7 +319,7 @@ fn d1463_real_lane_saturation_via_tcp() {
         pub_lane as i64 - consumed as i64
     );
     if on() {
-        // Saturation démontrée : aucune consommation, occupation bornée par 2 lanes de 256, au moins un refus avant publication.
+        // Saturation demonstrated: no consumption, occupancy bounded by 2 lanes of 256, at least one refusal before publication.
         assert_eq!((consumed, applied), (0, 0), "consommateur réellement suspendu");
         assert!((256..=512).contains(&pub_lane), "occupation lane hors bornes nominales : {pub_lane}");
         assert!(full_ev >= 1 && full_ev as u64 == full1 - full0, "Full manifesté et cohérent avec le compteur");
@@ -349,7 +349,7 @@ fn d1463_real_lane_saturation_via_tcp() {
                 }
                 Some(Response::Error(e)) if e.code == ErrorCode::Overloaded => {
                     refused += 1;
-                    // Refus avant publication : ni publication (lane ou mailbox : pas de repli), ni application, ni job.
+                    // Refusal before publication: no publication (lane or mailbox: no fallback), no application, no job.
                     bad += (published != 0 || n(id, c::STAGE_APPLY) != 0) as u32;
                     let (g, ..) = other.call(7000 + refused as u64, &Request::GetJob { job_id: id });
                     bad += !matches!(g, Response::Error(ref e) if e.code == ErrorCode::NotFound) as u32;
@@ -361,7 +361,7 @@ fn d1463_real_lane_saturation_via_tcp() {
             }
         }
     }
-    // Reprise : une nouvelle requête est de nouveau publiée dans la lane et appliquée.
+    // Resume: a new request is published to the lane again and applied.
     let t1 = h::tick();
     let (r, ..) = conns[0].call(9000, &Request::PushJob(c::pr(950_000, ch, &k0)));
     assert!(matches!(r, Response::Push(_)), "reprise après libération : {r:?}");
@@ -377,13 +377,13 @@ fn d1463_real_lane_saturation_via_tcp() {
     server.shutdown();
 }
 
-/// D1391 : extinction du serveur avec des requêtes publiées et un writer retenu ; classement par relecture après redémarrage.
+/// D1391: server shutdown with published requests and a held writer; classification by re-read after restart.
 #[test]
 fn d1391_shutdown_with_published_requests() {
     shutdown_case(false);
 }
 
-/// D1465 : extinction avec des requêtes PUBLIÉES dans la lane mais NON APPLIQUÉES (consommateur suspendu, writer libre).
+/// D1465: shutdown with requests PUBLISHED to the lane but NOT APPLIED (consumer suspended, writer free).
 #[test]
 fn d1465_shutdown_with_published_not_applied() {
     shutdown_case(true);

@@ -1,4 +1,4 @@
-//! C2.4-b : `GetCapabilities` sur le réacteur epoll (Linux). Fichier séparé : `SOLID_ENGINE_REACTORS` est lu au démarrage.
+//! C2.4-b: `GetCapabilities` on the epoll reactor (Linux). Separate file: `SOLID_ENGINE_REACTORS` is read at startup.
 #![cfg(target_os = "linux")]
 use solid_engine_core::config::Config;
 use solid_engine_protocol::client::Client;

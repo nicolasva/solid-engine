@@ -1,7 +1,7 @@
-//! E9-H3 C2-T7 : ENOSPC réel sur un tmpfs jetable (conteneur Linux). Moteur non modifié, sans dm-error.
-//! REFUSE de s'exécuter hors d'un tmpfs de taille limitée : variable `SE_T7_DIR` obligatoire, type `tmpfs` et
-//! taille <= 64 MiB vérifiés avec `stat -f`. Résultats sur stdout uniquement (jamais écrits sur le volume saturé).
-//! Critère central : toute opération confirmée en strict est retrouvée après récupération.
+//! E9-H3 C2-T7: real ENOSPC on a disposable tmpfs (Linux container). Engine unmodified, no dm-error.
+//! REFUSES to run outside a size-limited tmpfs: `SE_T7_DIR` variable required, type `tmpfs` and
+//! size <= 64 MiB checked with `stat -f`. Results on stdout only (never written to the full volume).
+//! Central criterion: every operation confirmed in strict mode is found again after recovery.
 use solid_engine_core::config::{Config, Durability};
 use solid_engine_core::*;
 use solid_engine_protocol::client::Client;
@@ -165,7 +165,7 @@ fn listing(root: &Path, shards: usize) -> String {
     v.join(" ; ")
 }
 
-/// (réponses Job, NotFound, autres erreurs par code, non confirmées présentes)
+/// (Job responses, NotFound, other errors by code, unconfirmed ones present)
 struct Check {
     found: usize,
     not_found: usize,
@@ -239,7 +239,7 @@ fn run(base: &Path, c: &Case) -> std::result::Result<(), String> {
     let o = std::mem::take(&mut *out.lock().unwrap());
     let free_end = free_bytes(base);
     let w1 = wal_shape(&root, c.shards);
-    // État du serveur après fail-stop : lecture et écriture
+    // Server state after fail-stop: read and write
     let mut probe = Client::connect_tcp(addr).unwrap();
     let after_get = match probe.call(&Request::GetJob { job_id: o.confirmed.first().copied().unwrap_or(1) }) {
         Ok(Response::Error(e)) => format!("Error({:?})", e.code),
@@ -277,7 +277,7 @@ fn run(base: &Path, c: &Case) -> std::result::Result<(), String> {
         "C2T7 {:<6} WAL avant arrêt : segments={} octets={} records valides={} queue incomplète={} o segments en-tête seul={} courts={} ; après arrêt : octets={} ; shard après fail-stop : GetJob={after_get}, nouveau push={after_push}",
         c.name, w1.segs, w1.bytes, w1.records, w1.torn_bytes, w1.header_only_segments, w1.short_segments, w2.bytes
     );
-    // Redémarrages 1 et 2 sur le volume tel quel (saturé), puis après libération d'espace.
+    // Restarts 1 and 2 on the volume as-is (full), then after freeing space.
     let report = |label: &str, r: std::result::Result<Check, String>| match r {
         Ok(k) => {
             let w = wal_shape(&root, c.shards);
@@ -307,7 +307,7 @@ fn run(base: &Path, c: &Case) -> std::result::Result<(), String> {
         }
     }
     if !all_found {
-        // Libération d'espace par l'opérateur : ballast puis fichiers .tmp orphelins de snapshots.
+        // Operator frees space: ballast, then orphan snapshot .tmp files.
         let _ = std::fs::remove_file(base.join("ballast"));
         let mut freed = 0u64;
         for sh in 0..c.shards {
@@ -321,7 +321,7 @@ fn run(base: &Path, c: &Case) -> std::result::Result<(), String> {
         println!("C2T7 {:<6} espace libéré par l'opérateur : fichiers .tmp={freed} o", c.name);
         let r = verify(&root, c.shards, c.snap, &o);
         let _ = report("redémarrage après libération d'espace (snapshots actifs)", r);
-        // Intégrité des données seule : même volume, cadence de snapshot coupée par configuration.
+        // Data integrity only: same volume, snapshot cadence disabled by configuration.
         let r = verify(&root, c.shards, 0, &o);
         if let Some(k) = report("redémarrage, snapshots désactivés (intégrité)", r) {
             if k.found != o.confirmed.len() {
@@ -366,8 +366,8 @@ fn c2_t7_enospc() {
 }
 
 // ---------------------------------------------------------------------------------------------------------------
-// T7-H : cycle de vie de snapshot.tmp, seuil d'espace libre et redémarrage. Fixtures copiées depuis un second
-// tmpfs jetable (`SE_T7_KEEP`) ; le moteur n'est pas modifié.
+// T7-H: snapshot.tmp lifecycle, free-space threshold and restart. Fixtures copied from a second
+// disposable tmpfs (`SE_T7_KEEP`); the engine is not modified.
 // ---------------------------------------------------------------------------------------------------------------
 
 fn copy_dir(src: &Path, dst: &Path) {
@@ -405,7 +405,7 @@ fn state(base: &Path, root: &Path, shards: usize) -> String {
     format!("libre={} {}", free_bytes(base), v.join(" "))
 }
 
-/// Démarre, attend, interroge tous les jobs confirmés par shard, relève l'état des fichiers, arrête.
+/// Starts, waits, queries all confirmed jobs per shard, records file state, stops.
 fn start_probe(base: &Path, root: &Path, shards: usize, snap: u64, o: &Outcome, label: &str, name: &str) -> usize {
     let srv = match Server::start(cfg(root, shards, snap)) {
         Ok(s) => s,
@@ -416,7 +416,7 @@ fn start_probe(base: &Path, root: &Path, shards: usize, snap: u64, o: &Outcome, 
     };
     std::thread::sleep(std::time::Duration::from_millis(1500));
     let mut c: C = Client::connect_tcp(srv.tcp_addr().unwrap()).unwrap();
-    let mut per = vec![(0usize, 0usize, 0usize); shards]; // (trouvés, Internal, NotFound/autre)
+    let mut per = vec![(0usize, 0usize, 0usize); shards]; // (found, Internal, NotFound/other)
     for id in &o.confirmed {
         let sh = shard_for(1, &id.to_le_bytes(), shards);
         match c.call(&Request::GetJob { job_id: *id }) {
@@ -447,7 +447,7 @@ fn gen_fixture(base: &Path, keep: &Path, name: &str, shards: usize) -> Outcome {
     let root = base.join("gen");
     let _ = std::fs::remove_dir_all(&root);
     std::fs::create_dir_all(&root).unwrap();
-    ballast(base, 8 << 20); // même espace libre que le tmpfs de 8 MiB de T7
+    ballast(base, 8 << 20); // same free space as T7's 8 MiB tmpfs
     let srv = Server::start(cfg(&root, shards, 300)).unwrap();
     let out = Arc::new(Mutex::new(Outcome::default()));
     let addr = srv.tcp_addr().unwrap();
@@ -520,19 +520,19 @@ fn c2_t7h_snapshot_restart() {
             .map(|e| e.metadata().unwrap().len())
             .sum();
         println!("C2T7H {name:<4} fixture : snapshots={snap_total} o, .tmp={tmp_total} o");
-        // H1 : tel quel (volume saturé, .tmp présent), 3 redémarrages successifs, snapshots actifs.
+        // H1: as-is (full volume, .tmp present), 3 successive restarts, snapshots enabled.
         let root = prepare(&base, &keep, name, false, 0);
         println!("C2T7H {name:<4} H1 avant redémarrage : {}", state(&base, &root, shards));
         for n in 1..=3 {
             start_probe(&base, &root, shards, 300, &o, &format!("H1 redémarrage {n}"), name);
         }
-        // H3 : mêmes copies, snapshots désactivés ; puis .tmp retiré par l'opérateur à espace libre équivalent.
+        // H3: same copies, snapshots disabled; then .tmp removed by the operator at equivalent free space.
         let root = prepare(&base, &keep, name, false, 0);
         start_probe(&base, &root, shards, 0, &o, "H3 snapshots désactivés", name);
         let root = prepare(&base, &keep, name, true, tmp_total);
         println!("C2T7H {name:<4} H3 .tmp retiré (libre = celui que le moteur récupère) : {}", state(&base, &root, shards));
         start_probe(&base, &root, shards, 300, &o, "H3 .tmp retiré, snapshots actifs", name);
-        // H2 : balayage de l'espace libre au redémarrage (.tmp retiré), 1 redémarrage chacun puis un second.
+        // H2: free-space sweep at restart (.tmp removed), 1 restart each then a second one.
         let s = snap_total.max(1);
         for (lbl, t) in [
             ("0", 0u64),
@@ -559,7 +559,7 @@ fn c2_t7h_snapshot_restart() {
 }
 
 // ---------------------------------------------------------------------------------------------------------------
-// F8 : visibilité, disponibilité et cohérence après fail-stop (A/B : injection d'erreur fsync ; C-H : ENOSPC réel).
+// F8: visibility, availability and consistency after fail-stop (A/B: fsync error injection; C-H: real ENOSPC).
 // ---------------------------------------------------------------------------------------------------------------
 use solid_engine_protocol::{read_frame, write_frame};
 use solid_engine_storage::{HOLD_SYNC, INJECT_IO_ERROR, SYNC_BLOCKED};
@@ -616,7 +616,7 @@ fn matrix(tag: &str, c: &mut C, ids: &[(&str, u128)], new_id: u128) {
 }
 
 fn f8_ab(base: &Path) {
-    // A : fsync retenu puis libéré sans erreur ; B : fsync retenu puis échec injecté.
+    // A: fsync held then released without error; B: fsync held then injected failure.
     for (tag, fault) in [("A", false), ("B", true)] {
         let root = base.join(format!("f8{tag}"));
         let _ = std::fs::remove_dir_all(&root);
@@ -685,7 +685,7 @@ fn f8_enospc(base: &Path, keep: &Path) {
     let by_shard = |k: usize| o.confirmed.iter().copied().find(|i| shard_for(1, &i.to_le_bytes(), shards) == k).unwrap();
     let new_ids: Vec<u128> = (0..shards).map(|k| id_for_shard(k, shards, 50_000_000 + 1000 * k as u128)).collect();
 
-    // C/D/E/H : redémarrage à 0 octet libre, relevé par shard, chronologie des fichiers.
+    // C/D/E/H: restart at 0 bytes free, per-shard readout, file timeline.
     let root = prepare(base, keep, "F8", false, 0);
     println!("C2F8 C avant redémarrage : {} | {}", state(base, &root, shards), listing(&root, shards));
     let stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
@@ -707,7 +707,7 @@ fn f8_enospc(base: &Path, keep: &Path) {
         }
         println!("C2F8 D shard {k} Push({}) = {}", new_ids[k], show(&r));
     }
-    // F : libération d'espace sans redémarrage.
+    // F: space freed without restart.
     let _ = std::fs::remove_file(base.join("ballast"));
     println!("C2F8 F espace libéré sans redémarrage : libre={}", free_bytes(base));
     std::thread::sleep(Duration::from_millis(1000));
@@ -724,7 +724,7 @@ fn f8_enospc(base: &Path, keep: &Path) {
     }
     srv.shutdown();
     println!("C2F8 F après arrêt : {}", listing(&root, shards));
-    // Redémarrage avec espace : tout doit être retrouvé, dont les push acceptés par les shards sains.
+    // Restart with space: everything must be found, including pushes accepted by healthy shards.
     let srv = Server::start(cfg(&root, shards, 300)).expect("restart");
     std::thread::sleep(Duration::from_millis(1500));
     let mut c: C = Client::connect_tcp(srv.tcp_addr().unwrap()).unwrap();
@@ -742,7 +742,7 @@ fn f8_enospc(base: &Path, keep: &Path) {
     drop(c);
     srv.shutdown();
 
-    // G : redémarrages répétés sans espace.
+    // G: repeated restarts without space.
     let root = prepare(base, keep, "F8", false, 0);
     for n in 1..=3 {
         start_probe(base, &root, shards, 300, &o, &format!("G redémarrage {n}"), "F8");
@@ -764,8 +764,8 @@ fn c2_f8_failstop() {
     assert!(f.is_empty(), "BLOQUANT {f:?}");
 }
 
-// F8-H : confinement d'un shard en échec. shard-0 est un lien symbolique vers un petit tmpfs
-// distinct (SE_ISO_SMALL) ; les autres shards restent sur SE_T7_DIR (espace libre).
+// F8-H: containment of a failing shard. shard-0 is a symlink to a small separate
+// tmpfs (SE_ISO_SMALL); the other shards stay on SE_T7_DIR (free space).
 fn is_job(s: &str) -> bool {
     s.starts_with("Job(")
 }
@@ -830,7 +830,7 @@ fn c2_f8h_isolation() {
     println!("C2F8H Claim (shard sain attendu) : {}", show(&c.call(&Request::ClaimNextJob { channel_id: 1, lease_ms: 30_000, wait_ms: 0 })));
     srv.shutdown();
 
-    // I4 : réparation de shard-0 (espace libéré) ; un redémarrage complet est nécessaire (le fail-stop est collant).
+    // I4: repair of shard-0 (space freed); a full restart is required (fail-stop is sticky).
     for e in std::fs::read_dir(small.join("shard-0")).unwrap() {
         let p = e.unwrap().path();
         if p.extension().is_some_and(|x| x == "tmp") {
@@ -852,7 +852,7 @@ fn c2_f8h_isolation() {
     assert!(bad.is_empty(), "INVARIANTS VIOLÉS : {bad:?}");
 }
 
-// Montage : les shards listés dans `bad` pointent vers un tmpfs distinct (un par shard) qu'on peut saturer.
+// Mount: the shards listed in `bad` point to a separate tmpfs (one per shard) that can be filled up.
 fn iso_start(base: &Path, smalls: &[(usize, PathBuf)], shards: usize) -> (PathBuf, Server) {
     let root = base.join("iso2");
     let _ = std::fs::remove_dir_all(&root);
@@ -884,7 +884,7 @@ fn saturate(c: &mut C, k: usize, shards: usize, from: u128) -> usize {
     }
 }
 
-// Test A : défaillances successives s0 puis s2.
+// Test A: successive failures s0 then s2.
 #[test]
 #[ignore]
 fn c2_f8h_successive_failures() {
@@ -933,7 +933,7 @@ fn c2_f8h_successive_failures() {
     assert!(bad.is_empty(), "INVARIANTS VIOLÉS : {bad:?}");
 }
 
-// Test B : annulations concurrentes du même job pendant que s0 est en échec.
+// Test B: concurrent cancellations of the same job while s0 is failing.
 #[test]
 #[ignore]
 fn c2_f8h_concurrent_cancel() {
@@ -957,7 +957,7 @@ fn c2_f8h_concurrent_cancel() {
     std::thread::sleep(Duration::from_millis(500));
     let mut bad: Vec<String> = Vec::new();
     let mut outcomes = std::collections::BTreeMap::<String, u32>::new();
-    // Une moitié des jobs de s3 est annulée par deux clients simultanés ; les autres restent intacts.
+    // Half of s3's jobs are cancelled by two simultaneous clients; the others remain intact.
     let targets: Vec<u128> = ids.iter().filter(|(k, _)| *k == 3).map(|(_, id)| *id).step_by(2).collect();
     for id in &targets {
         let barrier = Arc::new(std::sync::Barrier::new(2));
@@ -1003,8 +1003,8 @@ fn c2_f8h_concurrent_cancel() {
     assert!(bad.is_empty(), "INVARIANTS VIOLÉS : {:?}", &bad[..bad.len().min(5)]);
 }
 
-// F8-I1..I4 (modèle mémoire, sans réseau) : ce que fait un Shard quand on continue à lui appliquer des
-// Claim + tick sans que rien ne soit journalisé (ce que fait apply_cmd après fail-stop). Aucun disque.
+// F8-I1..I4 (memory model, no network): what a Shard does when Claim + tick keep being applied to it
+// with nothing being journaled (what apply_cmd does after fail-stop). No disk.
 #[test]
 fn c2_f8i_memory_model_claims_without_delivery() {
     use solid_engine_core::shard::Shard;
@@ -1017,7 +1017,7 @@ fn c2_f8i_memory_model_claims_without_delivery() {
         let mut cycles = 0;
         loop {
             now += 1;
-            // Le résultat est jeté : le client n'a jamais le job (réponse Internal).
+            // The result is discarded: the client never gets the job (Internal response).
             let claimed = s.claim(1, 100, now).unwrap();
             if claimed.is_none() {
                 now += 3_600_000;
@@ -1049,7 +1049,7 @@ fn st(g: &str) -> String {
     }
 }
 
-// F8-I (serveur, tmpfs) : mutations appliquées à un shard en fail-stop, puis état après redémarrage.
+// F8-I (server, tmpfs): mutations applied to a fail-stopped shard, then state after restart.
 #[test]
 #[ignore]
 fn c2_f8i_mutations_after_failstop() {
@@ -1074,7 +1074,7 @@ fn c2_f8i_mutations_after_failstop() {
     for id in &b_ids {
         assert!(pushm(&mut c, *id, 5), "push B");
     }
-    // C : un job de s0 réservé durablement AVANT la panne, bail long.
+    // C: an s0 job durably reserved BEFORE the failure, long lease.
     let mut held = None;
     for _ in 0..50 {
         if let Ok(Response::Claim(Some(j))) = c.call(&Request::ClaimNextJob { channel_id: 1, lease_ms: 600_000, wait_ms: 0 }) {
@@ -1086,7 +1086,7 @@ fn c2_f8i_mutations_after_failstop() {
     }
     let held = held.expect("aucun job de s0 réservé");
     println!("C2F8I C réservé avant panne : job {} (shard 0), attempts {}", held.job_id, held.attempts);
-    // Panne : on remplit s0.
+    // Failure: fill s0.
     let mut s_ids = Vec::new();
     let mut next = 1_000_000u128;
     loop {
@@ -1101,16 +1101,16 @@ fn c2_f8i_mutations_after_failstop() {
     std::thread::sleep(Duration::from_millis(400));
     println!("C2F8I panne de s0 après {} pushes de remplissage ; libre = {} o", s_ids.len(), free_bytes(&small));
 
-    // I5 : push après panne.
+    // I5: push after failure.
     let p0 = id_for_shard(0, shards, 9_000_000);
     let p1 = id_for_shard(1, shards, 9_000_000);
     let r0 = pushm(&mut c, p0, 1);
     let r1 = pushm(&mut c, p1, 5);
     println!("C2F8I I5 push après panne : s0 accepté={r0} (Internal attendu), s1 accepté={r1}");
-    // I6 : ack du job réservé avant la panne.
+    // I6: ack of the job reserved before the failure.
     let ack = show(&c.call(&Request::AckJob(Reservation { job_id: held.job_id, reservation_id: held.reservation_id, fencing_token: held.fencing_token })));
     println!("C2F8I I6 ack après panne : {ack}");
-    // I1/I2/I8 : tempête de Claim, bail court.
+    // I1/I2/I8: Claim storm, short lease.
     let (mut got_b, mut got_a, mut none, mut internal) = (0, 0, 0, 0);
     for n_call in 0..400 {
         match c.call(&Request::ClaimNextJob { channel_id: 1, lease_ms: 100, wait_ms: 0 }) {
@@ -1132,7 +1132,7 @@ fn c2_f8i_mutations_after_failstop() {
     std::thread::sleep(Duration::from_millis(500));
     srv.shutdown();
 
-    // I7 : redémarrage après libération d'espace.
+    // I7: restart after space is freed.
     let _ = std::fs::remove_file(small.join("ballast"));
     for e in std::fs::read_dir(small.join("shard-0")).unwrap() {
         let p = e.unwrap().path();
@@ -1163,8 +1163,8 @@ fn c2_f8i_mutations_after_failstop() {
     let _ = std::fs::remove_dir_all(small.join("shard-0"));
 }
 
-// C2-R (préparation, moteur inchangé) : ClaimNextJob / ClaimBatch avec s0 en fail-stop.
-// Échoue volontairement tant que l'agrégation des 5 sites n'est pas corrigée (phase 2).
+// C2-R (preparation, engine unchanged): ClaimNextJob / ClaimBatch with s0 in fail-stop.
+// Deliberately fails until the aggregation at the 5 sites is fixed (phase 2).
 #[test]
 #[ignore]
 fn c2_r_claim_routing_with_failed_shard() {
@@ -1185,7 +1185,7 @@ fn c2_r_claim_routing_with_failed_shard() {
         _ => "autre",
     };
 
-    // Phase 1 (C4/C9) : seuls les jobs de s0 existent (tous inaccessibles) -> jamais « aucun job » ; jamais un job de s0.
+    // Phase 1 (C4/C9): only s0's jobs exist (all inaccessible) -> never "no job"; never an s0 job.
     let mut p1 = std::collections::BTreeMap::<&str, u32>::new();
     for _ in 0..40 {
         let r = claim(&mut c);
@@ -1196,7 +1196,7 @@ fn c2_r_claim_routing_with_failed_shard() {
     }
     println!("C2R phase 1 (s0 KO, autres vides), 40 ClaimNextJob : {p1:?}");
 
-    // Phase 2 (C1) : 10 jobs sur chacun de s1..s3.
+    // Phase 2 (C1): 10 jobs on each of s1..s3.
     let healthy: Vec<u128> = (1..shards).flat_map(|k| (0..10).map(move |i| id_for_shard(k, shards, 5_000 + 1_000 * k as u128 + 10 * i))).collect();
     for id in &healthy {
         assert!(push_ok(&mut c, *id), "push sain refusé");
@@ -1213,7 +1213,7 @@ fn c2_r_claim_routing_with_failed_shard() {
     }
     println!("C2R phase 2 (s0 KO, s1..s3 ont 30 jobs), 30 ClaimNextJob : {p2:?} (s0 avait {n} jobs)");
 
-    // ClaimBatch (C6/C7) : la phase 2 a épuisé les jobs sains ; on en ajoute 20 avant le lot.
+    // ClaimBatch (C6/C7): phase 2 exhausted the healthy jobs; add 20 before the batch.
     for k in 1..shards {
         for i in 0..7 {
             assert!(push_ok(&mut c, id_for_shard(k, shards, 8_000_000 + 1_000 * k as u128 + 10 * i)));
@@ -1237,7 +1237,7 @@ fn c2_r_claim_routing_with_failed_shard() {
     assert!(batch_ok, "ClaimBatch : jobs sains non rendus ({batch})");
 }
 
-// ---- C2-R : matrice complète au niveau Engine (les 5 chemins synchrones publics) ----
+// ---- C2-R: full matrix at Engine level (the 5 public synchronous paths) ----
 use solid_engine_server::Engine;
 
 type Got = std::result::Result<(usize, Vec<u128>), ErrorCode>;
@@ -1326,7 +1326,7 @@ fn tally(t: &mut Tally, g: Got, seen: &mut std::collections::HashSet<u128>, dup:
     }
 }
 
-// C2-R complet : s0 en fail-stop, s1..s3 sains. Échoue volontairement sur S2 avant correctif.
+// Full C2-R: s0 in fail-stop, s1..s3 healthy. Deliberately fails on S2 before the fix.
 #[test]
 #[ignore]
 fn c2_r_matrix_with_failed_shard() {
@@ -1338,7 +1338,7 @@ fn c2_r_matrix_with_failed_shard() {
     ballast(&small, 40_000);
     let mut failures: Vec<String> = Vec::new();
 
-    // Réservations obtenues AVANT la panne : r0 sur s0, r1 sur s1.
+    // Reservations obtained BEFORE the failure: r0 on s0, r1 on s1.
     let (p0, p1) = (id_for_shard(0, shards, 500), id_for_shard(1, shards, 600));
     e.push(preq(p0, 100)).unwrap();
     let r0 = e.try_claim(1, 600_000).unwrap().expect("claim s0");
@@ -1349,7 +1349,7 @@ fn c2_r_matrix_with_failed_shard() {
     std::thread::sleep(Duration::from_millis(400));
     println!("C2R matrice : s0 saturé après {n} pushes");
 
-    // S5 : ack/fencing après panne.
+    // S5: ack/fencing after failure.
         let a1 = e.ack(Reservation { job_id: r1.job_id, reservation_id: r1.reservation_id, fencing_token: r1.fencing_token });
     let a1b = e.ack(Reservation { job_id: r1.job_id, reservation_id: r1.reservation_id, fencing_token: r1.fencing_token });
     let a0 = e.ack(Reservation { job_id: r0.job_id, reservation_id: r0.reservation_id, fencing_token: r0.fencing_token });
@@ -1361,7 +1361,7 @@ fn c2_r_matrix_with_failed_shard() {
         failures.push("S5 : second ack accepté".into());
     }
 
-    // S1 (C4) : s1..s3 vides -> toujours Internal, jamais « aucun job ».
+    // S1 (C4): s1..s3 empty -> always Internal, never "no job".
     for (name, f) in sites(16) {
         let (mut t, mut seen, mut dup) = (Tally::default(), std::collections::HashSet::new(), 0);
         for _ in 0..20 {
@@ -1373,7 +1373,7 @@ fn c2_r_matrix_with_failed_shard() {
         }
     }
 
-    // S2 (C1/C6) : s1..s3 ont des jobs ; s0 KO. Aucun Internal attendu après correctif.
+    // S2 (C1/C6): s1..s3 have jobs; s0 down. No Internal expected after the fix.
     let mut pushed = Vec::new();
     let (mut delivered, mut next) = (0usize, 100_000u128);
     for (name, f) in sites(16) {
@@ -1396,14 +1396,14 @@ fn c2_r_matrix_with_failed_shard() {
             failures.push(format!("S2 {name} : job de s0 livré"));
         }
     }
-    // Invariant : tout job passé à Claimed sur un shard sain a été livré (aucun job réservé puis perdu).
+    // Invariant: every job moved to Claimed on a healthy shard was delivered (no job reserved then lost).
     let claimed = pushed.iter().filter(|id| matches!(e.get(**id), Ok(v) if v.state == JobState::Claimed)).count();
     println!("C2R S2 invariant : livrés={delivered} Claimed sur shards sains={claimed}");
     if claimed != delivered {
         failures.push(format!("S2 invariant : livrés {delivered} != Claimed {claimed}"));
     }
 
-    // S4 : Overloaded (shard s1 inondé, mailbox=2) mêlé à Internal (s0) ; caractérisation, sans assertion.
+    // S4: Overloaded (shard s1 flooded, mailbox=2) mixed with Internal (s0); characterization, no assertion.
     let stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
     let mut flood = Vec::new();
     for t in 0..6u128 {
@@ -1443,7 +1443,7 @@ fn c2_r_matrix_with_failed_shard() {
     assert!(failures.is_empty(), "C2-R : {} écarts :\n{}", failures.len(), failures.join("\n"));
 }
 
-// C9 : tous les shards en fail-stop -> jamais « aucun job », jamais de job.
+// C9: all shards in fail-stop -> never "no job", never a job.
 #[test]
 #[ignore]
 fn c2_r_all_shards_failed() {
@@ -1477,7 +1477,7 @@ fn c2_r_all_shards_failed() {
     assert!(bad.is_empty(), "C9 : {bad:?}");
 }
 
-// ---- C8 déterministe : Overloaded (fsync du shard retenu + mailbox pleine) contre Internal (ENOSPC) ----
+// ---- Deterministic C8: Overloaded (shard fsync held + full mailbox) versus Internal (ENOSPC) ----
 fn async_site(start: usize) -> Box<dyn Fn(&Arc<Engine>) -> Got> {
     Box::new(move |e: &Arc<Engine>| {
         let (tx, rx) = std::sync::mpsc::channel();
@@ -1527,7 +1527,7 @@ fn phase(label: &str, prep: Option<usize>, want: &dyn Fn(&Tally) -> bool, why: &
 
 const N: u32 = 8;
 
-// Internal seul : s0 en ENOSPC, s1 sain.
+// Internal only: s0 in ENOSPC, s1 healthy.
 #[test]
 #[ignore]
 fn c2_r_c8_internal() {
@@ -1553,7 +1553,7 @@ fn dir_bytes(d: &Path) -> u64 {
     std::fs::read_dir(d).map(|r| r.filter_map(|e| e.ok()).filter_map(|e| e.metadata().ok()).filter(|m| m.is_file()).map(|m| m.len()).sum()).unwrap_or(0)
 }
 
-// Les lectures (Get -> Internal après panne) réveillent la boucle du shard sans la muter, ce qui force l'affichage de mem_stats.
+// Reads (Get -> Internal after failure) wake the shard loop without mutating it, which forces mem_stats to be printed.
 fn settle(c: &mut C, id: u128, ms: u64) {
     let end = Instant::now() + Duration::from_millis(ms);
     while Instant::now() < end {
@@ -1562,9 +1562,9 @@ fn settle(c: &mut C, id: u128, ms: u64) {
     }
 }
 
-// C2-F (caractérisation, moteur inchangé) : transitions déclenchées par le temps (tick) et par des commandes
-// après fail-stop de s0. Observation indépendante : lignes `mem_stats shard=0` (SOLID_ENGINE_MEM_STATS=1,
-// SOLID_ENGINE_MEM_STATS_MS=100) et taille des fichiers du shard ; filtrer la sortie sur `C2FF|mem_stats shard=0`.
+// C2-F (characterization, engine unchanged): transitions triggered by time (tick) and by commands
+// after fail-stop of s0. Independent observation: `mem_stats shard=0` lines (SOLID_ENGINE_MEM_STATS=1,
+// SOLID_ENGINE_MEM_STATS_MS=100) and shard file sizes; filter the output on `C2FF|mem_stats shard=0`.
 #[test]
 #[ignore]
 fn c2_ff_tick_after_failstop() {
@@ -1661,10 +1661,10 @@ fn is_internal(r: &std::result::Result<Response, impl std::fmt::Debug>) -> bool 
     matches!(r, Ok(Response::Error(e)) if e.code == ErrorCode::Internal)
 }
 
-// C2-F (non-régression, F1-F10) : commandes, tick et timers après fail-stop de s0.
-// Réponses et CPU vérifiés ici ; l'immobilité de l'état (done_entries/active_jobs de s0) l'est par
-// files/c2fg_check.py sur les lignes mem_stats/mem_report (SOLID_ENGINE_MEM_STATS=1, _MS=100) et les marqueurs `C2FG`.
-// SE_FG_SHARDS=1|2 (défaut 2) ; mode direct : SOLID_ENGINE_REACTORS=<shards> SOLID_ENGINE_REACTOR_DIRECT=1.
+// C2-F (non-regression, F1-F10): commands, tick and timers after fail-stop of s0.
+// Responses and CPU are checked here; state immobility (done_entries/active_jobs of s0) is checked by
+// files/c2fg_check.py on the mem_stats/mem_report lines (SOLID_ENGINE_MEM_STATS=1, _MS=100) and the `C2FG` markers.
+// SE_FG_SHARDS=1|2 (default 2); direct mode: SOLID_ENGINE_REACTORS=<shards> SOLID_ENGINE_REACTOR_DIRECT=1.
 #[test]
 #[ignore]
 fn c2_fg_after_failstop() {
@@ -1700,7 +1700,7 @@ fn c2_fg_after_failstop() {
     }
     let longs: Vec<ClaimedJob> = held.iter().filter(|(_, l)| *l == 600_000).map(|(j, _)| j.clone()).collect();
     let res = |j: &ClaimedJob| Reservation { job_id: j.job_id, reservation_id: j.reservation_id, fencing_token: j.fencing_token };
-    // Jobs prêts sains sur s1 : doivent rester servis malgré la panne de s0 (garantie C2-R).
+    // Healthy ready jobs on s1: must remain served despite s0's failure (C2-R guarantee).
     let mut s1_ids = Vec::new();
     if shards > 1 {
         for i in 0..60 {
@@ -1734,7 +1734,7 @@ fn c2_fg_after_failstop() {
     println!("C2FG DETECT wal_bytes={wal0}");
     settle(&mut c, probe, 400);
 
-    // F3-F7 : commandes directes sur s0 avant expiration des baux courts.
+    // F3-F7: direct commands on s0 before the short leases expire.
     let r = c.call(&Request::ExtendLease { reservation: res(&longs[2]), lease_ms: 700_000 });
     expect("F5 extend", is_internal(&r), show(&r));
     let r = c.call(&Request::AckJob(res(&longs[0])));
@@ -1768,7 +1768,7 @@ fn c2_fg_after_failstop() {
                 _ => other += 1,
             }
         }
-        // H4 : jobs de s1 à l'état Claimed (lecture saine) comparés aux jobs livrés au client.
+        // H4: s1 jobs in Claimed state (healthy read) compared to the jobs delivered to the client.
         let claimed_s1 = s1_ids.iter().filter(|id| get(&mut c, **id).contains("Claimed")).count();
         println!("C2FG F6 détail claims : servis={served} (appels {served_at:?}) Internal={internal} vide={empty} autre={other} ; Claimed sur s1={claimed_s1} livrés={}", delivered.len());
         expect("F6 claim (disponibilité C2-R)", served == 30 && from_s0 == 0, format!("30 claims -> {served} servis, {from_s0} issus de s0"));
@@ -1785,7 +1785,7 @@ fn c2_fg_after_failstop() {
     expect("F6 stats", is_internal(&r), show(&r));
     println!("C2FG MUTATIONS_FAITES");
 
-    // F9 : 50 pushes pipelinés sur s0 ; tous doivent recevoir une réponse (aucune commande suspendue).
+    // F9: 50 pipelined pushes on s0; all must receive a response (no command left hanging).
     let mut w = TcpStream::connect(addr).unwrap();
     for k in 0..50u64 {
         let id = id_for_shard(0, shards, 8_000_000 + 10 * k as u128);
@@ -1803,13 +1803,13 @@ fn c2_fg_after_failstop() {
     }
     expect("F9 callbacks", got == 50 && int == 50, format!("{got}/50 réponses, {int} Internal"));
 
-    // F1/F2 : baux courts et échéance planifiée dépassés ; lectures qui réveillent la boucle.
+    // F1/F2: short leases and scheduled deadline passed; reads that wake the loop.
     println!("C2FG ATTENTE_EXPIRATION");
     settle(&mut c, probe, 4_500);
     println!("C2FG EXPIRATION_FAITE wal_bytes={}", dir_bytes(&small.join("shard-0")));
     expect("F1 WAL inchangé", dir_bytes(&small.join("shard-0")) == wal0, format!("{} o (baseline {wal0})", dir_bytes(&small.join("shard-0"))));
 
-    // F8 : sans trafic, échéances déjà dépassées ; le CPU du processus doit rester faible.
+    // F8: no traffic, deadlines already passed; the process CPU must stay low.
     let (t0, c0) = (Instant::now(), cpu_ms());
     std::thread::sleep(Duration::from_secs(3));
     let used = cpu_ms() - c0;
@@ -1819,7 +1819,7 @@ fn c2_fg_after_failstop() {
     drop((w, c));
     srv.shutdown();
 
-    // F10 : redémarrage ; rien de ce qui a été refusé ne doit être durable.
+    // F10: restart; nothing that was refused must be durable.
     let _ = std::fs::remove_file(small.join("ballast"));
     for e in std::fs::read_dir(small.join("shard-0")).unwrap() {
         let p = e.unwrap().path();

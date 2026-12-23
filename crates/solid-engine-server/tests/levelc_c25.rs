@@ -1,6 +1,6 @@
-//! Niveau C — C-2.5, phase de confirmation (aucune correction du moteur) : témoins E-3, E-4, ENOSPC/EIO.
+//! Level C — C-2.5, confirmation phase (no engine fix): witnesses E-3, E-4, ENOSPC/EIO.
 //! `cargo test -p solid-engine-server --features levelc-fault,snapshot-fault-injection --test levelc_c25 -- --test-threads=1 --nocapture`
-//! Oracles : réponses client, tailles de fichiers WAL réelles, compteurs du contrôleur (secondaires).
+//! Oracles: client responses, actual WAL file sizes, controller counters (secondary).
 use solid_engine_core::capacity::{push_cost, CapacityController, Credit};
 use solid_engine_core::config::{Config, Durability};
 use solid_engine_core::shard::Shard;
@@ -88,7 +88,7 @@ fn sleep(ms: u64) {
     std::thread::sleep(Duration::from_millis(ms));
 }
 
-/// E-3 : le writer du shard B meurt alors que B détient du pending ; un refus sur A est-il jugé « récupérable » ?
+/// E-3: shard B's writer dies while B holds pending; is a refusal on A judged "recoverable"?
 fn e3(pressure: bool) {
     let _g = EnvGuard;
     set_env(pressure);
@@ -111,7 +111,7 @@ fn e3(pressure: bool) {
     }
     sleep(400);
     assert!(seen, "B doit détenir du pending");
-    // Précondition du snapshot sous pression : A doit porter un record neuf (sinon `pressure_no_new_records`).
+    // Precondition of the snapshot under pressure: A must carry a new record (otherwise `pressure_no_new_records`).
     assert!(e.push(req(id, 0)).is_ok());
     id += 1;
     sleep(400);
@@ -119,7 +119,7 @@ fn e3(pressure: bool) {
     let d0 = e.capacity_diag().unwrap();
     println!("E3[p={pressure}] avant mort : pending {p0:?} used {} released {} frozen {}", d0.used, d0.released_bytes, d0.frozen_margin);
 
-    // 1. Mort effective du writer de B : l'append suivant panique ; ensuite tout Push sur B échoue.
+    // 1. Effective death of B's writer: the next append panics; afterwards every Push on B fails.
     fault::PANIC_AT_APPEND.store(1, SeqCst);
     let kill = e.push(req(id, 1));
     id += 1;
@@ -133,7 +133,7 @@ fn e3(pressure: bool) {
     let d1 = e.capacity_diag().unwrap();
     println!("E3 pending résiduel : {p1:?} used {} released {} frozen {}", d1.used, d1.released_bytes, d1.frozen_margin);
 
-    // 2. Refus sur A dont le déficit n'est couvert que par le pending de B (writer mort).
+    // 2. Refusal on A whose deficit is only covered by B's pending (dead writer).
     let free = d1.limit - d1.used;
     let big = (free + 300 - push_cost(0)) as usize;
     let mut r = req(id, 0);
@@ -158,10 +158,10 @@ fn e3(pressure: bool) {
         d2.refused_with_pending, d2.refused_recoverable_by_sync, d2.refused_still_exhausted_after_sync, d2.explicit_sync_requests, d2.sync_requests_foreign,
         d2.explicit_send_failures, d2.sync_backoff_skips, d2.sync_coalesced, d2.capacity_snapshot_requests, d2.pressure_plans_started, d2.pressure_insufficient, d2.pressure_token, d2.pressure_no_new_records
     );
-    // 3. Shard sain : un petit Push sur A est-il admis si de la capacité libre existe ?
+    // 3. Healthy shard: is a small Push on A admitted if free capacity exists?
     let small = e.push(req(id + 100, 0));
     println!("E3 shard sain A : push petit = {:?} (libre {})", small.as_ref().map(|_| ()).map_err(|x| x.message.clone()), d2.limit - d2.used);
-    // Invariants de conservation (doivent tenir quoi qu'il arrive)
+    // Conservation invariants (must hold no matter what)
     assert!(b_dead, "le writer de B doit être mort (fail-stop)");
     assert_eq!(refused, 8, "le déficit n'est couvert par aucune ressource libérable : refus attendus");
     assert!(d2.released_bytes <= d1.released_bytes, "aucune restitution après la mort du writer (rien ne l'a prouvée)");
@@ -194,7 +194,7 @@ fn e3_dead_writer_pending_with_pressure() {
     e3(true);
 }
 
-/// E-4 : crédit (tickets) perdu avant `flush`/`take_credit` vs crédit détruit après `take_credit`.
+/// E-4: credit (tickets) lost before `flush`/`take_credit` vs credit destroyed after `take_credit`.
 #[test]
 fn e4_tickets_dropped_before_flush_vs_credit_dropped() {
     let ctl = CapacityController::new(1 << 20);
@@ -203,7 +203,7 @@ fn e4_tickets_dropped_before_flush_vs_credit_dropped() {
     let cfg = Arc::new(cfg);
     let cost = push_cost(32);
 
-    // (a) 3 Push admis, shard détruit avant tout take_credit.
+    // (a) 3 Pushes admitted, shard destroyed before any take_credit.
     let mut s = Shard::new(0, cfg.clone());
     s.set_logging(true);
     s.set_capacity(Some(ctl.clone()));
@@ -217,7 +217,7 @@ fn e4_tickets_dropped_before_flush_vs_credit_dropped() {
     assert_eq!(a0.used, 3 * cost);
     assert_eq!((a1.used, a1.frozen_margin, a1.refunded_margin, a1.released_bytes), (3 * cost, 3 * 8, 0, 0), "C-2 : gel enregistré une fois par ticket abandonné");
 
-    // (b) 2 Push admis, take_credit, crédit détruit sans confirm.
+    // (b) 2 Pushes admitted, take_credit, credit destroyed without confirm.
     let mut s = Shard::new(0, cfg.clone());
     s.set_logging(true);
     s.set_capacity(Some(ctl.clone()));
@@ -233,7 +233,7 @@ fn e4_tickets_dropped_before_flush_vs_credit_dropped() {
     assert_eq!(b1.frozen_margin, (3 + 2) * 8, "(a) 3 tickets + (b) 2 du crédit : chacun une seule fois, sans double comptage");
     assert_eq!(b1.refunded_margin, 0);
 
-    // (c) chemin nominal : crédit confirmé puis shard détruit ; (d) destruction après transfert légitime.
+    // (c) nominal path: credit confirmed then shard destroyed; (d) destruction after legitimate transfer.
     let mut s = Shard::new(0, cfg.clone());
     s.set_logging(true);
     s.set_capacity(Some(ctl.clone()));
@@ -246,12 +246,12 @@ fn e4_tickets_dropped_before_flush_vs_credit_dropped() {
     assert_eq!(c1.used, b1.used + cost - 8, "confirm rembourse la marge de rotation non consommée (8 o)");
     assert_eq!(c1.refunded_margin, 8);
     assert_eq!(c1.released_bytes, 0);
-    // Décision de capacité : `frozen` n'intervient pas dans l'admission (même `used` ⇒ même décision).
+    // Capacity decision: `frozen` does not take part in admission (same `used` ⇒ same decision).
     let ctl2 = CapacityController::new(5 * cost);
     assert!(!ctl2.try_reserve(5 * 100));
 }
 
-/// ENOSPC / EIO injectés (sans épuisement réel du disque) : aucune restitution, isolation du shard sain, pas de réouverture.
+/// Injected ENOSPC / EIO (without real disk exhaustion): no restitution, healthy shard isolation, no reopening.
 fn io_case(kind: Kind, phase: Phase, mode: Durability) {
     let _g = EnvGuard;
     set_env(false);
@@ -319,8 +319,8 @@ fn io_eio_afterfull_strict() {
     io_case(Kind::Eio, Phase::AfterFull, Durability::Strict);
 }
 
-/// Reconstruction au redémarrage : `used` repart des octets réels des segments (oracle : tailles de fichiers), les
-/// gels et pending de l'incarnation précédente disparaissent avec elle.
+/// Reconstruction at restart: `used` restarts from the real segment bytes (oracle: file sizes), the
+/// freezes and pending of the previous incarnation disappear with it.
 fn restart_case(fail: bool) {
     let _g = EnvGuard;
     set_env(false);

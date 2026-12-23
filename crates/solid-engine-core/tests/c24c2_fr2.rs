@@ -1,6 +1,6 @@
-//! C2.4-c2 / F-R2 (D109) : qualification ciblée de la borne `purge_hw` (création datée au plus tôt de l'échéance de la dernière trace purgée).
-//! Temps entièrement contrôlé (paramètre `now`), aucune horloge système. Témoins d'exécution sur le modèle du shard ; le témoin persistant
-//! (WAL réel + réouverture) est dans `solid-engine-storage/tests/c24c2_fr2_reopen.rs`. Aucune qualification physique du stockage.
+//! C2.4-c2 / F-R2 (D109): targeted qualification of the `purge_hw` bound (creation dated no earlier than the deadline of the last purged trace).
+//! Fully controlled time (`now` parameter), no system clock. Execution witnesses modeled on the shard; the persistent witness
+//! (real WAL + reopen) is in `solid-engine-storage/tests/c24c2_fr2_reopen.rs`. No physical qualification of the storage.
 use solid_engine_core::config::{Config, Durability};
 use solid_engine_core::record::Record;
 use solid_engine_core::shard::Shard;
@@ -35,7 +35,7 @@ fn tok(c: &ClaimedJob) -> Reservation {
     Reservation { job_id: c.job_id, reservation_id: c.reservation_id, fencing_token: c.fencing_token }
 }
 
-/// Crée X sur `ch`, le réserve et l'acquitte : trace terminale d'échéance `at + RET`.
+/// Creates X on `ch`, reserves and acknowledges it: terminal trace with deadline `at + RET`.
 fn create_and_finish(s: &mut Shard, ch: u16, tag: u8, t0: u64) -> Reservation {
     assert!(!s.push(req(ch, tag, 0), t0).unwrap().duplicate);
     let c = s.claim(ch, 150, t0 + 1).unwrap().expect("réservé");
@@ -48,8 +48,8 @@ fn created_at_of(log: &[Record], n: usize) -> u64 {
     log.iter().filter_map(|r| if let Record::Push { created_at, .. } = r { Some(*created_at) } else { None }).nth(n).unwrap()
 }
 
-/// Rejeu complet, rejeu de chaque préfixe (+ tick de reprise à l'instant de l'opération) et rejeu depuis chaque snapshot : tous doivent
-/// aboutir à l'état vivant final. `marks` = (longueur du WAL, instant, vue vivante de X à cet instant).
+/// Full replay, replay of each prefix (+ resume tick at the operation instant) and replay from each snapshot: all must
+/// reach the final live state. `marks` = (WAL length, instant, live view of X at that instant).
 struct Trace {
     log: Vec<Record>,
     marks: Vec<(usize, u64, Option<JobView>)>,
@@ -97,7 +97,7 @@ impl Trace {
     }
 }
 
-/// 1 + 2. Horloge croissante ou constante : le record est identique à l'ancien comportement (created_at = now, scheduled_at = now + délai).
+/// 1 + 2. Increasing or constant clock: the record is identical to the old behavior (created_at = now, scheduled_at = now + delay).
 #[test]
 fn t1_t2_normal_and_constant_clock_records_are_unchanged() {
     for step in [10u64, 0] {
@@ -107,7 +107,7 @@ fn t1_t2_normal_and_constant_clock_records_are_unchanged() {
         for k in 0..3u8 {
             let r = create_and_finish(&mut s, 1, k, now);
             t.log.extend(s.take_log());
-            now += step + 300; // au-delà de la rétention
+            now += step + 300; // beyond the retention
             s.tick(now);
             assert!(s.push(req(1, 9, 40), now).is_ok());
             let pushed = s.take_log();
@@ -116,7 +116,7 @@ fn t1_t2_normal_and_constant_clock_records_are_unchanged() {
             }
             t.log.extend(pushed);
             let _ = r;
-            now += 100; // échéance du délai atteinte : le job est terminé avant la boucle suivante
+            now += 100; // delay deadline reached: the job is finished before the next loop iteration
             s.tick(now);
             let c = s.claim(1, 150, now).unwrap().expect("job retardé prêt");
             s.ack(tok(&c), now).unwrap();
@@ -130,39 +130,39 @@ fn t1_t2_normal_and_constant_clock_records_are_unchanged() {
                 assert!(*created_at <= *scheduled_at);
             }
         }
-        // Aucun recul : created_at vaut exactement l'instant de l'opération (vérifié sur le premier Push).
+        // No regression: created_at is exactly the operation instant (checked on the first Push).
         assert_eq!(created_at_of(&t.log, 0), 1000);
     }
 }
 
-/// 3, 9, 10, 11. Recul après purge, même channel puis autre channel, jeton tardif de A.
+/// 3, 9, 10, 11. Clock regression after purge, same channel then another channel, late token of A.
 fn regress_after_purge(ca: u16, cb: u16) {
     let mut s = live();
     let mut t = Trace::new();
-    let tok_a = create_and_finish(&mut s, ca, 0xA, 1000); // Done à 1002, échéance 1102
+    let tok_a = create_and_finish(&mut s, ca, 0xA, 1000); // Done at 1002, deadline 1102
     t.mark(&mut s, 1002);
-    t.snap(&mut s); // snapshot AVANT purge
-    s.tick(1200); // purge vivante
+    t.snap(&mut s); // snapshot BEFORE purge
+    s.tick(1200); // live purge
     assert!(s.get(X, 1200).is_err(), "purge effectivement atteinte");
     t.mark(&mut s, 1200);
-    t.snap(&mut s); // snapshot APRÈS purge
-    // L'horloge recule de 150 ms et B est créé.
+    t.snap(&mut s); // snapshot AFTER purge
+    // The clock moves back by 150 ms and B is created.
     assert!(!s.push(req(cb, 0xB, 0), 1050).unwrap().duplicate);
     t.mark(&mut s, 1050);
     let created = t.log.iter().rev().find_map(|r| if let Record::Push { created_at, .. } = r { Some(*created_at) } else { None }).unwrap();
     assert_eq!(created, 1102, "créé à l'échéance exacte de la trace purgée (égalité autorisée par le rejeu)");
-    t.snap(&mut s); // snapshot après B
+    t.snap(&mut s); // snapshot after B
     let b = s.claim(cb, 150, 1051).unwrap().expect("B réservé");
     assert_eq!(b.lease_deadline, 1051 + 150, "le lease reste relatif à l'horloge, pas à la borne");
     t.mark(&mut s, 1051);
-    // 11. Mutation tardive de A : refusée, B intact.
+    // 11. Late mutation of A: refused, B intact.
     assert!(s.ack(tok_a, 1052).is_err());
     assert!(s.nack(tok_a, NackKind::Retry { delay_ms: None }, 1052).is_err());
     assert!(s.extend_lease(tok_a, 150, 1052).is_err());
     let v = s.get(X, 1052).unwrap();
     assert_eq!((v.channel_id, v.state, v.attempts), (cb, JobState::Claimed, 1));
     t.mark(&mut s, 1052);
-    t.snap(&mut s); // snapshot après B réservé
+    t.snap(&mut s); // snapshot after B reserved
     s.ack(tok(&b), 1053).unwrap();
     t.mark(&mut s, 1053);
     t.verify(&mut s, 1500);
@@ -178,28 +178,28 @@ fn t3_t10_regression_after_purge_other_channel() {
     regress_after_purge(1, 2);
 }
 
-/// 4. Recul AVANT la purge : la trace est encore retenue, B est un doublon / conflit, rien n'est journalisé et la borne reste à 0.
+/// 4. Regression BEFORE the purge: the trace is still retained, B is a duplicate / conflict, nothing is journaled and the bound stays at 0.
 #[test]
 fn t4_regression_before_purge_is_a_duplicate_or_conflict() {
     for (cb, dup) in [(1u16, true), (2u16, false)] {
         let mut s = live();
         create_and_finish(&mut s, 1, 0xA, 1000);
         s.take_log();
-        let out = s.push(req(cb, 0xB, 0), 1010); // horloge reculée, trace retenue jusqu'à 1102
+        let out = s.push(req(cb, 0xB, 0), 1010); // clock moved back, trace retained until 1102
         if dup {
             assert!(out.unwrap().duplicate);
         } else {
             assert!(out.is_err());
         }
         assert!(s.take_log().is_empty());
-        // Après la purge, la borne vaut 1102 et la création suivante est datée 1102 au plus tôt.
+        // After the purge, the bound is 1102 and the next creation is dated 1102 at the earliest.
         s.tick(1300);
         assert!(!s.push(req(cb, 0xB, 0), 1150).unwrap().duplicate);
         assert_eq!(created_at_of(&s.take_log(), 0), 1150, "now >= échéance : created_at = now (pas de rehaussement)");
     }
 }
 
-/// 5. Reculs répétés : plusieurs cycles création -> Done -> purge -> recul. created_at ne diminue jamais d'une création à la suivante.
+/// 5. Repeated regressions: several creation -> Done -> purge -> regression cycles. created_at never decreases from one creation to the next.
 #[test]
 fn t5_repeated_regressions() {
     let mut s = live();
@@ -212,12 +212,12 @@ fn t5_repeated_regressions() {
         assert!(!s.push(req(ch, k, 0), t0).unwrap().duplicate);
         t.mark(&mut s, t0);
         let c = s.claim(ch, 150, t0).unwrap().unwrap();
-        s.ack(tok(&c), t0).unwrap(); // échéance t0 + RET
+        s.ack(tok(&c), t0).unwrap(); // deadline t0 + RET
         t.mark(&mut s, t0);
         s.tick(t0 + 400); // purge
         assert!(s.get(X, t0 + 400).is_err());
         t.mark(&mut s, t0 + 400);
-        now = t0 - 120 - 20 * k as u64; // recul de plus en plus fort, sous l'échéance purgée
+        now = t0 - 120 - 20 * k as u64; // ever stronger regression, below the purged deadline
     }
     for r in &t.log {
         if let Record::Push { created_at, .. } = r {
@@ -228,16 +228,16 @@ fn t5_repeated_regressions() {
     t.verify(&mut s, 9000);
 }
 
-/// 6. Redémarrage avec horloge reculée : la borne n'est pas persistée (0 dans un processus neuf), ce qui est exact car aucune purge n'y a eu lieu.
-/// La trace de A, ressuscitée par le rejeu, reste retenue tant que l'horloge est sous son échéance, puis est purgée.
+/// 6. Restart with a clock moved back: the bound is not persisted (0 in a fresh process), which is correct since no purge happened there.
+/// A's trace, resurrected by the replay, stays retained while the clock is below its deadline, then is purged.
 #[test]
 fn t6_restart_with_regressed_clock() {
     let mut p1 = live();
     let mut t = Trace::new();
     create_and_finish(&mut p1, 1, 0xA, 1000);
-    p1.tick(1200); // purge vivante dans P1, B non créé
+    p1.tick(1200); // live purge in P1, B not created
     t.mark(&mut p1, 1200);
-    // Crash de P1 ; P2 repart du WAL (A en trace) avec une horloge reculée.
+    // P1 crashes; P2 restarts from the WAL (A in trace) with a clock moved back.
     let mut p2 = Shard::new(0, cfg());
     for r in &t.log {
         p2.apply(r).unwrap();
@@ -246,11 +246,11 @@ fn t6_restart_with_regressed_clock() {
     p2.set_incarnation(2);
     assert_eq!(p2.get(X, 1010).unwrap().state, JobState::Completed, "la trace purgée par P1 est revenue (F-R1) : toujours retenue à 1010");
     assert!(p2.push(req(2, 0xB, 0), 1010).is_err(), "conflit : conservateur, cohérent avec l'état reconstruit");
-    p2.tick(1150); // échéance 1102 passée dans l'horloge de P2 : purge dans P2, borne = 1102
+    p2.tick(1150); // deadline 1102 passed in P2's clock: purge in P2, bound = 1102
     assert!(p2.get(X, 1150).is_err());
-    assert!(!p2.push(req(2, 0xB, 0), 1120).unwrap().duplicate); // nouveau recul dans P2
+    assert!(!p2.push(req(2, 0xB, 0), 1120).unwrap().duplicate); // new regression in P2
     assert_eq!(created_at_of(&p2.take_log(), 0), 1120, "now(1120) >= 1102 : pas de rehaussement");
-    // Deuxième recul dans P2, sous l'échéance purgée.
+    // Second regression in P2, below the purged deadline.
     let mut p3 = live();
     let mut tr = Trace::new();
     create_and_finish(&mut p3, 1, 0xA, 1000);
@@ -260,8 +260,8 @@ fn t6_restart_with_regressed_clock() {
     tr.verify(&mut p3, 1600);
 }
 
-/// 7 + 8. Snapshot et suffixe après recul ; snapshot suivi de la perte du préfixe du WAL (le suffixe seul est rejoué depuis le snapshot).
-/// Couvert dans `regress_after_purge` (4 snapshots) ; ici, le préfixe est explicitement ignoré et le snapshot post-purge ne contient plus A.
+/// 7 + 8. Snapshot and suffix after regression; snapshot followed by loss of the WAL prefix (only the suffix is replayed from the snapshot).
+/// Covered in `regress_after_purge` (4 snapshots); here, the prefix is explicitly ignored and the post-purge snapshot no longer contains A.
 #[test]
 fn t7_t8_snapshot_after_purge_then_suffix_only() {
     let mut s = live();
@@ -271,7 +271,7 @@ fn t7_t8_snapshot_after_purge_then_suffix_only() {
     t.log.extend(s.take_log());
     let blob = s.encode_snapshot();
     let pos = t.log.len();
-    s.push(req(2, 0xB, 0), 1020).unwrap(); // recul : créé à 1102
+    s.push(req(2, 0xB, 0), 1020).unwrap(); // regression: created at 1102
     t.log.extend(s.take_log());
     let mut p = Shard::from_snapshot(0, cfg(), &blob).unwrap();
     assert!(p.get(X, 1200).is_err(), "le snapshot post-purge ne contient plus la trace de A");
@@ -281,15 +281,15 @@ fn t7_t8_snapshot_after_purge_then_suffix_only() {
     assert_eq!(p.get(X, 1200).unwrap().channel_id, 2);
 }
 
-/// D108 : délais, états et échéances. Pendant que la borne est active, un délai > 0 reste Scheduled (jamais Ready à tort) et la sémantique sans
-/// recul est inchangée.
+/// D108: delays, states and deadlines. While the bound is active, a delay > 0 stays Scheduled (never wrongly Ready) and the semantics without
+/// regression are unchanged.
 #[test]
 fn d108_delay_semantics_with_active_bound() {
     let mut s = live();
     let mut t = Trace::new();
-    create_and_finish(&mut s, 1, 0xA, 1000); // échéance 1102
+    create_and_finish(&mut s, 1, 0xA, 1000); // deadline 1102
     s.tick(1200);
-    // Recul à 1050 : borne 1102. Délai 30 -> échéance voulue 1080 <= 1102 : doit rester Scheduled (scheduled_at = 1103).
+    // Regression to 1050: bound 1102. Delay 30 -> desired deadline 1080 <= 1102: must stay Scheduled (scheduled_at = 1103).
     s.take_log();
     s.push(req(1, 0xB, 30), 1050).unwrap();
     let log = s.take_log();
@@ -308,7 +308,7 @@ fn d108_delay_semantics_with_active_bound() {
     assert_eq!(s.get(X, 1103).unwrap().state, JobState::Ready);
     t.mark(&mut s, 1103);
     let _ = (full_log, &t);
-    // Délai 0 : Ready immédiatement, échéance = now.
+    // Delay 0: Ready immediately, deadline = now.
     let mut s2 = live();
     create_and_finish(&mut s2, 1, 0xA, 1000);
     s2.tick(1200);
@@ -318,20 +318,20 @@ fn d108_delay_semantics_with_active_bound() {
     assert!(matches!(s2.take_log()[0], Record::Push { created_at: 1102, scheduled_at: 1050, .. }));
 }
 
-/// 12. Frontière maximale des valeurs temporelles : aucune panique, aucun enroulement ; le rejeu reste équivalent.
+/// 12. Maximum boundary of time values: no panic, no wraparound; the replay stays equivalent.
 #[test]
 fn t12_maximum_time_boundary() {
-    // Marge pour l'addition `at + retention` du rejeu, non vérifiée et préexistante (réserve, hors périmètre) : inatteignable avec SystemTime.
+    // Margin for the replay's `at + retention` addition, unchecked and pre-existing (reserve, out of scope): unreachable with SystemTime.
     let top = u64::MAX - 1000;
     let mut s = live();
     let mut t = Trace::new();
     assert!(!s.push(req(1, 0xA, 0), top - 10).unwrap().duplicate);
     let c = s.claim(1, 5, top - 9).unwrap().unwrap();
-    s.ack(tok(&c), top - 8).unwrap(); // échéance saturée à u64::MAX
+    s.ack(tok(&c), top - 8).unwrap(); // deadline saturated at u64::MAX
     t.mark(&mut s, top - 8);
-    s.tick(u64::MAX); // purge à l'instant maximal
+    s.tick(u64::MAX); // purge at the maximum instant
     assert!(s.get(X, top).is_err());
-    // Recul extrême : created_at = u64::MAX (borne), délai 0 puis délai > 0 (la saturation ramène scheduled_at = created_at : Ready).
+    // Extreme regression: created_at = u64::MAX (bound), delay 0 then delay > 0 (saturation brings scheduled_at = created_at: Ready).
     assert!(!s.push(req(2, 0xB, 7), 5).unwrap().duplicate);
     let log = s.take_log();
     match log.last().unwrap() {

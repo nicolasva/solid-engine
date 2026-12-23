@@ -1,21 +1,21 @@
-//! C2.4-c1 / D60 : référence compacte de channel sur 32 bits.
+//! C2.4-c1 / D60: compact 32-bit channel reference.
 //!
-//! Encodage normatif (indépendant de la représentation mémoire Rust, via [`ChannelRef::to_wire`] / [`ChannelRef::from_wire`]) :
-//! - bit 31 = 0 : **Legacy**, valeur historique `u16` (les bits 16..=30 sont nuls) ;
-//! - bit 31 = 1 : **Exact**, identifiant attribué sur 31 bits (`1..=2^31-1`) ; la valeur Exact 0 est invalide.
+//! Normative encoding (independent of the Rust in-memory representation, via [`ChannelRef::to_wire`] / [`ChannelRef::from_wire`]):
+//! - bit 31 = 0: **Legacy**, historical `u16` value (bits 16..=30 are zero);
+//! - bit 31 = 1: **Exact**, assigned 31-bit identifier (`1..=2^31-1`); the Exact value 0 is invalid.
 //!
-//! Les deux espaces sont disjoints : un Legacy `n` et un Exact `n` ne sont jamais égaux. Aucune construction publique non vérifiée.
+//! The two spaces are disjoint: a Legacy `n` and an Exact `n` are never equal. No unchecked public construction.
 
 use std::fmt;
 
-/// Plus grand identifiant Exact attribuable (2^31 - 1).
+/// Largest assignable Exact identifier (2^31 - 1).
 pub const EXACT_MAX: u32 = 0x7FFF_FFFF;
 const EXACT_BIT: u32 = 0x8000_0000;
 
 #[derive(Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub struct ChannelRef(u32);
 
-/// Vue logique : Legacy(u16) ou Exact(u32 <= 2^31-1, non nul).
+/// Logical view: Legacy(u16) or Exact(u32 <= 2^31-1, non-zero).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ChannelKind {
     Legacy(u16),
@@ -24,9 +24,9 @@ pub enum ChannelKind {
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ChannelRefError {
-    /// Exact 0 ou au-dessus de 2^31-1.
+    /// Exact 0 or above 2^31-1.
     ExactOutOfRange(u32),
-    /// Valeur 32 bits dont le bit 31 est 0 mais dont les bits 16..=30 ne le sont pas.
+    /// 32-bit value whose bit 31 is 0 but whose bits 16..=30 are not.
     InvalidLegacyEncoding(u32),
 }
 
@@ -64,7 +64,7 @@ impl ChannelRef {
         self.0 & EXACT_BIT != 0
     }
 
-    /// `Some` uniquement pour une référence Legacy : jamais de troncature d'une référence Exact.
+    /// `Some` only for a Legacy reference: never a truncation of an Exact reference.
     pub const fn legacy_id(self) -> Option<u16> {
         match self.kind() {
             ChannelKind::Legacy(v) => Some(v),

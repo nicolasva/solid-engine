@@ -1,12 +1,12 @@
-//! C2-T20-B1 : observateur passif de la propriété des octets WAL entre le shard et le writer.
+//! C2-T20-B1: passive observer of WAL byte ownership between the shard and the writer.
 //!
-//! Aucune décision n'en dépend : désactivé par défaut (`SOLID_ENGINE_WAL_OBSERVER=1` ou `enable(true)`), il ne
-//! refuse rien, ne modifie ni l'ordre ni la durabilité, et ne provoque aucun fail-stop. Une incohérence produit
-//! un diagnostic (`Report::divergences`), jamais un changement de comportement.
+//! No decision depends on it: disabled by default (`SOLID_ENGINE_WAL_OBSERVER=1` or `enable(true)`), it
+//! refuses nothing, changes neither ordering nor durability, and causes no fail-stop. An inconsistency produces
+//! a diagnostic (`Report::divergences`), never a change of behavior.
 //!
-//! Chemin observé : flush (take_log) -> `WalMsg::{Append,Commit}` -> `Wal::append` -> `Wal::sync`.
-//! Le writer traite son canal dans l'ordre : les lots scellés par le shard sont appariés en FIFO.
-//! Aucune restitution sur erreur : tout lot incertain passe en `frozen` et n'en sort pas.
+//! Observed path: flush (take_log) -> `WalMsg::{Append,Commit}` -> `Wal::append` -> `Wal::sync`.
+//! The writer processes its channel in order: the batches sealed by the shard are matched in FIFO order.
+//! No release on error: any uncertain batch goes to `frozen` and never leaves it.
 use std::collections::{HashMap, VecDeque};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -40,12 +40,12 @@ struct ShardObs {
     in_writer: u64,
     physical: u64,
     frozen: u64,
-    /// Octets de lots dont l'écriture a échoué : ils ont pu atteindre le fichier en tout ou partie.
+    /// Bytes of batches whose write failed: they may have reached the file in whole or in part.
     uncertain: u64,
     failed: bool,
     sync_errors: u64,
     sealed_batches: u64,
-    /// Octets jamais scellés (shard déjà en échec au flush) : gelés d'emblée, sans passer par le writer.
+    /// Bytes never sealed (shard already failed at flush): frozen from the start, without going through the writer.
     dropped_unsealed: u64,
     // T20-B2 : obligations de lease, snapshots, suppressions (observation seule).
     dir: Option<PathBuf>,
@@ -90,7 +90,7 @@ fn scan(dir: &Path) -> (u64, u64) {
     (bytes, n)
 }
 
-/// Démarrage ou redémarrage : la comptabilité est reconstruite depuis les fichiers, jamais remise à zéro.
+/// Startup or restart: the accounting is rebuilt from the files, never reset to zero.
 pub fn rebase(shard: u16, dir: &Path) {
     let (bytes, n) = scan(dir);
     with(shard, |o| {
@@ -98,7 +98,7 @@ pub fn rebase(shard: u16, dir: &Path) {
     });
 }
 
-/// Shard : lot pris par `take_log`, avant l'envoi au writer (InLog -> InFlight). Renvoie l'identifiant du lot.
+/// Shard: batch taken by `take_log`, before being sent to the writer (InLog -> InFlight). Returns the batch identifier.
 pub fn seal(shard: u16, bytes: u64) -> u64 {
     with(shard, |o| {
         o.next_batch += 1;
@@ -110,7 +110,7 @@ pub fn seal(shard: u16, bytes: u64) -> u64 {
     })
 }
 
-/// Shard : l'envoi a échoué ou le shard est déjà en échec ; le lot n'atteindra jamais le writer.
+/// Shard: the send failed or the shard has already failed; the batch will never reach the writer.
 pub fn dropped(shard: u16, bytes: u64, sealed_id: Option<u64>) {
     with(shard, |o| {
         match sealed_id {
@@ -126,7 +126,7 @@ fn pop(o: &mut ShardObs) -> u64 {
     o.queue.pop_front().map(|(_, b)| b).unwrap_or(0)
 }
 
-/// Writer : `Wal::append` réussi (InFlight -> InWriter) ; `write_all` seul, pas de durabilité.
+/// Writer: `Wal::append` succeeded (InFlight -> InWriter); `write_all` only, no durability.
 pub fn append_ok(shard: u16) {
     with(shard, |o| {
         let b = pop(o);
@@ -134,7 +134,7 @@ pub fn append_ok(shard: u16) {
     })
 }
 
-/// Writer : `Wal::append` en erreur. Le lot est entièrement gelé et marqué incertain (écriture partielle possible).
+/// Writer: `Wal::append` failed. The batch is entirely frozen and marked uncertain (partial write possible).
 pub fn append_err(shard: u16) {
     with(shard, |o| {
         let b = pop(o);
@@ -144,7 +144,7 @@ pub fn append_err(shard: u16) {
     })
 }
 
-/// Writer : message ignoré car un échec est déjà publié ; le lot n'a jamais été écrit.
+/// Writer: message ignored because a failure is already published; the batch was never written.
 pub fn skipped(shard: u16) {
     with(shard, |o| {
         let b = pop(o);
@@ -153,7 +153,7 @@ pub fn skipped(shard: u16) {
     })
 }
 
-/// Writer : `Wal::sync` réussi. Sans effet après un échec (le timer de sync tourne même après fail-stop).
+/// Writer: `Wal::sync` succeeded. No effect after a failure (the sync timer keeps running even after fail-stop).
 pub fn synced(shard: u16) {
     with(shard, |o| {
         if !o.failed {
@@ -163,7 +163,7 @@ pub fn synced(shard: u16) {
     })
 }
 
-/// Writer : `Wal::sync` en erreur. Rien n'est restitué ni promu.
+/// Writer: `Wal::sync` failed. Nothing is released or promoted.
 pub fn sync_err(shard: u16) {
     with(shard, |o| {
         o.sync_errors += 1;
@@ -185,20 +185,20 @@ pub struct Report {
     pub failed: bool,
     pub file_bytes: u64,
     pub file_segments: u64,
-    /// Octets attendus dans les fichiers : base + écrits (en writer ou durables) + 8 par segment créé.
+    /// Bytes expected in the files: base + written (in writer or durable) + 8 per segment created.
     pub expected_min: u64,
     pub expected_max: u64,
     pub divergences: Vec<String>,
 }
 
-/// Compare la comptabilité aux longueurs logiques réelles (`metadata.len`) des segments WAL présents.
-/// Les segments supprimés par un snapshot (observés dans `removed`) sont retranchés de l'attendu.
+/// Compares the accounting to the actual logical lengths (`metadata.len`) of the WAL segments present.
+/// Segments deleted by a snapshot (observed in `removed`) are subtracted from the expected value.
 pub fn reconcile(shard: u16, dir: &Path) -> Report {
     let (file_bytes, file_segments) = scan(dir);
     with(shard, |o| {
         let in_flight: u64 = o.queue.iter().map(|(_, b)| b).sum();
         let written = o.in_writer + o.physical.saturating_sub(o.base_bytes);
-        // Segments retirés par les snapshots : leurs octets sortent de l'attendu, mais ils ont bien reçu un en-tête à leur création.
+        // Segments removed by snapshots: their bytes leave the expected value, but they did receive a header at creation.
         let (rm_n, rm_bytes) = o.removed.iter().filter(|(n, _)| n.starts_with("wal-")).fold((0u64, 0u64), |(c, b), (_, v)| (c + 1, b + v));
         let created = (file_segments + rm_n).saturating_sub(o.base_segments);
         let headers = SEGMENT_HEADER * created;
@@ -242,13 +242,13 @@ pub fn reconcile(shard: u16, dir: &Path) -> Report {
     })
 }
 
-/// Tous les fichiers de persistance d'un shard : segments, snapshots publiés et `.tmp` résiduels, avec leur longueur logique.
+/// All persistence files of a shard: segments, published snapshots and residual `.tmp` files, with their logical length.
 pub fn files(dir: &Path) -> HashMap<String, u64> {
     let mut m = HashMap::new();
     if let Ok(rd) = std::fs::read_dir(dir) {
         for e in rd.flatten() {
             let n = e.file_name().to_string_lossy().into_owned();
-            // Les `.log.init` (temporaires d'initialisation de segment, WAL-02) ne sont ni des segments ni du crédit.
+            // The `.log.init` files (segment initialization temporaries, WAL-02) are neither segments nor credit.
             if (n.starts_with("wal-") && !n.ends_with(".init")) || n.starts_with("snap-") {
                 m.insert(n, e.metadata().map(|x| x.len()).unwrap_or(0));
             }
@@ -261,7 +261,7 @@ fn dir_of(shard: u16) -> Option<PathBuf> {
     with(shard, |o| o.dir.clone())
 }
 
-/// Shard : nombre de leases actives après un flush (une obligation de 60 o chacune dans le contrat C2).
+/// Shard: number of active leases after a flush (one 60-byte obligation each in the C2 contract).
 pub fn leases(shard: u16, n: usize) {
     with(shard, |o| {
         o.leases_now = n as u64;
@@ -269,7 +269,7 @@ pub fn leases(shard: u16, n: usize) {
     })
 }
 
-/// Writer : un snapshot de `state_len` octets d'état va être publié (le `.tmp` en fera `state_len + 30`).
+/// Writer: a snapshot of `state_len` bytes of state is about to be published (the `.tmp` will be `state_len + 30`).
 pub fn snapshot_start(shard: u16, state_len: usize) {
     with(shard, |o| {
         o.snap_started += 1;
@@ -277,7 +277,7 @@ pub fn snapshot_start(shard: u16, state_len: usize) {
     })
 }
 
-/// Writer : snapshot publié (rename fait), anciens fichiers pas encore supprimés : pic de coexistence.
+/// Writer: snapshot published (rename done), old files not yet deleted: coexistence peak.
 pub fn snapshot_published(shard: u16) {
     let Some(d) = dir_of(shard) else { return };
     let f = files(&d);
@@ -291,8 +291,8 @@ pub fn snapshot_published(shard: u16) {
     })
 }
 
-/// Writer : `snapshot_finish` (ou snapshot inline) terminé avec succès. Les fichiers disparus sont ceux
-/// réellement supprimés : seuls leurs octets sont libérés, segment par segment.
+/// Writer: `snapshot_finish` (or inline snapshot) completed successfully. The vanished files are those
+/// actually deleted: only their bytes are released, segment by segment.
 pub fn snapshot_finished(shard: u16, inline_before: Option<HashMap<String, u64>>) {
     let Some(d) = dir_of(shard) else { return };
     let after = files(&d);
@@ -349,19 +349,19 @@ pub fn maintenance(shard: u16) -> MaintReport {
     })
 }
 
-/// Octets sealés cumulés d'un shard (pour mesurer le coût réel des écritures autonomes entre deux instants).
+/// Cumulative sealed bytes of a shard (to measure the real cost of autonomous writes between two instants).
 pub fn sealed_total(shard: u16) -> u64 {
     with(shard, |o| o.sealed)
 }
 
-/// Fichiers actuels du shard (vide si le répertoire est inconnu) : photo « avant » d'un snapshot inline.
+/// Current files of the shard (empty if the directory is unknown): "before" snapshot of an inline snapshot.
 pub fn dir_files(shard: u16) -> HashMap<String, u64> {
     dir_of(shard).map(|d| files(&d)).unwrap_or_default()
 }
 
-/// T20-B3 : photo des trois familles du §53 pour un shard.
-/// WAL = `wal` ; obligations = `claimed_exact`/`lease_heap` ; maintenance = snapshots publiés, `.tmp` et segments résiduels.
-/// `physical_total` (longueurs logiques de tous les fichiers) est distinct du plafond logique WAL (`wal_bytes`).
+/// T20-B3: snapshot of the three families of §53 for a shard.
+/// WAL = `wal`; obligations = `claimed_exact`/`lease_heap`; maintenance = published snapshots, `.tmp` and residual segments.
+/// `physical_total` (logical lengths of all files) is distinct from the WAL logical cap (`wal_bytes`).
 #[derive(Debug, Clone)]
 pub struct Full {
     pub wal: Report,
@@ -371,7 +371,7 @@ pub struct Full {
     pub tmp_bytes: u64,
     pub tmp_files: u64,
     pub physical_total: u64,
-    /// Entrées du tas d'échéances au dernier flush (majorant des leases vivantes).
+    /// Entries of the deadline heap at the last flush (upper bound of live leases).
     pub lease_heap: u64,
     pub claimed_exact: Option<u64>,
     pub obligation_heap: u64,
@@ -379,8 +379,8 @@ pub struct Full {
     pub divergences: Vec<String>,
 }
 
-/// Réconciliation complète. `claimed_exact` = nombre de jobs Claimed vivants connu de l'appelant (état stable) :
-/// le cœur n'est pas modifié, donc l'exact n'est pas lu dans le shard.
+/// Full reconciliation. `claimed_exact` = number of live Claimed jobs known to the caller (stable state):
+/// the core is not modified, so the exact value is not read from the shard.
 pub fn reconcile_full(shard: u16, dir: &Path, claimed_exact: Option<u64>) -> Full {
     let wal = reconcile(shard, dir);
     let f = files(dir);

@@ -1,7 +1,7 @@
-//! C2.1 complément : banc Balanced `push_batch100` soutenu, même source compilée dans LVC et c21.
-//! Tranches de charge bornées : chaque tranche pousse <= SL_MS ms et <= SL_JOBS jobs, puis un drainage (ClaimBatch + AckBatch)
-//! hors fenêtre chronométrée borne la mémoire. Seules les tranches de push sont comptées dans le débit d'admission.
-//! Sortie : `SB <clé>=<valeur>`. Variables : SB_WARM_S (5), SB_MEAS_S (15), SB_SHARDS (4), SB_CLIENTS (8), SB_SL_MS (500), SB_SL_JOBS (400000).
+//! C2.1 supplement: sustained Balanced `push_batch100` bench, same source compiled in LVC and c21.
+//! Bounded load slices: each slice pushes <= SL_MS ms and <= SL_JOBS jobs, then a drain (ClaimBatch + AckBatch)
+//! outside the timed window bounds memory. Only the push slices count toward the admission throughput.
+//! Output: `SB <key>=<value>`. Variables: SB_WARM_S (5), SB_MEAS_S (15), SB_SHARDS (4), SB_CLIENTS (8), SB_SL_MS (500), SB_SL_JOBS (400000).
 
 use solid_engine_core::config::{Config, Durability};
 use solid_engine_core::*;
@@ -28,7 +28,7 @@ fn rss_kb() -> u64 {
         .unwrap_or(0)
 }
 
-/// utime + stime du processus, en ticks (100 Hz sous Linux).
+/// utime + stime of the process, in ticks (100 Hz on Linux).
 fn cpu_ticks() -> u64 {
     let s = std::fs::read_to_string("/proc/self/stat").unwrap_or_default();
     let rest = s.rsplit(')').next().unwrap_or("");
@@ -58,7 +58,7 @@ fn pct(v: &mut [u64], p: f64) -> u64 {
     }
 }
 
-/// Une tranche : chaque client pousse des lots de 100 jusqu'à l'échéance ou au plafond. Retourne (jobs, requêtes, latences, durée).
+/// One slice: each client pushes batches of 100 until the deadline or the cap. Returns (jobs, requests, latencies, duration).
 fn push_slice(addr: std::net::SocketAddr, clients: usize, ms: u64, cap: usize) -> (usize, usize, Vec<u64>, f64) {
     let total = Arc::new(AtomicU64::new(0));
     let barrier = Arc::new(Barrier::new(clients + 1));
@@ -102,7 +102,7 @@ fn push_slice(addr: std::net::SocketAddr, clients: usize, ms: u64, cap: usize) -
     (jobs, reqs, lat, el)
 }
 
-/// Drainage : ClaimBatch puis AckBatch jusqu'à file vide. Retourne (jobs acquittés, durée).
+/// Drain: ClaimBatch then AckBatch until the queue is empty. Returns (jobs acknowledged, duration).
 fn drain(addr: std::net::SocketAddr, clients: usize) -> (usize, f64) {
     let t0 = Instant::now();
     let done = Arc::new(Mutex::new(0usize));
@@ -148,7 +148,7 @@ fn c21_sustained() {
     c.server.tcp_addr = Some("127.0.0.1:0".into());
     c.engine.shards = shards;
     c.storage.durability = Durability::Balanced;
-    c.jobs.completed_retention_ms = 1000; // identique pour les deux binaires : sinon les jobs terminés retenus 60 s saturent max_jobs_per_shard
+    c.jobs.completed_retention_ms = 1000; // same for both binaries: otherwise finished jobs retained for 60 s saturate max_jobs_per_shard
     c.storage.data_dir = Some(d.join("data").to_string_lossy().into());
     let s = Server::start(c).unwrap();
     let addr = s.tcp_addr().unwrap();
@@ -205,7 +205,7 @@ fn c21_sustained() {
     }
     let _ = (cpu_mark, cpu_meas_ticks);
     let cpu_total = cpu_ticks() - cpu0;
-    // écritures restantes : taille du WAL jusqu'à stabilisation (500 ms sans variation)
+    // remaining writes: WAL size until stabilization (500 ms without change)
     let t = Instant::now();
     let mut last = dir_bytes(&data);
     let mut stable_since = Instant::now();

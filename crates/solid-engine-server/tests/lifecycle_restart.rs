@@ -1,5 +1,5 @@
-//! camp32 : cycle de vie complet à travers le serveur (TCP, shards, writer WAL partagé), avec redémarrages.
-//! Retry, Nack, Extend, expiration, ACK tardif et réservations d'une ancienne incarnation.
+//! camp32: full lifecycle through the server (TCP, shards, shared WAL writer), with restarts.
+//! Retry, Nack, Extend, expiration, late ACK and reservations from an old incarnation.
 
 use solid_engine_core::config::{Config, Durability};
 use solid_engine_core::*;
@@ -91,7 +91,7 @@ fn run(tag: &str, mode: Durability, shards: usize) {
             }
         }
         std::thread::sleep(Duration::from_millis(700));
-        // ACK tardif : le bail a expiré, la réservation est périmée, même sans redémarrage.
+        // Late ACK: the lease has expired, the reservation is stale, even without a restart.
         for j in &expiring {
             assert!(matches!(c.call(&Request::AckJob(res(j))).unwrap(), Response::Error(_)), "{tag}: ack tardif de {} accepté", j.job_id);
         }
@@ -110,7 +110,7 @@ fn run(tag: &str, mode: Durability, shards: usize) {
         stale_ids = kept;
         server.shutdown();
     }
-    // Redémarrage : les réservations de l'ancienne incarnation sont invalidées (jobs prolongés inclus).
+    // Restart: reservations from the old incarnation are invalidated (extended jobs included).
     let after_first = {
         let server = Server::start(config(&dir, mode, shards)).unwrap();
         let mut c = Client::connect_tcp(server.tcp_addr().unwrap()).unwrap();
@@ -121,7 +121,7 @@ fn run(tag: &str, mode: Durability, shards: usize) {
         for j in &late {
             assert!(matches!(c.call(&Request::AckJob(res(j))).unwrap(), Response::Error(_)), "{tag}: ack périmé accepté après redémarrage");
         }
-        // Deuxième tentative : tous les jobs relançables sont réclamés puis rejetés → Dead (max_attempts = 2).
+        // Second attempt: all retryable jobs are claimed then rejected → Dead (max_attempts = 2).
         let again = claim_all(&mut c, 60_000);
         assert!(!again.is_empty());
         for j in &again {
@@ -138,7 +138,7 @@ fn run(tag: &str, mode: Durability, shards: usize) {
             assert_eq!(st, JobState::Dead, "{tag}: job {id} épuisé doit être Dead");
         }
     }
-    // Deux redémarrages supplémentaires : l'état est stable et identique.
+    // Two more restarts: the state is stable and identical.
     for _ in 0..2 {
         let server = Server::start(config(&dir, mode, shards)).unwrap();
         let mut c = Client::connect_tcp(server.tcp_addr().unwrap()).unwrap();

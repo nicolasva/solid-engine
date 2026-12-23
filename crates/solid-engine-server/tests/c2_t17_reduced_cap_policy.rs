@@ -1,25 +1,25 @@
-//! E9-H3 C2-T17 : politiques de progression quand le moteur redémarre avec U = P + O > L (modèle autonome, moteur inchangé).
-//! Unités : push 95 o dans le WAL ; état vivant d'un job dans un snapshot : 40 o ; claim 60 + crédit de lease 52 ; ack 44 pris sur le crédit.
-//! Un snapshot écrit le nouvel état AVANT de supprimer l'ancien (pic transitoire = P + S), puis P = S.
+//! E9-H3 C2-T17: progression policies when the engine restarts with U = P + O > L (standalone model, engine unchanged).
+//! Units: push 95 B in the WAL; live state of a job in a snapshot: 40 B; claim 60 + lease credit 52; ack 44 taken from the credit.
+//! A snapshot writes the new state BEFORE deleting the old one (transient peak = P + S), then P = S.
 //! `cargo test --release -p solid-engine-server --test c2_t17_reduced_cap_policy -- --nocapture --test-threads=1`
 
 const SNAP_JOB: u64 = 40;
-const CLAIM: u64 = 112; // 60 d'écriture + 52 de crédit
+const CLAIM: u64 = 112; // 60 written + 52 credit
 const SNAP_FAILS: u8 = 1;
 const UNLINK_FAILS: u8 = 2;
 
 #[derive(Clone, Copy, PartialEq, Debug)]
 enum Policy {
-    Strict,                // pas de réserve : snapshot soumis à U + S <= L
-    StrictMaint(u64),      // réserve de maintenance M : snapshot admis si U + S <= L + M
-    Emergency(u64, u64),   // maintenance M + budget de dépassement B pour des claims (consommé, jamais rendu)
+    Strict,                // no reserve: snapshot subject to U + S <= L
+    StrictMaint(u64),      // maintenance reserve M: snapshot admitted if U + S <= L + M
+    Emergency(u64, u64),   // maintenance M + overrun budget B for claims (consumed, never refunded)
 }
 
 #[derive(Clone, Debug)]
 struct Eng {
     l: u64,
-    wal: u64,  // octets WAL + anciens snapshots présents
-    snap: u64, // octets du dernier snapshot
+    wal: u64,  // WAL bytes + old snapshots present
+    snap: u64, // bytes of the last snapshot
     o: u64,
     ready: u64,
     claimed: u64,
@@ -77,10 +77,10 @@ impl Eng {
             return false;
         }
         if faults & SNAP_FAILS != 0 {
-            return false; // snapshot non publié : rien n'est libéré
+            return false; // snapshot not published: nothing is released
         }
         if faults & UNLINK_FAILS != 0 {
-            self.snap = s; // ancien WAL non supprimé : toujours compté dans P
+            self.snap = s; // old WAL not deleted: still counted in P
             return false;
         }
         self.wal = 0;
@@ -100,15 +100,15 @@ impl Eng {
 }
 
 fn start(l: u64, jobs: u64, pol: Policy) -> Eng {
-    // WAL = pushs + 40 % d'historique obsolète ; U = P > L au démarrage.
+    // WAL = pushes + 40 % obsolete history; U = P > L at startup.
     Eng { l, wal: jobs * 95 + jobs * 60, snap: 0, o: 0, ready: jobs, claimed: 0, done: 0, budget_used: 0, pol }
 }
 
 #[test]
 fn t17_policies_after_reduced_cap() {
     let jobs = 10u64;
-    let live = jobs * SNAP_JOB; // 400 : état vivant après snapshot
-    let l = 800; // < P de départ (1550), > état vivant
+    let live = jobs * SNAP_JOB; // 400: live state after snapshot
+    let l = 800; // < starting P (1550), > live state
     println!("T17 départ : P={} > L={l}, état vivant (snapshot)={live}", start(l, jobs, Policy::Strict).p());
 
     let mut s = start(l, jobs, Policy::Strict);
@@ -169,7 +169,7 @@ fn t17_live_state_above_cap_is_administrative() {
     assert!(a.u() > a.l);
 }
 
-/// Réserve de maintenance globale partagée par N shards qui récupèrent en parallèle.
+/// Global maintenance reserve shared by N shards recovering in parallel.
 struct Reserve {
     free: u64,
 }
@@ -187,14 +187,14 @@ impl Reserve {
 #[test]
 fn t17_shared_maintenance_reserve_multi_shard() {
     let (shards, need, total) = (4u64, 400u64, 1_000u64);
-    // Atomique : chaque shard réserve avant d'écrire ; 2 shards obtiennent la réserve, 2 attendent.
+    // Atomic: each shard reserves before writing; 2 shards get the reserve, 2 wait.
     let mut r = Reserve { free: total };
     let granted = (0..shards).filter(|_| r.take_atomic(need)).count() as u64;
     println!("T17-8 réserve {total} partagée, besoin {need}/shard, {shards} shards : atomique -> {granted} servis, réservé {} <= {total}", granted * need);
     assert_eq!(granted, 2);
     assert!(granted * need <= total);
 
-    // Contrôle négatif : chacun lit « libre » avant que les autres ne décrémentent.
+    // Negative control: each reads "free" before the others decrement.
     let seen = total;
     let naive = (0..shards).filter(|_| seen >= need).count() as u64;
     println!("T17-8 négatif (lecture non atomique) : {naive} shards servis, {} o engagés > {total} : détecté", naive * need);

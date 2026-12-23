@@ -1,5 +1,5 @@
-//! Audit de perte après SIGKILL (investigation, `--ignored`). Compare des ensembles d'identifiants, pas des compteurs :
-//! pour chaque job dont le push a été acquitté, est-il récupéré ? S'il manque, était-il écrit sur disque avant la coupure ?
+//! Loss audit after SIGKILL (investigation, `--ignored`). Compares sets of identifiers, not counters:
+//! for each job whose push was acknowledged, is it recovered? If missing, was it written to disk before the cut?
 //! Lancer : cargo test --release -p solid-engine-server --test kill_audit -- --ignored --nocapture
 use solid_engine_core::*;
 use solid_engine_protocol::client::Client;
@@ -68,8 +68,8 @@ impl Daemon {
     }
 }
 
-/// Identifiants (u32 bas) retrouvés dans les fichiers WAL et snapshot : le payload d'un job est son id sur 16 octets
-/// petit-boutiste, soit 4 octets utiles suivis de 12 zéros.
+/// Identifiers (low u32) found in the WAL and snapshot files: a job's payload is its id on 16 bytes
+/// little-endian, i.e. 4 useful bytes followed by 12 zeros.
 fn ids_on_disk(data: &Path) -> HashSet<u32> {
     let mut out = HashSet::new();
     fn walk(p: &Path, out: &mut HashSet<u32>) {
@@ -142,12 +142,12 @@ fn audit(durability: &str, every: u64, single_flight: bool, run_ms: u64) -> Repo
         })
     };
     std::thread::sleep(Duration::from_millis(run_ms));
-    // La coupure précède la jointure : l'ensemble des acquittements reçus est exact, sans frontière temporelle floue.
+    // The cut precedes the join: the set of acknowledgements received is exact, with no fuzzy time boundary.
     daemon.sigkill();
     let acked: Vec<Vec<u128>> = producers.into_iter().map(|h| h.join().unwrap()).collect();
     let acked_ack = consumer.join().unwrap();
 
-    // Ce qui était sur disque au moment de la coupure, avant que la récupération n'y touche.
+    // What was on disk at the time of the cut, before recovery touched it.
     let on_disk = ids_on_disk(&dir.join("data"));
 
     let daemon = Daemon::start(&dir, durability, every, false);
@@ -163,7 +163,7 @@ fn audit(durability: &str, every: u64, single_flight: bool, run_ms: u64) -> Repo
                 first_lost.get_or_insert(pos);
             }
         }
-        // Distance entre le premier job perdu et le dernier acquitté de ce thread.
+        // Distance between the first lost job and the last acknowledged one of this thread.
         if let Some(p) = first_lost {
             tail_span = tail_span.max(ids.len() - p);
         }
@@ -184,7 +184,7 @@ fn audit(durability: &str, every: u64, single_flight: bool, run_ms: u64) -> Repo
         tail_span,
         acked_ack: acked_ack.len(),
         lost_ack,
-        // Au plus un push envoyé sans réponse par producteur peut exister sans avoir été acquitté.
+        // At most one push sent without a response per producer can exist without having been acknowledged.
         unacked_present: recovered.saturating_sub(acked_push - lost_push),
     }
 }

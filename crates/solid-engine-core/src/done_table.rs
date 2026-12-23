@@ -1,9 +1,9 @@
-//! Table des jobs terminés. Deux implémentations à l'API identique, choisies à la compilation :
-//! `HashMap` standard (défaut) ou table dense à adressage ouvert (feature `dense-done`).
+//! Table of finished jobs. Two implementations with an identical API, chosen at compile time:
+//! standard `HashMap` (default) or dense open-addressing table (feature `dense-done`).
 
 use crate::shard::{Done, Id};
 
-/// Instrumentation de la table dense (zéros pour `HashMap`, qui ne l'expose pas).
+/// Dense table instrumentation (zeros for `HashMap`, which does not expose it).
 #[derive(Debug, Default, Clone, Copy)]
 pub struct TableStats {
     pub rehashes: u64,
@@ -34,7 +34,7 @@ mod std_table {
         pub fn capacity(&self) -> usize {
             self.0.capacity()
         }
-        /// Octets réservés par la table (hashbrown : un octet de contrôle par emplacement).
+        /// Bytes reserved by the table (hashbrown: one control byte per slot).
         pub fn table_bytes(&self) -> usize {
             self.0.capacity() * (std::mem::size_of::<(Id, Done)>() + 1)
         }
@@ -67,11 +67,11 @@ mod std_table {
 mod dense {
     use super::*;
 
-    /// Plafond de remplissage (3/4) et croissance ×1,25 : remplissage entre 60 et 75 % (hashbrown : 44–87 %, moyenne ≈ 54 % observée).
+    /// Fill ceiling (3/4) and ×1.25 growth: fill between 60 and 75% (hashbrown: 44–87%, observed average ≈ 54%).
     const MAX_LOAD_NUM: usize = 3;
     const MAX_LOAD_DEN: usize = 4;
     const MIN_SLOTS: usize = 64;
-    /// Sous-tables indépendantes (feature `split-done`) : un rehash ne déplace qu'une sous-table, donc la pause est divisée d'autant.
+    /// Independent sub-tables (feature `split-done`): a rehash only moves one sub-table, so the pause is divided accordingly.
     const PARTS: usize = if cfg!(feature = "split-done") { 64 } else { 1 };
 
     #[derive(Clone, Copy)]
@@ -88,8 +88,8 @@ mod dense {
         len: usize,
     }
 
-    /// Adressage ouvert, sondage linéaire, suppression par décalage (pas de pierres tombales).
-    /// La clé nulle marque un emplacement libre : l'identifiant 0 vit dans `zero`.
+    /// Open addressing, linear probing, deletion by shifting (no tombstones).
+    /// The null key marks a free slot: identifier 0 lives in `zero`.
     pub(crate) struct DoneTable {
         parts: Vec<Part>,
         zero: Option<Done>,
@@ -117,8 +117,8 @@ mod dense {
         ((h as u128 * PARTS as u128) >> 64) as usize
     }
 
-    /// Réduction de plage sans modulo : monotone en `h`, donc compatible avec le décalage à la suppression.
-    /// Le hash est tourné pour que la position soit indépendante de la sous-table.
+    /// Range reduction without modulo: monotonic in `h`, hence compatible with shifting on deletion.
+    /// The hash is rotated so that the position is independent of the sub-table.
     fn home(h: u64, n: usize) -> usize {
         ((h.rotate_left(32) as u128 * n as u128) >> 64) as usize
     }
@@ -160,7 +160,7 @@ mod dense {
             self.slots[i] = s;
         }
 
-        /// Renvoie la durée en µs ; l'appelant décide à quelle statistique (croissance ou réduction) l'attribuer.
+        /// Returns the duration in µs; the caller decides which statistic (growth or shrink) to attribute it to.
         fn rebuild(&mut self, n: usize, max_probe: &mut u32) -> u64 {
             let started = std::time::Instant::now();
             let old = std::mem::replace(&mut self.slots, vec![EMPTY; n]);
@@ -239,7 +239,7 @@ mod dense {
                     break;
                 }
                 let k = home(hash(&p.slots[j].key), n);
-                // L'entrée en `j` peut combler `i` si sa position d'origine `k` n'est pas dans ]i, j] (circulaire).
+                // The entry at `j` can fill `i` if its original position `k` is not in ]i, j] (circular).
                 let movable = if i <= j { k <= i || k > j } else { k <= i && k > j };
                 if movable {
                     p.slots[i] = p.slots[j];
@@ -260,8 +260,8 @@ mod dense {
                 .chain(self.zero.as_ref().map(|d| (Id([0, 0]), d)))
         }
 
-        /// Réduit chaque sous-table séparément (une seule par appel, pour borner la pause).
-        /// Renvoie vrai si une sous-table a été réduite : il peut en rester d'autres.
+        /// Shrinks each sub-table separately (only one per call, to bound the pause).
+        /// Returns true if a sub-table was shrunk: others may remain.
         pub fn shrink_to(&mut self, n: usize) -> bool {
             let per = n / PARTS;
             let want = (per * MAX_LOAD_DEN / MAX_LOAD_NUM + 1).max(MIN_SLOTS);
@@ -290,8 +290,8 @@ mod dense {
             Done { fencing_token: n, ..Done::EMPTY }
         }
 
-        /// Comparaison avec `HashMap` sur une séquence pseudo-aléatoire d'insertions et de suppressions,
-        /// avec des clés regroupées pour provoquer de longues grappes et des enroulements.
+        /// Comparison with `HashMap` on a pseudo-random sequence of insertions and deletions,
+        /// with clustered keys to provoke long clusters and wraparounds.
         #[test]
         fn matches_std_hashmap_under_churn() {
             let mut t = DoneTable::default();
@@ -317,7 +317,7 @@ mod dense {
             assert_eq!(t.len(), m.len());
         }
 
-        /// Remplissage au seuil (3/4) : toute entrée reste trouvable, y compris après suppressions en grappe.
+        /// Fill at the threshold (3/4): every entry stays findable, including after clustered deletions.
         #[test]
         fn probe_invariant_near_max_load() {
             let mut t = DoneTable::default();
@@ -339,7 +339,7 @@ mod dense {
             }
         }
 
-        /// Les sous-tables restent équilibrées pour des identifiants séquentiels, à bits hauts constants ou à bits bas constants.
+        /// Sub-tables stay balanced for sequential identifiers, with constant high bits or constant low bits.
         #[test]
         fn parts_are_balanced_for_structured_ids() {
             let gens: [fn(u64) -> Id; 4] = [|i| Id([i, 0]), |i| Id([i, 1]), |i| Id([i << 20, 7]), |i| Id([1 << 40, i])];
@@ -385,8 +385,8 @@ mod latency {
         Done { fencing_token: n, ..Done::EMPTY }
     }
 
-    /// À lancer à la main : `cargo test --release -p solid-engine-core latency -- --ignored --nocapture`
-    /// (avec ou sans `--features dense-done`). Fenêtre glissante de 250 000 entrées (un shard à 50 k jobs/s, rétention 5 s).
+    /// Run by hand: `cargo test --release -p solid-engine-core latency -- --ignored --nocapture`
+    /// (with or without `--features dense-done`). Sliding window of 250,000 entries (one shard at 50k jobs/s, 5 s retention).
     #[test]
     #[ignore]
     fn insert_remove_latency_report() {

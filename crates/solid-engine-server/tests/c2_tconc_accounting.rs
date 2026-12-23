@@ -1,6 +1,6 @@
-//! E9-H3 C2 T-conc : prototype autonome de la comptabilité P/W/O (aucun code moteur utilisé ni modifié).
-//! Modèle : `total = P + W + O` (CAS à l'admission) ; transferts entre composantes qui ne touchent jamais `total` ;
-//! destination incrémentée AVANT la source décrémentée ; libération physique seulement après suppression réussie, une seule fois.
+//! E9-H3 C2 T-conc: standalone prototype of the P/W/O accounting (no engine code used or modified).
+//! Model: `total = P + W + O` (CAS at admission); transfers between components that never touch `total`;
+//! destination incremented BEFORE the source is decremented; physical release only after successful deletion, exactly once.
 //! `cargo test --release -p solid-engine-server --test c2_tconc_accounting -- --nocapture --test-threads=1`
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering::SeqCst};
 use std::sync::{Arc, Barrier, Mutex};
@@ -74,7 +74,7 @@ impl Budget {
         })
     }
 
-    /// Point de linéarisation de l'admission : un CAS sur `total`. Un refus ne modifie aucun compteur d'octets.
+    /// Admission linearization point: a CAS on `total`. A refusal modifies no byte counter.
     fn reserve_raw(&self, class: Class, n: u64) -> bool {
         let lim = self.lim[class as usize];
         let mut cur = self.total.load(SeqCst);
@@ -110,20 +110,20 @@ impl Budget {
         true
     }
 
-    /// Disparition démontrée de l'obligation (job terminé).
+    /// Demonstrated disappearance of the obligation (job finished).
     fn drop_obligation(&self, n: u64) {
         sub(&self.o, n, "O");
         sub(&self.total, n, "total");
     }
 
-    /// O -> W : le total est inchangé (destination d'abord).
+    /// O -> W: the total is unchanged (destination first).
     fn engage(self: &Arc<Self>, n: u64) -> Token {
         self.w.fetch_add(n, SeqCst);
         sub(&self.o, n, "O(engage)");
         Token { b: self.clone(), n, st: St::Reserved, origin: Origin::Obligation, persisted: 0 }
     }
 
-    /// Reconstruction au redémarrage : les obligations existantes ne sont pas soumises à admission.
+    /// Reconstruction at restart: existing obligations are not subject to admission.
     fn force_obligation(&self, n: u64) {
         self.total.fetch_add(n, SeqCst);
         self.o.fetch_add(n, SeqCst);
@@ -131,10 +131,10 @@ impl Budget {
 
     fn delete(&self, seg: &Segment, fs_ok: bool) -> Result<bool, ()> {
         if !fs_ok {
-            return Err(()); // erreur de remove_file : aucun octet rendu
+            return Err(()); // remove_file error: no byte returned
         }
         if seg.removed.compare_exchange(false, true, SeqCst, SeqCst).is_err() {
-            return Ok(false); // déjà supprimé : jamais deux libérations
+            return Ok(false); // already deleted: never two releases
         }
         sub(&self.p, seg.size, "P");
         sub(&self.total, seg.size, "total(delete)");
@@ -165,7 +165,7 @@ impl Token {
         self.st = St::Committed;
     }
 
-    /// W -> P : P d'abord, puis W ; le surplus réservé est restitué.
+    /// W -> P: P first, then W; the reserved surplus is returned.
     fn written(&mut self, real: u64) -> Result<(), u64> {
         assert_eq!(self.st, St::Committed);
         if real > self.n {
@@ -181,7 +181,7 @@ impl Token {
         Ok(())
     }
 
-    /// Écriture partielle puis échec : les octets persistants passent dans P, le reste reste dans W.
+    /// Partial write then failure: the persisted bytes move into P, the rest stays in W.
     fn fail_partial(&mut self, persisted: u64) {
         assert_eq!(self.st, St::Committed);
         assert!(persisted <= self.n);
@@ -199,7 +199,7 @@ impl Token {
         }
     }
 
-    /// Writer arrêté confirmé : seul le jamais écrit est restitué.
+    /// Writer stopped (confirmed): only what was never written is returned.
     fn confirm_stopped(&mut self) {
         assert_eq!(self.st, St::Failed);
         let rem = self.n - self.persisted;
@@ -218,13 +218,13 @@ impl Drop for Token {
                     sub(&self.b.total, self.n, "total(cancel)");
                 }
                 Origin::Obligation => {
-                    // retour au crédit : destination d'abord, total inchangé
+                    // back to credit: destination first, total unchanged
                     self.b.o.fetch_add(self.n, SeqCst);
                     sub(&self.b.w, self.n, "W(cancel->O)");
                 }
             },
             St::Committed | St::Failed => {
-                self.b.abandoned.fetch_add(1, SeqCst); // bug : rien n'est rendu
+                self.b.abandoned.fetch_add(1, SeqCst); // bug: nothing is returned
             }
             St::Written => {}
         }
@@ -248,7 +248,7 @@ fn quiet(b: &Budget, total: u64, p: u64, w: u64, o: u64, what: &str) {
     assert_eq!(b.snap(), (total, p, w, o), "{what}");
 }
 
-// ---------- scénarios ----------
+// ---------- scenarios ----------
 
 #[test]
 fn tc1_reservations_concurrentes_sans_surallocation() {
@@ -285,7 +285,7 @@ fn tc1_reservations_concurrentes_sans_surallocation() {
         assert!(l - granted < 5000, "sous-utilisation anormale : reste {}", l - granted);
         assert!(b.peak[0].load(SeqCst) <= l);
         max_granted = max_granted.max(granted);
-        drop(res); // annulation avant mutation
+        drop(res); // cancellation before mutation
         quiet(&b, 0, 0, 0, 0, "après annulation de toutes les réservations");
     }
     println!("TCONC tc1 300 rondes × 16 threads : 0 surallocation (max accordé {max_granted} ≤ {l}), restitution exacte après annulation");
@@ -392,7 +392,7 @@ fn tc4_cycle_de_vie_des_etats() {
     t.commit();
     t.written(60).unwrap();
     quiet(&b, 160, 160, 0, 0, "Written (réel < réservé : surplus restitué)");
-    // dépassement : réel > réservé -> refus de conversion, compteurs inchangés
+    // overrun: actual > reserved -> conversion refused, counters unchanged
     let mut t = b.reserve(Class::Admission, 50).unwrap();
     t.commit();
     assert_eq!(t.written(70), Err(20));
@@ -400,7 +400,7 @@ fn tc4_cycle_de_vie_des_etats() {
     assert_eq!(b.overruns.load(SeqCst), 1);
     t.written(50).unwrap();
     quiet(&b, 210, 210, 0, 0, "Written après régularisation");
-    // abandon d'un Committed : détecté, rien n'est rendu
+    // abandonment of a Committed: detected, nothing is returned
     let mut t = b.reserve(Class::Admission, 30).unwrap();
     t.commit();
     drop(t);
@@ -442,10 +442,10 @@ fn tc5_conversion_o_vers_w_total_inchange() {
                 for _ in 0..2000 {
                     let mut tk = b.engage(per);
                     if r.below(3) == 0 {
-                        drop(tk); // transition annulée avant mutation : retour dans O
+                        drop(tk); // transition cancelled before mutation: back to O
                     } else {
                         tk.commit();
-                        tk.written(per).unwrap(); // O -> W -> P, total constant
+                        tk.written(per).unwrap(); // O -> W -> P, constant total
                         kept.push(tk);
                     }
                 }
@@ -484,7 +484,7 @@ fn tc6_suppression_une_seule_liberation_meme_sous_concurrence() {
             let (b, segs, wins, errs, dups) = (b.clone(), segs.clone(), wins.clone(), errs.clone(), dups.clone());
             thread::spawn(move || {
                 let mut r = Rng(5 + t * 13);
-                // en parallèle des réservations/annulations
+                // in parallel with reservations/cancellations
                 for _ in 0..20_000 {
                     let s = &segs[r.below(2000) as usize];
                     match b.delete(s, r.below(10) >= 3) {
@@ -504,7 +504,7 @@ fn tc6_suppression_une_seule_liberation_meme_sous_concurrence() {
         })
         .collect();
     hs.into_iter().for_each(|h| h.join().unwrap());
-    // compléter les suppressions échouées
+    // complete the failed deletions
     for s in segs.iter() {
         if !s.removed.load(SeqCst) {
             assert_eq!(b.delete(s, true), Ok(true));
@@ -536,7 +536,7 @@ fn tc7_ecriture_partielle_et_failstop_sans_liberation_prematuree() {
             let (mut n, mut bad) = (0u64, 0u64);
             while !stop.load(SeqCst) {
                 n += 1;
-                // lire W avant le « pending » (voir le raisonnement de l'oracle : pending décrémenté avant confirm)
+                // read W before the "pending" (see the oracle's reasoning: pending decremented before confirm)
                 let w = b.w.load(SeqCst);
                 let pend = pending.load(SeqCst);
                 let per = persisted.load(SeqCst);
@@ -565,7 +565,7 @@ fn tc7_ecriture_partielle_et_failstop_sans_liberation_prematuree() {
                         pending.fetch_add(n - part, SeqCst);
                         t.fail_partial(part);
                         unconfirmed.lock().unwrap().push(t);
-                        return (written, part); // le shard s'arrête
+                        return (written, part); // the shard stops
                     }
                     persisted.fetch_add(n, SeqCst);
                     t.written(n).unwrap();
@@ -576,7 +576,7 @@ fn tc7_ecriture_partielle_et_failstop_sans_liberation_prematuree() {
         })
         .collect();
     let res: Vec<_> = hs.into_iter().map(|h| h.join().unwrap()).collect();
-    // writer arrêté confirmé, puis libération du seul reste jamais écrit
+    // writer stopped (confirmed), then release of the never-written remainder only
     thread::sleep(Duration::from_millis(50));
     let (w_before, p_before) = (b.w.load(SeqCst), b.p.load(SeqCst));
     let want_rem: u64 = unconfirmed.lock().unwrap().iter().map(|t| t.remaining()).sum();
@@ -669,7 +669,7 @@ fn tc8_stress_oracle_independant() {
                                 if h >= n {
                                     let mut tk = b.engage(n);
                                     if r.below(2) == 0 {
-                                        // annulée : retour dans O, held_o inchangé
+                                        // cancelled: back to O, held_o unchanged
                                         drop(tk);
                                     } else {
                                         held_o[t].fetch_sub(n, SeqCst);
@@ -701,7 +701,7 @@ fn tc8_stress_oracle_independant() {
                         }
                         ops_done.fetch_add(1, SeqCst);
                     }
-                    bar.wait(); // quiescence : aucun token en vol
+                    bar.wait(); // quiescence: no token in flight
                     bar.wait();
                 }
             })
@@ -744,8 +744,8 @@ fn tc8_stress_oracle_independant() {
 
 #[test]
 fn tc9_ordre_des_transferts_et_fenetre_de_sous_comptage() {
-    // Transferts purs O -> W -> P : la somme observée (lecture O, W, P) ne doit jamais être < K si la destination est
-    // incrémentée avant la source ; l'ordre inverse (source d'abord) crée une fenêtre de sous-comptage.
+    // Pure O -> W -> P transfers: the observed sum (reading O, W, P) must never be < K if the destination is
+    // incremented before the source; the reverse order (source first) creates an undercounting window.
     fn run(correct: bool) -> (u64, u64) {
         const K: u64 = 2_000_000;
         let o = Arc::new(AtomicU64::new(K));
@@ -812,7 +812,7 @@ fn tc10_redemarrage_au_dessus_du_plafond() {
         let b = Budget::new(lim);
         b.total.fetch_add(p_disk, SeqCst);
         b.p.fetch_add(p_disk, SeqCst);
-        b.force_obligation(52 * claimed); // préfinancement d'une issue par job Claimed
+        b.force_obligation(52 * claimed); // pre-funding of one outcome per Claimed job
         let adm = b.reserve(Class::Admission, 1000).is_some();
         let prog = b.reserve(Class::Progress, 1000).is_some();
         let emg = b.reserve(Class::Emergency, 1000).is_some();
@@ -827,7 +827,7 @@ fn tc10_redemarrage_au_dessus_du_plafond() {
         }
         quiet_total(&b);
     }
-    // Retour à la normale seulement par suppressions effectives.
+    // Return to normal only through effective deletions.
     let b = Budget::new(lim);
     b.total.fetch_add(1_100_000, SeqCst);
     b.p.fetch_add(1_100_000, SeqCst);

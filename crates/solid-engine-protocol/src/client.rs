@@ -1,4 +1,4 @@
-//! Client bloquant de référence (une requête à la fois par connexion).
+//! Reference blocking client (one request at a time per connection).
 
 use crate::{read_frame, write_frame, ProtocolError, Request, Response};
 use std::io::{Read, Write};
@@ -32,12 +32,12 @@ impl<S: Read + Write> Client<S> {
         Self { stream, next_id: 1 }
     }
 
-    /// Authentifie la connexion (obligatoire si le serveur exige un jeton sur TCP).
+    /// Authenticates the connection (mandatory if the server requires a token over TCP).
     pub fn authenticate(&mut self, token: &[u8]) -> Result<Response, ProtocolError> {
         self.call(&Request::Auth(token.to_vec()))
     }
 
-    /// Envoie une requête sans attendre de réponse (Credit, ou pipeline).
+    /// Sends a request without waiting for a response (Credit, or pipeline).
     pub fn send(&mut self, req: &Request) -> Result<u64, ProtocolError> {
         let id = self.next_id;
         self.next_id += 1;
@@ -45,13 +45,13 @@ impl<S: Read + Write> Client<S> {
         Ok(id)
     }
 
-    /// Lit la prochaine trame du serveur (réponse ou dispatch poussé).
+    /// Reads the next frame from the server (response or pushed dispatch).
     pub fn recv(&mut self) -> Result<(u64, Response), ProtocolError> {
         let frame = read_frame(&mut self.stream, MAX_RESPONSE_BYTES)?;
         Ok((frame.request_id, Response::decode(frame.msg_type, &frame.body)?))
     }
 
-    /// Comme `call`, avec en plus les codes d'erreur bruts du fil (voir `Response::decode_with_raw_codes`).
+    /// Like `call`, additionally returning the raw wire error codes (see `Response::decode_with_raw_codes`).
     pub fn call_with_raw_codes(&mut self, req: &Request) -> Result<(Response, Vec<u16>), ProtocolError> {
         let id = self.next_id;
         self.next_id += 1;

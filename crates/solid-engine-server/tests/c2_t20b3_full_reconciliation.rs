@@ -1,8 +1,8 @@
-//! C2-T20-B3 : réconciliation passive complète (WAL, obligations de lease, maintenance physique) après crash,
-//! recovery, snapshots et fail-stop. Moteur inchangé : sondes et tests uniquement.
-//! État global (observateur, `INJECT_IO_ERROR`, variables d'environnement) : `--test-threads=1`.
+//! C2-T20-B3: full passive reconciliation (WAL, lease obligations, physical maintenance) after crash,
+//! recovery, snapshots and fail-stop. Engine unchanged: probes and tests only.
+//! Global state (observer, `INJECT_IO_ERROR`, environment variables): `--test-threads=1`.
 //! `cargo test --release -p solid-engine-server --features snapshot-fault-injection --test c2_t20b3_full_reconciliation -- --nocapture --test-threads=1`
-//! Relancer avec `SOLID_ENGINE_SNAPSHOT_WORKER=1` pour le chemin worker (lu une fois par processus).
+//! Rerun with `SOLID_ENGINE_SNAPSHOT_WORKER=1` for the worker path (read once per process).
 use solid_engine_core::config::{Config, Durability};
 use solid_engine_core::*;
 use solid_engine_protocol::client::Client;
@@ -63,7 +63,7 @@ fn claim(c: &mut Cl, ch: u16, lease_ms: u32) -> Option<Reservation> {
     }
 }
 
-/// Réveille les boucles de shard (le sondage des leases a lieu après chaque flush) via des claims sur des files vides.
+/// Wakes the shard loops (lease polling happens after each flush) via claims on empty queues.
 fn poke(c: &mut Cl) {
     for ch in 900..940 {
         let _ = claim(c, ch, 1000);
@@ -104,7 +104,7 @@ fn total_files(root: &Path, shards: usize) -> u64 {
     (0..shards).map(|i| obs::files(&sd(root, i)).values().sum::<u64>()).sum()
 }
 
-/// Nombre de jobs encore réclamables (tous les jobs Ready/Scheduled revenus de recovery).
+/// Number of jobs still claimable (all Ready/Scheduled jobs back from recovery).
 fn drain(c: &mut Cl, ch: u16) -> u64 {
     let mut n = 0;
     while claim(c, ch, 600_000).is_some() {
@@ -144,8 +144,8 @@ fn b3_1_nominal_restart_one_shard() {
     assert!(b[0].divergences.is_empty());
     assert_eq!(b[0].wal.physical, b[0].wal.file_bytes, "comptabilité reconstruite = fichiers");
     assert_eq!(b[0].physical_total - before, 20 * 52, "20 Claimed expirés en Retry au redémarrage (I4), 10 acquittés sans coût");
-    // La recovery rejoue 30 claims dans le tas et ne purge pas les entrées expirées ou acquittées avant leur échéance :
-    // le tas surestime (30 entrées) alors que l'obligation vivante exacte est 0.
+    // Recovery replays 30 claims into the heap and does not purge expired or acknowledged entries before their deadline:
+    // the heap overestimates (30 entries) whereas the exact live obligation is 0.
     println!("B3.1 tas après recovery {} entrées pour 0 lease vivante", b[0].lease_heap);
     assert!(b[0].lease_heap >= 20 && b[0].obligation_exact == Some(0), "surestimation à documenter, pas un état vivant");
     assert_eq!(drain(&mut c, 1), 190, "aucun job perdu");
@@ -219,7 +219,7 @@ fn b3_3_crash_image_with_claims_in_flight() {
         claim(&mut c, 1, 600_000).unwrap();
     }
     wait("tas", || lease_heap_sum(1) == 25);
-    // Image de crash : copie des fichiers pendant que le serveur tourne (Strict : tout ce qui est acquitté est durable).
+    // Crash image: file copy while the server runs (Strict: everything acknowledged is durable).
     let img = dir("crash-img");
     copy_dir(&root, &img);
     let cold = obs::files(&sd(&img, 0)).values().sum::<u64>();
@@ -290,7 +290,7 @@ fn snapshot_campaign(tag: &str, retain: &str, expect_gens: u64) {
     }
     wait("snapshots", || obs::maintenance(0).finish_ok >= 3);
     std::thread::sleep(Duration::from_millis(400));
-    // Records postérieurs à la dernière frontière : doivent rester nécessaires au replay.
+    // Records after the last boundary: must remain necessary for replay.
     for i in 901..=940 {
         assert!(matches!(c.call(&push(i, 1, 0)).unwrap(), Response::Push(_)));
     }
@@ -309,7 +309,7 @@ fn snapshot_campaign(tag: &str, retain: &str, expect_gens: u64) {
     let server = start(&root, 1, 150);
     let mut c = Client::connect_tcp(server.tcp_addr().unwrap()).unwrap();
     assert_eq!(drain(&mut c, 1), 940, "snapshot + records postérieurs : aucun job perdu");
-    // Le redémarrage rejoue puis relance un snapshot qui retire des segments après le rebase : l'attendu en tient compte.
+    // The restart replays then relaunches a snapshot that removes segments after the rebase: the expectation accounts for it.
     std::thread::sleep(Duration::from_millis(600));
     let r = obs::reconcile_full(0, &sd(&root, 0), None);
     show(&format!("{tag} redémarré"), std::slice::from_ref(&r));
@@ -346,7 +346,7 @@ fn b3_7_torn_tail_is_refused_and_bytes_are_preserved() {
     wait("tas", || lease_heap_sum(1) == 10);
     drop(c);
     server.shutdown();
-    // Écriture partielle : le dernier record (le 10e claim) est tronqué.
+    // Partial write: the last record (the 10th claim) is truncated.
     let seg = {
         let mut v: Vec<_> = obs::files(&sd(&root, 0)).into_keys().filter(|n| n.starts_with("wal-")).collect();
         v.sort();
@@ -354,7 +354,7 @@ fn b3_7_torn_tail_is_refused_and_bytes_are_preserved() {
     };
     let len = std::fs::metadata(&seg).unwrap().len();
     std::fs::OpenOptions::new().write(true).open(&seg).unwrap().set_len(len - 10).unwrap();
-    // Q-C10 option A : le démarrage est refusé et les octets de la queue sont conservés.
+    // Q-C10 option A: startup is refused and the tail bytes are kept.
     let bytes = std::fs::read(&seg).unwrap();
     let mut cfg = Config::default();
     cfg.engine.shards = 1;
@@ -481,8 +481,8 @@ fn b3_10_observer_off_and_on_equivalent() {
     let ((s_off, w_off), (s_on, w_on)) = (split(&off), split(&on));
     assert_eq!(s_off, s_on, "mêmes snapshots avec et sans observateur");
     if std::env::var("SOLID_ENGINE_SNAPSHOT_WORKER").is_ok() {
-        // Worker asynchrone : la frontière de rotation et l'unlink d'un segment couvert (un record de 95 o) dépendent du timing,
-        // avec ou sans observateur.
+        // Asynchronous worker: the rotation boundary and the unlink of a covered segment (a 95 B record) depend on timing,
+        // with or without an observer.
         assert!(w_off.abs_diff(w_on) <= 2 * 95, "WAL off {w_off} / on {w_on}");
     } else {
         assert_eq!(off, on, "inline : fichiers identiques (noms et longueurs)");

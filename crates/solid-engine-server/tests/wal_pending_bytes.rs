@@ -1,5 +1,5 @@
-//! Budget d'octets WAL en attente (SOLID_MAX_PENDING_WAL_BYTES). Fichier dédié : le plafond est lu une fois
-//! par processus et les compteurs sont globaux.
+//! Pending WAL bytes budget (SOLID_MAX_PENDING_WAL_BYTES). Dedicated file: the cap is read once
+//! per process and the counters are global.
 use solid_engine_core::config::{Config, Durability};
 use solid_engine_core::*;
 use solid_engine_protocol::client::Client;
@@ -54,8 +54,8 @@ fn settled() -> bool {
 fn pending_bytes_return_to_zero_and_budget_throttles_large_payloads() {
     let server = start();
     let addr = server.tcp_addr().unwrap();
-    // Peu de records, gros payloads (64 o à 128 Ko), plusieurs clients : le plafond de 64 Ko est franchi
-    // bien avant tout plafond en nombre de records.
+    // Few records, large payloads (64 B to 128 KB), several clients: the 64 KB cap is crossed
+    // well before any cap on the number of records.
     let sizes = [64usize, 1_000, 16_384, 65_536, 131_072];
     let threads: Vec<_> = (0..4u128)
         .map(|t| {
@@ -83,7 +83,7 @@ fn pending_bytes_return_to_zero_and_budget_throttles_large_payloads() {
         BP_WAIT_US.load(Relaxed) > 0,
         "le budget n'a jamais suspendu l'envoi"
     );
-    // Plafond souple : au plus une fournée au-delà du budget.
+    // Soft cap: at most one batch beyond the budget.
     let (peak, batch) = (BYTES_PEND_MAX.load(Relaxed), BYTES_BATCH_MAX.load(Relaxed));
     assert!(
         peak <= CAP + batch,

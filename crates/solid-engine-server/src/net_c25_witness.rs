@@ -1,5 +1,5 @@
-//! C2.5-b : témoins de référence du chemin classique (F-1, F-3). Test uniquement, aucun comportement modifié.
-//! Lecteur et écrivain sont des doublures contrôlées : aucun réseau, ordre des événements fixé par des barrières.
+//! C2.5-b: reference witnesses for the classic path (F-1, F-3). Test only, no behavior changed.
+//! Reader and writer are controlled doubles: no network, event ordering fixed by barriers.
 //! `cargo test --release -p solid-engine-server --lib c25_witness -- --nocapture --test-threads=1`
 use super::*;
 use solid_engine_protocol::{read_frame, write_frame, Request, Response};
@@ -110,7 +110,7 @@ struct Rig {
 }
 
 fn rig() -> Rig {
-    // D572 : d'autres tests du processus exportent SOLID_ENGINE_REACTOR_DIRECT=1 sans le retirer ; ce témoin exige le moteur classique.
+    // D572: other tests in the process export SOLID_ENGINE_REACTOR_DIRECT=1 without removing it; this witness requires the classic engine.
     std::env::remove_var("SOLID_ENGINE_REACTOR_DIRECT");
     let mut cfg = Config::default();
     cfg.engine.shards = 1;
@@ -143,19 +143,19 @@ impl Rig {
     }
 }
 
-/// F-3 : le writer échoue pendant que le lecteur est bloqué en lecture ; une commande arrivée ensuite est-elle admise ?
+/// F-3: the writer fails while the reader is blocked on a read; is a command arriving afterwards admitted?
 #[test]
 fn c25_f3_mutation_admitted_after_writer_termination() {
     let rig = rig();
-    // Le lecteur a passé `wait_room` et bloque en lecture : la claim d'attente ne répond pas tant qu'aucun job n'existe.
+    // The reader passed `wait_room` and is blocked on a read: the waiting claim does not respond while no job exists.
     rig.feed(&Request::ClaimNextJob { channel_id: 1, lease_ms: 60_000, wait_ms: 20_000 }, 1);
     rig.wait_reader_blocked_after(2);
-    // Échec contrôlé du writer : la seule écriture à venir est la réponse de la claim, déclenchée hors du lecteur.
+    // Controlled writer failure: the only upcoming write is the claim response, triggered outside the reader.
     rig.w.fail.store(true, Ordering::SeqCst);
     rig.engine.push(PushRequest { job_id: 1, channel_id: 1, priority: 0, max_attempts: 0, delay_ms: 0, partition_key: vec![], payload: vec![1] }).unwrap();
     wait_until("writer terminé (doublure détruite)", || rig.w.dropped.load(Ordering::SeqCst));
     let reader_still_waiting = !rig.r_dropped.load(Ordering::SeqCst);
-    // Nouvelle mutation, admise par le lecteur seul après la terminaison du writer.
+    // New mutation, admitted by the reader alone after the writer has terminated.
     rig.feed(&push_req(2), 2);
     wait_until("lecteur terminé", || rig.r_dropped.load(Ordering::SeqCst));
     let executed = rig.engine.get(2).is_ok();
@@ -166,8 +166,8 @@ fn c25_f3_mutation_admitted_after_writer_termination() {
     rig.engine.shutdown();
 }
 
-/// F-1 : la déconnexion est entièrement traitée (le gestionnaire de connexion est retourné) avant le push ;
-/// le job est-il quand même réservé par l'attente restée vivante, et sa réponse écrite vers la connexion morte ?
+/// F-1: the disconnect is fully processed (the connection handler has returned) before the push;
+/// is the job still reserved by the wait that stayed alive, and its response written to the dead connection?
 #[test]
 #[ignore = "compteur global CANCEL_ACCEPTED : exécuter seul via scripts/run_isolated_lib_tests.sh (G3-b2-R1, D1209/D1244)"]
 fn c25_f1_wait_survives_connection_handler() {
@@ -175,13 +175,13 @@ fn c25_f1_wait_survives_connection_handler() {
     rig.feed(&Request::ClaimNextJob { channel_id: 1, lease_ms: 300, wait_ms: 20_000 }, 7);
     rig.wait_reader_blocked_after(2);
     let accepted_before = solid_engine_server_cancel_total();
-    rig.tx.take(); // EOF côté client
-    rig.handle.take().unwrap().join().unwrap(); // barrière : gestionnaire de connexion terminé
+    rig.tx.take(); // client-side EOF
+    rig.handle.take().unwrap().join().unwrap(); // barrier: connection handler finished
     assert!(rig.r_dropped.load(Ordering::SeqCst));
     let writer_alive = !rig.w.dropped.load(Ordering::SeqCst);
-    // C3 : la fermeture a été observée (handler joint) et l'annulation est arbitrée par le shard avant toute réservation.
+    // C3: the close was observed (handler joined) and the cancellation is arbitrated by the shard before any reservation.
     rig.engine.push(PushRequest { job_id: 41, channel_id: 1, priority: 0, max_attempts: 0, delay_ms: 0, partition_key: vec![], payload: vec![1] }).unwrap();
-    // Le thread d'attente se libère sur l'annulation (poll ≤ 100 ms) : on attend la libération de sa capacité, pas un délai.
+    // The wait thread releases on cancellation (poll ≤ 100 ms): we wait for its capacity to be released, not for a delay.
     wait_until("attente annulée libérée", || crate::engine::wait_threads_in_use() == 0);
     let state_after = rig.engine.get(41).map(|v| v.state as u8).ok();
     let attempts = rig.engine.get(41).map(|v| v.attempts).unwrap();
@@ -194,9 +194,9 @@ fn c25_f1_wait_survives_connection_handler() {
     rig.engine.shutdown();
 }
 
-/// F-6 côté Dispatch (réacteur) : `claim_many_async` est le chemin dont le résultat alimente la restitution de crédit
-/// `credits.fetch_add(rwant - jobs.len())` (reactor.rs:1376). La fermeture du réacteur (Linux) n'est PAS exécutée ici :
-/// on applique la formule du moteur au résultat réellement observé, et on relit les réservations journalisées après redémarrage.
+/// F-6 on the Dispatch side (reactor): `claim_many_async` is the path whose result feeds the credit refund
+/// `credits.fetch_add(rwant - jobs.len())` (reactor.rs:1376). The reactor shutdown (Linux) is NOT executed here:
+/// we apply the engine's formula to the result actually observed, and re-read the journaled reservations after restart.
 #[cfg(feature = "wal-fault-injection")]
 mod dispatch_refund {
     use super::*;
@@ -204,7 +204,7 @@ mod dispatch_refund {
     use solid_engine_storage::{HOLD_SYNC, INJECT_IO_ERROR, SYNC_BLOCKED};
 
     fn cfg(shards: usize, dir: &std::path::Path) -> Config {
-        // D572 : d'autres tests du processus exportent SOLID_ENGINE_REACTOR_DIRECT=1 sans le retirer ; ce témoin exige le moteur classique.
+        // D572: other tests in the process export SOLID_ENGINE_REACTOR_DIRECT=1 without removing it; this witness requires the classic engine.
         std::env::remove_var("SOLID_ENGINE_REACTOR_DIRECT");
         let mut cfg = Config::default();
         cfg.engine.shards = shards;
@@ -270,7 +270,7 @@ mod dispatch_refund {
         let rwant = 3usize;
         e.shutdown();
         let reserved = attempts_after_restart(&d, 2, &[1, 2, 3]);
-        // Après C2.5-c2 : restitution = rwant - jobs - non prouvés ; E = 0 à la fin du balayage.
+        // After C2.5-c2: refund = rwant - jobs - unproven; E = 0 at the end of the sweep.
         assert!(jobs + unproven <= rwant, "précondition R3 : jobs {jobs} + non prouvés {unproven} > engagés {rwant}");
         let refund = rwant - jobs - unproven;
         println!("C25-F6-D1 result_is_err={is_err} jobs_returned={jobs} non_prouves={unproven} restitution_c2={refund} ancienne_formule={} reservations_journalisees={reserved}", rwant - jobs);

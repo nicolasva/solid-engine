@@ -1,7 +1,7 @@
-//! C2.4-c3 AD4 Exact : ClaimNext/ClaimBatch Exact (trames 23/24). Le fsync du shard est retenu (HOLD_SYNC) ; aucune réservation ne
-//! doit être rendue avant sa libération, en Balanced et Strict ; Memory = contrôle volatil sans exigence disque. Après libération, l'identité
-//! de la réservation est relue indépendamment après redémarrage (GetJobExact) : la réouverture invalide les réservations (job `Ready`), mais `attempts == 1` prouve que le claim était journalisé, le channel Exact est inchangé et l'ancien ACK est refusé.
-//! Dispatch Exact (SubscribeExact) : mêmes points de blocage, plus une erreur de synchronisation injectée. Un seul test : les points de blocage sont globaux au processus. Aucune qualification physique du stockage.
+//! C2.4-c3 AD4 Exact: Exact ClaimNext/ClaimBatch (frames 23/24). The shard's fsync is held (HOLD_SYNC); no reservation
+//! must be returned before its release, in Balanced and Strict; Memory = volatile control with no disk requirement. After release, the identity
+//! of the reservation is re-read independently after restart (GetJobExact): reopening invalidates reservations (job `Ready`), but `attempts == 1` proves the claim was journaled, the Exact channel is unchanged and the old ACK is refused.
+//! Exact Dispatch (SubscribeExact): same blocking points, plus an injected synchronization error. A single test: blocking points are process-global. No physical storage qualification.
 use solid_engine_core::channel_ref::ChannelRef;
 use solid_engine_core::config::{Config, Durability};
 use solid_engine_core::*;
@@ -62,12 +62,12 @@ fn key_for(ch: ChannelRef, shard: usize, shards: usize) -> Vec<u8> {
     (0u32..).map(|i| i.to_le_bytes().to_vec()).find(|k| shard_for_ref(ch, k, shards) == shard).unwrap()
 }
 
-/// `batch` : ClaimBatch (max 10) sinon ClaimNext (1 job). Retourne les réservations rendues.
+/// `batch`: ClaimBatch (max 10) otherwise ClaimNext (1 job). Returns the reservations handed out.
 fn scenario(mode: Durability, shards: usize, held: u16, cap: usize, batch: bool, expect: usize, tag: &str) {
     scenario_k(mode, shards, held, cap, batch, false, expect, tag)
 }
 
-/// `dispatch` : abonnement Exact (`SubscribeExact`, 10 crédits) ; les réservations arrivent en trames `Dispatch`.
+/// `dispatch`: Exact subscription (`SubscribeExact`, 10 credits); reservations arrive as `Dispatch` frames.
 fn scenario_k(mode: Durability, shards: usize, held: u16, cap: usize, batch: bool, dispatch: bool, expect: usize, tag: &str) {
     let dir = std::env::temp_dir().join(format!("c3-ad4x-{tag}-{}-{}", std::process::id(), now_ms()));
     let server = Server::start(cfg(mode, shards, cap, &dir)).unwrap();
@@ -90,7 +90,7 @@ fn scenario_k(mode: Durability, shards: usize, held: u16, cap: usize, batch: boo
     }
     send(&mut s, 99, &req);
     if dispatch {
-        // `Subscribed` n'est pas une réservation : il est rendu tout de suite ; seuls les `Dispatch` portent des jobs.
+        // `Subscribed` is not a reservation: it is returned immediately; only `Dispatch` frames carry jobs.
         assert_eq!(recv(&mut s, PATIENCE).expect("Subscribed").1, Response::Subscribed);
     }
     let mut first = None;
@@ -116,7 +116,7 @@ fn scenario_k(mode: Durability, shards: usize, held: u16, cap: usize, batch: boo
     if !durable {
         return;
     }
-    // Identité relue après redémarrage : channel Exact et fencing_token des réservations rendues.
+    // Identity re-read after restart: Exact channel and fencing_token of the reservations handed out.
     let server = Server::start(cfg(mode, shards, cap, &dir)).unwrap();
     let mut s = connect(&server);
     let Response::Channel { channel: again, created } = call(&mut s, 1, &Request::CreateChannel { name: "ad4".into() }) else { panic!() };
@@ -136,7 +136,7 @@ fn scenario_k(mode: Durability, shards: usize, held: u16, cap: usize, batch: boo
     let _ = std::fs::remove_dir_all(&dir);
 }
 
-/// Erreur de synchronisation pendant le retard d'un `Dispatch` : aucune réservation ne doit être livrée.
+/// Synchronization error during a `Dispatch` delay: no reservation must be delivered.
 fn dispatch_sync_error(mode: Durability) {
     let tag = format!("{mode:?}_dispatch_sync_error").to_lowercase();
     let dir = std::env::temp_dir().join(format!("c3-ad4x-{tag}-{}-{}", std::process::id(), now_ms()));

@@ -1,5 +1,5 @@
-//! E9-H3 C2-T0 : coût WAL (octets sur disque) par commande, strict, 1 shard, snapshot désactivé.
-//! Caractérisation seule : aucun contrôleur de capacité. Test ignoré : `cargo test --release -p solid-engine-server
+//! E9-H3 C2-T0: WAL cost (bytes on disk) per command, strict, 1 shard, snapshot disabled.
+//! Characterization only: no capacity controller. Ignored test: `cargo test --release -p solid-engine-server
 //! --test c2_wal_cost -- --ignored --nocapture`.
 use solid_engine_core::config::{Config, Durability};
 use solid_engine_core::*;
@@ -33,7 +33,7 @@ fn rsv(j: &ClaimedJob) -> Reservation {
 type C = Client<std::net::TcpStream>;
 
 fn claim_n(c: &mut C, n: u128, lease_ms: u32) -> Vec<ClaimedJob> {
-    // Les retries à délai nul peuvent n'être disponibles qu'après un tick : on attend au plus 5 s.
+    // Zero-delay retries may only become available after a tick: wait at most 5 s.
     let mut out = Vec::new();
     for _ in 0..50 {
         let want = n as usize - out.len();
@@ -49,7 +49,7 @@ fn claim_n(c: &mut C, n: u128, lease_ms: u32) -> Vec<ClaimedJob> {
     panic!("claim_n: {} sur {n}", out.len());
 }
 
-// Les batches sont limités à 256 éléments : lots de 250.
+// Batches are limited to 256 items: batches of 250.
 fn push_batch(c: &mut C, reqs: Vec<PushRequest>) {
     for ch in reqs.chunks(250) {
         match c.call(&Request::PushBatch(ch.to_vec())).unwrap() {
@@ -103,7 +103,7 @@ fn c2_t0_wal_cost_per_command() {
         id
     };
 
-    // push unitaire (attendu 36+27+32 = 95 o)
+    // single push (expected 36+27+32 = 95 B)
     let b = wal_bytes(&root);
     let ids: Vec<u128> = (0..N).map(|_| next()).collect();
     for &i in &ids {
@@ -117,7 +117,7 @@ fn c2_t0_wal_cost_per_command() {
     push_batch(&mut c, reqs);
     r.row(&root, "push_batch", N, b);
 
-    // claim unitaire
+    // single claim
     let b = wal_bytes(&root);
     let mut claimed = Vec::new();
     for _ in 0..N {
@@ -135,21 +135,21 @@ fn c2_t0_wal_cost_per_command() {
     }
     r.row(&root, "extend", N, b);
 
-    // ack unitaire
+    // single ack
     let b = wal_bytes(&root);
     for j in &claimed {
         c.call(&Request::AckJob(rsv(j))).unwrap();
     }
     r.row(&root, "ack", N, b);
 
-    // ack dupliqué (déjà acquitté) : refus attendu, WAL ?
+    // duplicate ack (already acknowledged): refusal expected, WAL?
     let b = wal_bytes(&root);
     for j in &claimed {
         let _ = c.call(&Request::AckJob(rsv(j))).unwrap();
     }
     r.row(&root, "ack_duplique(refuse)", N, b);
 
-    // claim batch puis ack batch
+    // batch claim then batch ack
     let b = wal_bytes(&root);
     let cb = claim_n(&mut c, N, 60_000);
     r.row(&root, "claim_batch", N, b);
@@ -157,7 +157,7 @@ fn c2_t0_wal_cost_per_command() {
     ack_batch(&mut c, cb.iter().map(rsv).collect());
     r.row(&root, "ack_batch", N, b);
 
-    // nack retry / fail : on republie N jobs
+    // nack retry / fail: republish N jobs
     let ids: Vec<u128> = (0..N).map(|_| next()).collect();
     push_batch(&mut c, ids.iter().map(|&i| push_req(i)).collect());
     let cl = claim_n(&mut c, N, 60_000);
@@ -182,7 +182,7 @@ fn c2_t0_wal_cost_per_command() {
     }
     r.row(&root, "cancel", N, b);
 
-    // expiration de lease (aucune commande client)
+    // lease expiration (no client command)
     let ids: Vec<u128> = (0..N).map(|_| next()).collect();
     push_batch(&mut c, ids.iter().map(|&i| push_req(i)).collect());
     let _ = claim_n(&mut c, N, 2000);
@@ -190,7 +190,7 @@ fn c2_t0_wal_cost_per_command() {
     std::thread::sleep(Duration::from_millis(3500));
     c.call(&Request::Ping).unwrap();
     r.row(&root, "expiration_lease(N jobs, lease 2 s)", N, b);
-    // Un claim ultérieur (60 o par job) force-t-il d'autres expirations (52 o) ?
+    // Does a later claim (60 B per job) force further expirations (52 B)?
     let b = wal_bytes(&root);
     let n_claimed = match c.call(&Request::ClaimBatch { channel_id: 1, lease_ms: 60_000, max: 250, wait_ms: 0 }).unwrap() {
         Response::ClaimBatch(v) => v.len() as u128,
@@ -199,7 +199,7 @@ fn c2_t0_wal_cost_per_command() {
     r.row(&root, "claim_apres_expiration(250 max)", n_claimed.max(1), b);
     eprintln!("C2T0 claimés après expiration = {n_claimed}");
 
-    // lectures et refus
+    // reads and refusals
     let b = wal_bytes(&root);
     for i in 1..=N {
         let _ = c.call(&Request::GetJob { job_id: i }).unwrap();

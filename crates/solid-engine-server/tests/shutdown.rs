@@ -1,4 +1,4 @@
-//! Arrêt du serveur pendant une réduction de la table `done` en attente (et un trim mémoire demandé).
+//! Server shutdown during a pending shrink of the `done` table (and a requested memory trim).
 use solid_engine_core::config::Config;
 use solid_engine_core::*;
 use solid_engine_protocol::client::Client;
@@ -31,7 +31,7 @@ fn run_one(stop_after: Duration) -> Duration {
         assert_eq!(c.call(&Request::AckJob(r)).unwrap(), Response::Ack);
     }
     drop(c);
-    // La rétention est de 300 ms : on arrête pendant que les expirations et la réduction se déroulent.
+    // Retention is 300 ms: we stop while the expirations and the shrink are in progress.
     std::thread::sleep(Duration::from_millis(300) + stop_after);
     solid_engine_server::stats::trim_memory();
     let t = Instant::now();

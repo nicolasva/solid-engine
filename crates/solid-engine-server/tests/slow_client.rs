@@ -24,9 +24,9 @@ fn rss_kb() -> u64 {
         .unwrap_or(0)
 }
 
-/// Le client envoie `N` pushes sans lire une seule réponse, puis reprend la lecture : chaque réponse doit
-/// revenir une fois, avec le bon `request_id` et le bon `job_id`. Se lance avec `SOLID_ENGINE_WRITER_ENCODE=0` pour
-/// comparer la mémoire à l'ancien chemin (affichée avec `--nocapture`).
+/// The client sends `N` pushes without reading a single response, then resumes reading: each response must
+/// come back once, with the right `request_id` and the right `job_id`. Run with `SOLID_ENGINE_WRITER_ENCODE=0` to
+/// compare memory against the old path (shown with `--nocapture`).
 #[test]
 fn client_that_stops_reading_gets_every_response_once_it_resumes() {
     let mut cfg = Config::default();
@@ -54,7 +54,7 @@ fn client_that_stops_reading_gets_every_response_once_it_resumes() {
         std::io::Write::flush(&mut w).unwrap();
         w
     });
-    // Lecture suspendue : les réponses s'accumulent côté serveur, bornées seulement par la mémoire.
+    // Reading suspended: responses accumulate on the server side, bounded only by memory.
     std::thread::sleep(Duration::from_secs(4));
     let rss_stalled = rss_kb();
 
@@ -101,8 +101,8 @@ fn threads() -> u64 {
         .unwrap_or(0)
 }
 
-/// Un client qui se déconnecte sans avoir lu ses réponses doit libérer sa connexion (threads, file du writer) :
-/// après plusieurs cycles, le nombre de threads et le RSS ne dérivent pas, et une nouvelle connexion est servie.
+/// A client that disconnects without having read its responses must free its connection (threads, writer queue):
+/// after several cycles, the thread count and RSS do not drift, and a new connection is served.
 #[test]
 fn disconnect_while_responses_pile_up_releases_the_connection() {
     let mut cfg = Config::default();
@@ -125,7 +125,7 @@ fn disconnect_while_responses_pile_up_releases_the_connection() {
     for cycle in 0..5u64 {
         let stream = TcpStream::connect(addr).unwrap();
         let mut w = BufWriter::new(stream.try_clone().unwrap());
-        // Le serveur cesse de lire quand la file de réponses est pleine : l'écriture se bloque jusqu'à la fermeture.
+        // The server stops reading when the response queue is full: the write blocks until closure.
         let sender = std::thread::spawn(move || {
             for i in 1..=N {
                 if write_frame(&mut w, &Request::PushJob(PushRequest {
@@ -144,7 +144,7 @@ fn disconnect_while_responses_pile_up_releases_the_connection() {
         });
         std::thread::sleep(Duration::from_secs(2));
         let rss_full = rss_kb();
-        // Pendant la saturation, une autre connexion reste servie.
+        // During saturation, another connection is still served.
         let mut other = TcpStream::connect(addr).unwrap();
         write_frame(&mut other, &push(20_000_000 + cycle).to_frame(9)).unwrap();
         let f = read_frame(&mut other, 1 << 20).unwrap();
@@ -161,17 +161,17 @@ fn disconnect_while_responses_pile_up_releases_the_connection() {
             threads()
         );
         if cycle == 0 {
-            // Référence après le premier cycle : le serveur peut créer ses threads permanents à la première charge.
+            // Baseline after the first cycle: the server may create its permanent threads on first load.
             threads0 = threads0.max(threads());
         }
-        // Une nouvelle connexion est servie tout de suite.
+        // A new connection is served right away.
         let mut s = TcpStream::connect(addr).unwrap();
         write_frame(&mut s, &push(10_000_000 + cycle).to_frame(7)).unwrap();
         let f = read_frame(&mut s, 1 << 20).unwrap();
         assert_eq!(f.request_id, 7);
         assert!(matches!(Response::decode(f.msg_type, &f.body).unwrap(), Response::Push(_)));
     }
-    // Les connexions de la dernière itération viennent d'être fermées : laisser le serveur les libérer.
+    // The connections of the last iteration have just been closed: let the server free them.
     let deadline = std::time::Instant::now() + Duration::from_secs(10);
     while threads() > threads0 + 2 && std::time::Instant::now() < deadline {
         std::thread::sleep(Duration::from_millis(100));
@@ -200,8 +200,8 @@ fn dump_state(port: u16) {
     }
 }
 
-/// Diagnostic du stall de vidage : répète le scénario et, quand la lecture ne progresse plus pendant 500 ms,
-/// affiche l'état TCP (`tr` = 4 : minuteur de sondage de fenêtre nulle) et celui des threads.
+/// Drain stall diagnostic: repeats the scenario and, when reading makes no progress for 500 ms,
+/// prints the TCP state (`tr` = 4: zero-window probe timer) and that of the threads.
 /// `cargo test --release --test slow_client stall_probe -- --ignored --nocapture`
 #[test]
 #[ignore]

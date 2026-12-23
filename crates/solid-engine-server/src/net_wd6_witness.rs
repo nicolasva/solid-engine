@@ -1,5 +1,5 @@
-//! P4-c2 / WD6 (D891) : invariant S(réponse encodée réelle) <= R(capacité réservée par `claim_reserve`), mesuré sur les
-//! octets réellement produits par l'encodeur du protocole (trame complète : en-tête + corps + CRC), pas par la formule.
+//! P4-c2 / WD6 (D891): invariant S(real encoded response) <= R(capacity reserved by `claim_reserve`), measured on the
+//! bytes actually produced by the protocol encoder (full frame: header + body + CRC), not by the formula.
 use super::*;
 use solid_engine_protocol::{append_frame, DispatchBody};
 
@@ -41,7 +41,7 @@ fn single_claim_actual_wire_size_never_exceeds_reservation() {
                     assert!(r - s <= 4, "réservation exacte à 4 octets près (marge du compteur de corps) : R={r} S={s}");
                 }
             }
-            // refus de plafond / absence de job : la réponse d'erreur tient aussi dans la réservation
+            // ceiling refusal / no job: the error response also fits in the reservation
             for e in [EngineError::not_executed(ErrorCode::PayloadTooLarge, CLAIM_TOO_LARGE_MSG), EngineError::new(ErrorCode::Internal, "x")] {
                 let s = wire(&Response::Error(e).to_frame(req.msg_type(), 1));
                 assert!(s <= r || r == 0, "erreur S={s} R={r}");
@@ -60,7 +60,7 @@ fn batch_and_dispatch_actual_wire_size_never_exceeds_reservation() {
             let req = Request::ClaimBatch { channel_id: 1, lease_ms: 1, max, wait_ms: 0 };
             let r = claim_reserve(&cfg, &req);
             for len in [0, 1, maxp.saturating_sub(1), maxp].into_iter().filter(|l| *l <= maxp) {
-                // plus grand nombre de jobs que la requête et le plafond autorisent
+                // largest number of jobs that the request and the ceiling allow
                 let n = (max.min(MAX_BATCH) as usize).min(budget / (CLAIMED_JOB_FIXED_BYTES + len));
                 if n == 0 {
                     continue;
@@ -80,7 +80,7 @@ fn batch_and_dispatch_actual_wire_size_never_exceeds_reservation() {
     }
 }
 
-/// Frontière 32 Mio : la réservation ne dépasse jamais le plafond + trame, sans débordement arithmétique.
+/// 32 MiB boundary: the reservation never exceeds the ceiling + frame, without arithmetic overflow.
 #[test]
 fn reservation_at_32mib_boundary_is_bounded() {
     let cap = solid_engine_core::config::MAX_CLAIM_RESPONSE_MAX_BYTES;
@@ -96,7 +96,7 @@ fn reservation_at_32mib_boundary_is_bounded() {
     assert!(s <= one, "S={s} R={one}");
 }
 
-/// D904 : une capacité encore détenue n'est jamais réattribuée ; elle ne redevient disponible qu'à la restitution.
+/// D904: a capacity still held is never reassigned; it becomes available again only on release.
 #[test]
 fn held_capacity_is_not_reallocated_until_released() {
     let q = Arc::new(OutQueue {

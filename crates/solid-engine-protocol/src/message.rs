@@ -5,14 +5,14 @@ use solid_engine_core::{
     ClaimedJob, EngineError, ErrorCode, JobState, JobView, JobViewRef, NackKind, PushOutcome, PushRequest, Reservation, Stats,
 };
 
-/// `delay_ms` de NACK : valeur sentinelle pour « appliquer la politique de backoff ».
+/// NACK `delay_ms`: sentinel value meaning "apply the backoff policy".
 const DELAY_FROM_POLICY: u64 = u64::MAX;
 const NACK_FAIL: u8 = 1;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Request {
     Ping,
-    /// Authentification d'une connexion TCP (jeton partagé).
+    /// Authentication of a TCP connection (shared token).
     Auth(Vec<u8>),
     PushJob(PushRequest),
     ClaimNextJob { channel_id: u16, lease_ms: u32, wait_ms: u32 },
@@ -23,41 +23,41 @@ pub enum Request {
     CancelJob { job_id: u128 },
     WaitForJob { channel_id: u16, timeout_ms: u32 },
     GetQueueStats { channel_id: Option<u16> },
-    /// Réserve jusqu'à `max` jobs d'un coup ; attend `wait_ms` au plus pour le premier seulement.
+    /// Reserves up to `max` jobs at once; waits at most `wait_ms`, for the first one only.
     ClaimBatch { channel_id: u16, lease_ms: u32, max: u32, wait_ms: u32 },
-    /// Acquitte plusieurs réservations ; chacune est vérifiée (fencing) et rapportée séparément.
+    /// Acknowledges several reservations; each is verified (fencing) and reported separately.
     AckBatch(Vec<Reservation>),
-    /// Publie plusieurs jobs d'un coup ; chacun est validé et rapporté séparément (succès partiel possible).
+    /// Publishes several jobs at once; each is validated and reported separately (partial success possible).
     PushBatch(Vec<PushRequest>),
-    /// Hyperlane : le serveur pousse les jobs de la queue sur cette connexion, dans la limite des crédits.
-    /// Une seule souscription par connexion ; les jobs non acquittés expirent comme des claims normaux.
+    /// Hyperlane: the server pushes the queue's jobs on this connection, within the credit limit.
+    /// A single subscription per connection; unacknowledged jobs expire like normal claims.
     Subscribe { channel_id: u16, lease_ms: u32, credits: u32 },
-    /// Ajoute des crédits à la souscription. Sans réponse : le serveur ne répond jamais à un Credit.
+    /// Adds credits to the subscription. No response: the server never responds to a Credit.
     Credit { credits: u32 },
-    /// Lie la connexion à l'instance dont le jeton (`Capabilities::instance`) est attendu. Sans mutation métier.
+    /// Binds the connection to the instance whose token (`Capabilities::instance`) is expected. No business mutation.
     BindExactInstance { instance: u128 },
-    /// Comme `Subscribe`, pour un channel Exact ; les crédits restent ceux de `Credit`.
+    /// Like `Subscribe`, for an Exact channel; credits remain those of `Credit`.
     SubscribeExact { channel: ChannelRef, lease_ms: u32, credits: u32 },
-    /// Lecture pure des capacités de cette connexion : aucune mutation, aucun WAL, rejouable.
+    /// Pure read of this connection's capabilities: no mutation, no WAL, replayable.
     GetCapabilities,
-    /// Lecture pure : jamais de création (D180).
+    /// Pure read: never creates (D180).
     ResolveChannel { name: String },
-    /// Création explicite et idempotente ; seule voie de publication d'une identité Exact.
+    /// Explicit, idempotent creation; the only way to publish an Exact identity.
     CreateChannel { name: String },
-    /// Les `channel_id` des `PushRequest` Exact ne sont pas portés par le fil (valeur 0 au décodage) : l'identité est `channel`.
+    /// The `channel_id`s of Exact `PushRequest`s are not carried on the wire (value 0 on decoding): the identity is `channel`.
     PushJobExact { channel: ChannelRef, req: PushRequest },
     PushBatchExact { channel: ChannelRef, reqs: Vec<PushRequest> },
     ClaimNextJobExact { channel: ChannelRef, lease_ms: u32, wait_ms: u32 },
     ClaimBatchExact { channel: ChannelRef, lease_ms: u32, max: u32, wait_ms: u32 },
-    /// Lecture d'un job dans le périmètre `(channel, job_id)`.
+    /// Reads a job within the `(channel, job_id)` scope.
     GetJobExact { channel: ChannelRef, job_id: u128 },
-    /// Annulation d'un job dans le périmètre `(channel, job_id)`.
+    /// Cancels a job within the `(channel, job_id)` scope.
     CancelJobExact { channel: ChannelRef, job_id: u128 },
-    /// Statistiques d'un seul channel Exact (pas d'agrégat global).
+    /// Statistics of a single Exact channel (no global aggregate).
     GetQueueStatsExact { channel: ChannelRef },
 }
 
-/// Identifiants de capacités (C2.4-b). Un client ignore les identifiants qu'il ne connaît pas.
+/// Capability identifiers (C2.4-b). A client ignores identifiers it does not know.
 pub mod cap {
     pub const MAX_REQUEST_BODY: u16 = 1;
     pub const MAX_PAYLOAD: u16 = 2;
@@ -65,18 +65,18 @@ pub mod cap {
     pub const MAX_PUSH_BATCH: u16 = 4;
     pub const MAX_CLAIM_BATCH: u16 = 5;
     pub const MAX_ACK_BATCH: u16 = 6;
-    /// Masque : bit 0 = identité legacy u16, bit 1 = identité exacte u32.
+    /// Mask: bit 0 = legacy u16 identity, bit 1 = exact u32 identity.
     pub const CHANNEL_IDENTITY_MODES: u16 = 7;
     pub const LEGACY_ENABLED: u16 = 8;
     pub const ENRICHED_OPS: u16 = 9;
     pub const DISPATCH: u16 = 10;
-    /// Valeur 1 quand l'identité Exact est annoncée : `BindExactInstance` est obligatoire avant toute trame Exact (R12-1).
+    /// Value 1 when the Exact identity is announced: `BindExactInstance` is mandatory before any Exact frame (R12-1).
     pub const EXACT_SESSION_BIND: u16 = 11;
     pub const STATUS_UNSUPPORTED: u8 = 0;
     pub const STATUS_SUPPORTED: u8 = 1;
 }
 
-/// Une capacité annoncée. `status` est transmis tel quel ; une valeur inconnue du client vaut « indéterminé ».
+/// An announced capability. `status` is transmitted as is; a value unknown to the client means "indeterminate".
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct CapabilityEntry {
     pub id: u16,
@@ -84,8 +84,8 @@ pub struct CapabilityEntry {
     pub value: u64,
 }
 
-/// Réponse à `GetCapabilities`. `instance` : jeton aléatoire de 128 bits tiré au démarrage du serveur (0 = non fourni).
-/// Comparaison d'égalité seulement ; identité **probabiliste**, jamais une garantie d'unicité ni une preuve de durabilité.
+/// Response to `GetCapabilities`. `instance`: random 128-bit token drawn at server startup (0 = not provided).
+/// Equality comparison only; **probabilistic** identity, never a uniqueness guarantee nor a proof of durability.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Capabilities {
     pub proto_version: u16,
@@ -98,7 +98,7 @@ pub enum Response {
     Capabilities(Capabilities),
     Subscribed,
     Bound,
-    /// Trame poussée (type `msg::DISPATCH`), jamais une réponse à une requête.
+    /// Pushed frame (type `msg::DISPATCH`), never a response to a request.
     Dispatch(Vec<ClaimedJob>),
     Pong,
     Authed,
@@ -108,23 +108,23 @@ pub enum Response {
     Nack,
     ExtendLease { lease_deadline: u64 },
     Job(JobView),
-    /// Réponse à `GetJobExact` : identité de channel complète (4 octets).
+    /// Response to `GetJobExact`: full channel identity (4 bytes).
     JobExact(JobViewRef),
     Cancel,
     Wait { available: bool },
     Stats(Stats),
     ClaimBatch(Vec<ClaimedJob>),
-    /// Un résultat par réservation, dans l'ordre de la requête : `None` si l'ACK est accepté.
+    /// One result per reservation, in request order: `None` if the ACK is accepted.
     AckBatch(Vec<Option<EngineError>>),
-    /// Un résultat par job, dans l'ordre de la requête.
+    /// One result per job, in request order.
     PushBatch(Vec<Result<PushOutcome, EngineError>>),
-    /// Réponse à `ResolveChannel` / `CreateChannel` ; `created` n'est vrai que pour une création effective par cette requête.
+    /// Response to `ResolveChannel` / `CreateChannel`; `created` is true only for an actual creation by this request.
     Channel { channel: ChannelRef, created: bool },
     Error(EngineError),
 }
 
-/// Référence Exact sur le fil : u32 avec le bit 31 posé. Une référence Legacy, nulle ou hors domaine est refusée au décodage, jamais
-/// réinterprétée (D179).
+/// Exact reference on the wire: u32 with bit 31 set. A Legacy, null or out-of-domain reference is refused on decoding, never
+/// reinterpreted (D179).
 fn get_exact_ref(r: &mut Reader) -> Result<ChannelRef, ProtocolError> {
     let c = ChannelRef::from_wire(r.u32()?).map_err(|_| ProtocolError::Malformed("invalid channel reference"))?;
     if c.is_exact() {
@@ -187,8 +187,8 @@ fn put_reservation(b: &mut Vec<u8>, r: &Reservation) {
     b.put_u64(r.fencing_token);
 }
 
-/// Corps d'une trame `Dispatch` construit sans objet intermédiaire : les jobs sont encodés un à un,
-/// payload copié une seule fois depuis le stockage du shard.
+/// Body of a `Dispatch` frame built without an intermediate object: jobs are encoded one by one,
+/// payload copied only once from the shard's storage.
 pub struct DispatchBody {
     buf: Vec<u8>,
     count: u32,
@@ -407,7 +407,7 @@ impl Request {
             msg::PUSH_JOB => Self::PushJob(get_push(&mut r)?),
             msg::PUSH_BATCH => {
                 let n = r.u32()? as usize;
-                // 39 octets au minimum par job (champs fixes + deux préfixes de longueur).
+                // At least 39 bytes per job (fixed fields + two length prefixes).
                 if n > body.len() / 39 {
                     return Err(ProtocolError::Malformed("batch count exceeds body"));
                 }
@@ -449,7 +449,7 @@ impl Request {
             },
             msg::ACK_BATCH => {
                 let n = r.u32()? as usize;
-                // 32 octets par réservation : borne le Vec par la taille réelle du corps.
+                // 32 bytes per reservation: bounds the Vec by the real size of the body.
                 if n > body.len() / 32 {
                     return Err(ProtocolError::Malformed("batch count exceeds body"));
                 }
@@ -470,7 +470,7 @@ impl Request {
             msg::PUSH_BATCH_EXACT => {
                 let channel = get_exact_ref(&mut r)?;
                 let n = r.u32()? as usize;
-                // 37 octets au minimum par job (champs fixes + deux préfixes de longueur).
+                // At least 37 bytes per job (fixed fields + two length prefixes).
                 if n > body.len() / 37 {
                     return Err(ProtocolError::Malformed("batch count exceeds body"));
                 }
@@ -626,8 +626,8 @@ impl Response {
         Self::decode_with_raw_codes(msg_type, body, &mut Vec::new())
     }
 
-    /// Comme `decode`, et ajoute à `raw_codes`, dans l'ordre du fil, le code numérique brut de chaque erreur décodée
-    /// (réponse d'erreur, ou erreur par élément de PushBatch/AckBatch). `EngineError` garde son repli historique.
+    /// Like `decode`, and appends to `raw_codes`, in wire order, the raw numeric code of each decoded error
+    /// (error response, or per-element error of PushBatch/AckBatch). `EngineError` keeps its historical fallback.
     pub fn decode_with_raw_codes(msg_type: u8, body: &[u8], raw_codes: &mut Vec<u16>) -> Result<Self, ProtocolError> {
         let mut r = Reader::new(body);
         let resp = if msg_type == msg::ERROR {
@@ -701,7 +701,7 @@ impl Response {
                 }),
                 msg::CLAIM_BATCH | msg::CLAIM_BATCH_EXACT | msg::DISPATCH => {
                     let n = r.u32()? as usize;
-                    // Au moins 44 octets par job réservé.
+                    // At least 44 bytes per reserved job.
                     if n > body.len() / 44 {
                         return Err(ProtocolError::Malformed("batch count exceeds body"));
                     }
@@ -728,7 +728,7 @@ impl Response {
                 }
                 msg::GET_CAPABILITIES => {
                     let (proto_version, instance, n) = (r.u16()?, r.u128()?, r.u16()? as usize);
-                    // 11 octets par entrée.
+                    // 11 bytes per entry.
                     if n > body.len() / 11 {
                         return Err(ProtocolError::Malformed("capability count exceeds body"));
                     }
@@ -795,7 +795,7 @@ mod tests {
         body.extend_from_slice(&777u16.to_le_bytes());
         body.extend_from_slice(&3u32.to_le_bytes());
         body.extend_from_slice(b"new");
-        // le décodeur historique conserve son repli documenté
+        // the historical decoder keeps its documented fallback
         assert!(matches!(Response::decode(msg::ERROR, &body).unwrap(), Response::Error(x) if x.code == ErrorCode::Internal));
         let mut raws = Vec::new();
         Response::decode_with_raw_codes(msg::ERROR, &body, &mut raws).unwrap();
@@ -882,7 +882,7 @@ mod tests {
         ]);
         let body = resp.encode_body();
         assert_eq!(Response::decode(msg::PUSH_BATCH | msg::RESPONSE_BIT, &body).unwrap(), resp);
-        // Un compteur forgé ne doit pas allouer.
+        // A forged counter must not allocate.
         assert!(Request::decode(msg::PUSH_BATCH, &u32::MAX.to_le_bytes()).is_err());
     }
 
@@ -901,7 +901,7 @@ mod tests {
         let resp = Response::AckBatch(vec![None, Some(EngineError::new(ErrorCode::StaleReservation, "old"))]);
         let f = resp.to_frame(msg::ACK_BATCH, 1);
         assert_eq!(Response::decode(f.msg_type, &f.body).unwrap(), resp);
-        // Un compteur forgé ne doit pas provoquer d'allocation géante.
+        // A forged counter must not trigger a giant allocation.
         assert!(Request::decode(msg::ACK_BATCH, &u32::MAX.to_be_bytes()).is_err());
     }
 
@@ -909,7 +909,7 @@ mod tests {
         ChannelRef::exact(n).unwrap()
     }
 
-    /// C2.4-c3-e : discriminants gelés (19 à 24) ; ceux de 1 à 18 sont inchangés.
+    /// C2.4-c3-e: frozen discriminants (19 to 24); those from 1 to 18 are unchanged.
     #[test]
     fn exact_message_discriminants_are_frozen() {
         assert_eq!(
@@ -918,7 +918,7 @@ mod tests {
         );
     }
 
-    /// Octets écrits à la main (sans passer par l'encodeur) : u32 LE de fil avec le bit 31 posé.
+    /// Hand-written bytes (bypassing the encoder): wire u32 LE with bit 31 set.
     #[test]
     fn exact_frames_have_frozen_wire_bytes() {
         let claim = Request::ClaimBatchExact { channel: exact(5), lease_ms: 1000, max: 10, wait_ms: 7 };
@@ -961,7 +961,7 @@ mod tests {
     }
     const EXACT_MAX_ID: u32 = 0x7FFF_FFFF;
 
-    /// Refus au décodage, avant tout effet : Legacy dans une trame Exact, identité nulle, bit 31 seul, UTF-8 invalide, compteur forgé.
+    /// Refusal on decoding, before any effect: Legacy in an Exact frame, null identity, bit 31 alone, invalid UTF-8, forged counter.
     #[test]
     fn exact_frames_reject_non_exact_or_invalid_references() {
         let tail = [1u8, 0, 0, 0, 2, 0, 0, 0];

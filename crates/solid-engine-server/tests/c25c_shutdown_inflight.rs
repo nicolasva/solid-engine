@@ -1,7 +1,7 @@
-//! C2.5-c4 / F-9, F-10 : extinction du serveur avec des requêtes en vol sur plusieurs connexions. Processus dédié : les compteurs
-//! `REPLY_*` ne sont pas pollués par d'autres tests. Le chemin (classique, réacteur, direct) est choisi par l'environnement,
-//! comme `c25b_f1_tcp`. Oracle : aucune `Reply` admise détruite hors propriétaire (`REPLY_DROPPED_UNOWNED`), aucun échec de transfert,
-//! et chaque client observe une fin de flux (réponses puis EOF) : aucun blocage.
+//! C2.5-c4 / F-9, F-10: server shutdown with in-flight requests on several connections. Dedicated process: the `REPLY_*`
+//! counters are not polluted by other tests. The path (classic, reactor, direct) is chosen by the environment,
+//! like `c25b_f1_tcp`. Oracle: no admitted `Reply` destroyed outside its owner (`REPLY_DROPPED_UNOWNED`), no transfer failure,
+//! and each client observes an end of stream (responses then EOF): no hang.
 //! `cargo test --release -p solid-engine-server --test c25c_shutdown_inflight -- --nocapture`
 use solid_engine_core::config::Config;
 use solid_engine_core::*;
@@ -39,7 +39,7 @@ fn c25c_shutdown_with_inflight_requests_loses_no_admitted_reply() {
                     break;
                 }
             }
-            // Lecture jusqu'à la fin du flux : un client bloqué manifeste une responsabilité de sortie jamais clôturée.
+            // Read until end of stream: a blocked client reveals an exit responsibility that was never closed.
             s.set_read_timeout(Some(Duration::from_secs(10))).unwrap();
             let t = Instant::now();
             let mut responses = 0u32;
@@ -73,6 +73,6 @@ fn c25c_shutdown_with_inflight_requests_loses_no_admitted_reply() {
     );
     assert_eq!(dropped, 0, "Reply admise détruite hors propriétaire");
     assert_eq!(failed, 0);
-    // Constat F-10 (non assertion) : `Server::shutdown` ne joint que les threads d'acceptation ; une connexion déjà établie reste ouverte.
+    // Finding F-10 (not an assertion): `Server::shutdown` only joins the accept threads; an already established connection stays open.
     assert!(res.iter().all(|r| r.0 == PER as u32), "réponse perdue sur une requête admise");
 }

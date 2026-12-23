@@ -1,5 +1,5 @@
-//! V3-B P1 : à la récupération, un snapshot durable achève le nettoyage des segments qu'il couvre (arrêt survenu
-//! entre sa durabilité et `remove_covered`). Aucun record écrit, aucun nouveau snapshot.
+//! V3-B P1: on recovery, a durable snapshot completes the cleanup of the segments it covers (shutdown occurring
+//! between its durability and `remove_covered`). No record written, no new snapshot.
 use solid_engine_core::config::Config;
 use solid_engine_core::shard::Shard;
 use solid_engine_core::*;
@@ -59,8 +59,8 @@ fn ready(dir: &Path) -> (u64, u64) {
     (shard.stats(Some(1), now_ms()).ready as u64, wal.last_seq())
 }
 
-/// Reproduit K4/K5 : snapshot durable à `last_seq`, tous les anciens segments encore présents.
-/// `extra` : records ajoutés après le snapshot (dans le segment suivant, ou le même sans rotation).
+/// Reproduces K4/K5: durable snapshot at `last_seq`, all old segments still present.
+/// `extra`: records added after the snapshot (in the next segment, or the same one without rotation).
 fn crash_state(tag: &str, rotation: (u64, u64), n: u128, extra: u128) -> (Dir, Vec<String>) {
     let d = Dir::new(tag);
     let (mut shard, mut wal) = recover_shard(&d.0, 0, cfg()).unwrap();
@@ -149,7 +149,7 @@ fn p1e_rejected_snapshot_removes_nothing() {
 #[test]
 fn p1f_segment_straddling_the_boundary_is_kept() {
     let _g = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
-    // Sans rotation par seuil : un seul segment contient des records avant et après le snapshot.
+    // Without threshold rotation: a single segment contains records before and after the snapshot.
     let (d, before) = crash_state("f", (1 << 20, 2 << 20), 10, 6);
     assert_eq!(before.len(), 1, "{before:?}");
     assert_eq!(ready(&d.0), (16, 16));
@@ -194,7 +194,7 @@ fn p1c_dir_sync_failure_after_unlinks_does_not_break_recovery() {
 
 const RETAIN: &str = "SOLID_ENGINE_SNAPSHOT_RETAIN_GENERATIONS";
 
-/// Deux générations de snapshots (S1 à 20, S2 à 30), tous les segments encore présents (arrêt avant tout nettoyage).
+/// Two snapshot generations (S1 at 20, S2 at 30), all segments still present (shutdown before any cleanup).
 fn two_generation_state(tag: &str) -> (Dir, Vec<String>) {
     std::env::set_var(RETAIN, "2");
     let d = Dir::new(tag);
@@ -219,7 +219,7 @@ fn two_generation_state(tag: &str) -> (Dir, Vec<String>) {
         }
     }
     drop((shard, wal));
-    keep(&all.0, &d.0); // les copies n'écrasent que des segments identiques ; restaure les supprimés
+    keep(&all.0, &d.0); // copies only overwrite identical segments; restores the deleted ones
     (d, files(&all.0, "wal-"))
 }
 
@@ -235,7 +235,7 @@ fn p1_two_generations_never_remove_retained_segments() {
         assert_eq!(files(&d.0, "wal-"), segs, "rétention à deux générations : aucun segment supprimé");
         assert_eq!(files(&d.0, "snap-").len(), 2);
     }
-    // Une seule génération valide subsiste (S2 perdu, ou S1 perdu) : toujours aucune suppression.
+    // A single valid generation remains (S2 lost, or S1 lost): still no deletion.
     for lost in [0usize, 1] {
         let c = Dir::new(&format!("two-lost{lost}"));
         for e in std::fs::read_dir(&d.0).unwrap() {
@@ -247,7 +247,7 @@ fn p1_two_generations_never_remove_retained_segments() {
         assert_eq!(ready(&c.0), (30, 30), "lost={lost}");
         assert_eq!(files(&c.0, "wal-"), segs, "lost={lost}");
     }
-    // Témoin : la même arborescence en mode 1 génération est bien nettoyée (le test discrimine).
+    // Witness: the same tree in 1-generation mode is indeed cleaned (the test discriminates).
     std::env::set_var(RETAIN, "1");
     let c = Dir::new("two-ctrl");
     for e in std::fs::read_dir(&d.0).unwrap() {

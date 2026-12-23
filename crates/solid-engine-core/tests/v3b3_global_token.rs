@@ -1,5 +1,5 @@
-//! C1c-V3-B3 (expérimental, hors défaut) : jeton global K=1. Tests T1-T7 au niveau du contrôleur, synchronisés par
-//! barrières (aucun `sleep` ne décide d'un résultat ; les seuils de temporisation sont réglés à 0 ou très grands).
+//! C1c-V3-B3 (experimental, non-default): global token K=1. Tests T1-T7 at controller level, synchronized by
+//! barriers (no `sleep` decides a result; timeout thresholds are set to 0 or very large).
 use solid_engine_core::capacity::{push_cost, token_value, CapacityController, ShardPressure, WakeResult};
 use std::sync::atomic::{AtomicU8, Ordering::SeqCst};
 use std::sync::{Arc, Barrier, Mutex};
@@ -76,7 +76,7 @@ fn t1_hundred_concurrent_refusals_yield_one_global_token() {
 fn t2_begin_versus_abort_has_exactly_one_winner() {
     let (mut wins_begin, mut wins_abort) = (0u32, 0u32);
     for round in 0..3000u64 {
-        // Un rig neuf par tour : le back-off d'un finish sans octets rendus ne doit pas fausser la boucle.
+        // A fresh rig per round: the back-off of a finish with no bytes returned must not skew the loop.
         let r = rig(2, &[0, 50_000]);
         let ep = r.c.start_cycle(1, &r.p[1], need(), need()).expect("cycle démarré");
         let barrier = Arc::new(Barrier::new(2));
@@ -117,7 +117,7 @@ fn t3_stale_finish_or_release_never_touches_a_newer_token() {
     let id1 = r.p[1].begin(&r.c).unwrap();
     r.p[1].finish(&r.c, id1, true);
     assert_eq!(token_of(&r), 0);
-    // Cooldown échu : on force le retour à Idle en consommant le délai.
+    // Cooldown elapsed: force the return to Idle by consuming the delay.
     let e2 = loop {
         if let Some(e) = r.c.start_cycle(1, &r.p[1], need(), need()) {
             break e;
@@ -126,7 +126,7 @@ fn t3_stale_finish_or_release_never_touches_a_newer_token() {
     };
     assert!(e2 > e1);
     let before = r.c.diag().pressure_token_release_rejected;
-    r.p[1].finish(&r.c, id1, true); // ancien identifiant : sans effet
+    r.p[1].finish(&r.c, id1, true); // old identifier: no effect
     assert!(!r.c.release_token(token_value(1, e1)), "libération d'un ancien epoch rejetée");
     assert!(!r.c.release_token(token_value(0, e2)), "autre donneur rejeté");
     assert_eq!(token_of(&r), token_value(1, e2), "jeton récent préservé");
@@ -149,17 +149,17 @@ fn t4_gone_and_publish_failure_release_the_token() {
     assert_eq!((d.pressure_wake_gone, d.pressure_token_acquired, d.pressure_token_released), (1, 1, 1));
     assert_eq!(token_of(&r), 0);
     assert!(!r.p[1].wanted(), "aucun Wanted ne survit à l'abandon du jeton");
-    // Publication impossible (donneur déjà Wanted par un autre chemin simulé : cycle actif sur le même shard).
+    // Publication impossible (donor already Wanted via another simulated path: active cycle on the same shard).
     r.mode.store(SENT, SeqCst);
     let e = r.c.start_cycle(1, &r.p[1], need(), need()).unwrap();
     let r2 = r.c.start_cycle(1, &r.p[1], need(), need());
     assert!(r2.is_none(), "jeton déjà tenu : coalescé");
     assert_eq!(token_of(&r), token_value(1, e));
-    // Échec de publication : jeton libre mais donneur non Idle -> le jeton est rendu.
+    // Publication failure: token free but donor not Idle -> the token is returned.
     assert!(r.p[1].abort_cycle(&r.c, e));
     let ep = r.c.start_cycle(1, &r.p[1], need(), need()).unwrap();
     let id = r.p[1].begin(&r.c).unwrap();
-    r.p[1].finish(&r.c, id, false); // échec : Cooldown non échu
+    r.p[1].finish(&r.c, id, false); // failure: Cooldown not elapsed
     assert_eq!(token_of(&r), 0);
     let before = r.c.diag();
     assert!(r.c.start_cycle(1, &r.p[1], need(), need()).is_none(), "Cooldown non échu : publication refusée");
@@ -173,7 +173,7 @@ fn t4_gone_and_publish_failure_release_the_token() {
 #[test]
 fn t5_slow_inflight_is_diagnosed_but_never_released() {
     let r = rig(2, &[0, 50_000]);
-    r.c.set_pressure_timeouts(0, 0, 1); // renvoi et abandon immédiats, InFlight signalé dès 1 µs
+    r.c.set_pressure_timeouts(0, 0, 1); // immediate resend and abandon, InFlight signaled from 1 µs
     r.c.on_refusal(0, LEN);
     let id = r.p[1].begin(&r.c).expect("begin");
     let tok = token_of(&r);
@@ -198,7 +198,7 @@ fn t6_finish_ok_or_failed_releases_exactly_once() {
         r.c.on_refusal(0, LEN);
         let id = r.p[1].begin(&r.c).unwrap();
         r.p[1].finish(&r.c, id, ok);
-        r.p[1].finish(&r.c, id, ok); // doublon : sans effet
+        r.p[1].finish(&r.c, id, ok); // duplicate: no effect
         let d = r.c.diag();
         assert_eq!((d.pressure_token_acquired, d.pressure_token_released), (1, 1), "ok={ok}");
         assert_eq!(d.pressure_token_release_rejected, 0, "aucune double libération tentée, ok={ok}");
@@ -209,11 +209,11 @@ fn t6_finish_ok_or_failed_releases_exactly_once() {
 #[test]
 fn t7_stale_wanted_is_abandoned_then_a_new_cycle_can_start() {
     let r = rig(3, &[0, 50_000, 40_000]);
-    r.c.set_pressure_timeouts(u64::MAX, 0, u64::MAX); // abandon dès le prochain refus
+    r.c.set_pressure_timeouts(u64::MAX, 0, u64::MAX); // abandon on the next refusal
     r.c.on_refusal(0, LEN);
     assert!(r.p[1].wanted());
     let tok1 = token_of(&r);
-    r.c.on_refusal(0, LEN); // Wanted périmé : abandonné, puis nouveau cycle
+    r.c.on_refusal(0, LEN); // stale Wanted: abandoned, then new cycle
     let d = r.c.diag();
     assert_eq!(d.pressure_wanted_timeout, 1);
     assert_eq!(d.pressure_token_acquired, 2, "un nouveau cycle a démarré");
@@ -242,7 +242,7 @@ fn p4_donor_with_stale_estimate_is_dropped_before_begin() {
     let r = rig(2, &[0, 50_000]);
     r.c.on_refusal(0, LEN);
     assert!(r.p[1].wanted());
-    r.p[1].publish_reclaimable(0); // l'estimation a été invalidée entre sélection et exécution
+    r.p[1].publish_reclaimable(0); // the estimate was invalidated between selection and execution
     assert!(!r.p[1].wanted_valid(&r.c), "demande périmée : pas de snapshot");
     let d = r.c.diag();
     assert_eq!(d.pressure_donor_stale, 1);
@@ -262,7 +262,7 @@ fn token_bounds_never_alias_or_collide_with_free() {
     assert!(std::panic::catch_unwind(|| token_value(0, 0)).is_err(), "epoch 0 refusé");
 }
 
-/// F1 : un donneur terminal au plus grand `reclaimable` est exclu ; le donneur sain est sélectionné.
+/// F1: a terminal donor with the largest `reclaimable` is excluded; the healthy donor is selected.
 #[test]
 fn f1_terminal_donor_with_largest_reclaimable_is_excluded() {
     let r = rig(3, &[0, 50_000, 40_000]);
@@ -272,8 +272,8 @@ fn f1_terminal_donor_with_largest_reclaimable_is_excluded() {
     assert_eq!(token_of(&r), token_value(2, r.c.diag().pressure_token_acquired));
 }
 
-/// F2 : le donneur devient terminal après sélection, avant `begin` : abandon sans snapshot, jeton libéré une fois.
-/// Course sur `publish_wanted` (terminal déjà publié) et sur `Wanted` déjà publié.
+/// F2: the donor becomes terminal after selection, before `begin`: abandon without snapshot, token released once.
+/// Race on `publish_wanted` (terminal already published) and on `Wanted` already published.
 #[test]
 fn f2_terminal_after_selection_before_begin_aborts_and_releases() {
     let r = rig(3, &[0, 50_000, 40_000]);
@@ -284,7 +284,7 @@ fn f2_terminal_after_selection_before_begin_aborts_and_releases() {
     assert_eq!((d.pressure_token_acquired, d.pressure_token_released, d.pressure_donor_terminal), (1, 1, 1));
     assert_eq!(token_of(&r), 0);
     assert!(r.p[1].begin(&r.c).is_none(), "aucun snapshot après l'abandon");
-    // Terminal publié entre la sélection et `publish_wanted` : refus net, jeton rendu.
+    // Terminal published between selection and `publish_wanted`: clean refusal, token returned.
     let r = rig(2, &[0, 50_000]);
     r.p[1].mark_terminal(&r.c);
     assert!(r.c.start_cycle(1, &r.p[1], need(), need()).is_none());
@@ -293,7 +293,7 @@ fn f2_terminal_after_selection_before_begin_aborts_and_releases() {
     assert_eq!(token_of(&r), 0);
 }
 
-/// F3 : terminal pendant `InFlight` : aucune libération prématurée ; seul `finish` rend le jeton.
+/// F3: terminal during `InFlight`: no premature release; only `finish` returns the token.
 #[test]
 fn f3_terminal_during_inflight_keeps_the_token_until_finish() {
     let r = rig(2, &[0, 50_000]);
@@ -303,14 +303,14 @@ fn f3_terminal_during_inflight_keeps_the_token_until_finish() {
     let d = r.c.diag();
     assert_eq!((d.pressure_token_released, d.pressure_donor_terminal), (0, 0));
     assert_ne!(token_of(&r), 0);
-    r.c.on_refusal(0, LEN); // un refus ultérieur ne libère pas un InFlight
+    r.c.on_refusal(0, LEN); // a later refusal does not release an InFlight
     assert_ne!(token_of(&r), 0);
     r.p[1].finish(&r.c, id, false);
     assert_eq!(token_of(&r), 0);
     assert_eq!(r.c.diag().pressure_token_released, 1);
 }
 
-/// F4 : tous les donneurs sont terminaux : refus stable, aucun cycle ni jeton.
+/// F4: all donors are terminal: stable refusal, no cycle or token.
 #[test]
 fn f4_all_donors_terminal_never_starts_a_cycle() {
     let r = rig(3, &[50_000, 50_000, 40_000]);
@@ -325,8 +325,8 @@ fn f4_all_donors_terminal_never_starts_a_cycle() {
     assert!(r.log.lock().unwrap().is_empty());
 }
 
-/// C1 : `finish(échec)`, `finish(succès)`, `mark_terminal` et un `abort_cycle` tardif en course sur un cycle `InFlight` :
-/// jeton conservé jusqu'à la finalisation, libéré exactement une fois, un seul compteur incrémenté, aucun abandon accepté.
+/// C1: `finish(failure)`, `finish(success)`, `mark_terminal` and a late `abort_cycle` racing on an `InFlight` cycle:
+/// token kept until finalization, released exactly once, a single counter incremented, no abandon accepted.
 #[test]
 fn c1_finish_fail_abort_races_release_exactly_once() {
     for round in 0..2000u64 {
@@ -369,8 +369,8 @@ fn c1_finish_fail_abort_races_release_exactly_once() {
     }
 }
 
-/// C1 : finalisation et abandon tardifs d'un ancien cycle, en course, pendant qu'un cycle suivant détient le jeton :
-/// l'identité exacte du jeton (donneur, epoch) et le `Wanted` récent sont préservés, aucune libération n'est tentée.
+/// C1: late finalization and abandon of an old cycle, racing, while a following cycle holds the token:
+/// the exact token identity (donor, epoch) and the recent `Wanted` are preserved, no release is attempted.
 #[test]
 fn c1_late_finalization_never_touches_the_next_cycle_token() {
     for round in 0..500u64 {

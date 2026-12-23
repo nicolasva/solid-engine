@@ -1,7 +1,7 @@
-//! E9-H3 C2-T15 : ce qui reste physiquement présent après recovery, obligations reconstruites, plafond réduit.
-//! A (moteur réel via l'API de stockage, fixtures jetables, moteur inchangé) : troncature du queue torn, segment non
-//! final tronqué, en-tête de rotation incomplet, segments obsolètes non supprimés, écritures de `finish_recovery`
-//! (octets, rotation), idempotence du 2e redémarrage. C (modèle autonome) : plafond réduit entre deux démarrages.
+//! E9-H3 C2-T15: what remains physically present after recovery, rebuilt obligations, reduced cap.
+//! A (real engine via the storage API, throwaway fixtures, engine unchanged): truncation of the torn tail, truncated non-
+//! final segment, incomplete rotation header, obsolete segments not deleted, `finish_recovery` writes
+//! (bytes, rotation), idempotence of the 2nd restart. C (standalone model): cap reduced between two startups.
 //! `cargo test --release -p solid-engine-server --test c2_t15_recovery_accounting -- --nocapture --test-threads=1`
 use solid_engine_core::config::Config;
 use solid_engine_core::shard::Shard;
@@ -58,10 +58,10 @@ fn push(id: u128, max_attempts: u32) -> PushRequest {
     PushRequest { job_id: id, channel_id: 1, priority: 0, max_attempts, delay_ms: 0, partition_key: vec![], payload: vec![7; 32] }
 }
 
-/// Écrit `n` jobs dont `claimed` réservés ; renvoie le dernier seq écrit. `rotate` : (rotate, hard) pendant la construction.
+/// Writes `n` jobs of which `claimed` are reserved; returns the last seq written. `rotate`: (rotate, hard) during construction.
 fn build(dir: &Path, n: u128, claimed: usize, max_attempts: u32, rotate: Option<(u64, u64)>) -> u64 {
     let (mut sh, mut wal) = recover_shard_at(dir, 0, cfg(), T0).unwrap();
-    // C2.1 final : un état reconstruit n'est opérationnel qu'après une transition explicite (fixture, sans fichier INCARNATION).
+    // C2.1 final: a rebuilt state is only operational after an explicit transition (fixture, without INCARNATION file).
     sh.set_incarnation(1);
     if let Some((r, h)) = rotate {
         wal.set_rotation(r, h);
@@ -114,7 +114,7 @@ fn t15_a1_clean_recovery_writes_one_transition_per_claimed_job() {
 
 #[test]
 fn t15_a2_torn_tail_is_refused_and_bytes_are_preserved() {
-    // Q-C10 option A : une queue incomplète sans preuve de non-nécessité est refusée, rien n'est tronqué.
+    // Q-C10 option A: an incomplete tail without proof of non-necessity is refused, nothing is truncated.
     let t = Tmp::new("a2");
     build(&t.0, 10, 4, 3, None);
     let full = wal_total(&t.0);
@@ -135,7 +135,7 @@ fn t15_a3_torn_segment_header_and_empty_rotated_segment() {
         fs::write(&seg, &b"SEWAL\0\0\x01"[..magic_bytes]).ok();
         let probe = files(&t.0, "wal-");
         if magic_bytes < 8 {
-            // Q-C10 : segment créé interrompu et segment tronqué sont indiscernables ; refus, octets intacts.
+            // Q-C10: interrupted created segment and truncated segment are indistinguishable; refusal, bytes intact.
             assert!(recover(&t.0).is_err(), "{name} : accepté");
             assert_eq!(fs::read(&seg).unwrap(), b"SEWAL\0\0\x01"[..magic_bytes].to_vec(), "{name} : octets modifiés");
             continue;
@@ -179,7 +179,7 @@ fn t15_a5_obsolete_segments_stay_on_disk_after_recovery() {
     }
     wal.snapshot(&sh.encode_snapshot()).unwrap();
     let removed: Vec<(String, u64)> = files(&bak.0, "wal-").into_iter().filter(|(n, _)| !t.0.join(n).exists()).collect();
-    // Un unlink qui n'a pas abouti (crash entre publication et nettoyage) : les segments couverts reviennent.
+    // An unlink that did not complete (crash between publication and cleanup): the covered segments come back.
     for (n, _) in &removed {
         fs::copy(bak.0.join(n), t.0.join(n)).unwrap();
     }
@@ -221,16 +221,16 @@ fn t15_a6_recovery_append_can_rotate_and_costs_an_unfunded_header() {
     drop((sh, wal));
 }
 
-/// T15-C : plafond réduit entre deux démarrages. Modèle autonome (D7 : claim = 60 + 52 de crédit ; ack = 44 pris sur le crédit).
+/// T15-C: cap reduced between two startups. Standalone model (D7: claim = 60 + 52 credit; ack = 44 taken from the credit).
 #[derive(Clone, Debug)]
 struct Disk {
     l: u64,
-    p: u64,       // octets présents (WAL + snapshot)
-    obsolete: u64, // part de p récupérable par un snapshot
-    o: u64,       // crédits de lease des jobs Claimed
+    p: u64,       // bytes present (WAL + snapshot)
+    obsolete: u64, // part of p reclaimable by a snapshot
+    o: u64,       // lease credits of Claimed jobs
     ready: u64,
     claimed: u64,
-    snap: u64, // taille d'un nouveau snapshot
+    snap: u64, // size of a new snapshot
     snap_reserve: u64,
 }
 
@@ -265,7 +265,7 @@ impl Disk {
         self.obsolete = 0;
         true
     }
-    /// Boucle de travail : renvoie (jobs terminés, jobs Ready restants).
+    /// Work loop: returns (jobs finished, Ready jobs remaining).
     fn drain(&mut self) -> (u64, u64) {
         let mut done = 0;
         loop {
@@ -289,7 +289,7 @@ impl Disk {
 
 #[test]
 fn t15_c_reduced_cap_between_restarts() {
-    // Avant : P + O = 120 (dont 30 obsolètes), 10 Ready. Redémarrage avec L = 100 : la recovery n'écrit rien de net (Retry 52 <= crédit 52).
+    // Before: P + O = 120 (of which 30 obsolete), 10 Ready. Restart with L = 100: recovery writes nothing net (Retry 52 <= credit 52).
     let base = Disk { l: 100, p: 120, obsolete: 30, o: 0, ready: 10, claimed: 0, snap: 15, snap_reserve: 0 };
     println!("T15-C départ : U={} > L={} (reconstruit sans rien libérer ni supprimer)", base.u(), base.l);
     let mut strict = base.clone();

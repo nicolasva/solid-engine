@@ -1,6 +1,6 @@
-//! V3-B : snapshot de B échoué en `InFlight` (3 shards), puis nouveau refus sur C. Le jeton global doit être libéré par
-//! l'échec, un ancien epoch ne doit rien libérer, et un nouveau cycle (nouvel epoch) doit aboutir par le contrôleur normal
-//! (Cooldown de B respecté, non contourné).
+//! V3-B: snapshot of B failed in `InFlight` (3 shards), then a new refusal on C. The global token must be released by
+//! the failure, an old epoch must release nothing, and a new cycle (new epoch) must succeed through the normal controller
+//! (B's Cooldown respected, not bypassed).
 //! `cargo test --release -p solid-engine-server --features snapshot-fault-injection --test c2_t20c1c_v3b_failed_inflight -- --nocapture --test-threads=1`
 use solid_engine_core::capacity::{push_cost, token_value, Diag};
 use solid_engine_core::config::{Config, Durability};
@@ -78,7 +78,7 @@ fn failed_inflight_then_new_refusal_on_another_shard() {
     let _ = std::fs::remove_dir_all(&root);
     let e = start(&root, init + 85 * push_cost(32));
     assert!(e.capacity_pressure_active());
-    // B = shard 1 : 30 jobs puis inactif. A = shard 0 et C = shard 2 : demandeurs successifs.
+    // B = shard 1: 30 jobs then idle. A = shard 0 and C = shard 2: successive requesters.
     for i in 0..30u128 {
         e.push(req(i + 1, 1, 32)).expect("B admis");
     }
@@ -87,12 +87,12 @@ fn failed_inflight_then_new_refusal_on_another_shard() {
     let big = (d0.limit - d0.used + 200 - push_cost(0)) as usize;
     let ctl = e.capacity_controller().unwrap();
 
-    // 1. A est refusé ; B est sélectionné, entre en InFlight et son snapshot échoue.
+    // 1. A is refused; B is selected, enters InFlight and its snapshot fails.
     SNAPSHOT_FAIL_AT.store(2, SeqCst);
     assert!(e.push(req(1000, 0, big)).is_err(), "A refusé");
     let mut id = 1001u128;
     wait("échec du snapshot de B", 15, || {
-        let _ = e.push(req(id, 0, big)); // refus coalescés tant que le cycle est en vol
+        let _ = e.push(req(id, 0, big)); // refusals coalesced while the cycle is in flight
         id += 1;
         diag(&e).pressure_failed >= 1
     });
@@ -104,16 +104,16 @@ fn failed_inflight_then_new_refusal_on_another_shard() {
     assert_eq!((d1.pressure_failed, d1.capacity_snapshots_completed), (1, 0));
     assert_eq!(d1.released_bytes, d0.released_bytes, "aucune restitution après un snapshot échoué");
     assert!(d1.pressure_foreign_requests >= 1);
-    let epoch1 = d1.pressure_token_acquired; // un seul cycle jusqu'ici
+    let epoch1 = d1.pressure_token_acquired; // a single cycle so far
     assert_eq!(epoch1, 1);
 
-    // L'ancien epoch ne libère rien sur un jeton déjà libre.
+    // The old epoch releases nothing on an already-free token.
     let old = token_value(1, 1);
     assert!(!ctl.release_token(old));
     assert_eq!(diag(&e).pressure_token_release_rejected, d1.pressure_token_release_rejected + 1);
 
-    // F1 : un snapshot échoué est fatal pour B (fail-stop : ses Push renvoient `Internal`). B garde 30 jobs, donc le plus
-    // gros `reclaimable` (non réduit) ; A en reçoit moins mais assez : A doit être choisi comme donneur du second cycle.
+    // F1: a failed snapshot is fatal for B (fail-stop: its Push calls return `Internal`). B keeps 30 jobs, hence the largest
+    // `reclaimable` (not reduced); A receives less but enough: A must be chosen as donor of the second cycle.
     assert!(e.push(req(9998, 1, 8)).is_err(), "B est en échec définitif");
     for i in 0..12u128 {
         e.push(req(20_000 + i, 0, 32)).expect("A admis");
@@ -122,7 +122,7 @@ fn failed_inflight_then_new_refusal_on_another_shard() {
     let d1 = diag(&e);
     let big = (d1.limit - d1.used + 200 - push_cost(0)) as usize;
 
-    // 2. Nouveau cycle déclenché par C. Réveil supprimé : le cycle reste Wanted et tient le jeton de façon déterministe.
+    // 2. New cycle triggered by C. Wake-up suppressed: the cycle stays Wanted and holds the token deterministically.
     ctl.set_wake_suppressed(true);
     let t = Instant::now();
     let mut idc = 5000u128;
@@ -142,7 +142,7 @@ fn failed_inflight_then_new_refusal_on_another_shard() {
     assert!(!ctl.release_token(old), "l'ancien epoch ne libère pas le nouveau jeton");
     assert_eq!(diag(&e).pressure_token, tok);
 
-    // 3. Réveil rétabli : le contrôleur renvoie le réveil (T1) et C progresse après une récupération réelle.
+    // 3. Wake-up restored: the controller sends the wake-up (T1) and C progresses after a real recovery.
     ctl.set_wake_suppressed(false);
     let t = Instant::now();
     let mut ok = false;

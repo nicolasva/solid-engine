@@ -1,7 +1,7 @@
-//! C2.4-c2 / D86 : témoin de MODÈLE (séquences pseudo-aléatoires déterministes) de la précondition « `job_id` seul identifie la cible des
-//! records 2 à 7 » au niveau d'un shard. Ce n'est ni une preuve formelle ni une qualification physique : il échantillonne un espace
-//! d'opérations (petit espace d'ids, 3 channels, rétention courte, réutilisation après purge, rejeu complet, rejeu depuis un snapshot).
-//! Une divergence entre l'état vivant et l'état rejoué, ou un job présent sous deux channels / à la fois actif et terminé, ferait échouer le test.
+//! C2.4-c2 / D86: MODEL witness (deterministic pseudo-random sequences) of the precondition "`job_id` alone identifies the target of
+//! records 2 to 7" at shard level. It is neither a formal proof nor a physical qualification: it samples a space
+//! of operations (small id space, 3 channels, short retention, reuse after purge, full replay, replay from a snapshot).
+//! A divergence between live state and replayed state, or a job present under two channels / both active and terminal, would fail the test.
 use solid_engine_core::config::{Config, Durability};
 use solid_engine_core::record::Record;
 use solid_engine_core::shard::Shard;
@@ -17,7 +17,7 @@ fn cfg() -> Arc<Config> {
     c.storage.durability = Durability::Memory;
     c.jobs.completed_retention_ms = 100;
     c.jobs.dead_retention_ms = 100;
-    c.jobs.retry.jitter = 0.0; // reproductibilité : le jitter de backoff est aléatoire
+    c.jobs.retry.jitter = 0.0; // reproducibility: the backoff jitter is random
     Arc::new(c)
 }
 
@@ -42,8 +42,8 @@ fn views(s: &mut Shard, now: u64) -> Vec<Option<JobView>> {
     (1..=IDS as u128).map(|id| s.get(id, now).ok()).collect()
 }
 
-/// Égalité des états observables. La purge d'une trace terminale n'est pas journalisée et l'ordre des tranches de rétention peut la retarder
-/// (documenté dans `Shard::tick`) : une trace terminale peut donc exister d'un côté seulement. Tout état non terminal doit être identique.
+/// Equality of observable states. Purging a terminal trace is not journaled and the order of retention slices may delay it
+/// (documented in `Shard::tick`): a terminal trace may therefore exist on one side only. Every non-terminal state must be identical.
 fn same(a: &[Option<JobView>], b: &[Option<JobView>]) -> bool {
     let terminal = |v: &JobView| matches!(v.state, JobState::Completed | JobState::Dead | JobState::Cancelled);
     a.len() == b.len()
@@ -54,8 +54,8 @@ fn same(a: &[Option<JobView>], b: &[Option<JobView>]) -> bool {
         })
 }
 
-/// Mode recul : les états dépendants de l'heure (Scheduled/Ready/Claimed) dépendent de l'historique des ticks, pas de F-R2.
-/// On compare l'identité (job_id, channel, created_at, priorité, taille) (l'absence n'est tolérée que pour une trace terminale).
+/// Backward mode: time-dependent states (Scheduled/Ready/Claimed) depend on the tick history, not on F-R2.
+/// We compare identity (job_id, channel, created_at, priority, size) (absence is tolerated only for a terminal trace).
 fn same_identity(a: &[Option<JobView>], b: &[Option<JobView>]) -> bool {
     let terminal = |v: &JobView| matches!(v.state, JobState::Completed | JobState::Dead | JobState::Cancelled);
     a.len() == b.len()
@@ -93,13 +93,13 @@ fn run(seed: u64, tally: &mut Tally, regress: bool) {
     let mut now = 1000u64;
     let snap_at = rng.below(150) as usize;
     let mut snapshot: Option<(Vec<u8>, usize, u64)> = None;
-    // Crash simulé après l'étape : (longueur du WAL, vues vivantes, instant).
+    // Simulated crash after the step: (WAL length, live views, instant).
     let mut marks: Vec<(usize, Vec<Option<JobView>>, u64, u64)> = Vec::new();
-    // Plus grande heure vue : la transition Scheduled -> Ready vient d'un tick et dépend de l'heure maximale, pas de l'heure reculée courante.
+    // Highest time seen: the Scheduled -> Ready transition comes from a tick and depends on the maximum time, not on the current rewound time.
     let mut maxnow = now;
     for step in 0..150 {
         if regress && rng.below(4) == 0 {
-            // F-R2 : recul de l'horloge murale (jusqu'à 200 ms), y compris sous l'échéance d'une trace déjà purgée.
+            // F-R2: wall clock moved backward (up to 200 ms), including below the deadline of an already purged trace.
             now = now.saturating_sub(rng.below(200));
             tally.regressions += 1;
         } else {
@@ -151,7 +151,7 @@ fn run(seed: u64, tally: &mut Tally, regress: bool) {
         if step == snap_at {
             snapshot = Some((live.encode_snapshot(), log.len(), now));
         }
-        // Invariant structurel : un id n'est visible que dans UN channel (get est unique par id).
+        // Structural invariant: an id is visible in only ONE channel (get is unique per id).
         for id in 1..=IDS as u128 {
             if let Ok(v) = live.get(id, now) {
                 assert_eq!(v.job_id, id);
@@ -215,15 +215,15 @@ fn d86_replay_by_job_id_alone_reproduces_the_live_state() {
     assert!(t.stale_rejected > 50 && t.conflicts > 50, "les chemins de refus doivent être exercés");
 }
 
-/// Un record 2 à 7 d'une incarnation purgée, rejoué APRÈS un nouveau Push du même id, agirait sur la nouvelle incarnation : le moteur vivant ne
-/// le produit jamais (jeton périmé refusé) ; ce témoin montre pourquoi l'ordre du WAL est une précondition et que le rejeu ne le répare pas.
+/// A record 2 to 7 of a purged incarnation, replayed AFTER a new Push of the same id, would act on the new incarnation: the live engine
+/// never produces it (stale token refused); this witness shows why WAL order is a precondition and that replay does not repair it.
 #[test]
 fn d86_late_record_of_purged_incarnation_would_hit_the_new_one_so_order_is_a_precondition() {
     let c = cfg();
     let mut s = Shard::new(0, c);
     let push = |ch: u16| Record::Push { job_id: 9, channel_id: ch, priority: 0, max_attempts: 2, created_at: 5000, scheduled_at: 5000, payload: vec![ch as u8] };
     s.apply(&push(2)).unwrap();
-    s.apply(&Record::Cancel { job_id: 9, at: 5001 }).unwrap(); // « ancienne » incarnation de l'id 9 : un Cancel tardif sans identité de channel
+    s.apply(&Record::Cancel { job_id: 9, at: 5001 }).unwrap(); // "old" incarnation of id 9: a late Cancel without channel identity
     assert_eq!(s.get(9, 5002).unwrap().state, JobState::Cancelled);
     let mut t = Shard::new(0, cfg());
     t.apply(&push(1)).unwrap();
@@ -231,7 +231,7 @@ fn d86_late_record_of_purged_incarnation_would_hit_the_new_one_so_order_is_a_pre
     assert_eq!(t.get(9, 5002).unwrap().channel_id, 1, "le record ne porte aucun channel : il vise l'incarnation courante de l'id");
 }
 
-/// F-R2 : même modèle avec reculs d'horloge aléatoires. Sans la borne `purge_hw`, le rejeu refuse un Push que le vivant a accepté.
+/// F-R2: same model with random clock rewinds. Without the `purge_hw` bound, replay refuses a Push that the live engine accepted.
 #[test]
 fn d86_model_with_wall_clock_regressions() {
     let mut t = Tally::default();

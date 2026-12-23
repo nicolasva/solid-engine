@@ -1,6 +1,6 @@
-//! C2-T20-B1 : observateur WAL passif, campagnes de validation (moteur réel, aucune admission modifiée).
-//! Question : à chaque frontière shard -> writer, qui possède les octets WAL, y compris quand une écriture échoue ?
-//! Fichier dédié : l'observateur, `INJECT_IO_ERROR` et les variables d'environnement sont globaux au processus.
+//! C2-T20-B1: passive WAL observer, validation campaigns (real engine, no admission modified).
+//! Question: at each shard -> writer boundary, who owns the WAL bytes, including when a write fails?
+//! Dedicated file: the observer, `INJECT_IO_ERROR` and the environment variables are process-global.
 //! `cargo test --release -p solid-engine-server --test c2_t20b1_wal_observer -- --nocapture --test-threads=1`
 use solid_engine_core::config::{Config, Durability};
 use solid_engine_core::*;
@@ -97,7 +97,7 @@ fn b1_1_one_shard_strict_conservation() {
     let rs = settle(&root, 1, |r| r[0].in_flight == 0 && r[0].in_writer == 0);
     show("B1.1", &rs);
     clean(&rs);
-    // Strict : un ACK est une preuve de durabilité ; rien ne reste à l'état writer non synchronisé.
+    // Strict: an ACK is proof of durability; nothing remains in the unsynced writer state.
     assert_eq!(rs[0].physical, rs[0].file_bytes);
     assert_eq!(rs[0].in_writer, 0);
     assert_eq!(rs[0].frozen, 0);
@@ -129,7 +129,7 @@ fn b1_3_one_shard_balanced_ack_write_sync_distinct() {
     let root = dir("b1");
     let server = start(&root, Durability::Balanced, 1, 1500);
     run_clients(&server, 1, 200, 32, 1);
-    // Les ACK sont partis ; le timer de sync (1,5 s) n'a pas tourné : écrit != durable.
+    // The ACKs have gone out; the sync timer (1.5 s) has not run: written != durable.
     let early = settle(&root, 1, |r| r[0].in_flight == 0 && r[0].in_writer > 0);
     show("B1.3 avant sync", &early);
     assert_eq!(early[0].physical, 8, "seul l'en-tête initial est durable avant la sync");
@@ -192,7 +192,7 @@ fn b1_6_write_error_freezes_batch_no_refund() {
     let r = c.call(&push(100, 32)).unwrap();
     assert!(matches!(&r, Response::Error(e) if e.code == ErrorCode::Internal), "{r:?}");
     INJECT_IO_ERROR.store(false, Ordering::SeqCst);
-    // Le shard est en fail-stop : les écritures suivantes ne sont plus scellées mais gelées, jamais rendues.
+    // The shard is fail-stop: subsequent writes are no longer sealed but frozen, never returned.
     for i in 101..=105 {
         let r = c.call(&push(i, 32)).unwrap();
         assert!(matches!(&r, Response::Error(e) if e.code == ErrorCode::Internal));
@@ -219,7 +219,7 @@ fn b1_7_sync_error_no_premature_release() {
     }
     let w = settle(&root, 1, |r| r[0].in_flight == 0 && r[0].in_writer > 0);
     let (written, base_phys) = (w[0].in_writer, w[0].physical);
-    // L'erreur arrive avant le timer de sync : l'append est déjà passé, le fsync échoue.
+    // The error arrives before the sync timer: the append has already gone through, the fsync fails.
     INJECT_IO_ERROR.store(true, Ordering::SeqCst);
     std::thread::sleep(Duration::from_millis(1800));
     INJECT_IO_ERROR.store(false, Ordering::SeqCst);
@@ -263,7 +263,7 @@ fn b1_8_restart_rebuilds_from_files() {
 
 #[test]
 fn b1_9_observer_does_not_change_behaviour() {
-    // Mêmes requêtes avec et sans observateur : mêmes réponses, mêmes octets de WAL.
+    // Same requests with and without observer: same responses, same WAL bytes.
     let run = |on: bool| -> Vec<u64> {
         obs::reset();
         obs::enable(on);
@@ -290,8 +290,8 @@ fn free_bytes(dir: &Path) -> u64 {
     v[0] * v[1]
 }
 
-/// ENOSPC réel (tmpfs jetable, Linux) : écriture partielle ; le crédit du lot échoué reste gelé et incertain,
-/// les octets réellement présents restent dans l'intervalle [attendu_min, attendu_min + incertain].
+/// Real ENOSPC (disposable tmpfs, Linux): partial write; the failed batch's credit stays frozen and uncertain,
+/// the bytes actually present stay within the interval [expected_min, expected_min + uncertain].
 /// `docker run ... -e SE_ISO_SMALL=/small --tmpfs /small:rw,size=2m ... -- --ignored`
 #[test]
 #[ignore]

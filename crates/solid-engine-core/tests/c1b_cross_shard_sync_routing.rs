@@ -1,5 +1,5 @@
-//! C1b-V3-A multi-shards : une demande de sync sous refus de capacité est routée vers les shards qui détiennent du
-//! `pending_sync` (la capacité est globale, seul le writer propriétaire peut restituer). Seule l'API publique est utilisée.
+//! C1b-V3-A multi-shard: a sync request under capacity refusal is routed to the shards that hold
+//! `pending_sync` (capacity is global, only the owning writer can return it). Only the public API is used.
 use solid_engine_core::capacity::{CapacityController, Ledger, SyncGuard, SyncProof, SyncState};
 use std::sync::{Arc, Mutex};
 
@@ -26,7 +26,7 @@ fn make_pending(c: &CapacityController, l: &mut Ledger, first_seq: u64, ino: u64
 }
 
 fn serve(c: &CapacityController, stash: &Stash, shard: u16, ledgers: &mut [&mut Ledger]) -> u64 {
-    // Imite le writer de `shard` : il ne produit une preuve (gen 7, stamp 1) que pour lui-même.
+    // Mimics the writer of `shard`: it only produces a proof (gen 7, stamp 1) for itself.
     let guards: Vec<SyncGuard> = stash.lock().unwrap().drain(..).collect();
     let mut released = 0;
     for g in guards {
@@ -58,13 +58,13 @@ fn a1_pending_only_on_b_request_goes_to_b() {
     assert_eq!(c.pending_by_shard(), vec![(0, 0), (1, 6_000)]);
     assert!(!c.try_reserve(32));
 
-    c.on_refusal(0, 32); // le Push refusé est sur A
+    c.on_refusal(0, 32); // the refused Push is on A
     let d1 = c.diag();
     assert_eq!(d1.refused_recoverable_by_sync, 1);
     assert_eq!(lens(&sa, &sb), (0, 1), "A n'a pas de pending : seul B est sollicité");
     assert_eq!(d1.sync_requests_foreign, 1);
 
-    // A6 : la preuve d'un autre shard ne restitue rien (stale_proof), même présentée au ledger de B.
+    // A6: the proof of another shard returns nothing (stale_proof), even when presented to B's ledger.
     let toks = b.release_due(&SyncProof::new(7, 0, 1));
     assert!(toks.is_empty());
     assert_eq!(c.diag().stale_proof, 1);
@@ -83,7 +83,7 @@ fn a2_pending_split_all_donors_requested_deficit_covered() {
     c.add_initial(6_000);
     make_pending(&c, &mut a, 1, 1, 2_000);
     make_pending(&c, &mut b, 1, 2, 2_000);
-    c.add_initial(3_000 - 100); // déficit > 2 000 (un seul donneur ne suffit pas), < 4 000
+    c.add_initial(3_000 - 100); // deficit > 2 000 (a single donor is not enough), < 4 000
     c.on_refusal(0, 32);
     assert_eq!(lens(&sa, &sb), (1, 1), "les deux donneurs sont sollicités");
     let fa = serve(&c, &sa, 0, &mut [&mut a, &mut b]);
@@ -100,7 +100,7 @@ fn a3_try_send_failure_does_not_block_other_donors_nor_the_gate() {
     c.set_explicit_sync(true);
     let (mut a, mut b) = (Ledger::new(c.clone(), 0, 7), Ledger::new(c.clone(), 1, 7));
     let sb: Stash = Arc::new(Mutex::new(Vec::new()));
-    c.register_sync_sender(0, Box::new(|_g| false)); // file de A pleine : la garde est abandonnée
+    c.register_sync_sender(0, Box::new(|_g| false)); // A's queue is full: the guard is abandoned
     let sb2 = sb.clone();
     c.register_sync_sender(1, Box::new(move |g| {
         sb2.lock().unwrap().push(g);
@@ -114,7 +114,7 @@ fn a3_try_send_failure_does_not_block_other_donors_nor_the_gate() {
     assert_eq!(d.explicit_send_failures, 1);
     assert_eq!(sb.lock().unwrap().len(), 1, "B reste sollicité malgré l'échec de A");
     assert_eq!(c.sync_state(0), SyncState::Idle, "single-flight de A libéré sans backoff");
-    // Nouveau refus : A est de nouveau tenté (pas de blocage), B est coalescé (déjà en vol).
+    // New refusal: A is tried again (no blocking), B is coalesced (already in flight).
     c.on_refusal(0, 32);
     let d = c.diag();
     assert_eq!((d.explicit_send_failures, d.sync_coalesced, d.sync_backoff_skips), (2, 1, 0));
@@ -129,7 +129,7 @@ fn a4_backoff_is_per_shard_and_expires() {
     make_pending(&c, &mut b, 1, 2, 3_000);
     c.on_refusal(0, 32);
     assert_eq!(lens(&sa, &sb), (1, 1));
-    // Le writer de B échoue (backoff) ; celui de A réussit.
+    // B's writer fails (backoff); A's succeeds.
     let gb: Vec<_> = sb.lock().unwrap().drain(..).collect();
     gb.into_iter().for_each(|g| g.finish(true));
     sa.lock().unwrap().drain(..).for_each(|g| g.finish(false));

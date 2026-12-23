@@ -1,5 +1,5 @@
-//! E11 (banc jetable, non suivi) : le moteur démarre-t-il et sert-il des jobs avec N shards ?
-//! E11_SHARDS, E11_MODE=memory|balanced|strict, E11_DIR (répertoire de données).
+//! E11 (throwaway bench, untracked): does the engine start and serve jobs with N shards?
+//! E11_SHARDS, E11_MODE=memory|balanced|strict, E11_DIR (data directory).
 use solid_engine_core::config::{Config, Durability};
 use solid_engine_core::*;
 use solid_engine_protocol::client::Client;
@@ -31,7 +31,7 @@ fn e11() {
     let addr = server.tcp_addr().unwrap();
     let mut c = Client::connect_tcp(addr).unwrap();
 
-    // Ids choisis pour que chaque shard (dont l'identifiant le plus élevé) reçoive au moins 20 jobs.
+    // Ids chosen so that every shard (including the highest identifier) receives at least 20 jobs.
     let mut per: HashMap<usize, Vec<u128>> = HashMap::new();
     let mut id: u128 = 1;
     while (0..shards).any(|s| per.get(&s).map_or(0, |v| v.len()) < 20) {

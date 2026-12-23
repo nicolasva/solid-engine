@@ -1,8 +1,8 @@
-//! C1c-V3-B : SIGKILL réels du cycle global K=1 (2 shards : A refusé, B donneur). `#[ignore]` : piloté par un script externe
-//! qui tue le processus (SIGKILL) quand le point d'arrêt déterministe est atteint, puis relance `recover`.
-//! `V3BK_SCEN` = k1..k6 | recover ; `V3BK_DIR`, `V3BK_MARK`, `V3BK_CAP`.
-//! K1 jeton acquis, `Wanted` non publié | K2 `Wanted` publié, B bloqué (réveil non traité) | K3 snapshot `InFlight` (.tmp écrit, avant `sync_all`)
-//! K4 snapshot renommé, `sync_dir` non confirmé (frontière 9) | K5 snapshot durable + rotation, avant suppression (frontière 10) | K6 crédits restitués, avant ré-admission.
+//! C1c-V3-B: real SIGKILLs of the global K=1 cycle (2 shards: A refused, B donor). `#[ignore]`: driven by an external script
+//! that kills the process (SIGKILL) when the deterministic stop point is reached, then relaunches `recover`.
+//! `V3BK_SCEN` = k1..k6 | recover; `V3BK_DIR`, `V3BK_MARK`, `V3BK_CAP`.
+//! K1 token acquired, `Wanted` not published | K2 `Wanted` published, B blocked (wake-up not processed) | K3 `InFlight` snapshot (.tmp written, before `sync_all`)
+//! K4 snapshot renamed, `sync_dir` not confirmed (boundary 9) | K5 snapshot durable + rotation, before deletion (boundary 10) | K6 credits returned, before re-admission.
 use solid_engine_core::capacity::{push_cost, PUBLISH_HELD, PUBLISH_HOLD};
 use solid_engine_core::config::{Config, Durability};
 use solid_engine_core::*;
@@ -77,10 +77,10 @@ fn v3bk_run() {
             for i in 0..30u128 {
                 e.push(req(i + 1, 1, 32)).expect("B admis");
             }
-            std::thread::sleep(Duration::from_millis(700)); // writer stable
+            std::thread::sleep(Duration::from_millis(700)); // stable writer
             let d0 = e.capacity_diag().unwrap();
             let phys_before = phys(&root);
-            let jobs_before = jobs(&e); // `stats` interroge les threads de shard, bloqués en K1/K2
+            let jobs_before = jobs(&e); // `stats` queries the shard threads, blocked in K1/K2
             let big = (d0.limit - d0.used + 200 - push_cost(0)) as usize;
             let gate = (s == "k2").then(|| e.stall_shard(1));
             if let Some(g) = &gate {
@@ -146,7 +146,7 @@ fn v3bk_run() {
                 }
                 false
             };
-            // (a) reprise sans aucune nouvelle écriture sur le donneur ; (b) après un seul record neuf sur B.
+            // (a) resume without any new write on the donor; (b) after a single fresh record on B.
             let mut big_ok = try_big(&mut id, 3);
             let big_ok_without_new_record = big_ok;
             if !big_ok {

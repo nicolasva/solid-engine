@@ -1,8 +1,8 @@
-//! D1644 : témoins W1–W11 de la coalescence des `Append` dans les groupes `Commit` du writer WAL.
-//! Chaque témoin pilote un vrai `WalWriter` (fichiers réels, vrai `Wal::append`/`Wal::sync`). Les points d'injection sont ceux du dépôt :
-//! `WRITER_COMMIT_DELAY_MS` (forme le groupe de façon déterministe : le writer attend après le premier `Commit`, pendant que le test
-//! empile les messages suivants), `HOLD_SYNC`/`SYNC_BLOCKED` (sync retenu), `INJECT_IO_ERROR`, `WAL_BATCH_CAP_OVERRIDE`.
-//! Identité : chaque enregistrement porte un `job_id` distinct ; l'ordre FIFO se lit sur la position de cet identifiant dans les fichiers WAL.
+//! D1644: witnesses W1–W11 of `Append` coalescing in the `Commit` groups of the WAL writer.
+//! Each witness drives a real `WalWriter` (real files, real `Wal::append`/`Wal::sync`). The injection points are those of the repository:
+//! `WRITER_COMMIT_DELAY_MS` (forms the group deterministically: the writer waits after the first `Commit`, while the test
+//! stacks the following messages), `HOLD_SYNC`/`SYNC_BLOCKED` (held sync), `INJECT_IO_ERROR`, `WAL_BATCH_CAP_OVERRIDE`.
+//! Identity: each record carries a distinct `job_id`; FIFO order is read from the position of this identifier in the WAL files.
 use super::*;
 use solid_engine_core::record::Record;
 use std::sync::atomic::Ordering::SeqCst;
@@ -59,7 +59,7 @@ impl H {
     fn tx(&self) -> &std::sync::mpsc::SyncSender<WalMsg> {
         self.w.as_ref().unwrap().tx.as_ref().unwrap()
     }
-    /// Seq de la dernière écriture de ce message (les seq sont attribuées dans l'ordre d'envoi, une par enregistrement).
+    /// Seq of the last write of this message (seqs are assigned in send order, one per record).
     fn commit(&mut self, idx: usize, ids: &[u128], pad: usize) -> u64 {
         let log = self.log.clone();
         let shard = self.shard;
@@ -89,7 +89,7 @@ impl H {
             w.finish();
         }
     }
-    /// Ordre sur disque des identifiants (positions dans la concaténation des segments, par nom) ; `None` si absent.
+    /// On-disk order of the identifiers (positions in the concatenation of segments, by name); `None` if absent.
     fn file_positions(&self, ids: &[u128]) -> Vec<Option<usize>> {
         let mut names: Vec<_> = std::fs::read_dir(&self.dir).unwrap().flatten().map(|e| e.file_name().to_string_lossy().into_owned()).filter(|n| n.starts_with("wal-")).collect();
         names.sort();
@@ -108,7 +108,7 @@ impl H {
 }
 impl Drop for H {
     fn drop(&mut self) {
-        // Un témoin en échec ne doit pas laisser un sync retenu : sinon `finish` attendrait indéfiniment.
+        // A failing witness must not leave a held sync: otherwise `finish` would wait forever.
         solid_engine_storage::HOLD_SYNC.store(0, SeqCst);
         self.finish();
         reset_faults();
@@ -120,8 +120,8 @@ fn guard() -> std::sync::MutexGuard<'static, ()> {
     SERIAL.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
 }
 
-/// W1 + W3 : Commit / Append / Commit / Append / Commit forment UN groupe, UN sync ; FIFO exact ; chaque responsabilité finalisée une fois,
-/// et seulement après un sync qui couvre ses propres enregistrements.
+/// W1 + W3: Commit / Append / Commit / Append / Commit form ONE group, ONE sync; exact FIFO; each responsibility finalized once,
+/// and only after a sync that covers its own records.
 #[test]
 fn w1_w3_alternating_group_single_sync_fifo_exact_once() {
     let _g = guard();
@@ -148,7 +148,7 @@ fn w1_w3_alternating_group_single_sync_fifo_exact_once() {
     h.assert_fifo(&[1, 2, 3, 4, 5, 6, 7, 8]);
 }
 
-/// W2 : sync retenu : aucune réponse Claim/Commit tant que le sync n'est pas terminé ; elles partent une fois chacune après.
+/// W2: held sync: no Claim/Commit response until the sync completes; they go out once each afterwards.
 #[test]
 fn w2_blocked_sync_no_authorization_before_proof() {
     let _g = guard();
@@ -172,7 +172,7 @@ fn w2_blocked_sync_no_authorization_before_proof() {
     assert!(a.iter().all(|s| !s.failed && s.lag_synced >= h.base_seq + 3));
 }
 
-/// W4 : échec du sync (retenu puis injecté) : aucune confirmation durable, LAG_SYNCED n'avance pas, chaque responsabilité reçoit l'erreur une fois.
+/// W4: sync failure (held then injected): no durable confirmation, LAG_SYNCED does not advance, each responsibility receives the error once.
 #[test]
 fn w4_sync_failure_no_durable_confirmation() {
     let _g = guard();
@@ -196,8 +196,8 @@ fn w4_sync_failure_no_durable_confirmation() {
     assert_eq!(LAG_SYNCED[0].load(SeqCst), lag0, "preuve durable publiée malgré l'échec");
 }
 
-/// W5 : erreur d'écriture au milieu d'un groupe mixte (Commit ok, Append absorbé en échec, Commit suivant ignoré) : toutes les responsabilités
-/// reçoivent l'erreur une fois ; aucun sync ne les couvre.
+/// W5: write error in the middle of a mixed group (Commit ok, Append absorbed and failed, following Commit ignored): all responsibilities
+/// receive the error once; no sync covers them.
 #[test]
 fn w5_write_error_mid_mixed_group() {
     let _g = guard();
@@ -216,7 +216,7 @@ fn w5_write_error_mid_mixed_group() {
     assert_eq!(LAG_SYNCED[0].load(SeqCst), lag0);
 }
 
-/// W6 + M5 : la borne compte tous les messages du groupe (Commit et Append absorbés) ; un second groupe suit.
+/// W6 + M5: the bound counts all messages of the group (Commit and absorbed Append); a second group follows.
 #[test]
 fn w6_group_bound_counts_absorbed_appends() {
     let _g = guard();
@@ -236,7 +236,7 @@ fn w6_group_bound_counts_absorbed_appends() {
     h.assert_fifo(&[1, 2, 3, 4, 5, 6, 7]);
 }
 
-/// W7 : rotation de segment pendant une séquence de groupes mixtes : FIFO sur tous les segments, une réponse par responsabilité.
+/// W7: segment rotation during a sequence of mixed groups: FIFO across all segments, one response per responsibility.
 #[test]
 fn w7_rotation_during_mixed_groups() {
     let _g = guard();
@@ -264,7 +264,7 @@ fn w7_rotation_during_mixed_groups() {
     assert!(segs >= 2, "aucune rotation observée ({segs} segment)");
 }
 
-/// W8 : extinction du writer avec responsabilités et Append en attente : tout est finalisé exactement une fois, rien n'est perdu.
+/// W8: writer shutdown with pending responsibilities and Appends: everything is finalized exactly once, nothing is lost.
 #[test]
 fn w8_shutdown_with_pending_responsibilities() {
     let _g = guard();
@@ -281,7 +281,7 @@ fn w8_shutdown_with_pending_responsibilities() {
     assert_eq!(idx, (1..=20).collect::<Vec<_>>(), "finalisation manquante ou répétée");
 }
 
-/// W9 : isolation entre shards : le sync du shard 0 est retenu, le shard 1 répond et reste durable ; puis panne du writer 0 sans effet sur le shard 1.
+/// W9: isolation between shards: shard 0's sync is held, shard 1 responds and stays durable; then writer 0 failure has no effect on shard 1.
 #[test]
 fn w9_shard_isolation() {
     let _g = guard();
@@ -299,7 +299,7 @@ fn w9_shard_isolation() {
     solid_engine_storage::HOLD_SYNC.store(0, SeqCst);
     h0.wait_answers(1);
     assert_eq!(h0.answers().len(), 1);
-    // Panne du writer 0 : la responsabilité en attente est finalisée une fois ; le shard 1 continue.
+    // Writer 0 failure: the pending responsibility is finalized once; shard 1 continues.
     fault::PANIC_AT_APPEND.store(0, SeqCst);
     h0.append(&[9], 8);
     h0.commit(2, &[10], 8);
@@ -311,8 +311,8 @@ fn w9_shard_isolation() {
     assert!(h1.answers().iter().any(|s| s.idx == 3 && !s.failed));
 }
 
-/// W10 : le writer meurt après sync réussi, avant libération : les trois responsabilités sont finalisées une fois, en succès durable ;
-/// tous les enregistrements (y compris l'Append absorbé) sont sur disque, dans l'ordre.
+/// W10: the writer dies after a successful sync, before release: the three responsibilities are finalized once, as durable success;
+/// all records (including the absorbed Append) are on disk, in order.
 #[test]
 fn w10_crash_after_sync_before_client_receipt() {
     let _g = guard();
@@ -331,8 +331,8 @@ fn w10_crash_after_sync_before_client_receipt() {
     let (_s, _wal) = solid_engine_storage::recover_shard(&h.dir, 0, Arc::new(Config::default())).unwrap();
 }
 
-/// W11 : contrat Append Balanced conservé : un Append seul n'est pas synchronisé et n'a aucune responsabilité ; absorbé, il n'en crée pas
-/// (nombre de réponses = nombre de Commit) ; un message de contrôle (DirSync/Snapshot) n'est pas absorbé comme Append.
+/// W11: Balanced Append contract preserved: a lone Append is not synced and has no responsibility; absorbed, it creates none
+/// (number of responses = number of Commits); a control message (DirSync/Snapshot) is not absorbed as an Append.
 #[test]
 fn w11_append_contract_unchanged() {
     let _g = guard();
@@ -352,7 +352,7 @@ fn w11_append_contract_unchanged() {
     h.assert_fifo(&[1, 2, 3, 4]);
 }
 
-/// Un Commit seul (Strict) : comportement inchangé, un sync par groupe, réponse après preuve.
+/// A lone Commit (Strict): behavior unchanged, one sync per group, response after proof.
 #[test]
 fn strict_commit_only_unchanged() {
     let _g = guard();

@@ -1,9 +1,9 @@
-//! E5 (expérimental, NON commité) : fault injection déterministe aux frontières de finalisation d'un snapshot (worker ON).
-//! `SOLID_ENGINE_TEST_SNAPSHOT_CRASH_AT=n` + `..._CRASH_SKIP=k` : abort du serveur à la (k+1)-ième occurrence de la frontière n.
-//! Frontières : 4 après rename, 7 publication complète (avant SnapDone), 5 début de `snapshot_finish` (SnapDone traité),
-//! 6 après rotation (avant suppression), 8 après chaque suppression de segment, 9 après toutes les suppressions de segments,
-//! 10 après suppression des anciens snapshots. Oracle disque indépendant, invariants I1 à I4, continuité de séquence sur disque,
-//! puis reprise d'activité, second SIGKILL et seconde récupération. Variables : E5_OUT, E5_KEEP, E5_SEEDS, E5_ONLY.
+//! E5 (experimental, NOT committed): deterministic fault injection at snapshot finalization boundaries (worker ON).
+//! `SOLID_ENGINE_TEST_SNAPSHOT_CRASH_AT=n` + `..._CRASH_SKIP=k`: server abort at the (k+1)-th occurrence of boundary n.
+//! Boundaries: 4 after rename, 7 complete publication (before SnapDone), 5 start of `snapshot_finish` (SnapDone handled),
+//! 6 after rotation (before deletion), 8 after each segment deletion, 9 after all segment deletions,
+//! 10 after deletion of old snapshots. Independent disk oracle, invariants I1 to I4, sequence continuity on disk,
+//! then activity resumption, second SIGKILL and second recovery. Variables: E5_OUT, E5_KEEP, E5_SEEDS, E5_ONLY.
 use solid_engine_core::*;
 use solid_engine_protocol::client::Client;
 use solid_engine_protocol::{Request, Response};
@@ -54,7 +54,7 @@ impl Daemon {
         self.child.kill().unwrap();
         self.child.wait().unwrap();
     }
-    /// Attend la mort du processus (injection) ; `None` si elle n'a pas lieu dans le délai (le processus est alors tué).
+    /// Waits for the process to die (injection); `None` if it does not happen within the delay (the process is then killed).
     fn wait_crash(mut self, secs: u64) -> Option<std::process::ExitStatus> {
         let deadline = Instant::now() + Duration::from_secs(secs);
         while Instant::now() < deadline {
@@ -100,8 +100,8 @@ struct Recoverable {
     bad_records: u64,
 }
 
-/// Ensemble récupérable d'après le disque (réimplémentation indépendante de `recover_shard`) : dernier snapshot valide,
-/// puis records WAL de seq consécutive jusqu'au premier record invalide, tronqué ou rupture de séquence.
+/// Recoverable set according to the disk (independent reimplementation of `recover_shard`): last valid snapshot,
+/// then WAL records of consecutive seq up to the first invalid or truncated record or sequence break.
 fn recoverable_from_disk(data: &Path) -> Recoverable {
     let table = crc_table();
     let mut r = Recoverable { ids: vec![0; ORACLE_WORDS], unexpected: 0, bad_records: 0 };
@@ -181,7 +181,7 @@ fn recoverable_from_disk(data: &Path) -> Recoverable {
     r
 }
 
-/// Par shard : (seq du dernier snapshot nommé, nombre de jobs qu'il contient, segments (premier seq nommé, dernier seq valide lu)).
+/// Per shard: (seq of the last named snapshot, number of jobs it contains, segments (first named seq, last valid seq read)).
 struct ShardDisk {
     snap_seq: u64,
     snap_jobs: Option<u64>,
@@ -234,11 +234,11 @@ fn shard_disk(data: &Path) -> Vec<ShardDisk> {
         .collect()
 }
 
-/// Invariants de frontière lus sur le disque (indépendants de `recover_shard`) :
-///  - aucun segment nécessaire supprimé : le premier segment commence à `snap_seq + 1` au plus tard ;
-///  - segments contigus, sans chevauchement ni trou ;
-///  - un snapshot de seq S contient exactement S jobs (ce scénario ne fait que des Push, un record = un job) ;
-///  - le nombre de jobs récupérables est la somme, par shard, du dernier seq valide.
+/// Boundary invariants read from the disk (independent of `recover_shard`):
+///  - no needed segment deleted: the first segment starts at `snap_seq + 1` at the latest;
+///  - contiguous segments, with no overlap or gap;
+///  - a snapshot of seq S contains exactly S jobs (this scenario only does Push, one record = one job);
+///  - the number of recoverable jobs is the sum, per shard, of the last valid seq.
 fn disk_violations(disk: &[ShardDisk], durable: u64) -> Vec<String> {
     let mut v = Vec::new();
     let mut end_sum = 0u64;
@@ -368,7 +368,7 @@ fn run_one(mode: &str, boundary: u8, seed: u64, keep: &Path) -> (String, bool) {
     for h in handles {
         confirmed.extend(h.join().unwrap());
     }
-    // Artefacts du crash, avant toute récupération.
+    // Crash artifacts, before any recovery.
     let dst = keep.join(&label);
     let _ = std::fs::remove_dir_all(&dst);
     let _ = Command::new("cp").arg("-R").arg(&dir).arg(&dst).status();
@@ -378,13 +378,13 @@ fn run_one(mode: &str, boundary: u8, seed: u64, keep: &Path) -> (String, bool) {
     let mut dv = disk_violations(&disk, durable);
     let pre = describe(&disk);
 
-    // Récupération 1.
+    // Recovery 1.
     let t_rec = Instant::now();
     let d1 = Daemon::start(&dir, mode, 1, None);
     let rec_ms = t_rec.elapsed().as_secs_f64() * 1000.0;
     let mut c = d1.client();
     let v1 = verify(&mut c, &confirmed, &oracle, durable);
-    // Reprise d'activité (avec snapshots), puis second SIGKILL et seconde récupération.
+    // Activity resumption (with snapshots), then second SIGKILL and second recovery.
     let mut confirmed2 = v1.kept.clone();
     for k in 0..300u128 {
         if let Ok(Response::Push(_)) = c.call(&push(900_000 + k)) {
@@ -414,7 +414,7 @@ fn run_one(mode: &str, boundary: u8, seed: u64, keep: &Path) -> (String, bool) {
                 .count()
         })
         .sum();
-    // Contrat : strict = tout ACK survit ; balanced = perte permise seulement si le record manque sur disque (I2).
+    // Contract: strict = every ACK survives; balanced = loss allowed only if the record is missing on disk (I2).
     let strict_viol = u64::from(mode == "strict" && (v1.lost > 0 || v2.lost > 0));
     let bad = |v: &Verdict| v.i1 + v.i3 + v.i4 + v.dup + u64::from(v.lost != v.i2) + u64::from(v.unacked > 4);
     let ok = crashed

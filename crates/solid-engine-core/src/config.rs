@@ -10,11 +10,11 @@ pub struct Config {
     pub storage: StorageConfig,
 }
 
-/// Les trois modes ne sont jamais équivalents :
-/// - `strict` : fsync avant chaque confirmation (group commit par shard) ;
-/// - `balanced` : écriture immédiate, fsync toutes les `sync_interval_ms` — les écritures des
-///   dernières `sync_interval_ms` peuvent être perdues lors d'un crash de la machine ;
-/// - `memory` : aucune persistance.
+/// The three modes are never equivalent:
+/// - `strict`: fsync before every acknowledgement (group commit per shard);
+/// - `balanced`: immediate write, fsync every `sync_interval_ms` — writes from the last
+///   `sync_interval_ms` may be lost on a machine crash;
+/// - `memory`: no persistence.
 #[derive(Clone, Copy, Debug, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "lowercase")]
 pub enum Durability {
@@ -29,10 +29,10 @@ pub struct StorageConfig {
     pub durability: Durability,
     pub data_dir: Option<String>,
     pub sync_interval_ms: u64,
-    /// Nombre d'enregistrements WAL d'un shard déclenchant un snapshot (0 = jamais).
+    /// Number of WAL records of a shard that triggers a snapshot (0 = never).
     pub snapshot_every_records: u64,
-    /// Un seul snapshot en vol par shard (mode `balanced`) : le shard n'en encode pas de nouveau tant que
-    /// le writer n'a pas terminé le précédent. Désactivé par défaut ; `SOLID_ENGINE_SNAPSHOT_SINGLE_FLIGHT=1|0` prime.
+    /// A single in-flight snapshot per shard (`balanced` mode): the shard does not encode a new one until
+    /// the writer has finished the previous one. Disabled by default; `SOLID_ENGINE_SNAPSHOT_SINGLE_FLIGHT=1|0` takes precedence.
     pub snapshot_single_flight: bool,
 }
 
@@ -63,7 +63,7 @@ pub struct RetryConfig {
     pub strategy: BackoffStrategy,
     pub base_delay_ms: u64,
     pub max_delay_ms: u64,
-    /// Fraction (0.0..=1.0) du délai retranchée aléatoirement.
+    /// Fraction (0.0..=1.0) of the delay randomly subtracted.
     pub jitter: f64,
 }
 
@@ -82,7 +82,7 @@ pub struct JobsConfig {
 #[serde(default)]
 pub struct LimitsConfig {
     pub max_payload_bytes: usize,
-    /// Taille maximale du corps d'une réponse `ClaimBatch` ou d'une trame `Dispatch` (en-tête et CRC exclus).
+    /// Maximum body size of a `ClaimBatch` response or a `Dispatch` frame (header and CRC excluded).
     pub claim_response_max_bytes: usize,
     pub max_jobs_per_shard: usize,
     pub max_connections: usize,
@@ -94,11 +94,11 @@ pub struct LimitsConfig {
 pub struct ServerConfig {
     pub tcp_addr: Option<String>,
     pub unix_socket: Option<String>,
-    /// Permissions (octal) appliquées au socket Unix, par exemple 0o600.
+    /// Permissions (octal) applied to the Unix socket, e.g. 0o600.
     pub unix_socket_mode: Option<u32>,
-    /// Jeton exigé sur les connexions TCP (AUTH). La variable SOLID_ENGINE_AUTH_TOKEN a priorité.
+    /// Token required on TCP connections (AUTH). The SOLID_ENGINE_AUTH_TOKEN variable takes precedence.
     pub auth_token: Option<String>,
-    /// Fichier contenant le jeton (première ligne), prioritaire sur `auth_token`.
+    /// File containing the token (first line), takes precedence over `auth_token`.
     pub auth_token_file: Option<String>,
 }
 
@@ -201,7 +201,7 @@ impl Config {
         if cap > MAX_CLAIM_RESPONSE_MAX_BYTES {
             return Err("limits.claim_response_max_bytes must be <= 32 MiB".into());
         }
-        // Un job de taille maximale doit toujours tenir seul dans un ClaimBatch (4 + 48 + payload).
+        // A job of maximum size must always fit alone in a ClaimBatch (4 + 48 + payload).
         let single = crate::CLAIM_BODY_HEADER_BYTES
             .checked_add(crate::CLAIMED_JOB_FIXED_BYTES)
             .and_then(|h| h.checked_add(self.limits.max_payload_bytes));

@@ -1,5 +1,5 @@
-//! Enregistrements WAL logiques (redo). Un enregistrement rejoué via `Shard::apply`
-//! produit exactement la même mutation que l'opération live qui l'a émis.
+//! Logical WAL records (redo). A record replayed via `Shard::apply`
+//! produces exactly the same mutation as the live operation that emitted it.
 
 use crate::channel_ref::ChannelRef;
 use crate::JobState;
@@ -15,8 +15,8 @@ pub enum Record {
         scheduled_at: u64,
         payload: Vec<u8>,
     },
-    /// C2.4-c2 (type 8) : Push d'un channel Exact. `channel` est encodé sur 4 octets LE par `ChannelRef::to_wire`, bit 31 = 1 obligatoire.
-    /// Les records 2 à 7 restent inchangés : ils ne portent que `job_id`.
+    /// C2.4-c2 (type 8): Push of an Exact channel. `channel` is encoded on 4 LE bytes by `ChannelRef::to_wire`, bit 31 = 1 mandatory.
+    /// Records 2 to 7 are unchanged: they only carry `job_id`.
     PushExact {
         job_id: u128,
         channel: ChannelRef,
@@ -63,7 +63,7 @@ impl Record {
         }
     }
 
-    /// Taille exacte sur disque : en-tête de 32 octets + payload + CRC32 de 4 octets.
+    /// Exact size on disk: 32-byte header + payload + 4-byte CRC32.
     pub fn wire_len(&self) -> u64 {
         let payload = match self {
             Self::Push { payload, .. } => 27 + payload.len(),

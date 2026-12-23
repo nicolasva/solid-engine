@@ -1,24 +1,24 @@
-//! C2.4-c1 / D62, D64 : registre persistant des identités exactes de channels (plan de contrôle).
+//! C2.4-c1 / D62, D64: persistent registry of exact channel identities (control plane).
 //!
-//! Fichier `CHANNELS` à la racine du répertoire de données, **journal append-only** (aucune compaction ni snapshot en c1).
+//! `CHANNELS` file at the root of the data directory, **append-only journal** (no compaction or snapshot in c1).
 //!
 //! ```text
-//! en-tête (16 o) : magic "SECHN001"(8) | version u32 = 1 (4) | crc32 des 12 premiers octets (4)
-//! enregistrement : id u32 (4) | name_len u16 (2) | crc32 de ces 6 octets (4) | nom UTF-8 (name_len) | crc32 de tout ce qui précède (4)
+//! header (16 B): magic "SECHN001"(8) | version u32 = 1 (4) | crc32 of the first 12 bytes (4)
+//! record: id u32 (4) | name_len u16 (2) | crc32 of these 6 bytes (4) | UTF-8 name (name_len) | crc32 of everything before it (4)
 //! ```
 //!
-//! Les identifiants sont attribués dans l'ordre `1, 2, 3, …` (Exact : 31 bits, jamais réutilisés, jamais de wraparound) ; le
-//! enregistrement `n` porte l'id `n`, ce qui rend toute disparition d'un enregistrement intermédiaire détectable. L'en-tête de
-//! l'enregistrement est protégé par son propre CRC : la longueur annoncée est fiable avant de lire le corps, donc un corps incomplet en fin
-//! de fichier est une queue déchirée (jamais confirmée, car la publication suit le `sync`) tandis qu'un enregistrement complet au CRC
-//! invalide, ou un en-tête complet au CRC invalide, est une corruption **refusée** (il pourrait masquer une attribution confirmée).
+//! Identifiers are assigned in the order `1, 2, 3, …` (Exact: 31 bits, never reused, never wrapping around); record
+//! `n` carries id `n`, which makes any disappearance of an intermediate record detectable. The record header is
+//! protected by its own CRC: the announced length is reliable before reading the body, so an incomplete body at the end
+//! of the file is a torn tail (never confirmed, since publication follows the `sync`) whereas a complete record with an
+//! invalid CRC, or a complete header with an invalid CRC, is a **refused** corruption (it could mask a confirmed assignment).
 //!
-//! Ordre de création (durable) : quota et espace d'ids vérifiés → marqueur `META` installé et prouvé → `CHANNELS` publié (tmp, sync, rename,
-//! sync du répertoire) si absent → enregistrement ajouté et `sync_all` → **seulement alors** publié en mémoire. Toute erreur ferme la
-//! création pour le reste du processus (attribution incertaine jamais recyclée) ; la récupération décide au prochain démarrage. Une identité
-//! durable mais non publiée (crash après `sync`) reste réservée. La résolution d'un nom déjà publié ne prend qu'un verrou de lecture et ne
-//! touche jamais le disque ; les opérations sur un `ChannelRef` déjà résolu ne consultent pas le registre.
-//! Mode `Memory` : [`ChannelRegistry::in_memory`], aucune dépendance disque, ids non stables entre instances.
+//! (Durable) creation order: quota and id space checked → `META` marker installed and proven → `CHANNELS` published (tmp, sync, rename,
+//! directory sync) if absent → record appended and `sync_all` → **only then** published in memory. Any error closes
+//! creation for the rest of the process (uncertain assignment never recycled); recovery decides at the next startup. A durable
+//! but unpublished identity (crash after `sync`) stays reserved. Resolving an already published name only takes a read lock and
+//! never touches the disk; operations on an already resolved `ChannelRef` do not consult the registry.
+//! `Memory` mode: [`ChannelRegistry::in_memory`], no disk dependency, ids not stable across instances.
 
 use crate::{meta, sync_dir, testfault::fault, DataDirLock, StorageError};
 use solid_engine_core::channel_name::{escape_for_log, validate_channel_name, NameError, CHANNEL_NAME_MAX_BYTES};
@@ -36,9 +36,9 @@ const VERSION: u32 = 1;
 const HEADER_LEN: usize = 16;
 const REC_HEAD_LEN: usize = 10;
 const CRC_LEN: usize = 4;
-/// Quota initial d'identités Exact attribuées (D60), configurable jusqu'à `EXACT_MAX`.
+/// Initial quota of assigned Exact identities (D60), configurable up to `EXACT_MAX`.
 pub const DEFAULT_QUOTA: u32 = 65_536;
-/// Borne disque d'un enregistrement.
+/// Disk bound of a record.
 pub const MAX_RECORD_BYTES: usize = REC_HEAD_LEN + CHANNEL_NAME_MAX_BYTES + CRC_LEN;
 
 #[derive(Debug)]
@@ -46,7 +46,7 @@ pub enum ChannelError {
     Name(NameError),
     QuotaExhausted { quota: u32 },
     IdSpaceExhausted,
-    /// Création fermée pour ce processus après une erreur de persistance (attribution incertaine non recyclée).
+    /// Creation closed for this process after a persistence error (uncertain assignment not recycled).
     Closed(String),
     Storage(StorageError),
 }
@@ -92,7 +92,7 @@ impl Resolved {
 #[derive(Default)]
 struct Maps {
     by_name: HashMap<Box<str>, ChannelRef>,
-    /// `names[id - 1]` : unicité inverse par construction.
+    /// `names[id - 1]`: reverse uniqueness by construction.
     names: Vec<Box<str>>,
 }
 
@@ -109,9 +109,9 @@ struct Writer {
 
 pub struct ChannelRegistry {
     maps: RwLock<Maps>,
-    /// Plus grand identifiant publié (D174). Les identifiants sont attribués `1..=n` sans trou ni réutilisation ; ce compteur n'est
-    /// incrémenté (Release) qu'APRÈS la persistance (marqueur, en-tête, enregistrement synchronisé) et l'insertion dans les maps :
-    /// `id <= published` équivaut donc à « publié », sans verrou ni allocation (chemin chaud).
+    /// Largest published identifier (D174). Identifiers are assigned `1..=n` with no gap or reuse; this counter is only
+    /// incremented (Release) AFTER persistence (marker, header, synced record) and insertion into the maps:
+    /// `id <= published` therefore means "published", with no lock or allocation (hot path).
     published: std::sync::atomic::AtomicU32,
     writer: Mutex<Writer>,
     quota: u32,
@@ -147,8 +147,8 @@ fn corrupt<T>(m: String) -> Result<T, ChannelError> {
     Err(ChannelError::Storage(StorageError::Corrupt(m)))
 }
 
-/// Analyse stricte. Une queue incomplète (en-tête d'enregistrement partiel ou corps partiel derrière un en-tête valide) n'est pas une erreur :
-/// elle est signalée par `valid_len < data.len()`.
+/// Strict parsing. An incomplete tail (partial record header or partial body behind a valid header) is not an error:
+/// it is signaled by `valid_len < data.len()`.
 fn parse(data: &[u8]) -> Result<Parsed, ChannelError> {
     if data.len() < HEADER_LEN || &data[..8] != MAGIC {
         return corrupt(format!("{FILE}: en-tête absent, tronqué ou magic invalide ({} octets)", data.len()));
@@ -214,12 +214,12 @@ impl ChannelRegistry {
         Self { published: std::sync::atomic::AtomicU32::new(names_len), maps: RwLock::new(maps), writer: Mutex::new(Writer { backend, next, closed: None }), quota: quota.min(EXACT_MAX) }
     }
 
-    /// Registre volatile (mode Memory) : aucune dépendance disque ; les identifiants ne sont pas stables entre instances.
+    /// Volatile registry (Memory mode): no disk dependency; identifiers are not stable across instances.
     pub fn in_memory(quota: u32) -> Self {
         Self::from_names(Vec::new(), Backend::Memory, quota)
     }
 
-    /// Ouvre le registre durable. N'écrit **rien** (ni `META`, ni `CHANNELS`) : l'usage legacy ne modifie jamais le format persistant.
+    /// Opens the durable registry. Writes **nothing** (neither `META` nor `CHANNELS`): legacy usage never modifies the persistent format.
     pub fn open(lock: &DataDirLock, dir: &Path, shards: usize, quota: u32) -> Result<Self, ChannelError> {
         Self::open_with(lock, dir, shards, quota)
     }
@@ -240,7 +240,7 @@ impl ChannelRegistry {
                 "{FILE} présent alors que META ne porte pas le marqueur {} : état ambigu (le marqueur précède tout enregistrement), refus",
                 meta::REQUIRES_EXACT
             )),
-            // Aucune attestation ne remplace la preuve : une absence ne prouve pas l'absence d'attributions historiques.
+            // No attestation replaces proof: an absence does not prove the absence of historical assignments.
             (meta::MetaState::ExactRequired, None) => corrupt(format!(
                 "{FILE} absent alors que META porte {} : crash entre le marqueur et la publication, ou disparition d'un fichier établi ; \
                  aucun mapping n'est reconstruit, refus (intervention hors moteur avec préservation des preuves)",
@@ -249,7 +249,7 @@ impl ChannelRegistry {
             (meta::MetaState::ExactRequired, Some(data)) => {
                 let parsed = parse(&data)?;
                 if parsed.valid_len < data.len() {
-                    // Preuve conservée avant toute réparation ; la queue n'a jamais été confirmée (publication postérieure au sync).
+                    // Proof kept before any repair; the tail was never confirmed (publication happens after the sync).
                     let nanos = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_nanos()).unwrap_or(0);
                     let ev = dir.join(format!("{FILE}.evidence-{nanos}"));
                     let mut f = OpenOptions::new().write(true).create_new(true).open(&ev)?;
@@ -267,12 +267,12 @@ impl ChannelRegistry {
         }
     }
 
-    /// Résolution d'un nom déjà publié : verrou de lecture, aucun accès disque.
+    /// Resolution of an already published name: read lock, no disk access.
     pub fn lookup(&self, name: &str) -> Option<ChannelRef> {
         self.maps.read().unwrap().by_name.get(name).copied()
     }
 
-    /// Vrai si la référence Exact est publiée (identifiants attribués `1..=len`, jamais réutilisés).
+    /// True if the Exact reference is published (identifiers assigned `1..=len`, never reused).
     pub fn is_published(&self, r: ChannelRef) -> bool {
         match r.kind() {
             solid_engine_core::channel_ref::ChannelKind::Exact(id) => id <= self.published.load(std::sync::atomic::Ordering::Acquire),
@@ -300,7 +300,7 @@ impl ChannelRegistry {
         self.quota
     }
 
-    /// Résout ou crée. La validation Unicode n'a lieu qu'à la création (jamais pour un nom déjà publié).
+    /// Resolves or creates. Unicode validation only happens at creation (never for an already published name).
     pub fn resolve_or_create(&self, name: &str) -> Result<Resolved, ChannelError> {
         if let Some(r) = self.lookup(name) {
             return Ok(Resolved::Existing(r));

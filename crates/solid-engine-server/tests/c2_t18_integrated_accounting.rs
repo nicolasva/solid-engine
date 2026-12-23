@@ -1,8 +1,8 @@
-//! E9-H3 C2-T18 : modèle consolidé D7 + T14 + T15 + T17 + D10 (autonome, moteur inchangé).
-//! Plusieurs shards, writer simulé (écritures partielles, échec de sync), rotation, snapshot concurrent (begin / publish / unlink),
-//! crash + recovery (troncature du torn, finish_recovery), plafond réduit, réserve de maintenance globale réservée atomiquement.
-//! Conventions : chaque record admis porte une marge de 8 o (rotation éventuelle) ; crédit de lease = 52 (Retry) + 8 (marge du Retry) = 60.
-//! Un snapshot réserve S + 8 (nouveau segment) dans la réserve globale `pool` jusqu'à suppression effective des anciens fichiers.
+//! E9-H3 C2-T18: consolidated model D7 + T14 + T15 + T17 + D10 (standalone, engine unchanged).
+//! Several shards, simulated writer (partial writes, sync failure), rotation, concurrent snapshot (begin / publish / unlink),
+//! crash + recovery (torn truncation, finish_recovery), reduced ceiling, global maintenance reserve reserved atomically.
+//! Conventions: each admitted record carries an 8 B margin (possible rotation); lease credit = 52 (Retry) + 8 (Retry margin) = 60.
+//! A snapshot reserves S + 8 (new segment) in the global `pool` reserve until the old files are actually removed.
 //! `cargo test --release -p solid-engine-server --test c2_t18_integrated_accounting -- --nocapture --test-threads=1`
 
 const PUSH: u64 = 95;
@@ -84,7 +84,7 @@ struct Sys {
     pool_cap: u64,
     pool_free: i64,
     bug: Bug,
-    force: u8,         // 1 = prochain flush partiel, 2 = échec de sync
+    force: u8,         // 1 = next partial flush, 2 = sync failure
     fail_publish: bool,
     fail_unlink: bool,
     n_partial: u64,
@@ -416,7 +416,7 @@ impl Sys {
         }
     }
 
-    /// Redémarrage : troncature du torn, perte de la mémoire, `finish_recovery` financé par le crédit de lease.
+    /// Restart: torn truncation, memory loss, `finish_recovery` funded by the lease credit.
     fn restart(&mut self, new_l: u64, rng: &mut Rng) -> Result<(), String> {
         self.l = new_l;
         self.pool_free = self.pool_cap as i64;
@@ -565,7 +565,7 @@ fn quiesce(mut s: Sys, seed: u64) -> Result<Sys, String> {
     Ok(s)
 }
 
-// ---------- scénarios déterministes ----------
+// ---------- deterministic scenarios ----------
 
 #[test]
 fn t18_1_nominal_push_claim_ack() {
@@ -688,7 +688,7 @@ fn t18_5_snapshot_concurrent_with_writes_and_failing_unlink() {
     s.check().unwrap();
     println!("T18.5 unlink réussi : réserve {} libérée, p={} = réel={}", s.sh[0].held, s.sh[0].p, s.real());
     assert!(s.sh[0].cyc.is_none() && s.sh[0].p == s.real() && s.pool_free == 2_000);
-    // les 5 pushs écrits pendant le snapshot restent rejouables
+    // the 5 pushes written during the snapshot remain replayable
     s.restart(20_000, &mut r).unwrap();
     assert_eq!(s.sh[0].ready, 25);
 }
@@ -704,7 +704,7 @@ fn t18_6_crash_with_inflight_operations_no_double_credit() {
     s.claim(0);
     s.claim(0);
     s.flush(0, &mut r, false).unwrap();
-    s.claim(0); // en vol, jamais écrit
+    s.claim(0); // in flight, never written
     s.push(0);
     let u = s.u_total();
     s.restart(10_000, &mut r).unwrap();
@@ -802,7 +802,7 @@ fn t18_9_failed_publish_and_failed_unlink_keep_capacity() {
     assert_eq!(s.sh[0].p, s.real());
 }
 
-/// Après maintenance seule (sans faute), peut-on repasser sous L avec la place d'un claim ? Termine toujours (borné).
+/// After maintenance alone (no fault), can we get back under L with room for a claim? Always terminates (bounded).
 fn resorbable(s: &Sys) -> (bool, usize) {
     let mut c = s.clone();
     c.bug = Bug::None;
@@ -846,7 +846,7 @@ fn t18_10_administrative_saturation_detected_without_looping() {
     let _ = &mut r;
 }
 
-// ---------- campagnes aléatoires et contrôles négatifs ----------
+// ---------- random campaigns and negative controls ----------
 
 #[test]
 fn t18_campaign_nominal() {

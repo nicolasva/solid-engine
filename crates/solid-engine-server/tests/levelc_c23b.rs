@@ -1,8 +1,8 @@
-//! Niveau C — C-2.3 (complément) : conservation des responsabilités et des crédits, `SendError` de bout en bout,
-//! callbacks paniquants/réentrants dans le writer. Engine en processus (API `push_async`), capacité active.
+//! Level C — C-2.3 (supplement): conservation of responsibilities and credits, end-to-end `SendError`,
+//! panicking/reentrant callbacks in the writer. In-process engine (`push_async` API), capacity active.
 //! `cargo test -p solid-engine-server --features levelc-fault,snapshot-fault-injection --test levelc_c23b -- --test-threads=1 --nocapture`
-//! Oracles : réponses reçues par callback (une seule par requête), compteurs exacts du contrôleur de capacité
-//! (`Diag` : frozen/refunded/rotation_consumed/…), compteurs du moteur (`SEND_ERROR_RECOVERED`, `WRITER_LATE_ORPHANS`).
+//! Oracles: responses received by callback (exactly one per request), exact counters of the capacity controller
+//! (`Diag`: frozen/refunded/rotation_consumed/…), engine counters (`SEND_ERROR_RECOVERED`, `WRITER_LATE_ORPHANS`).
 use solid_engine_core::config::{Config, Durability};
 use solid_engine_core::*;
 use solid_engine_server::engine::{fault, WRITER_CALLBACK_PANICS, WRITER_LATE_ORPHANS};
@@ -52,7 +52,7 @@ fn wait_for(log: &Log, ids: &[u128], max: Duration) {
     while t.elapsed() < max && !ids.iter().all(|i| count(log, *i) >= 1) {
         std::thread::sleep(Duration::from_millis(2));
     }
-    // fenêtre d'observation des doublons
+    // duplicate observation window
     std::thread::sleep(Duration::from_millis(300));
 }
 
@@ -105,8 +105,8 @@ enum F {
     SendError,
 }
 
-/// Crédits : chaque Push admis finance 8 o de marge, résolue exactement une fois (restituée/consommée si l'append est
-/// prouvé, gelée sinon). Aucune restitution sans preuve ; jamais plus de résolutions que d'admissions.
+/// Credits: each admitted Push funds 8 B of margin, resolved exactly once (refunded/consumed if the append is
+/// proven, frozen otherwise). No refund without proof; never more resolutions than admissions.
 fn credit_case(mode: Durability, f: F) -> bool {
     let name = format!("{mode:?}_{f:?}");
     let root = dir(&name);
@@ -161,18 +161,18 @@ fn credit_case(mode: Durability, f: F) -> bool {
         && c0.resolved == 6 * MARGIN
         && c1.bad == 0
         && match f {
-            // Chaque marge admise est résolue exactement une fois : 6 + victime + 3 suivantes appliquées par le shard.
+            // Each admitted margin is resolved exactly once: 6 + victim + 3 followers applied by the shard.
             F::None => d_frozen == 0 && d_resolved == 4 * MARGIN && c1.frozen + c1.resolved == 10 * MARGIN,
-            // Le shard a déjà refusé les suivantes (échec publié avant leur admission) : seule la victime est admise.
+            // The shard already refused the followers (failure published before their admission): only the victim is admitted.
             F::SendError => d_resolved == 0 && d_frozen == MARGIN && c1.frozen + c1.resolved == 7 * MARGIN,
             F::AppendBefore | F::AppendPartial | F::AppendFull | F::SyncAfterFull if matches!(mode, Durability::Strict | Durability::Balanced) => {
                 d_resolved == 0 && d_frozen == 4 * MARGIN && c1.frozen + c1.resolved == 10 * MARGIN
             }
-            // Preuve d'append acquise pour la victime seule : restituée ; les suivantes sont gelées.
+            // Append proof obtained for the victim alone: refunded; the followers are frozen.
             F::AfterSyncOk => d_resolved == MARGIN && d_frozen == 3 * MARGIN && c1.frozen + c1.resolved == 10 * MARGIN,
             _ => false,
         };
-    // `SendError` : récupéré par le shard (un passage), jamais par le repli tardif.
+    // `SendError`: recovered by the shard (one pass), never by the late fallback.
     let path_ok = match f {
         F::SendError => se == 1 && late == 0,
         _ => se == 0,
@@ -200,8 +200,8 @@ fn c23b_credit_conservation() {
     assert!(all);
 }
 
-/// W-C-WD-6/7 : un lot retenu au sync et plusieurs lots en file ; panique du writer à la libération.
-/// Une seule réponse « outcome unknown » par requête ; aucune marge restituée sans preuve.
+/// W-C-WD-6/7: one batch held at sync and several batches queued; writer panic on release.
+/// A single "outcome unknown" response per request; no margin refunded without proof.
 #[test]
 fn c23b_multiple_pending_lots() {
     let root = dir("lots");
@@ -249,8 +249,8 @@ fn c23b_multiple_pending_lots() {
     assert!(ok);
 }
 
-/// W-C-WD-8/9 de bout en bout (Strict sain) : un callback paniquant (dont la charge utile a un Drop paniquant) et un callback
-/// réentrant dans le même lot que les autres. Chaque callback est appelé une fois, le writer survit, aucun crédit gelé.
+/// W-C-WD-8/9 end to end (healthy Strict): a panicking callback (whose payload has a panicking Drop) and a callback
+/// reentrant in the same batch as the others. Each callback is called once, the writer survives, no credit frozen.
 #[test]
 fn c23b_callbacks_panicking_and_reentrant() {
     struct Bomb;
@@ -282,7 +282,7 @@ fn c23b_callbacks_panicking_and_reentrant() {
         let (l, e2, n) = (log.clone(), e.clone(), nested.clone());
         e.push_async(req(6), move |_| {
             l.lock().unwrap().push((6, Ok(())));
-            // réentrance : un nouvel envoi depuis le callback exécuté par le writer
+            // reentrancy: a new send from the callback executed by the writer
             let (l2, n2) = (l.clone(), n.clone());
             e2.push_async(req(7), move |r| {
                 *n2.lock().unwrap() += 1;

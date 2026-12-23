@@ -1,7 +1,7 @@
-//! C2.5-c4 / D507 : connexion établie avant `Server::shutdown()`. Le point de fermeture contractuel est `Engine::shutdown` (drapeau
-//! `shutting_down` posé en premier, puis arrêt des shards). L'ordre causal est celui des appels : la réponse du premier `PushJob`
-//! (connexion établie et admise) précède `shutdown()`, dont le retour précède la seconde opération. Aucune temporisation n'est
-//! utilisée comme ordre. Effet métier observé indépendamment : redémarrage du moteur sur le même répertoire (durabilité strict).
+//! C2.5-c4 / D507: connection established before `Server::shutdown()`. The contractual closing point is `Engine::shutdown` (flag
+//! `shutting_down` set first, then shards stopped). The causal order is that of the calls: the response of the first `PushJob`
+//! (connection established and admitted) precedes `shutdown()`, whose return precedes the second operation. No timeout is
+//! used as ordering. Business effect observed independently: engine restart on the same directory (strict durability).
 use solid_engine_core::config::{Config, Durability};
 use solid_engine_core::*;
 use solid_engine_protocol::{read_frame, write_frame, Request};
@@ -31,7 +31,7 @@ fn c25c_connection_survivor_after_shutdown_admits_nothing() {
     let first = read_frame(&mut s, 1 << 20).expect("réponse avant fermeture");
     assert_eq!(first.request_id, 1);
     server.shutdown();
-    // Opération nouvellement tentée après le retour de shutdown().
+    // Operation newly attempted after shutdown() returns.
     let write = write_frame(&mut s, &push(2).to_frame(2));
     let outcome = match write {
         Err(e) => format!("écriture refusée: {e}"),
@@ -49,13 +49,13 @@ fn c25c_connection_survivor_after_shutdown_admits_nothing() {
         }
         Err(e) => format!("refusée: {e}"),
     };
-    // Oracle : le moteur redémarré doit servir ses shards lui-même (sans réacteur), donc hors mode direct.
+    // Oracle: the restarted engine must serve its shards itself (without a reactor), hence outside direct mode.
     unsafe {
         std::env::remove_var("SOLID_ENGINE_REACTOR_DIRECT");
         std::env::remove_var("SOLID_ENGINE_REACTORS");
     }
     let e = Engine::start(cfg).unwrap();
-    // `Ok` = présent ; `NotFound` = absent démontré ; toute autre erreur = oracle indisponible (jamais lu comme une absence).
+    // `Ok` = present; `NotFound` = proven absent; any other error = oracle unavailable (never read as an absence).
     let present = |id: u128| match e.get(id) {
         Ok(_) => true,
         Err(x) if x.code == ErrorCode::NotFound => false,

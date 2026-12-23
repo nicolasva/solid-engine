@@ -1,7 +1,7 @@
-//! C2-T20-B2 : observation passive des obligations de lease, des snapshots et des suppressions (moteur réel).
-//! Complète T20-B1 : rapproche les trois familles de compteurs du §53 (WAL, obligations futures, maintenance physique).
-//! Aucune admission modifiée. Le chemin snapshot (inline ou worker) dépend de `SOLID_ENGINE_SNAPSHOT_WORKER`, lu une
-//! seule fois par processus : lancer ce fichier deux fois (sans, puis avec `SOLID_ENGINE_SNAPSHOT_WORKER=1`).
+//! C2-T20-B2: passive observation of lease obligations, snapshots and deletions (real engine).
+//! Complements T20-B1: reconciles the three counter families of §53 (WAL, future obligations, physical maintenance).
+//! No admission modified. The snapshot path (inline or worker) depends on `SOLID_ENGINE_SNAPSHOT_WORKER`, read only
+//! once per process: run this file twice (without, then with `SOLID_ENGINE_SNAPSHOT_WORKER=1`).
 //! `cargo test --release -p solid-engine-server --features snapshot-fault-injection --test c2_t20b2_maintenance_observer -- --nocapture --test-threads=1`
 use solid_engine_core::config::{Config, Durability};
 use solid_engine_core::*;
@@ -81,8 +81,8 @@ fn b2_1_lease_obligations_track_claims_and_acks() {
     }
     std::thread::sleep(Duration::from_millis(200));
     let m = obs::maintenance(0);
-    // sizes()[3] = taille du tas d'échéances : les ACK y laissent des entrées périmées (compaction différée).
-    // La sonde est donc un majorant des leases vivantes (20 vivantes ici) : surestimation conservative.
+    // sizes()[3] = size of the deadline heap: ACKs leave stale entries there (deferred compaction).
+    // The probe is therefore an upper bound on live leases (20 live here): conservative overestimate.
     println!("B2.1 tas d'échéances {} (max {}) pour 20 leases vivantes => obligation majorée {} o, exacte 1200 o", m.leases_now, m.leases_max, m.lease_obligation_now);
     assert_eq!(m.leases_max, 30);
     assert!(m.leases_now >= 20 && m.lease_obligation_now >= 20 * LEASE_OBLIGATION);
@@ -96,7 +96,7 @@ fn b2_2_autonomous_expiry_cost_within_lease_credit() {
     let root = dir("exp");
     let server = start(&root, 100_000_000);
     let mut c = Client::connect_tcp(server.tcp_addr().unwrap()).unwrap();
-    // 20 jobs à nouvelle tentative (Retry attendu), 20 jobs à tentative unique (Dead attendu).
+    // 20 retry jobs (Retry expected), 20 single-attempt jobs (Dead expected).
     for i in 1..=20 {
         assert!(matches!(c.call(&push(i, 3, 32)).unwrap(), Response::Push(_)));
     }
@@ -145,7 +145,7 @@ fn b2_3_snapshot_peak_and_per_file_removal() {
     assert!(m.peak_total >= m.steady_total + m.removed_bytes.min(m.peak_total - m.steady_total).min(1), "le pic précède la libération");
     assert!(m.peak_total > m.steady_total, "coexistence ancien/nouveau avant suppression");
     println!("B2.3 fichiers présents en fin de campagne : {} ({} o)", now.len(), now.values().sum::<u64>());
-    // Le dernier relevé après finish correspond aux fichiers, aux écritures postérieures près.
+    // The last reading after finish matches the files, give or take later writes.
     assert!(now.values().sum::<u64>() >= m.steady_total.saturating_sub(m.snap_file_max));
     server.shutdown();
     let _ = std::fs::remove_dir_all(&root);

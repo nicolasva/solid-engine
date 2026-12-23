@@ -1,8 +1,8 @@
 use super::*;
 use solid_engine_core::*;
 
-/// C2.1 : `recover_shard` rend un état non opérationnel ; ces tests de format exercent des transitions worker sur un
-/// shard reconstruit : transition explicite vers l'incarnation 1 (sans fichier, hors moteur).
+/// C2.1: `recover_shard` returns a non-operational state; these format tests exercise worker transitions on a
+/// rebuilt shard: explicit transition to incarnation 1 (without a file, outside the engine).
 fn recover_shard(dir: &Path, id: u16, cfg: Arc<Config>) -> std::result::Result<(Shard, Wal), StorageError> {
     let (mut shard, wal) = super::recover_shard(dir, id, cfg)?;
     shard.set_incarnation(1);
@@ -88,9 +88,9 @@ fn replay_restores_jobs_and_invalidates_old_reservations() {
     let done = shard.claim(1, 60_000, now_ms()).unwrap().unwrap();
     shard.ack(reservation(&done), now_ms()).unwrap();
     persist(&mut shard, &mut wal);
-    drop((shard, wal)); // crash : rien d'autre n'est écrit
+    drop((shard, wal)); // crash: nothing else is written
 
-    // Redémarrages répétés : l'état reste stable.
+    // Repeated restarts: the state stays stable.
     for _ in 0..3 {
         let (mut shard, _wal) = recover_shard(&t.0, 0, cfg()).unwrap();
         let stats = shard.stats(Some(1), now_ms());
@@ -99,7 +99,7 @@ fn replay_restores_jobs_and_invalidates_old_reservations() {
     }
 
     let (mut shard, mut wal) = recover_shard(&t.0, 0, cfg()).unwrap();
-    // L'ancien worker ne peut plus acquitter ; la nouvelle réservation a un token supérieur.
+    // The old worker can no longer acknowledge; the new reservation has a higher token.
     assert_eq!(shard.ack(reservation(&old), now_ms()).unwrap_err().code, ErrorCode::StaleReservation);
     let mut seen = Vec::new();
     while let Some(c) = shard.claim(1, 60_000, now_ms()).unwrap() {
@@ -113,7 +113,7 @@ fn replay_restores_jobs_and_invalidates_old_reservations() {
     persist(&mut shard, &mut wal);
 }
 
-/// Q-C10 option A : toute queue douteuse est refusée et le WAL reste octet pour octet intact.
+/// Q-C10 option A: any doubtful tail is refused and the WAL stays byte-for-byte intact.
 #[test]
 fn doubtful_tail_is_refused_and_bytes_are_preserved() {
     let mutations: [(&str, fn(&mut Vec<u8>)); 4] = [
@@ -156,7 +156,7 @@ fn mid_log_corruption_is_an_explicit_error() {
 
     let seg = segment_path(&t.0);
     let mut data = fs::read(&seg).unwrap();
-    data[SEGMENT_MAGIC.len() + RECORD_HEADER_LEN + 2] ^= 0xFF; // payload du premier enregistrement
+    data[SEGMENT_MAGIC.len() + RECORD_HEADER_LEN + 2] ^= 0xFF; // payload of the first record
     fs::write(&seg, data).unwrap();
     assert!(matches!(recover_shard(&t.0, 0, cfg()), Err(StorageError::Corrupt(_))));
 }
@@ -182,7 +182,7 @@ fn snapshot_truncates_wal_and_recovery_combines_both() {
     let (mut shard, mut wal) = recover_shard(&t.0, 0, cfg()).unwrap();
     let s = shard.stats(Some(1), now_ms());
     assert_eq!((s.ready, s.completed), (5, 1));
-    // FIFO préservé à travers snapshot + WAL.
+    // FIFO preserved across snapshot + WAL.
     assert_eq!(shard.claim(1, 1000, now_ms()).unwrap().unwrap().job_id, 2);
     persist(&mut shard, &mut wal);
 }
@@ -213,8 +213,8 @@ fn copy_files(from: &Path, to: &Path) {
     }
 }
 
-// Un arrêt brutal peut survenir entre les étapes de `Wal::snapshot` : publication du snapshot, création du
-// nouveau segment, suppression de l'ancien. Chaque état intermédiaire doit se récupérer sans perte ni doublon.
+// An abrupt stop can occur between the steps of `Wal::snapshot`: snapshot publication, creation of the
+// new segment, deletion of the old one. Each intermediate state must recover without loss or duplicate.
 #[test]
 fn crash_between_snapshot_steps_recovers_exactly() {
     let t = TempDir::new("snapcrash");
@@ -233,8 +233,8 @@ fn crash_between_snapshot_steps_recovers_exactly() {
     let old_segment = list(&before.0, "wal-", ".log").unwrap().pop().unwrap();
     let snap_seq = list(&t.0, "snap-", ".snap").unwrap().pop().unwrap().0;
 
-    // 1. snapshot publié, ancien segment encore présent, nouveau segment absent.
-    // 2. snapshot publié, ancien et nouveau segments présents.
+    // 1. snapshot published, old segment still present, new segment absent.
+    // 2. snapshot published, old and new segments present.
     for (tag, keep_new) in [("published", false), ("rotated", true)] {
         let d = TempDir::new(tag);
         fs::copy(list(&t.0, "snap-", ".snap").unwrap().pop().unwrap().1, d.0.join(snapshot_name(snap_seq))).unwrap();
@@ -244,7 +244,7 @@ fn crash_between_snapshot_steps_recovers_exactly() {
             fs::copy(&new_segment.1, d.0.join(segment_name(new_segment.0))).unwrap();
         }
         let (mut shard, mut wal) = recover_shard(&d.0, 0, cfg()).unwrap();
-        // Le nouveau segment contient l'ACK posté après le snapshot.
+        // The new segment contains the ACK posted after the snapshot.
         let ready = if keep_new { 4 } else { 5 };
         assert_eq!(shard.stats(Some(1), now_ms()).ready, ready, "{tag}");
         shard.push(push(9), now_ms()).unwrap();
@@ -309,7 +309,7 @@ fn deferred_snapshot_does_not_cover_records_appended_after_its_state() {
     }
     persist(&mut shard, &mut wal);
     let (state, upto) = (shard.encode_snapshot(), wal.last_seq());
-    // Records écrits entre l'encodage de l'état et le démarrage de la publication.
+    // Records written between the state encoding and the start of publication.
     for id in 6..=8 {
         shard.push(push(id), now_ms()).unwrap();
     }
@@ -324,7 +324,7 @@ fn deferred_snapshot_does_not_cover_records_appended_after_its_state() {
     assert_eq!(shard.stats(Some(1), now_ms()).ready, 8);
 }
 
-// --- E9-B6G : rotation WAL par seuil (expérimental, désactivée par défaut) ---
+// --- E9-B6G: WAL rotation by threshold (experimental, disabled by default) ---
 
 fn snapshot_cycle(shard: &mut Shard, wal: &mut Wal) {
     let upto = wal.last_seq();
@@ -605,9 +605,9 @@ mod diag_publish {
     }
 }
 
-// E9-H3 / C1 : tests de frontière pour deux générations de snapshots. Ils ne modifient pas le moteur :
-// la règle de rétention candidate (segment i supprimé ssi `first(i+1) <= seq_ancienne+1`) est appliquée par
-// le test sur de vrais segments, et la politique actuelle (une génération) est caractérisée.
+// E9-H3 / C1: boundary tests for two snapshot generations. They do not modify the engine:
+// the candidate retention rule (segment i deleted iff `first(i+1) <= old_seq+1`) is applied by
+// the test on real segments, and the current policy (one generation) is characterized.
 mod c1_boundary {
     use super::*;
 
@@ -619,8 +619,8 @@ mod c1_boundary {
         s2: u64,
     }
 
-    // Deux snapshots publiés sans `snapshot_finish` : aucun nettoyage, tous les segments subsistent.
-    // S1 est pris au milieu d'un segment (celui-ci contient des records de part et d'autre de S1).
+    // Two snapshots published without `snapshot_finish`: no cleanup, all segments remain.
+    // S1 is taken in the middle of a segment (which contains records on both sides of S1).
     fn fixture(tag: &str) -> Fixture {
         let t = TempDir::new(tag);
         let (mut shard, mut wal) = recover_shard(&t.0, 0, cfg()).unwrap();
@@ -650,7 +650,7 @@ mod c1_boundary {
         segs.windows(2).any(|p| p[0].0 <= seq && seq + 1 < p[1].0) || segs.last().is_some_and(|l| l.0 <= seq)
     }
 
-    // Segments supprimables pour conserver la chaîne depuis `oldest` : first(i+1) <= oldest+1.
+    // Deletable segments to keep the chain from `oldest`: first(i+1) <= oldest+1.
     fn removable(dir: &Path, oldest: u64) -> Vec<PathBuf> {
         let segs = list(dir, "wal-", ".log").unwrap();
         segs.windows(2).filter(|p| p[1].0 <= oldest + 1).map(|p| p[0].1.clone()).collect()
@@ -677,18 +677,18 @@ mod c1_boundary {
             fs::remove_file(p).unwrap();
         }
         assert_eq!(ready_after_recovery(&clone_dir(&d.0, "c1-a").0).unwrap(), TOTAL as u64);
-        // Génération récente corrompue : repli sur S1 et rejeu jusqu'à la fin du WAL.
+        // Recent generation corrupted: fall back to S1 and replay to the end of the WAL.
         let c = clone_dir(&d.0, "c1-b");
         let mut data = fs::read(c.0.join(snapshot_name(f.s2))).unwrap();
         let mid = data.len() / 2;
         data[mid] ^= 0xFF;
         fs::write(c.0.join(snapshot_name(f.s2)), data).unwrap();
         assert_eq!(ready_after_recovery(&c.0).unwrap(), TOTAL as u64);
-        // Génération récente absente (nom visible mais entrée de répertoire perdue) : même résultat.
+        // Recent generation absent (name visible but directory entry lost): same result.
         let c = clone_dir(&d.0, "c1-c");
         fs::remove_file(c.0.join(snapshot_name(f.s2))).unwrap();
         assert_eq!(ready_after_recovery(&c.0).unwrap(), TOTAL as u64);
-        // Contre-épreuve : supprimer en plus le segment qui chevauche S1 casse la chaîne.
+        // Counter-test: additionally deleting the segment that overlaps S1 breaks the chain.
         let c = clone_dir(&d.0, "c1-d");
         fs::remove_file(c.0.join(snapshot_name(f.s2))).unwrap();
         let straddling = list(&c.0, "wal-", ".log").unwrap().into_iter().rev().find(|(first, _)| *first <= f.s1).unwrap();
@@ -711,7 +711,7 @@ mod c1_boundary {
         }
     }
 
-    // Caractérise la politique actuelle : une seule génération, donc pas de repli si elle s'altère.
+    // Characterizes the current policy: a single generation, hence no fallback if it is altered.
     #[test]
     fn current_policy_has_no_fallback_generation() {
         let t = TempDir::new("c1-current");
@@ -733,7 +733,7 @@ mod c1_boundary {
         assert!(matches!(recover_shard(&t.0, 0, cfg()), Err(StorageError::Corrupt(_))));
     }
 
-    // Pas de nettoyage avant snapshot_finish : un snapshot publié mais jamais confirmé durable laisse tout en place.
+    // No cleanup before snapshot_finish: a published snapshot never confirmed durable leaves everything in place.
     #[test]
     fn nothing_is_removed_before_snapshot_finish() {
         let t = TempDir::new("c1-prefinish");
@@ -746,14 +746,14 @@ mod c1_boundary {
         let job = wal.snapshot_begin(wal.last_seq()).unwrap().unwrap();
         job.publish(&shard.encode_snapshot()).unwrap();
         assert_eq!(list(&t.0, "wal-", ".log").unwrap().len(), before);
-        // Le nom du snapshot n'est pas durable : sans lui, le WAL complet suffit.
+        // The snapshot name is not durable: without it, the full WAL suffices.
         fs::remove_file(t.0.join(snapshot_name(job.seq))).unwrap();
         drop((shard, wal));
         assert_eq!(ready_after_recovery(&t.0).unwrap(), TOTAL as u64);
     }
 
-    // Échec à chaque frontière de publication : l'état précédent reste récupérable, rien n'est supprimé.
-    // La frontière 4 (après rename, avant sync_dir) modélise un échec de sync_dir : nom visible, non durable.
+    // Failure at each publication boundary: the previous state stays recoverable, nothing is deleted.
+    // Boundary 4 (after rename, before sync_dir) models a sync_dir failure: name visible, not durable.
     #[cfg(feature = "snapshot-fault-injection")]
     #[test]
     fn publish_failure_at_each_boundary_keeps_previous_state() {
@@ -788,8 +788,8 @@ mod c1_boundary {
         }
     }
 
-    // F1 : échec de `sync_dir` (frontière 9) : last_durable_seq inchangé, aucune suppression, récupération exacte,
-    // avec ou sans le nom du snapshot visible.
+    // F1: `sync_dir` failure (boundary 9): last_durable_seq unchanged, no deletion, exact recovery,
+    // with or without the snapshot name visible.
     #[cfg(feature = "snapshot-fault-injection")]
     #[test]
     fn f1_sync_dir_failure_keeps_durable_seq_and_wal() {
@@ -811,7 +811,7 @@ mod c1_boundary {
         let res = job.publish(&shard.encode_snapshot());
         set_local_snapshot_fail_at(0);
         assert!(res.is_err());
-        // Le worker n'appelle pas snapshot_finish après un échec de publish.
+        // The worker does not call snapshot_finish after a publish failure.
         assert_eq!(wal.durable_snapshot_seq(), durable);
         assert_eq!(list(&t.0, "wal-", ".log").unwrap(), segs, "aucune suppression fondée sur le nouveau snapshot");
         assert!(t.0.join(snapshot_name(durable)).exists(), "ancien snapshot conservé");
@@ -823,7 +823,7 @@ mod c1_boundary {
         assert_eq!(ready_after_recovery(&c.0).unwrap(), TOTAL as u64);
     }
 
-    // F2 : échec de suppression avant/après une première suppression réussie, à chaque rang possible.
+    // F2: deletion failure before/after a first successful deletion, at each possible rank.
     #[cfg(feature = "snapshot-fault-injection")]
     #[test]
     fn f2_remove_failure_is_reported_recoverable_and_retryable() {
@@ -841,7 +841,7 @@ mod c1_boundary {
             let total = (TOTAL + 20) as u64;
             let job = wal.snapshot_begin(wal.last_seq()).unwrap().unwrap();
             job.publish(&shard.encode_snapshot()).unwrap();
-            let removals = removable(&t.0, job.seq).len() as u32 + 1; // segments couverts + ancien snapshot
+            let removals = removable(&t.0, job.seq).len() as u32 + 1; // covered segments + old snapshot
             assert!(removals >= 3, "fixture : {removals} suppressions possibles");
             if nth > removals {
                 continue;
@@ -851,7 +851,7 @@ mod c1_boundary {
             set_remove_fail_nth(0);
             assert!(t.0.join(snapshot_name(job.seq)).exists(), "nth={nth} : snapshot durable conservé");
             assert_eq!(ready_after_recovery(&clone_dir(&t.0, "c1-f2-a").0).unwrap(), total, "nth={nth} : état intermédiaire");
-            // Nettoyage réessayable au snapshot suivant.
+            // Cleanup retryable at the next snapshot.
             push_persist(&mut shard, &mut wal, 1000);
             snapshot_cycle(&mut shard, &mut wal);
             assert_eq!(list(&t.0, "snap-", ".snap").unwrap().len(), 1, "nth={nth} : nettoyage rattrapé");
@@ -860,8 +860,8 @@ mod c1_boundary {
         }
     }
 
-    // Cycles complets avec 2 générations : exactement 2 snapshots, jamais de segment nécessaire à la génération
-    // la plus ancienne supprimé ; corruption du plus récent après nettoyage : repli sur l'ancien.
+    // Full cycles with 2 generations: exactly 2 snapshots, never a segment needed by the oldest generation
+    // deleted; corruption of the most recent after cleanup: fall back to the older one.
     #[test]
     fn c1_two_generations_cycle_keeps_two_and_falls_back_after_corruption() {
         let t = TempDir::new("c1-impl");
@@ -885,13 +885,13 @@ mod c1_boundary {
         data[mid] ^= 0xFF;
         fs::write(&snaps[1].1, data).unwrap();
         assert_eq!(ready_after_recovery(&clone_dir(&t.0, "c1-impl-b").0).unwrap(), 120);
-        // Le segment qui contient la frontière de la génération ancienne est conservé.
+        // The segment containing the boundary of the old generation is kept.
         let oldest = snaps[0].0;
         let first_needed = list(&t.0, "wal-", ".log").unwrap()[0].0;
         assert!(first_needed <= oldest + 1, "chaîne WAL depuis la génération ancienne : premier segment {first_needed}, S1={oldest}");
     }
 
-    // Même scénario avec une génération par défaut : comportement historique inchangé (un seul snapshot).
+    // Same scenario with the default generation: historical behavior unchanged (a single snapshot).
     #[test]
     fn c1_default_policy_still_keeps_one_snapshot() {
         let t = TempDir::new("c1-default");
@@ -906,7 +906,7 @@ mod c1_boundary {
         assert_eq!(list(&t.0, "snap-", ".snap").unwrap().len(), 1);
     }
 
-    // Un snapshot publié mais non confirmé (seq > snapshot durable) n'est jamais supprimé ni ne déclenche de nettoyage.
+    // A published but unconfirmed snapshot (seq > durable snapshot) is never deleted nor does it trigger cleanup.
     #[test]
     fn c1_unconfirmed_newer_snapshot_is_untouched_by_cleanup() {
         let t = TempDir::new("c1-unconf");
@@ -925,13 +925,13 @@ mod c1_boundary {
         let job = wal.snapshot_begin(wal.last_seq()).unwrap().unwrap();
         job.publish(&shard.encode_snapshot()).unwrap();
         let unconfirmed = job.seq;
-        // Un nettoyage tardif pour une génération plus ancienne ne touche pas au snapshot non confirmé.
+        // A late cleanup for an older generation does not touch the unconfirmed snapshot.
         let confirmed = wal.durable_snapshot_seq();
         wal.snapshot_finish(confirmed).ok();
         assert!(t.0.join(snapshot_name(unconfirmed)).exists());
     }
 
-    // Matrice des rangs F2 pour 1 ou 2 générations : on augmente nth jusqu'au succès ; chaque rang < succès est atteint.
+    // F2 rank matrix for 1 or 2 generations: nth is increased until success; each rank < success is reached.
     #[cfg(feature = "snapshot-fault-injection")]
     #[test]
     fn f2_all_ranks_are_reached_for_both_policies() {
@@ -957,7 +957,7 @@ mod c1_boundary {
                 set_remove_fail_nth(nth);
                 let r = wal.snapshot_finish(job.seq);
                 set_remove_fail_nth(0);
-                // État intermédiaire récupérable après chaque rang (crash après nth-1 suppressions).
+                // Recoverable intermediate state after each rank (crash after nth-1 deletions).
                 assert_eq!(ready_after_recovery(&clone_dir(&t.0, "c1-f2all-r").0).unwrap(), total, "gens={gens} nth={nth}");
                 assert!(t.0.join(snapshot_name(job.seq)).exists());
                 if r.is_ok() {
@@ -969,7 +969,7 @@ mod c1_boundary {
             assert!(nth >= 3, "gens={gens} : au moins deux rangs d'échec atteints (nth={nth})");
             let snaps = list(&t.0, "snap-", ".snap").unwrap();
             assert_eq!(snaps.len(), gens as usize);
-            // Variante corruption du snapshot récent après nettoyage complet (2 générations).
+            // Variant: corruption of the recent snapshot after full cleanup (2 generations).
             if gens == 2 {
                 let c = clone_dir(&t.0, "c1-f2all-c");
                 let mut data = fs::read(c.0.join(snapshot_name(job.seq))).unwrap();
@@ -983,10 +983,10 @@ mod c1_boundary {
     }
 }
 
-// C1-S1 : sélection du snapshot à la récupération après une publication non confirmée (échec de `sync_dir`).
-// La sélection actuelle prend le snapshot visible le plus récent dont le CRC est valide ; la durabilité confirmée
-// n'est pas persistée. Ces tests caractérisent le comportement réel. L'état attendu vient des ids poussés
-// (modèle indépendant du snapshot choisi), pas d'une relecture du moteur.
+// C1-S1: snapshot selection at recovery after an unconfirmed publication (`sync_dir` failure).
+// The current selection takes the most recent visible snapshot whose CRC is valid; confirmed durability
+// is not persisted. These tests characterize the real behavior. The expected state comes from the pushed ids
+// (model independent of the chosen snapshot), not from re-reading the engine.
 #[cfg(feature = "snapshot-fault-injection")]
 mod c1_selection {
     use super::*;
@@ -1003,7 +1003,7 @@ mod c1_selection {
         (s, w)
     }
 
-    // Récupère le répertoire et rapporte la génération choisie ; `total` = ids 1..=total attendus Ready.
+    // Recovers the directory and reports the chosen generation; `total` = ids 1..=total expected Ready.
     fn recover_report(tag: &str, dir: &Path, total: u128) -> std::result::Result<Outcome, StorageError> {
         let (snaps, segs) = candidates(dir);
         let r = recover_shard(dir, 0, cfg());
@@ -1031,8 +1031,8 @@ mod c1_selection {
         total: u128,
     }
 
-    // S1 (20) et S2 (40) durables avec nettoyage à 2 générations ; 20 records de plus, puis S3 (60) renommé mais `sync_dir`
-    // en échec ; 10 records de queue acquittés ensuite. Le WAL reste conservé jusqu'au dernier record.
+    // S1 (20) and S2 (40) durable with 2-generation cleanup; 20 more records, then S3 (60) renamed but `sync_dir`
+    // failing; 10 tail records acknowledged afterwards. The WAL stays kept up to the last record.
     fn fixture(tag: &str) -> Fx {
         let t = TempDir::new(tag);
         let (mut shard, mut wal) = recover_shard(&t.0, 0, cfg()).unwrap();
@@ -1058,7 +1058,7 @@ mod c1_selection {
         Fx { dir: t, s1: seqs[0], s2: seqs[1], s3: job.seq, total: 70 }
     }
 
-    // Segments dont la totalité est antérieure à `oldest` : le WAL nécessaire à la génération `oldest` est conservé.
+    // Segments entirely older than `oldest`: the WAL needed by generation `oldest` is kept.
     fn removable(dir: &Path, oldest: u64) -> Vec<PathBuf> {
         let segs = list(dir, "wal-", ".log").unwrap();
         segs.windows(2).filter(|p| p[1].0 <= oldest + 1).map(|p| p[0].1.clone()).collect()
@@ -1109,7 +1109,7 @@ mod c1_selection {
     #[test]
     fn t4_wal_of_s2_incomplete_depends_on_whether_a_complete_chain_exists() {
         let f = fixture("c1s-t4");
-        // S3 valide : la chaîne S3 + WAL suffit, même si le WAL propre à S2 (et S1) est incomplet.
+        // S3 valid: the S3 + WAL chain suffices, even if the WAL specific to S2 (and S1) is incomplete.
         let c = clone_dir(&f.dir.0, "c1s-t4a");
         let del = removable(&c.0, f.s3);
         assert!(!del.is_empty(), "fixture : des segments antérieurs à S3 doivent exister");
@@ -1119,7 +1119,7 @@ mod c1_selection {
         let o = recover_report("T4a S3 valide, WAL antérieur à S3 supprimé", &c.0, f.total).unwrap();
         assert!(o.exact && o.ready == f.total as u64);
         assert_eq!(o.selected, f.s3);
-        // S3 invalide et WAL de S2 incomplet : aucune chaîne complète, échec explicite (jamais un état partiel).
+        // S3 invalid and S2's WAL incomplete: no complete chain, explicit failure (never a partial state).
         let c = clone_dir(&f.dir.0, "c1s-t4b");
         for p in removable(&c.0, f.s3) {
             fs::remove_file(p).unwrap();
@@ -1131,7 +1131,7 @@ mod c1_selection {
         fs::write(&p, data).unwrap();
         let e = recover_report("T4b S3 invalide, WAL de S2 incomplet", &c.0, f.total).err().expect("échec explicite attendu");
         assert!(matches!(&e, StorageError::Corrupt(m) if m.contains("sequence gap") || m.contains("WAL starts at sequence")), "{e:?}");
-        // S3 absent, même WAL incomplet : même verdict.
+        // S3 absent, same incomplete WAL: same verdict.
         let c = clone_dir(&f.dir.0, "c1s-t4c");
         for p in removable(&c.0, f.s3) {
             fs::remove_file(p).unwrap();
@@ -1204,7 +1204,7 @@ mod c1_selection {
         }
         let o = recover_report("T6 final nominal", &clone_dir(&d.0, "c1s-t6a").0, total).unwrap();
         assert!(o.exact && o.ready == total as u64);
-        // Perte successive des entrées non confirmées, de la plus récente à la plus ancienne, jusqu'à S2.
+        // Successive loss of the unconfirmed entries, from the most recent to the oldest, down to S2.
         let (all, _) = candidates(&d.0);
         for k in 1..=3 {
             let c = clone_dir(&d.0, "c1s-t6b");
@@ -1215,7 +1215,7 @@ mod c1_selection {
             assert!(o.exact && o.ready == total as u64);
             assert_eq!(o.selected, all[all.len() - 1 - k]);
         }
-        // Publication durable ensuite : nettoyage ordonné, récupération exacte.
+        // Durable publication afterwards: ordered cleanup, exact recovery.
         let (mut shard, mut wal) = recover_shard(&d.0, 0, cfg()).unwrap();
         wal.set_rotation(600, 900);
         wal.set_retain_generations(2);
@@ -1235,7 +1235,7 @@ mod c1_selection {
         assert!(o.exact && o.ready == total as u64);
     }
 
-    // Fabrique un snapshot valide (CRC recalculé) avec l'en-tête `seq` et le corps fournis.
+    // Builds a valid snapshot (CRC recomputed) with the given `seq` header and body.
     fn craft_snapshot(path: &Path, seq: u64, body: &[u8]) {
         let mut b = Vec::new();
         b.extend_from_slice(SNAPSHOT_MAGIC);
@@ -1252,8 +1252,8 @@ mod c1_selection {
         read_snapshot(&dir.join(snapshot_name(seq)), 0).unwrap().1
     }
 
-    // S2 – cas A : une anomalie du WAL après S2 est aussi une anomalie après S1 (journal linéaire par shard) :
-    // les deux générations échouent à l'identique, aucun repli ne peut aider.
+    // S2 – case A: a WAL anomaly after S2 is also an anomaly after S1 (linear journal per shard):
+    // both generations fail identically, no fallback can help.
     #[test]
     fn s2_a_wal_anomaly_after_s2_is_shared_by_s1_chain() {
         let f = fixture("c1s2-a");
@@ -1278,7 +1278,7 @@ mod c1_selection {
                     fs::remove_file(c.0.join(snapshot_name(f.s2))).unwrap();
                 }
                 let r = recover_report(&format!("S2-A {kind} / {what}"), &c.0, f.total);
-                // Segment antérieur à S3 supprimé : S3 + WAL suffit (T4a) ; tout autre cas casse la chaîne.
+                // Segment older than S3 deleted: S3 + WAL suffices (T4a); any other case breaks the chain.
                 if sel == 0 && kind == "segment supprimé" {
                     let o = r.unwrap();
                     assert!(o.exact && o.selected == f.s3);
@@ -1289,8 +1289,8 @@ mod c1_selection {
         }
     }
 
-    // S2 – cas B1 : S2 valide (CRC recalculé) mais corps non décodable. Pas de repli sur S1 (échec explicite) ;
-    // la chaîne S1 + WAL, elle, est exacte dès que S2 est écarté.
+    // S2 – case B1: S2 valid (CRC recomputed) but body not decodable. No fallback to S1 (explicit failure);
+    // the S1 + WAL chain, for its part, is exact as soon as S2 is discarded.
     #[test]
     fn s2_b1_undecodable_s2_body_does_not_fall_back() {
         let f = fixture("c1s2-b1");
@@ -1305,8 +1305,8 @@ mod c1_selection {
         assert!(o.exact && o.selected == f.s1);
     }
 
-    // S2 – cas B2 : S2 valide, d'en-tête cohérent mais contenant l'état de S1 (défaut logiciel hypothétique).
-    // Le CRC ne détecte rien ; on caractérise si la récupération est silencieusement fausse.
+    // S2 – case B2: S2 valid, with a consistent header but containing S1's state (hypothetical software defect).
+    // The CRC detects nothing; we characterize whether recovery is silently wrong.
     #[test]
     fn s2_b2_stale_body_under_s2_header_is_characterized() {
         let f = fixture("c1s2-b2");
@@ -1320,7 +1320,7 @@ mod c1_selection {
         }
     }
 
-    // S4-A : repli après échec de décodage (recover_shard_with, decode_fallback=true).
+    // S4-A: fallback after decode failure (recover_shard_with, decode_fallback=true).
     fn recover_fb(tag: &str, dir: &Path, fallback: bool, total: u128) -> std::result::Result<Outcome, StorageError> {
         let (snaps, segs) = candidates(dir);
         let r = recover_shard_with(dir, 0, cfg(), now_ms(), fallback, false);
@@ -1337,20 +1337,20 @@ mod c1_selection {
     #[test]
     fn s4a_decode_failure_falls_back_to_previous_generation_only_when_enabled() {
         let f = fixture("c1s4a");
-        // S3 et S2 indécodables (CRC valide) : repli jusqu'à S1, chaîne WAL complète depuis 21.
+        // S3 and S2 undecodable (valid CRC): fallback down to S1, complete WAL chain from 21.
         let c = clone_dir(&f.dir.0, "c1s4a-c");
         craft_snapshot(&c.0.join(snapshot_name(f.s3)), f.s3, &[0xAB; 64]);
         craft_snapshot(&c.0.join(snapshot_name(f.s2)), f.s2, &[0xCD; 64]);
         assert!(recover_fb("S4A défaut (désactivé)", &clone_dir(&c.0, "c1s4a-d").0, false, f.total).is_err());
         let o = recover_fb("S4A repli S3,S2 indécodables -> S1", &clone_dir(&c.0, "c1s4a-e").0, true, f.total).unwrap();
         assert!(o.exact && o.ready == f.total as u64 && o.selected == f.s1);
-        // S2 seul indécodable, S3 supprimé : repli sur S1.
+        // S2 alone undecodable, S3 deleted: fallback to S1.
         let c = clone_dir(&f.dir.0, "c1s4a-f");
         fs::remove_file(c.0.join(snapshot_name(f.s3))).unwrap();
         craft_snapshot(&c.0.join(snapshot_name(f.s2)), f.s2, &[0xAB; 64]);
         let o = recover_fb("S4A repli S2 indécodable -> S1", &c.0, true, f.total).unwrap();
         assert!(o.exact && o.selected == f.s1);
-        // Snapshots valides : le repli activé ne change rien.
+        // Valid snapshots: the enabled fallback changes nothing.
         let o = recover_fb("S4A repli activé, S3 valide", &clone_dir(&f.dir.0, "c1s4a-g").0, true, f.total).unwrap();
         assert!(o.exact && o.selected == f.s3);
     }
@@ -1358,7 +1358,7 @@ mod c1_selection {
     #[test]
     fn s4a_fallback_never_hides_an_incomplete_chain_or_io_errors() {
         let f = fixture("c1s4a-neg");
-        // Génération de repli sans chaîne WAL complète : échec explicite avec le diagnostic du snapshot écarté.
+        // Fallback generation without a complete WAL chain: explicit failure with the discarded snapshot's diagnostic.
         let c = clone_dir(&f.dir.0, "c1s4a-n1");
         fs::remove_file(c.0.join(snapshot_name(f.s3))).unwrap();
         craft_snapshot(&c.0.join(snapshot_name(f.s2)), f.s2, &[0xAB; 64]);
@@ -1367,7 +1367,7 @@ mod c1_selection {
         let e = recover_fb("S4A repli sans chaîne WAL de S1", &c.0, true, f.total).err().expect("échec attendu");
         let m = format!("{e:?}");
         assert!((m.contains("WAL starts at sequence") || m.contains("sequence gap")) && m.contains("snapshot state"), "{m}");
-        // Toutes les générations indécodables et WAL partiel : échec avec les deux diagnostics.
+        // All generations undecodable and partial WAL: failure with both diagnostics.
         let c = clone_dir(&f.dir.0, "c1s4a-n2");
         for s in [f.s1, f.s2, f.s3] {
             craft_snapshot(&c.0.join(snapshot_name(s)), s, &[0xEE; 64]);
@@ -1375,7 +1375,7 @@ mod c1_selection {
         fs::remove_file(list(&c.0, "wal-", ".log").unwrap()[0].1.clone()).unwrap();
         let m = format!("{:?}", recover_fb("S4A toutes générations indécodables", &c.0, true, f.total).err().expect("échec"));
         assert_eq!(m.matches("snapshot state").count(), 3, "{m}");
-        // Erreur d'I/O (le « snapshot » est un répertoire) : aucun repli.
+        // I/O error (the "snapshot" is a directory): no fallback.
         let c = clone_dir(&f.dir.0, "c1s4a-n3");
         let p = c.0.join(snapshot_name(f.s3));
         fs::remove_file(&p).unwrap();
@@ -1384,9 +1384,9 @@ mod c1_selection {
         assert!(matches!(e, StorageError::Io(_)), "{e:?}");
     }
 
-    // ---- S4-B1 : caractérisation du parcours des segments WAL (aucune modification du moteur) ----
+    // ---- S4-B1: characterization of the WAL segment walk (no engine modification) ----
 
-    // (seq de départ du nom, seq du 1er record, seq du dernier record, nombre, offsets (seq, offset)).
+    // (starting seq of the name, seq of the 1st record, seq of the last record, count, offsets (seq, offset)).
     struct SegInfo {
         path: PathBuf,
         name_first: u64,
@@ -1446,18 +1446,18 @@ mod c1_selection {
                 f.s3,
                 class(i, f.s3)
             );
-            // Métadonnées disponibles : le nom donne la borne basse ; la borne haute = successeur - 1 (sauf dernier segment).
+            // Available metadata: the name gives the lower bound; the upper bound = successor - 1 (except for the last segment).
             assert_eq!(i.name_first, i.first_rec, "le nom du segment reflète le premier record (écrit à la rotation)");
             if let Some(n) = succ {
                 assert_eq!(i.last_rec + 1, n, "continuité entre segments");
             }
         }
-        // Le dernier segment n'a aucune borne haute externe ; l'en-tête n'a que la magie (8 octets), sans bornes.
+        // The last segment has no external upper bound; the header has only the magic (8 bytes), without bounds.
         assert_eq!(SEGMENT_MAGIC.len(), 8);
         assert!(infos.iter().any(|i| class(i, f.s3) == "chevauchant"), "la fixture doit contenir un segment chevauchant");
     }
 
-    // Tentative de récupération et diagnostic ; `Ok(selected)` ou `Err(message)`.
+    // Recovery attempt and diagnostic; `Ok(selected)` or `Err(message)`.
     fn try_recover(tag: &str, dir: &Path, total: u128) -> std::result::Result<(u64, bool), String> {
         match recover_report(tag, dir, total) {
             Ok(o) => Ok((o.selected, o.exact && o.ready == total as u64)),
@@ -1474,7 +1474,7 @@ mod c1_selection {
         let name = |i: &SegInfo| i.path.file_name().unwrap().to_owned();
         let off_of = |i: &SegInfo, pred: &dyn Fn(u64) -> bool| i.offsets.iter().find(|o| pred(o.0)).unwrap().1;
 
-        // B1 : corruption d'un segment entièrement antérieur (un record au milieu).
+        // B1: corruption of an entirely older segment (a record in the middle).
         for i in &ant {
             let c = clone_dir(&f.dir.0, "c1s4b-b1");
             flip(&c.0.join(name(i)), i.offsets[i.offsets.len() / 2].1 + 12);
@@ -1482,14 +1482,14 @@ mod c1_selection {
             println!("C1S S4B B1 actuel={:?} | après évolution attendu: exact depuis S3", r.as_ref().map(|x| x.1));
             assert!(r.is_err(), "comportement actuel : le segment antérieur est parsé strictement");
         }
-        // B5 : plusieurs segments antérieurs corrompus.
+        // B5: several older segments corrupted.
         let c = clone_dir(&f.dir.0, "c1s4b-b5");
         for i in &ant {
             flip(&c.0.join(name(i)), i.offsets[0].1 + 12);
         }
         assert!(try_recover("B5 tous les segments antérieurs corrompus", &c.0, f.total).is_err());
 
-        // B2a : record du segment chevauchant situé AVANT la frontière (seq <= S3) ; B2b : APRÈS la frontière (seq > S3).
+        // B2a: record of the overlapping segment located BEFORE the boundary (seq <= S3); B2b: AFTER the boundary (seq > S3).
         let ch = chev[0];
         let c = clone_dir(&f.dir.0, "c1s4b-b2a");
         flip(&c.0.join(name(ch)), off_of(ch, &|s| s <= f.s3) + 12);
@@ -1500,7 +1500,7 @@ mod c1_selection {
         println!("C1S S4B B2a actuel_err={} (attendu après évolution: ambigu, échec recommandé) | B2b actuel_err={} (échec obligatoire)", ra.is_err(), rb.is_err());
         assert!(ra.is_err() && rb.is_err());
 
-        // B3 : S3 invalide (repli S2) + segment ancien corrompu : S2 exige lui aussi le WAL ≥ 41.
+        // B3: S3 invalid (fallback S2) + corrupted old segment: S2 also requires the WAL ≥ 41.
         let c = clone_dir(&f.dir.0, "c1s4b-b3");
         fs::remove_file(c.0.join(snapshot_name(f.s3))).unwrap();
         flip(&c.0.join(name(ant[0])), ant[0].offsets[0].1 + 12);
@@ -1512,7 +1512,7 @@ mod c1_selection {
         flip(&c.0.join(name(needed)), needed.offsets.iter().find(|o| o.0 > f.s2).unwrap().1 + 12);
         assert!(try_recover("B3b S3 absent, record nécessaire à S2 corrompu", &c.0, f.total).is_err());
 
-        // B4 : segment manquant après S3 -> discontinuité ; dernier segment manquant -> perte de queue indétectable.
+        // B4: missing segment after S3 -> discontinuity; missing last segment -> undetectable tail loss.
         let c = clone_dir(&f.dir.0, "c1s4b-b4");
         fs::remove_file(c.0.join(name(chev[0]))).unwrap();
         assert!(try_recover("B4 segment chevauchant manquant", &c.0, f.total).is_err());
@@ -1522,7 +1522,7 @@ mod c1_selection {
         println!("C1S S4B B4b récupération={:?} : une suppression de la queue du WAL n'est PAS détectable (hors modèle de pannes)", rt.as_ref().map(|x| x.1));
         assert!(matches!(rt, Ok((_, false))) || rt.is_err());
 
-        // B6 : S3 absent, S2 sélectionné ; le segment 32 (couvre <= S2) corrompu : parsé quand même aujourd'hui.
+        // B6: S3 absent, S2 selected; segment 32 (covers <= S2) corrupted: still parsed today.
         let c = clone_dir(&f.dir.0, "c1s4b-b6");
         fs::remove_file(c.0.join(snapshot_name(f.s3))).unwrap();
         let seg32 = infos.iter().find(|i| i.last_rec <= f.s2).unwrap();
@@ -1530,8 +1530,8 @@ mod c1_selection {
         println!("C1S S4B B6 actuel_err={}", try_recover("B6 S2 sélectionné, segment antérieur à S2 corrompu", &c.0, f.total).is_err());
     }
 
-    // Le nom d'un segment n'est pas vérifié contre son premier record : seul l'ordre des noms et la continuité des seq
-    // lus comptent. Une borne tirée du seul nom doit donc être recoupée avec le contenu (premier record).
+    // A segment's name is not checked against its first record: only the order of names and the continuity of the seq
+    // values read matter. A bound derived from the name alone must therefore be cross-checked with the content (first record).
     #[test]
     fn s4b1_segment_name_is_not_verified_against_content() {
         let f = fixture("c1s4b-name");
@@ -1544,7 +1544,7 @@ mod c1_selection {
         assert!(matches!(r, Ok((_, true))), "{r:?}");
     }
 
-    // ---- S4-B2 : prototype de classification (tests uniquement) et tests adversariaux B7–B12 ----
+    // ---- S4-B2: classification prototype (tests only) and adversarial tests B7–B12 ----
 
     #[derive(Debug, Clone, Copy, PartialEq)]
     enum Class {
@@ -1553,7 +1553,7 @@ mod c1_selection {
         Unknown,
     }
 
-    // Premier record lu par son seul en-tête (sans CRC) : seq. `None` si le segment est illisible.
+    // First record read from its header alone (no CRC): seq. `None` if the segment is unreadable.
     fn first_seq_of(path: &Path) -> Option<u64> {
         let d = fs::read(path).ok()?;
         if d.len() < SEGMENT_MAGIC.len() + RECORD_HEADER_LEN || &d[..8] != SEGMENT_MAGIC {
@@ -1562,7 +1562,7 @@ mod c1_selection {
         Some(u64::from_le_bytes(d[8 + 8..8 + 16].try_into().unwrap()))
     }
 
-    // Parcours des longueurs, sans CRC ni décodage : (premier, dernier) si le découpage est exact et les seq consécutives.
+    // Walk of the lengths, without CRC or decoding: (first, last) if the split is exact and the seq values consecutive.
     fn walk_bounds(path: &Path) -> Option<(u64, u64)> {
         let d = fs::read(path).ok()?;
         if d.len() < SEGMENT_MAGIC.len() || &d[..8] != SEGMENT_MAGIC {
@@ -1589,7 +1589,7 @@ mod c1_selection {
         first.map(|f| (f, prev))
     }
 
-    // Règle : l'incertitude ne conduit jamais à ignorer. `walk` ajoute la preuve du dernier seq (parcours des longueurs).
+    // Rule: uncertainty never leads to skipping. `walk` adds the proof of the last seq (walk of the lengths).
     fn classify(dir: &Path, sel: u64, walk: bool) -> Vec<(u64, Class)> {
         let segs = list(dir, "wal-", ".log").unwrap();
         segs.iter()
@@ -1609,7 +1609,7 @@ mod c1_selection {
             .collect()
     }
 
-    // Récupération prototype : sélection comme le moteur, segments Skippable non lus, les autres validés strictement.
+    // Prototype recovery: selection like the engine, Skippable segments not read, the others strictly validated.
     fn proto_recover(dir: &Path, walk: bool, total: u128) -> std::result::Result<(u64, bool), String> {
         let mut chosen: Option<(u64, Shard)> = None;
         for (_, p) in list(dir, "snap-", ".snap").unwrap().into_iter().rev() {
@@ -1665,8 +1665,8 @@ mod c1_selection {
         }
     }
 
-    // B1/B5/B3/B6/B12 avec le prototype : les segments inutiles corrompus n'empêchent plus la récupération ;
-    // un segment nécessaire corrompu l'empêche toujours ; le repli S3 -> S2 recalcule l'ensemble.
+    // B1/B5/B3/B6/B12 with the prototype: useless corrupted segments no longer prevent recovery;
+    // a corrupted necessary segment still prevents it; the S3 -> S2 fallback recomputes the set.
     #[test]
     fn s4b2_b12_prototype_tolerates_unneeded_corruption_and_recomputes_on_fallback() {
         let f = fixture("c1s4b2-b12");
@@ -1678,13 +1678,13 @@ mod c1_selection {
                 flip(&c.0.join(nm(i)), i.offsets[i.offsets.len() / 2].1 + 33);
             }
             assert_eq!(proto_recover(&c.0, walk, f.total).unwrap(), (f.s3, true), "B1/B5 walk={walk}");
-            // Segment chevauchant ou postérieur corrompu : échec.
+            // Overlapping or later segment corrupted: failure.
             for i in infos.iter().filter(|i| i.last_rec > f.s3) {
                 let c = clone_dir(&f.dir.0, "c1s4b2-b");
                 flip(&c.0.join(nm(i)), i.offsets[0].1 + 12);
                 assert!(proto_recover(&c.0, walk, f.total).is_err(), "B2 {} walk={walk}", i.name_first);
             }
-            // B12 : S3 corrompu -> S2 ; segments <= S2 (21, 32) corrompus : exact ; segment 41 (nécessaire à S2) corrompu : échec.
+            // B12: S3 corrupted -> S2; segments <= S2 (21, 32) corrupted: exact; segment 41 (needed by S2) corrupted: failure.
             let c = clone_dir(&f.dir.0, "c1s4b2-c");
             flip(&c.0.join(snapshot_name(f.s3)), 30);
             for i in infos.iter().filter(|i| i.last_rec <= f.s2) {
@@ -1698,7 +1698,7 @@ mod c1_selection {
         }
     }
 
-    // B7/B8/B9 : noms incohérents -> jamais Skippable (Unknown ou Required).
+    // B7/B8/B9: inconsistent names -> never Skippable (Unknown or Required).
     #[test]
     fn s4b2_b7_b8_b9_inconsistent_names_are_never_skippable() {
         let f = fixture("c1s4b2-names");
@@ -1708,14 +1708,14 @@ mod c1_selection {
             c
         };
         for walk in [false, true] {
-            // B7 : nom du segment ancien (41) modifié.
+            // B7: name of the old segment (41) modified.
             for to in [35u64, 45, 50] {
                 let c = rename("c1s4b2-b7", 41, to);
                 let p = classify(&c.0, f.s3, walk);
                 println!("C1S S4B2 B7 41->{to} walk={walk}: {}", plan_str(&c.0, f.s3, walk));
                 assert!(p.iter().find(|x| x.0 == to).unwrap().1 != Class::Skippable);
             }
-            // B8 : nom du successeur (52) modifié : vers le haut (borne plus lâche) et vers le bas (incohérent).
+            // B8: name of the successor (52) modified: upwards (looser bound) and downwards (inconsistent).
             for to in [70u64, 55, 50, 30] {
                 let c = rename("c1s4b2-b8", 52, to);
                 let p = classify(&c.0, f.s3, walk);
@@ -1725,7 +1725,7 @@ mod c1_selection {
                     assert!(pred.1 != Class::Skippable, "le prédécesseur de 52->{to} ne doit pas être ignoré");
                 }
             }
-            // B9 : seq du premier record du successeur corrompu (en-tête) : classification conservatrice.
+            // B9: seq of the successor's first record corrupted (header): conservative classification.
             let c = clone_dir(&f.dir.0, "c1s4b2-b9");
             let infos = seg_infos(&c.0);
             let s52 = infos.iter().find(|i| i.name_first == 52).unwrap();
@@ -1737,9 +1737,9 @@ mod c1_selection {
         }
     }
 
-    // B10 (témoin négatif) : segment « ancien » contenant des records au-delà de sa borne annoncée (violation de l'invariant
-    // d'écriture, fabriquée). Sans preuve du dernier seq, la classification de base se trompe (échec explicite sur
-    // discontinuité, jamais silencieux) ; avec le parcours des longueurs, le segment reste Unknown et la récupération est exacte.
+    // B10 (negative witness): "old" segment containing records beyond its announced bound (violation of the write
+    // invariant, fabricated). Without proof of the last seq, the base classification is wrong (explicit failure on
+    // discontinuity, never silent); with the walk of the lengths, the segment stays Unknown and recovery is exact.
     #[test]
     fn s4b2_b10_segment_with_records_beyond_its_announced_bound() {
         let f = fixture("c1s4b2-b10");
@@ -1747,7 +1747,7 @@ mod c1_selection {
         let c = clone_dir(&f.dir.0, "c1s4b2-b10c");
         let (a, b) = (infos.iter().find(|i| i.name_first == 41).unwrap(), infos.iter().find(|i| i.name_first == 52).unwrap());
         let (da, db) = (fs::read(&a.path).unwrap(), fs::read(&b.path).unwrap());
-        // A = 41..62 sous le nom 41 ; le segment 52 est réduit à 52..60 : les records 61 et 62 n'existent plus que dans A.
+        // A = 41..62 under name 41; segment 52 is reduced to 52..60: records 61 and 62 now exist only in A.
         let cut = b.offsets.iter().find(|o| o.0 == 61).unwrap().1;
         let mut merged = da.clone();
         merged.extend_from_slice(&db[SEGMENT_MAGIC.len()..]);
@@ -1763,7 +1763,7 @@ mod c1_selection {
         assert_eq!(walked, Ok((f.s3, true)));
     }
 
-    // B11 : rotation interrompue (frontière 7 : magie écrite, avant fsync ; 8 : avant sync du répertoire).
+    // B11: interrupted rotation (boundary 7: magic written, before fsync; 8: before directory sync).
     #[test]
     fn s4b2_b11_interrupted_rotation_recovers_exactly() {
         for boundary_n in [7u8, 8] {
@@ -1800,7 +1800,7 @@ mod c1_selection {
         }
     }
 
-    // ---- S4-B3 : récupération de production (skip_unneeded) ----
+    // ---- S4-B3: production recovery (skip_unneeded) ----
 
     fn recover_skip(dir: &Path, total: u128) -> std::result::Result<(u64, bool), String> {
         let (mut shard, wal) = recover_shard_with(dir, 0, cfg(), now_ms(), true, true).map_err(|e| format!("{e:?}"))?;
@@ -1813,8 +1813,8 @@ mod c1_selection {
         list(dir, "wal-", ".log").unwrap().into_iter().map(|(f, p)| (f, fs::read(p).unwrap())).collect()
     }
 
-    // Invariant de réouverture : après redémarrage, seul le dernier segment est rouvert en append ; les autres restent
-    // octet pour octet identiques, et la classification walk reste exacte sur la chaîne obtenue.
+    // Reopening invariant: after restart, only the last segment is reopened for append; the others stay
+    // byte-for-byte identical, and the walk classification stays exact on the resulting chain.
     #[test]
     fn s4b3_reopen_appends_only_to_last_segment_and_bounds_stay_exact() {
         let t = TempDir::new("c1s4b3-reopen");
@@ -1860,37 +1860,37 @@ mod c1_selection {
         }
     }
 
-    // Production : segments anciens inutiles corrompus (payload, structure cohérente) ignorés ; nécessaires : échec.
+    // Production: useless old corrupted segments (payload, consistent structure) ignored; necessary ones: failure.
     #[test]
     fn s4b3_production_skips_unneeded_and_never_hides_needed_corruption() {
         let f = fixture("c1s4b3");
         let infos = seg_infos(&f.dir.0);
         let nm = |i: &SegInfo| i.path.file_name().unwrap().to_owned();
-        // Référence : sans skip, tout segment antérieur corrompu bloque (comportement S4-B1 conservé).
+        // Reference: without skip, any corrupted older segment blocks (S4-B1 behavior kept).
         let c = clone_dir(&f.dir.0, "c1s4b3-ref");
         for i in infos.iter().filter(|i| i.last_rec <= f.s3) {
             flip(&c.0.join(nm(i)), i.offsets[0].1 + 33);
         }
         assert!(recover_fb("S4B3 réf. sans skip", &c.0, true, f.total).is_err());
         assert_eq!(recover_skip(&c.0, f.total).unwrap(), (f.s3, true), "B1/B5");
-        // Contenu modifié, structure cohérente (payload, puis job_id d'en-tête, puis CRC) : ignoré.
+        // Content modified, consistent structure (payload, then header job_id, then CRC): ignored.
         for off in [33usize, 20, 8 + RECORD_HEADER_LEN + 0] {
             let c = clone_dir(&f.dir.0, "c1s4b3-struct");
             let i = infos.iter().find(|i| i.name_first == 41).unwrap();
             flip(&c.0.join(nm(i)), i.offsets[1].1 + off);
             assert_eq!(recover_skip(&c.0, f.total).unwrap(), (f.s3, true), "structure cohérente, contenu modifié, off={off}");
         }
-        // B2 : chevauchant / postérieur corrompu : échec explicite.
+        // B2: overlapping / later segment corrupted: explicit failure.
         for i in infos.iter().filter(|i| i.last_rec > f.s3) {
             let c = clone_dir(&f.dir.0, "c1s4b3-b2");
             flip(&c.0.join(nm(i)), i.offsets[0].1 + 33);
             assert!(recover_skip(&c.0, f.total).is_err(), "B2 {}", i.name_first);
         }
-        // B4 : segment nécessaire manquant : discontinuité.
+        // B4: necessary segment missing: discontinuity.
         let c = clone_dir(&f.dir.0, "c1s4b3-b4");
         fs::remove_file(c.0.join(segment_name(52))).unwrap();
         assert!(recover_skip(&c.0, f.total).is_err(), "B4");
-        // B7/B8 : noms modifiés : jamais exact par erreur ; ici la récupération reste exacte (contenu intact).
+        // B7/B8: names modified: never wrongly exact; here recovery stays exact (content intact).
         for (from, to) in [(41u64, 35u64), (41, 45), (41, 50), (52, 70), (52, 55), (52, 50), (52, 30)] {
             let c = clone_dir(&f.dir.0, "c1s4b3-names");
             fs::rename(c.0.join(segment_name(from)), c.0.join(segment_name(to))).unwrap();
@@ -1898,12 +1898,12 @@ mod c1_selection {
             println!("C1S S4B3 B7/B8 {from}->{to}: {r:?}");
             assert!(matches!(r, Ok((_, true)) | Err(_)), "jamais un état silencieusement faux");
         }
-        // B9 : premier record du successeur corrompu : 41 devient Unknown, 52 reste validé.
+        // B9: successor's first record corrupted: 41 becomes Unknown, 52 stays validated.
         let c = clone_dir(&f.dir.0, "c1s4b3-b9");
         let s52 = infos.iter().find(|i| i.name_first == 52).unwrap();
         flip(&c.0.join(nm(s52)), s52.offsets[0].1 + 8);
         assert!(recover_skip(&c.0, f.total).is_err(), "B9");
-        // B10 : record au-delà de la borne annoncée : exact (41 Unknown, validé strictement).
+        // B10: record beyond the announced bound: exact (41 Unknown, strictly validated).
         let c = clone_dir(&f.dir.0, "c1s4b3-b10");
         let (a, b) = (infos.iter().find(|i| i.name_first == 41).unwrap(), infos.iter().find(|i| i.name_first == 52).unwrap());
         let (da, db) = (fs::read(&a.path).unwrap(), fs::read(&b.path).unwrap());
@@ -1913,7 +1913,7 @@ mod c1_selection {
         fs::write(c.0.join(nm(a)), merged).unwrap();
         fs::write(c.0.join(nm(b)), &db[..cut]).unwrap();
         assert_eq!(recover_skip(&c.0, f.total).unwrap(), (f.s3, true), "B10");
-        // B12 : S3 invalide, repli S2 ; segments <= S2 corrompus ignorés ; 41 (nécessaire à S2) corrompu : échec.
+        // B12: S3 invalid, fallback S2; segments <= S2 corrupted ignored; 41 (needed by S2) corrupted: failure.
         let c = clone_dir(&f.dir.0, "c1s4b3-b12");
         flip(&c.0.join(snapshot_name(f.s3)), 30);
         for i in infos.iter().filter(|i| i.last_rec <= f.s2) {
@@ -1923,11 +1923,11 @@ mod c1_selection {
         let n41 = infos.iter().find(|i| i.name_first == 41).unwrap();
         flip(&c.0.join(nm(n41)), n41.offsets[0].1 + 33);
         assert!(recover_skip(&c.0, f.total).is_err(), "B12 41 nécessaire");
-        // Sans corruption : même résultat que le moteur actuel.
+        // Without corruption: same result as the current engine.
         assert_eq!(recover_skip(&f.dir.0, f.total).unwrap(), (f.s3, true));
     }
 
-    // Un en-tête de longueur absurde ne provoque ni dépassement ni lecture incontrôlée : Unknown.
+    // An absurd length header causes neither overflow nor uncontrolled read: Unknown.
     #[test]
     fn s4b3_walk_is_bounds_safe() {
         let mut d = SEGMENT_MAGIC.to_vec();
@@ -1946,7 +1946,7 @@ mod c1_selection {
         assert_eq!(walk_segment_bounds(&SEGMENT_MAGIC[..4], 0, 1 << 20), None);
     }
 
-    // ---- S4-B4 : récupération sur WAL volumineux (>= 32 segments), skip OFF/ON. Lancer en release :
+    // ---- S4-B4: recovery on a large WAL (>= 32 segments), skip OFF/ON. Run in release:
     // cargo test --release -p solid-engine-storage --features snapshot-fault-injection --lib s4b4 -- --ignored --nocapture
     #[test]
     #[ignore]
@@ -2029,8 +2029,8 @@ mod c1_selection {
         }
     }
 
-    // AN-C-WAL-03 : un dernier segment valide tronqué à moins de 8 octets est refusé sans aucune modification
-    // (la branche de réparation `valid_len < MAGIC.len()` n'est jamais atteinte : `parse_segment` ne rend jamais `torn`).
+    // AN-C-WAL-03: a valid last segment truncated to fewer than 8 bytes is refused without any modification
+    // (the repair branch `valid_len < MAGIC.len()` is never reached: `parse_segment` never returns `torn`).
     #[test]
     fn wal03_last_segment_truncated_below_magic_is_refused_untouched() {
         let f = fixture("wal03");

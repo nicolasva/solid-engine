@@ -1,5 +1,5 @@
-//! C1c-V3-B1/B2 (expérimental, hors défaut) : sélection du donneur et réveil `PressureWake`, au niveau du contrôleur.
-//! Seule l'API publique est utilisée ; l'émetteur de réveil est simulé (journal + résultat imposé).
+//! C1c-V3-B1/B2 (experimental, non-default): donor selection and `PressureWake` wake-up, at the controller level.
+//! Only the public API is used; the wake emitter is simulated (journal + imposed result).
 use solid_engine_core::capacity::{push_cost, select_donor, CapacityController, DonorView, ShardPressure, WakeResult};
 use std::sync::atomic::{AtomicU8, Ordering::SeqCst};
 use std::sync::{Arc, Mutex};
@@ -41,7 +41,7 @@ fn rig(shards: u16, multi: bool, reclaimable: &[u64]) -> Rig {
             }),
         );
     }
-    c.add_initial(1_000_000); // capacité saturée : tout Push est refusé, déficit = coût du Push
+    c.add_initial(1_000_000); // saturated capacity: every Push is refused, deficit = cost of the Push
     Rig { c, p, log, mode }
 }
 
@@ -173,7 +173,7 @@ fn b2_a_stale_wake_is_recognised_and_never_starts_anything() {
     let epoch = r.log.lock().unwrap()[0].1;
     r.c.on_wake_applied(&r.p[1], epoch);
     assert_eq!(r.c.diag().pressure_wake_stale, 0, "réveil courant");
-    // B démarre puis termine le cycle ; un ancien réveil arrive ensuite.
+    // B starts then ends the cycle; an old wake-up arrives afterwards.
     let id = r.p[1].begin(&r.c).expect("Wanted -> InFlight");
     assert!(r.p[1].inflight_cycle().is_some());
     r.c.on_wake_applied(&r.p[1], epoch);
@@ -186,7 +186,7 @@ fn b2_a_stale_wake_is_recognised_and_never_starts_anything() {
     assert!(!r.p[1].wanted() && r.p[1].inflight_cycle().is_none(), "un réveil ne démarre jamais de snapshot");
 }
 
-/// R1-A P2 : `Gone` (reactor mort) reçu alors que le cycle est InFlight ne libère rien : le jeton reste détenu.
+/// R1-A P2: `Gone` (dead reactor) received while the cycle is InFlight releases nothing: the token stays held.
 #[test]
 fn r1a_p2_gone_on_inflight_cycle_never_releases_the_ticket() {
     let r = rig(2, true, &[0, 10_000]);
@@ -201,7 +201,7 @@ fn r1a_p2_gone_on_inflight_cycle_never_releases_the_ticket() {
     assert_eq!(r.c.diag().pressure_token_released, 1, "libéré par finish seulement");
 }
 
-/// R1-A P3 : un `Gone` tardif d'un ancien cycle ne modifie pas le cycle suivant.
+/// R1-A P3: a late `Gone` from an old cycle does not modify the next cycle.
 #[test]
 fn r1a_p3_late_gone_of_an_old_cycle_does_not_touch_the_next_cycle() {
     let r = rig(2, true, &[0, 10_000]);

@@ -1,6 +1,6 @@
-//! P4-c2 / WD6 (D871, D887–D889) : compatibilité de l'état récupéré avec `max_payload_bytes`.
-//! Oracle : `StorageError::ConfigIncompatible` vs `Corrupt`, octets du répertoire avant/après un refus (aucune écriture,
-//! aucune troncature, aucune incarnation), puis récupération réussie sous une configuration compatible.
+//! P4-c2 / WD6 (D871, D887–D889): compatibility of the recovered state with `max_payload_bytes`.
+//! Oracle: `StorageError::ConfigIncompatible` vs `Corrupt`, directory bytes before/after a refusal (no write,
+//! no truncation, no incarnation), then successful recovery under a compatible configuration.
 use super::*;
 use solid_engine_core::*;
 use std::collections::BTreeMap;
@@ -24,7 +24,7 @@ impl Dir {
         Self(p)
     }
 
-    /// Nom -> octets de tous les fichiers (hors LOCK, détenu par le processus).
+    /// Name -> bytes of all files (except LOCK, held by the process).
     fn image(&self) -> BTreeMap<String, Vec<u8>> {
         fs::read_dir(&self.0)
             .unwrap()
@@ -57,7 +57,7 @@ fn expected_payload(id: u128, len: usize) -> Vec<u8> {
     req(id, len, 0).payload
 }
 
-/// Le payload attendu figure-t-il, octet pour octet, dans l'image de snapshot de l'état récupéré ?
+/// Is the expected payload present, byte for byte, in the snapshot image of the recovered state?
 fn has_payload(shard: &Shard, id: u128, len: usize) -> bool {
     let want = expected_payload(id, len);
     shard.encode_snapshot().windows(len).any(|w| w == want.as_slice())
@@ -76,7 +76,7 @@ fn is_incompat<T>(r: &std::result::Result<T, StorageError>) -> bool {
     matches!(r, Err(StorageError::ConfigIncompatible(_)))
 }
 
-/// Refus sous `small`, sans effet sur le répertoire, puis récupération et payload intact sous `big`.
+/// Refusal under `small`, with no effect on the directory, then recovery and intact payload under `big`.
 fn refuse_then_recover(d: &Dir, small: Arc<Config>, big: Arc<Config>, ids: &[(u128, usize)]) {
     let auth = solid_engine_core::incarnation::DirAuthority::acquire(&d.0).unwrap();
     let before = d.image();
@@ -127,7 +127,7 @@ fn w2_snapshot_only_and_snapshot_plus_wal_suffix() {
     }
 }
 
-/// D889 : un ancien record volumineux dont le job est terminal ne rend pas l'état final incompatible.
+/// D889: an old large record whose job is terminal does not make the final state incompatible.
 #[test]
 fn w3_terminal_big_jobs_do_not_block_compatible_recovery() {
     for how in ["ack", "cancel", "dead", "snapshot_after_ack"] {
@@ -162,7 +162,7 @@ fn w3_terminal_big_jobs_do_not_block_compatible_recovery() {
     }
 }
 
-/// Job encore réservable (Ready, Scheduled, Claimed) : refus sous petite config ; compatible sous grande.
+/// Still-reservable job (Ready, Scheduled, Claimed): refused under small config; compatible under large.
 #[test]
 fn w4_every_active_state_is_incompatible() {
     for state in ["ready", "scheduled", "claimed"] {
@@ -184,7 +184,7 @@ fn w4_every_active_state_is_incompatible() {
     }
 }
 
-/// Frontière exacte : limite == taille acceptée, limite - 1 refusée.
+/// Exact boundary: limit == accepted size, limit - 1 refused.
 #[test]
 fn w5_exact_boundary() {
     let d = Dir::new("w5");
@@ -199,8 +199,8 @@ fn w5_exact_boundary() {
     recover_shard(&d.0, 0, cfg_with(BIG + 1)).expect("limite + 1");
 }
 
-/// Q-C10 maintenu : un record réellement corrompu reste `Corrupt`, jamais `ConfigIncompatible`, et rien n'est alloué
-/// à partir d'une longueur déclarée absurde (la longueur est comparée à la borne structurelle puis aux octets présents).
+/// Q-C10 maintained: a truly corrupted record stays `Corrupt`, never `ConfigIncompatible`, and nothing is allocated
+/// from an absurd declared length (the length is compared to the structural bound, then to the bytes present).
 #[test]
 fn w6_real_corruption_stays_corrupt_and_huge_length_is_bounded() {
     for mutation in ["crc", "absurd_len", "big_valid_len_truncated"] {

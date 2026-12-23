@@ -1,10 +1,10 @@
-//! E9-H3 C2-T3 : croissance du WAL pendant un snapshot retardé (60 s par défaut), sans contrôleur de capacité.
-//! Caractérisation seule. Le retard est injecté par `SNAPSHOT_DELAY_MS` au début de la publication (avant tmp,
-//! sync_all, rename, sync_dir ; en mode worker il retient le worker, sans mode worker il retient le writer).
-//! Lancer (ignoré) : SOLID_ENGINE_SNAPSHOT_WORKER=1|0 cargo test --release -p solid-engine-server
+//! E9-H3 C2-T3: WAL growth during a delayed snapshot (60 s by default), without a capacity controller.
+//! Characterization only. The delay is injected by `SNAPSHOT_DELAY_MS` at the start of publication (before tmp,
+//! sync_all, rename, sync_dir; in worker mode it holds the worker, without worker mode it holds the writer).
+//! Run (ignored): SOLID_ENGINE_SNAPSHOT_WORKER=1|0 cargo test --release -p solid-engine-server
 //! --features snapshot-fault-injection --test c2_t3_wal_growth -- --ignored --nocapture
-//! Variables : C2T3_RATE (jobs/s, 2000), C2T3_CLIENTS (8), C2T3_DELAY_S (60), C2T3_WARM_S (10), C2T3_AFTER_S (30),
-//! C2T3_ROTATE (octets, 1048576), C2T3_SNAP (cadence, 300).
+//! Variables: C2T3_RATE (jobs/s, 2000), C2T3_CLIENTS (8), C2T3_DELAY_S (60), C2T3_WARM_S (10), C2T3_AFTER_S (30),
+//! C2T3_ROTATE (bytes, 1048576), C2T3_SNAP (cadence, 300).
 use solid_engine_core::config::{Config, Durability};
 use solid_engine_core::*;
 use solid_engine_protocol::client::Client;
@@ -29,7 +29,7 @@ fn config(root: &Path) -> Config {
     cfg.storage.durability = Durability::Strict;
     cfg.storage.data_dir = Some(root.join("data").to_string_lossy().into());
     cfg.storage.snapshot_every_records = envn("C2T3_SNAP", 300);
-    // Sans cela, les jobs Completed sont purgés après 60 s et la vérification finale les verrait absents.
+    // Without this, Completed jobs are purged after 60 s and the final check would see them missing.
     cfg.jobs.completed_retention_ms = 3_600_000;
     cfg.limits.max_jobs_per_shard = 20_000_000;
     cfg
@@ -160,7 +160,7 @@ fn c2_t3_wal_growth_under_delayed_snapshot() {
             delayed_at = Some(tsec);
             wal_at_delay = disk(&root).wal.iter().sum();
         }
-        // Les snapshots en vol conservent leur délai ; les suivants ne sont plus retardés.
+        // In-flight snapshots keep their delay; subsequent ones are no longer delayed.
         if !released && delayed_at.is_some_and(|d| tsec >= d + 3) {
             solid_engine_storage::SNAPSHOT_DELAY_MS.store(0, SeqCst);
             released = true;
@@ -223,7 +223,7 @@ fn c2_t3_wal_growth_under_delayed_snapshot() {
     }
     println!("C2T3 charge arrêtée : pushs={} ack_confirmés={} erreurs={}", ctr.pushed.load(SeqCst), confirmed.len(), ctr.errors.load(SeqCst));
 
-    // Drainage : réclamer et acquitter tout ce qui reste.
+    // Drain: claim and acknowledge everything that remains.
     let mut cl = Client::connect_tcp(addr).unwrap();
     let td = Instant::now();
     let mut drained = 0u64;
@@ -253,7 +253,7 @@ fn c2_t3_wal_growth_under_delayed_snapshot() {
     println!("C2T3 WAL après drainage : {} KiB, {} segments, {} snapshots", d.wal.iter().sum::<u64>() / 1024, d.segs.iter().sum::<u64>(), d.snaps);
     server.shutdown();
 
-    // Redémarrage : chaque ACK confirmé doit être Completed.
+    // Restart: every confirmed ACK must be Completed.
     let t = Instant::now();
     let server = Server::start(config(&root)).unwrap();
     let start_ms = t.elapsed().as_millis();

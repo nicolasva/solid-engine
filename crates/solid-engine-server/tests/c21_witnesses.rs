@@ -1,5 +1,5 @@
-//! C2.1 : témoins ciblés. Chaque fait est imprimé `C21 <témoin> <clé>=<valeur>` ; les assertions portent sur les
-//! invariants (rejets sans mutation, ordre E.3, refus de fichiers corrompus/absents). Feature `snapshot-fault-injection`.
+//! C2.1: targeted witnesses. Each fact is printed `C21 <witness> <key>=<value>`; assertions cover the
+//! invariants (rejections without mutation, E.3 order, refusal of corrupted/missing files). Feature `snapshot-fault-injection`.
 
 use solid_engine_core::config::{Config, Durability};
 use solid_engine_core::*;
@@ -108,7 +108,7 @@ fn forged(inc: u32, version: u32) -> Vec<u8> {
     b
 }
 
-/// Premier cycle durable : un job claimé (token d'incarnation >= 1), serveur arrêté proprement.
+/// First durable cycle: a claimed job (incarnation token >= 1), server stopped cleanly.
 fn seed(d: &Path, mode: Durability) -> ClaimedJob {
     let s = Server::start(cfg(d, mode)).unwrap();
     let mut c = conn(&s);
@@ -142,7 +142,7 @@ fn c21_lifecycle_and_old_reservations_durable() {
             let mut c = conn(&s);
             let inc = read_inc(&d).unwrap();
             assert!(inc >= 2);
-            // La réservation claimée avant le redémarrage est invalidée par la récupération : le job est de nouveau prêt.
+            // The reservation claimed before the restart is invalidated by recovery: the job is ready again.
             let before = state(&mut c, 7);
             let t2 = claim(&mut c);
             let r = res(&t1);
@@ -158,7 +158,7 @@ fn c21_lifecycle_and_old_reservations_durable() {
             let t2 = t2.expect("job reclaimable");
             assert_eq!(t2.fencing_token >> 32, inc as u64);
             assert_ne!((t2.reservation_id, t2.fencing_token), (t1.reservation_id, t1.fencing_token));
-            // réservation courante valide
+            // valid current reservation
             assert_eq!(code(c.call(&Request::AckJob(res(&t2))).unwrap()), "OK");
             drop(c);
             s.shutdown();
@@ -173,7 +173,7 @@ fn c21_lifecycle_and_old_reservations_durable() {
 
 #[test]
 fn c21_memory_old_reservation() {
-    // Memory : état volatil, même job_id re-poussé, même compteur de réservation ; l'ancien token doit être refusé.
+    // Memory: volatile state, same job_id re-pushed, same reservation counter; the old token must be refused.
     let mut fences = vec![];
     let mut old = None;
     for i in 0..6 {
@@ -226,7 +226,7 @@ fn c21_auto_ids_single_and_batch() {
             }
             r => panic!("{r:?}"),
         }
-        // doublon explicite légitime
+        // legitimate explicit duplicate
         assert!(!push(&mut c, pr(12345, b"e")).duplicate);
         assert!(push(&mut c, pr(12345, b"e")).duplicate);
         out("AUTO", &format!("{name}.distinct_ids"), ids.len());
@@ -238,7 +238,7 @@ fn c21_auto_ids_single_and_batch() {
 #[test]
 fn c21_incarnation_file_anomalies() {
     let mode = Durability::Balanced;
-    // absent sur état avec token d'incarnation : refus définitif, aucune recréation
+    // missing on a state with an incarnation token: definitive refusal, no recreation
     let d = dir("anom");
     seed(&d, mode);
     std::fs::remove_file(inc_path(&d)).unwrap();
@@ -246,7 +246,7 @@ fn c21_incarnation_file_anomalies() {
     out("ANOM", "missing_after_use", &e);
     assert!(e.is_some());
     assert!(!inc_path(&d).exists(), "jamais recréé silencieusement");
-    // corrompu / tronqué / version inconnue / mauvais shard / extension : refus, fichier conservé octet pour octet
+    // corrupted / truncated / unknown version / wrong shard / extension: refusal, file kept byte for byte
     let good = solid_engine_storage::incarnation::encode(0, 1).to_vec();
     let mut flipped = good.clone();
     flipped[16] ^= 0x01;
@@ -268,12 +268,12 @@ fn c21_incarnation_file_anomalies() {
         assert!(e.is_some(), "{n}: doit être refusé");
         assert_eq!(std::fs::read(inc_path(&d)).unwrap(), bytes, "{n}: fichier préservé");
     }
-    // première initialisation : répertoire vide
+    // first initialization: empty directory
     let d = dir("anom3");
     let e = start_err(&d, mode);
     assert!(e.is_none());
     assert_eq!(read_inc(&d), Some(1));
-    // migration : état non vide sans token d'incarnation et sans fichier
+    // migration: non-empty state without an incarnation token and without a file
     let d = dir("anom4");
     {
         let s = Server::start(cfg(&d, mode)).unwrap();
@@ -283,7 +283,7 @@ fn c21_incarnation_file_anomalies() {
         s.shutdown();
     }
     std::fs::remove_file(inc_path(&d)).unwrap();
-    // répertoire historique : ENGINE_GEN (postérieur à AD-5) n'existait pas non plus
+    // historical directory: ENGINE_GEN (after AD-5) did not exist either
     std::fs::remove_file(d.join("data").join("ENGINE_GEN")).unwrap();
     let e = start_err(&d, mode);
     out("ANOM", "migration_unattested", &e);
@@ -292,15 +292,15 @@ fn c21_incarnation_file_anomalies() {
     let e = start_err(&d, mode);
     std::env::remove_var("SOLID_ENGINE_INCARNATION_MIGRATE");
     out("ANOM", "migration_attested", (&e, read_inc(&d)));
-    // G3 (D1345) : l'attestation opérateur ne permet plus de migrer un état historique sans INCARNATION : refus, rien écrit.
+    // G3 (D1345): the operator attestation no longer allows migrating a historical state without INCARNATION: refusal, nothing written.
     assert!(e.is_some() && !inc_path(&d).exists());
-    // tmp résiduel : remplacé, jamais pris pour une preuve
+    // leftover tmp: replaced, never taken as proof
     let d = dir("anom5");
     seed(&d, mode);
     std::fs::write(d.join("data/shard-0/INCARNATION.tmp"), forged(99, 1)).unwrap();
     assert!(start_err(&d, mode).is_none());
     assert_eq!(read_inc(&d), Some(2));
-    // incarnation maximale
+    // maximum incarnation
     let d = dir("anom6");
     seed(&d, mode);
     write_inc_raw(&d, &forged(u32::MAX - 1, 1));
@@ -313,7 +313,7 @@ fn c21_incarnation_file_anomalies() {
 }
 
 // ---------------------------------------------------------------------------------------------------------
-// Pannes injectées et oracle d'ordre (processus fils : les variables d'environnement sont propres au fils).
+// Injected failures and order oracle (child process: environment variables are specific to the child).
 fn free_port() -> u16 {
     std::net::TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap().port()
 }
@@ -375,10 +375,10 @@ fn c21_injected_faults_close_admissions() {
                 assert!(!listened, "{k}: admissions jamais ouvertes");
                 let ok = match point {
                     "write" | "sync_file" | "rename" => after == prev,
-                    _ => after == prev || after == prev.map(|p| p + 1), // publié mais non prouvé durable
+                    _ => after == prev || after == prev.map(|p| p + 1), // published but not proven durable
                 };
                 assert!(ok, "{k}: fichier final cohérent");
-                // reprise sans faute : incarnation strictement supérieure à tout ce qui a pu être publié
+                // recovery without fault: incarnation strictly greater than anything that may have been published
                 let port = free_port();
                 let mut ch = spawn(&d, mode, port, None);
                 assert!(wait_listen(port, Duration::from_secs(10)), "{k}: reprise");
@@ -397,7 +397,7 @@ fn c21_injected_faults_close_admissions() {
 fn c21_order_oracle_admissions_after_incarnation_and_before_wal_repair() {
     let d = dir("ord");
     seed(&d, Durability::Balanced);
-    // la récupération réécrit le WAL (invalidation de la réservation claimée) : cette écriture doit suivre INCARNATION
+    // recovery rewrites the WAL (invalidation of the claimed reservation): this write must follow INCARNATION
     let last = wal_files(&d).pop().unwrap();
     let len_torn = std::fs::metadata(&last).unwrap().len();
     let prev = read_inc(&d).unwrap();

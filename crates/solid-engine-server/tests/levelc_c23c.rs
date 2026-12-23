@@ -1,7 +1,7 @@
-//! AN-C-WD-01 (A + E) : récupération locale au shard après panique du thread du shard, sans callback depuis Drop ni sous unwind.
+//! AN-C-WD-01 (A + E): shard-local recovery after a panic of the shard thread, with no callback from Drop or under unwind.
 //! `cargo test -p solid-engine-server --features levelc-fault,snapshot-fault-injection --test levelc_c23c -- --test-threads=1 --nocapture`
-//! Oracles : une réponse par requête ; compteurs CALLBACK_FROM_DROP / CALLBACK_WHILE_PANICKING / ORPHANS_LOST à zéro ;
-//! shard défaillant confiné (SHARD_PANICS = SHARD_RECOVERED = 1) ; shard sain actif ; arrêt propre.
+//! Oracles: one response per request; CALLBACK_FROM_DROP / CALLBACK_WHILE_PANICKING / ORPHANS_LOST counters at zero;
+//! failing shard contained (SHARD_PANICS = SHARD_RECOVERED = 1); healthy shard active; clean shutdown.
 use solid_engine_core::config::{Config, Durability};
 use solid_engine_core::*;
 use solid_engine_server::engine::{fault, CALLBACK_FROM_DROP, CALLBACK_WHILE_PANICKING, ORPHANS_LOST, SHARD_PANICS, SHARD_RECOVERED};
@@ -58,7 +58,7 @@ fn counters() -> [u64; 5] {
 }
 
 fn case(tag: &str, kill_writer: bool) -> bool {
-    // Double défaillance : un seul shard, pour que le writer mort et la panique frappent le même shard dans le même flush.
+    // Double failure: a single shard, so that the dead writer and the panic hit the same shard in the same flush.
     let (e, root) = start(tag, if kill_writer { 1 } else { 2 });
     let log: Log = Default::default();
     let warm: Vec<u128> = (1..=8).collect();
@@ -90,7 +90,7 @@ fn case(tag: &str, kill_writer: bool) -> bool {
     let later_ok = res(&later).iter().filter(|r| r.is_ok()).count();
     let later_refused = res(&later).iter().filter(|r| matches!(r, Err(m) if m.contains("unavailable") || m.contains("shutting down"))).count();
     let d: Vec<u64> = c1.iter().zip(c0.iter()).map(|(a, b)| a - b).collect();
-    // Une panique, une récupération ; aucun callback depuis Drop ou sous unwind ; aucune responsabilité perdue.
+    // One panic, one recovery; no callback from Drop or under unwind; no responsibility lost.
     let ok = once && clean && d == [0, 0, 0, 1, 1] && (kill_writer || later_ok > 0) && later_refused > 0 && (kill_writer || first_unknown == 0);
     println!(
         "RESULT c23c {tag} reponses_uniques={once} d[drop,unwind,perdu,panics,recup]={d:?} premier_ok={first_ok} premier_inconnu={first_unknown} \
@@ -100,13 +100,13 @@ fn case(tag: &str, kill_writer: bool) -> bool {
     ok
 }
 
-/// W-FIN-1 : panique du shard après l'envoi, writer vivant : le writer répond (preuve durable), le shard sain reste actif.
+/// W-FIN-1: shard panic after the send, writer alive: the writer responds (durable proof), the healthy shard stays active.
 #[test]
 fn w_fin_1_shard_panic_with_live_writer() {
     assert!(case("fin1", false));
 }
 
-/// W-FIN-2 : double défaillance (writer mort avant l'envoi, puis panique du shard) : `SendError` récupéré, `pending` finalisé en Unknown.
+/// W-FIN-2: double failure (writer dead before the send, then shard panic): `SendError` recovered, `pending` finalized as Unknown.
 #[test]
 fn w_fin_2_writer_dead_then_shard_panic() {
     assert!(case("fin2", true));

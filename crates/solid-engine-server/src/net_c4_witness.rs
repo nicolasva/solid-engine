@@ -1,9 +1,9 @@
-//! C2.5-c4 : témoins du porteur de sortie (chemin classique). Lecteur = `Cursor` (EOF après les requêtes), écrivain = doublure qui
-//! Les témoins qui exigent des compteurs exacts sont dans `tests/c25c_carrier_classic.rs` (processus dédié : les compteurs sont
-//! globaux). Ici : invariants unitaires du porteur (un abandon parasite d'un autre test peut faire échouer, jamais réussir à tort).
+//! C2.5-c4: witnesses of the output carrier (classic path). Reader = `Cursor` (EOF after the requests), writer = stub that
+//! Witnesses requiring exact counters are in `tests/c25c_carrier_classic.rs` (dedicated process: counters are
+//! global). Here: unit invariants of the carrier (a stray abandon from another test may cause a failure, never a false success).
 use super::*;
 
-/// Double clôture impossible : `into_frame` consomme le porteur ; seul un porteur détruit sans clôture est compté, une fois.
+/// Double closure impossible: `into_frame` consumes the carrier; only a carrier destroyed without closure is counted, once.
 #[test]
 fn c4_carrier_is_closed_once() {
     let before = OUT_ABANDONED_QUEUED.load(Ordering::SeqCst);
@@ -14,7 +14,7 @@ fn c4_carrier_is_closed_once() {
     assert_eq!(OUT_ABANDONED_QUEUED.load(Ordering::SeqCst), before + 1, "détruit sans clôture : un abandon");
 }
 
-/// Trame en attente (`Carry`) : abandonnée une fois si le writer se termine avant de l'écrire ; une trame reprise n'est pas comptée.
+/// Pending frame (`Carry`): abandoned once if the writer terminates before writing it; a resumed frame is not counted.
 #[test]
 fn c4_carry_abandon_is_recorded_once() {
     let before = OUT_ABANDONED_QUEUED.load(Ordering::SeqCst);
@@ -26,7 +26,7 @@ fn c4_carry_abandon_is_recorded_once() {
     assert_eq!(OUT_ABANDONED_QUEUED.load(Ordering::SeqCst), before + 1);
 }
 
-/// D498 : tailles (octets). Le porteur n'ajoute pas de champ : `Option<OutMsg>` utilise la niche de l'énumération.
+/// D498: sizes (bytes). The carrier adds no field: `Option<OutMsg>` uses the enum niche.
 #[test]
 fn c4_sizes() {
     println!(
@@ -42,8 +42,8 @@ fn c4_sizes() {
     assert_eq!(std::mem::size_of::<OutCarrier>(), std::mem::size_of::<OutMsg>(), "le porteur ne grossit pas le message");
 }
 
-/// D521 déterministe : canal fermé (receveur détruit) -> `push` échoue, le porteur est abandonné exactement une fois, la profondeur
-/// est restituée ; canal ouvert -> le porteur arrive intact et clôturable une seule fois. Aucun abandon sur le chemin nominal.
+/// Deterministic D521: channel closed (receiver destroyed) -> `push` fails, the carrier is abandoned exactly once, the depth
+/// is refunded; channel open -> the carrier arrives intact and can be closed only once. No abandon on the nominal path.
 #[test]
 fn c4_push_on_closed_channel_disposes_carrier_once_and_restores_depth() {
     use std::sync::atomic::AtomicUsize;
@@ -70,7 +70,7 @@ fn c4_push_on_closed_channel_disposes_carrier_once_and_restores_depth() {
     assert!(out.send(Response::Pong.to_frame(0, 2)).is_err());
     assert_eq!(OUT_ABANDONED_QUEUED.load(Ordering::SeqCst), before + 1, "canal fermé : une disposition d'abandon");
     assert_eq!(queue.depth.load(Ordering::SeqCst), 1, "profondeur restituée pour l'envoi refusé");
-    // mêmes dispositions pour des porteurs encore en file quand le receveur est détruit
+    // same dispositions for carriers still queued when the receiver is destroyed
     let (tx, rx) = std::sync::mpsc::channel::<OutCarrier>();
     let out = Out(tx, queue.clone());
     for i in 0..3 {

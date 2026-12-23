@@ -1,5 +1,5 @@
-//! camp28 (investigation, `--ignored`) : audit après SIGKILL à débit imposé, avec analyse structurée des WAL
-//! (records valides, séquences) et retard du writer échantillonné par le serveur (SOLID_ENGINE_WAL_LAG).
+//! camp28 (investigation, `--ignored`): audit after SIGKILL at an imposed rate, with structured analysis of the WALs
+//! (valid records, sequences) and writer lag sampled by the server (SOLID_ENGINE_WAL_LAG).
 //! Lancer : AUDIT_RUN_MS=30000 AUDIT_RATE=500000 cargo test --release -p solid-engine-server --test kill_audit_load -- --ignored --nocapture
 use solid_engine_core::*;
 use solid_engine_protocol::client::Client;
@@ -139,7 +139,7 @@ struct Disk {
     bytes: u64,
 }
 
-/// Analyse structurée des segments WAL : records valides jusqu'au premier invalide (CRC, longueur), par shard.
+/// Structured analysis of the WAL segments: valid records up to the first invalid one (CRC, length), per shard.
 fn read_disk(data: &Path) -> Disk {
     let mut d = Disk {
         push: vec![0; WORDS],
@@ -211,7 +211,7 @@ fn read_disk(data: &Path) -> Disk {
     d
 }
 
-/// GetJob pipeliné ; renvoie l'état de chaque id (None = absent).
+/// Pipelined GetJob; returns the state of each id (None = absent).
 fn fetch(c: &mut Client<UnixStream>, ids: &[u32]) -> Vec<Option<JobState>> {
     let mut out = Vec::with_capacity(ids.len());
     for chunk in ids.chunks(1000) {
@@ -337,7 +337,7 @@ fn run(label: &str, durability: &str, every: u64, sf: bool, delay_ms: u64, run_m
         let Response::Stats(_) = c.call(&Request::GetQueueStats { channel_id: Some(1) }).unwrap() else { panic!() };
         t1.elapsed().as_secs_f64()
     };
-    // lost = push acquitté absent après récupération, classé selon ce que le disque contenait.
+    // lost = acknowledged push absent after recovery, classified by what the disk contained.
     let (mut lost, mut lost_valid_rec, mut lost_snap_pat, mut max_tail) = (0usize, 0usize, 0usize, 0usize);
     for ids in &acked {
         let st = fetch(&mut c, ids);

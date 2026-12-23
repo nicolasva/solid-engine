@@ -1,7 +1,7 @@
-//! Niveau C — fumée de référence (C-1). Données jetables, aucune modification du chemin nominal.
-//! S1 : CRC invalide sur le dernier enregistrement d'un WAL Strict dont tous les pushes ont été confirmés.
-//! S2 : Balanced, un claim est confirmé au client alors que le fsync est retenu (octets lus sur disque).
-//! Oracle indépendant : octets du WAL relus directement, réponses reçues par le client.
+//! Level C — reference smoke test (C-1). Disposable data, no change to the nominal path.
+//! S1: invalid CRC on the last record of a Strict WAL whose pushes were all confirmed.
+//! S2: Balanced, a claim is confirmed to the client while the fsync is held back (bytes read from disk).
+//! Independent oracle: WAL bytes re-read directly, responses received by the client.
 use solid_engine_core::config::{Config, Durability};
 use solid_engine_core::*;
 use solid_engine_protocol::{read_frame, write_frame, Request, Response};
@@ -80,7 +80,7 @@ fn s1_strict_crc_flip_in_last_record_is_silently_truncated() {
     let mut b = std::fs::read(&seg).unwrap();
     let len = b.len();
     println!("S1 segment={} octets={len}", seg.display());
-    b[len - 1] ^= 0x01; // un bit du CRC du dernier enregistrement
+    b[len - 1] ^= 0x01; // one bit of the last record's CRC
     std::fs::write(&seg, &b).unwrap();
     match start(Durability::Strict, &d) {
         Err(e) => println!("S1 RESULT refus_de_demarrer erreur={e}"),
@@ -99,8 +99,8 @@ fn s1_strict_crc_flip_in_last_record_is_silently_truncated() {
     let _ = std::fs::remove_dir_all(&d);
 }
 
-// Remplace (C-2.2) l'assertion historique « claim confirmé pendant fsync retenu » (comportement AD-4 corrigé).
-// Nouvelle exigence : aucune réponse tant que le sync est retenu ; réponse après libération.
+// Replaces (C-2.2) the historical assertion "claim confirmed while fsync held back" (AD-4 behavior fixed).
+// New requirement: no response while the sync is held back; response after release.
 #[test]
 fn s2_balanced_claim_is_not_confirmed_while_fsync_is_held() {
     let d = dir("s2");

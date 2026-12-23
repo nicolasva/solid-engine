@@ -1,5 +1,5 @@
-//! Plancher de coût d'un shard : push + claim + ack appelés directement (un thread, sans WAL, canal ni réseau).
-//! Usage : cargo run --release -p solid-engine-core --example shard_floor [jobs] [fenêtre]
+//! Cost floor of a shard: push + claim + ack called directly (one thread, no WAL, channel or network).
+//! Usage: cargo run --release -p solid-engine-core --example shard_floor [jobs] [window]
 use solid_engine_core::config::Config;
 use solid_engine_core::shard::Shard;
 use solid_engine_core::{PushRequest, Reservation};

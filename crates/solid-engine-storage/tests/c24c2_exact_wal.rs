@@ -1,5 +1,5 @@
-//! C2.4-c2 / D92 : témoins ciblés du record type 8 (PushExact), du snapshot v3 et de la validation CHANNELS à la récupération.
-//! Temps contrôlé, aucune campagne générale. Témoins de logique et de persistance sur WAL de test ; pas de qualification physique.
+//! C2.4-c2 / D92: targeted witnesses of record type 8 (PushExact), of the v3 snapshot and of CHANNELS validation at recovery.
+//! Controlled time, no general campaign. Logic and persistence witnesses on a test WAL; no physical qualification.
 use solid_engine_core::channel_ref::ChannelRef;
 use solid_engine_core::config::{Config, Durability};
 use solid_engine_core::record::Record;
@@ -131,18 +131,18 @@ fn coexistence_terminal_traces_reuse_and_old_segments_purged() {
     s.push(leg(20, 5, 1), T0).unwrap();
     s.push_ref(e1, req(21, 2), T0).unwrap();
     let c = s.claim_ref(e1, 150, T0 + 1).unwrap().unwrap();
-    s.ack(tok(&c), T0 + 2).unwrap(); // trace terminale Exact retenue dans le snapshot
+    s.ack(tok(&c), T0 + 2).unwrap(); // terminal Exact trace retained in the snapshot
     flush(&mut s, &mut w);
     let blob = s.encode_snapshot();
     assert!(Shard::snapshot_blob_is_v3(&blob), "trace terminale Exact : v3");
-    w.snapshot(&blob).unwrap(); // anciens segments couverts supprimés
+    w.snapshot(&blob).unwrap(); // old covered segments deleted
     let wal_firsts = || -> Vec<String> {
         let mut v: Vec<_> = dir_bytes(&d.0).into_keys().filter(|n| n.starts_with("wal-")).collect();
         v.sort();
         v
     };
     assert!(!wal_firsts().iter().any(|n| n.contains("00000000000000000001")), "segment initial supprimé : {:?}", wal_firsts());
-    // purge de la trace, puis réutilisation du même job_id : autre channel (Legacy), puis Exact
+    // purge of the trace, then reuse of the same job_id: other channel (Legacy), then Exact
     let after = T0 + 2 + RET + 5;
     s.push(leg(21, 6, 9), after).unwrap();
     flush(&mut s, &mut w);
@@ -151,7 +151,7 @@ fn coexistence_terminal_traces_reuse_and_old_segments_purged() {
     drop(w);
     let (mut r, _) = open(&d.0, v.clone(), after + 1).unwrap();
     assert_eq!([20u128, 21].map(|i| view(&mut r, i, after + 1)), live);
-    // second snapshot après purge : plus aucune donnée Exact -> v2, et la récupération sans registre redevient possible
+    // second snapshot after purge: no more Exact data -> v2, and recovery without a registry becomes possible again
     let (mut s2, mut w2) = (r, open(&d.0, v, after + 1).unwrap().1);
     s2.set_logging(true);
     let _ = &mut w2;
@@ -168,7 +168,7 @@ fn unregistered_or_missing_registry_refuses_recovery_without_touching_data() {
     flush(&mut s, &mut w);
     drop(w);
     let before = dir_bytes(&d.0);
-    // Registre absent (aucun validateur), registre ne contenant pas l'identité, et récupération Legacy-only
+    // Registry absent (no validator), registry not containing the identity, and Legacy-only recovery
     assert!(matches!(recover_shard_at(&d.0, 0, cfg(), T0 + 1), Err(StorageError::Corrupt(_))));
     assert!(matches!(open(&d.0, set(&[]), T0 + 1), Err(StorageError::Corrupt(_))));
     assert!(matches!(open(&d.0, set(&[2]), T0 + 1), Err(StorageError::Corrupt(_))));
@@ -201,7 +201,7 @@ fn append_refuses_unregistered_exact_record_and_writes_nothing() {
     let before = dir_bytes(&d.0);
     assert!(w.append(&[bad]).is_err());
     assert_eq!(dir_bytes(&d.0), before, "aucun octet écrit");
-    // un record Legacy et un Exact valide passent
+    // a Legacy record and a valid Exact one pass
     s.push(leg(51, 1, 1), T0).unwrap();
     s.push_ref(ChannelRef::exact(1).unwrap(), req(52, 1), T0).unwrap();
     flush(&mut s, &mut w);
@@ -223,7 +223,7 @@ fn real_registry_publishes_and_validates_across_reopen() {
     flush(&mut s, &mut w);
     drop(w);
     drop(reg);
-    // réouverture : le registre est relu depuis CHANNELS, jamais reconstruit
+    // reopening: the registry is re-read from CHANNELS, never rebuilt
     let reg2 = Arc::new(ChannelRegistry::open(&lock, &d.0, 1, 100).unwrap());
     assert_eq!(reg2.lookup("billing"), Some(r));
     let v2: ExactValidator = Arc::new(move |c| reg2.is_published(c));
@@ -231,9 +231,9 @@ fn real_registry_publishes_and_validates_across_reopen() {
     assert_eq!(s2.get_ref(60, T0 + 1).unwrap().channel, r);
 }
 
-/// Générateur du banc D89 (ignoré par défaut) : écrit un répertoire de données réel contenant des données Exact.
-/// `C2_D89_OUT=<dir> C2_D89_MODE=wal|snap`. `wal` : marqueur META, CHANNELS et records type 8 dans le WAL. `snap` : en plus, snapshot v3,
-/// anciens segments supprimés, puis suffixe WAL.
+/// D89 bench generator (ignored by default): writes a real data directory containing Exact data.
+/// `C2_D89_OUT=<dir> C2_D89_MODE=wal|snap`. `wal`: META marker, CHANNELS and type 8 records in the WAL. `snap`: additionally, v3 snapshot,
+/// old segments deleted, then WAL suffix.
 #[test]
 #[ignore]
 fn d89_generate_data_dir() {

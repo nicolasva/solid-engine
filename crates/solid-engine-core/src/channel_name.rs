@@ -1,9 +1,9 @@
-//! C2.4-c1 / D49, D61 : validation normative du nom exact d'un channel.
+//! C2.4-c1 / D49, D61: normative validation of a channel's exact name.
 //!
-//! UTF-8 valide (garanti par `&str`), 1 à 255 octets, sensible à la casse, **aucune normalisation**, refus des catégories
-//! générales Unicode **Cc, Cf, Zl, Zp** d'après Unicode **16.0.0** (table figée dans `channel_name_data.rs`, générée depuis
-//! `UnicodeData.txt` dont le SHA256 est consigné). La version ne change jamais avec une dépendance. À appeler à la création ou à la
-//! résolution initiale uniquement, jamais par opération sur une identité résolue.
+//! Valid UTF-8 (guaranteed by `&str`), 1 to 255 bytes, case-sensitive, **no normalization**, rejection of the Unicode general
+//! categories **Cc, Cf, Zl, Zp** per Unicode **16.0.0** (table frozen in `channel_name_data.rs`, generated from
+//! `UnicodeData.txt` whose SHA256 is recorded). The version never changes with a dependency. To be called at creation or initial
+//! resolution only, never per operation on a resolved identity.
 
 use crate::channel_name_data::FORBIDDEN;
 
@@ -49,7 +49,7 @@ pub fn validate_channel_name(name: &str) -> Result<(), NameError> {
     Ok(())
 }
 
-/// Représentation sûre pour un journal : tout caractère non ASCII imprimable est échappé en `\u{…}`.
+/// Safe representation for a log: every non-printable-ASCII character is escaped as `\u{…}`.
 pub fn escape_for_log(name: &str) -> String {
     let mut s = String::new();
     for c in name.chars() {
@@ -93,7 +93,7 @@ mod tests {
         for n in ["q222", "q270", "Q222", "é", "e\u{301}", "日本語", "a b", " lead", "\u{1F600}", "\u{E000}", "\u{A0}", "\u{2000}", "\u{FFFF}"] {
             assert_eq!(validate_channel_name(n), Ok(()), "{n:?}");
         }
-        // aucune normalisation : NFC et NFD sont deux noms distincts, tous deux valides
+        // no normalization: NFC and NFD are two distinct names, both valid
         assert_ne!("é", "e\u{301}");
     }
 
@@ -103,9 +103,9 @@ mod tests {
         for (n, cp) in [("a\u{0}b", 0), ("a\nb", 10), ("a\u{7F}", 0x7F), ("a\u{85}", 0x85), ("a\u{AD}", 0xAD), ("a\u{200B}", 0x200B), ("a\u{200D}", 0x200D), ("a\u{2028}", 0x2028), ("a\u{2029}", 0x2029), ("\u{FEFF}a", 0xFEFF), ("a\u{E0001}", 0xE0001)] {
             assert!(matches!(validate_channel_name(n), Err(NameError::Forbidden { code_point, .. }) if code_point == cp), "{n:?}");
         }
-        // bornes des plages : juste avant et juste après sont valides
+        // range bounds: just before and just after are valid
         for n in ["\u{20}", "\u{A0}", "\u{AE}", "\u{2027}", "\u{202F}", "\u{205F}", "\u{2065}", "\u{E0000}", "\u{E0080}"] {
-            // U+2065 est non assigné (Cn) : autorisé
+            // U+2065 is unassigned (Cn): allowed
             assert_eq!(validate_channel_name(n), Ok(()), "{n:?}");
         }
     }
@@ -114,7 +114,7 @@ mod tests {
     fn length_limits_in_bytes() {
         assert_eq!(validate_channel_name(&"a".repeat(255)), Ok(()));
         assert_eq!(validate_channel_name(&"a".repeat(256)), Err(NameError::TooLong { len: 256 }));
-        // 127 x "é" (2 octets) = 254 octets ; 128 = 256
+        // 127 x "é" (2 bytes) = 254 bytes; 128 = 256
         assert_eq!(validate_channel_name(&"é".repeat(127)), Ok(()));
         assert_eq!(validate_channel_name(&"é".repeat(128)), Err(NameError::TooLong { len: 256 }));
         assert_eq!(validate_channel_name(&format!("{}日", "a".repeat(252))), Ok(()));

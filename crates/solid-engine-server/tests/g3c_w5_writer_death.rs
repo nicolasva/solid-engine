@@ -1,8 +1,8 @@
-//! G3-c W5 / T1 : composition « writer mort + réponse tardive », via TCP réel, SPSC activé (lanes prouvées par les événements
-//! d'étape). Strict (profondeur de lane 6) et Balanced. Pour chaque requête : exactement une réponse ; aucun faux succès (tout
-//! succès Claim a son enregistrement WAL exact) ; Known jamais muté ; aucune double finalisation ; AD4 (silence avant la preuve)
-//! et AD5 (réservations périmées après redémarrage). Contrôle positif : la faute est consommée, la réponse Known arrive après
-//! la libération du fsync (donc après la mort du writer, qui panique juste après le sync réussi).
+//! G3-c W5 / T1: "dead writer + late response" composition, via real TCP, SPSC enabled (lanes proven by the step
+//! events). Strict (lane depth 6) and Balanced. For each request: exactly one response; no false success (every
+//! Claim success has its exact WAL record); Known never mutated; no double finalization; AD4 (silence before the proof)
+//! and AD5 (stale reservations after restart). Positive control: the fault is consumed, the Known response arrives after
+//! the fsync is released (hence after the writer's death, which panics right after the successful sync).
 mod g3b2_tcp_common;
 use g3b2_tcp_common as c;
 use solid_engine_core::config::Durability;
@@ -76,18 +76,18 @@ fn stop(server: solid_engine_server::Server) -> bool {
 
 #[derive(Clone, Copy, PartialEq, Debug)]
 enum Death {
-    /// Le writer panique juste après un sync réussi (preuve durable acquise, réponse non libérée).
+    /// The writer panics right after a successful sync (durable proof acquired, response not released).
     AfterSyncOk,
-    /// Le writer panique dans sync, avant tout effet (aucune preuve).
+    /// The writer panics in sync, before any effect (no proof).
     SyncBefore,
 }
 
-/// `pipelined` requêtes de claim supplémentaires émises pendant la retenue du fsync (lots suivants dans le canal du writer).
+/// `pipelined` additional claim requests sent while the fsync is held (following batches in the writer channel).
 fn scenario(mode: Durability, death: Death, pipelined: u64) -> Vec<String> {
     let mut violations = Vec::new();
     let tag = format!("{mode:?}_{death:?}").to_lowercase();
-    // « Profondeur 6 » (audit T1) interprétée comme 6 requêtes en vol : 1 retenue au fsync + 5 pipelinées. Les slots de lane ne
-    // sont pas modifiables à 6 (valeurs autorisées 256/512/1024, capacity.rs) : la lane reste à sa taille par défaut.
+    // "Depth 6" (audit T1) interpreted as 6 requests in flight: 1 held at the fsync + 5 pipelined. The lane slots
+    // cannot be set to 6 (allowed values 256/512/1024, capacity.rs): the lane stays at its default size.
     std::env::remove_var("SOLID_ENGINE_SPSC_SLOTS");
     let d = dir(&tag);
     levelc::reset();
@@ -109,7 +109,7 @@ fn scenario(mode: Durability, death: Death, pipelined: u64) -> Vec<String> {
     HOLD_SYNC.store(1, SeqCst);
     let t_victim = cn.send(2, &claim());
     wait_blocked();
-    // AD4 : aucune réponse avant la libération du fsync du shard 0.
+    // AD4: no response before the fsync of shard 0 is released.
     if cn.recv(SILENCE).is_some() {
         violations.push(format!("{tag}: réponse reçue avant la libération du fsync (AD4)"));
     }
@@ -121,7 +121,7 @@ fn scenario(mode: Durability, death: Death, pipelined: u64) -> Vec<String> {
     let t_rel = h::tick();
     HOLD_SYNC.store(0, SeqCst);
 
-    // Une et une seule réponse par requête ; Known jamais muté.
+    // One and only one response per request; Known never mutated.
     let mut first: HashMap<u64, (Response, u64)> = HashMap::new();
     let mut dup = 0usize;
     let deadline = Instant::now() + Duration::from_secs(12);
@@ -155,7 +155,7 @@ fn scenario(mode: Durability, death: Death, pipelined: u64) -> Vec<String> {
             Some((Response::Claim(Some(j)), t)) => {
                 known.push(j.clone());
                 summary.push(format!("rid{rid}=Known(job={},fencing={})@{t}", j.job_id, j.fencing_token));
-                // Les événements d'étape d'un Claim sont indexés par (genre, channel) : seule la victime rid2 est non ambiguë.
+                // The step events of a Claim are indexed by (kind, channel): only the victim rid2 is unambiguous.
                 if rid == 2 {
                     let (auth, app) = (ev(c::K_CLAIM, CH as u128, t_victim, c::STAGE_AUTH), ev(c::K_CLAIM, CH as u128, t_victim, c::STAGE_APPLY));
                     if let (Some(a), Some(p)) = (auth.first(), app.first()) {
@@ -175,7 +175,7 @@ fn scenario(mode: Durability, death: Death, pipelined: u64) -> Vec<String> {
             None => summary.push(format!("rid{rid}=Silence")),
         }
     }
-    // Attendus par mode de mort.
+    // Expectations per death mode.
     match death {
         Death::AfterSyncOk => {
             if !matches!(first.get(&2), Some((Response::Claim(Some(_)), _))) {
@@ -191,14 +191,14 @@ fn scenario(mode: Durability, death: Death, pipelined: u64) -> Vec<String> {
             }
         }
     }
-    // Aucun faux succès : chaque Known a son enregistrement WAL exact (relecture binaire des segments).
+    // No false success: every Known has its exact WAL record (binary re-read of the segments).
     for j in &known {
         let n = wal_has_claim(&d, j);
         if n != 1 {
             violations.push(format!("{tag}: Known job={} : enregistrement WAL exact présent dans {n} segment(s) (attendu 1)", j.job_id));
         }
     }
-    // Admissions refusées après la mort sur le shard 0 ; shard 1 sain (isolation).
+    // Admissions refused after the death on shard 0; shard 1 healthy (isolation).
     let (late0, _, _) = cn.call(900, &Request::PushJob(c::pr(9000, CH, &k0)));
     if !is_err(&late0) {
         violations.push(format!("{tag}: admission acceptée sur le shard 0 après la mort du writer : {late0:?}"));
@@ -221,7 +221,7 @@ fn scenario(mode: Durability, death: Death, pipelined: u64) -> Vec<String> {
         violations.push(format!("{tag}: aucune publication par lane observée (SPSC non emprunté : anomalie de témoin)"));
     }
 
-    // AD5 : après redémarrage, les anciennes réservations ne mutent rien ; état relu.
+    // AD5: after restart, old reservations mutate nothing; state re-read.
     let server = c::start(2, mode, Some(&d));
     let mut cn = c::Conn::new(&server);
     for j in &known {
@@ -242,7 +242,7 @@ fn scenario(mode: Durability, death: Death, pipelined: u64) -> Vec<String> {
             violations.push(format!("{tag}: l'ancienne réservation du job {} a muté l'état (AD5)", j.job_id));
         }
     }
-    // Restitution : aucun job ne reste verrouillé par une réservation inconnue ; tout job non Known est de nouveau réclamable.
+    // Restitution: no job remains locked by an unknown reservation; every non-Known job is claimable again.
     let mut reclaimable = 0;
     for _ in 0..total {
         if let Response::Claim(Some(j2)) = cn.call(1100 + reclaimable, &claim()).0 {

@@ -1,5 +1,5 @@
-//! C2.4-c2 / F-R2 (D109) : témoin de persistance réelle. WAL sur disque, `sync`, réouverture via `recover_shard_at` avec un temps contrôlé
-//! (jamais l'horloge système). Ce n'est pas une qualification physique du stockage.
+//! C2.4-c2 / F-R2 (D109) : real persistence witness. On-disk WAL, `sync`, reopen via `recover_shard_at` with a controlled time
+//! (never the system clock). This is not a physical qualification of the storage.
 use solid_engine_core::config::{Config, Durability};
 use solid_engine_core::record::Record;
 use solid_engine_core::*;
@@ -39,7 +39,7 @@ fn flush(wal: &mut Wal, recs: Vec<Record>) {
     }
 }
 
-/// A (canal `ch_a`) terminé, trace purgée, horloge reculée sous `purge_at`, B (canal `ch_b`) créé et journalisé, puis réouverture.
+/// A (channel `ch_a`) finished, trace purged, clock moved back below `purge_at`, B (channel `ch_b`) created and journaled, then reopen.
 fn scenario(ch_a: u16, ch_b: u16, tag: &str) {
     let dir = Dir(std::env::temp_dir().join(format!("se-fr2-reopen-{tag}-{}", std::process::id())));
     let _ = std::fs::remove_dir_all(&dir.0);
@@ -52,9 +52,9 @@ fn scenario(ch_a: u16, ch_b: u16, tag: &str) {
     let c = s.claim(ch_a, 150, T0 + 1).unwrap().unwrap();
     s.ack(Reservation { job_id: c.job_id, reservation_id: c.reservation_id, fencing_token: c.fencing_token }, T0 + 10).unwrap();
     let purge_at = T0 + 10 + RET;
-    s.tick(purge_at + 5); // purge vivante de la trace de A
+    s.tick(purge_at + 5); // live purge of A's trace
     assert!(s.get(X, purge_at + 5).is_err(), "trace purgée");
-    // Recul de l'horloge murale sous `purge_at`.
+    // Wall clock moved back below `purge_at`.
     let back = T0 + 20;
     let b = s.push(req(ch_b, 2), back).unwrap();
     assert!(!b.duplicate);
@@ -62,7 +62,7 @@ fn scenario(ch_a: u16, ch_b: u16, tag: &str) {
     let live_b = s.get(X, purge_at + 5).unwrap();
     drop(wal);
 
-    // Réouverture, horloge toujours reculée puis avancée : même identité et même contenu, sans erreur de rejeu.
+    // Reopen, clock still moved back and then advanced: same identity and same content, no replay error.
     for now in [back, purge_at, purge_at + 1000] {
         let (mut r, _w) = recover_shard_at(&dir.0, 0, cfg(), now).expect("le rejeu accepte la création datée par la borne");
         r.set_incarnation(1);

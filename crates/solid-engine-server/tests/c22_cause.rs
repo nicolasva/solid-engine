@@ -1,7 +1,7 @@
-//! C2.2 B1 : cause du gain ClaimBatch. Compilable à l'identique sur C2.1 et C2.2.
-//! Mesure, pendant la seule phase de réservation : appels, jobs, taille effective des lots, records WAL, messages WAL,
-//! fsync (SOLID_ENGINE_DISPATCH_TRACE=1 requis), allocations et octets alloués (allocateur compteur du processus).
-//! Variables : AB_MODE (balanced), AB_SHARDS (4), AB_CLIENTS (8), AB_JOBS (100000).
+//! C2.2 B1: cause of the ClaimBatch gain. Compiles identically on C2.1 and C2.2.
+//! Measures, during the reservation phase only: calls, jobs, effective batch size, WAL records, WAL messages,
+//! fsync (requires SOLID_ENGINE_DISPATCH_TRACE=1), allocations and allocated bytes (process-wide counting allocator).
+//! Variables: AB_MODE (balanced), AB_SHARDS (4), AB_CLIENTS (8), AB_JOBS (100000).
 use solid_engine_core::config::{Config, Durability};
 use solid_engine_core::*;
 use solid_engine_protocol::client::Client;

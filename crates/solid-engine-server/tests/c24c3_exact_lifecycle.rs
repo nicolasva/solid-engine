@@ -1,5 +1,5 @@
-//! C2.4-c3-f : cycle de vie Exact. Ack/AckBatch/Nack/Extend réutilisent les opérations historiques (identité complète de
-//! réservation, sans channel) ; Get/Cancel/Stats Exact sont bornés au périmètre `(channel, job_id)`.
+//! C2.4-c3-f: Exact lifecycle. Ack/AckBatch/Nack/Extend reuse the historical operations (full reservation
+//! identity, without channel); Exact Get/Cancel/Stats are bounded to the `(channel, job_id)` scope.
 use solid_engine_core::channel_ref::ChannelRef;
 use solid_engine_core::config::{Config, Durability};
 use solid_engine_core::*;
@@ -19,7 +19,7 @@ fn req(id: u128, key: &[u8]) -> PushRequest {
 fn res(j: &ClaimedJob) -> Reservation {
     Reservation { job_id: j.job_id, reservation_id: j.reservation_id, fencing_token: j.fencing_token }
 }
-/// Deux clés de partition qui placent le channel sur deux shards différents.
+/// Two partition keys that place the channel on two different shards.
 fn two_keys(ch: ChannelRef, shards: usize) -> (Vec<u8>, Vec<u8>) {
     let a = b"k0".to_vec();
     for i in 1..200u32 {
@@ -42,7 +42,7 @@ fn get_and_cancel_are_scoped_to_the_exact_channel() {
     assert_eq!(e.get_ref(b, 5).unwrap_err().code, ErrorCode::NotFound, "le job d'un autre channel n'est jamais retourné");
     assert_eq!(e.cancel_ref(b, 5).unwrap_err().code, ErrorCode::NotFound);
     assert_eq!(e.get_ref(a, 5).unwrap().state, JobState::Ready, "aucune mutation par le mauvais channel");
-    // l'API Legacy n'atteint pas un job Exact (erreur explicite, jamais le job, jamais une mutation)
+    // the Legacy API does not reach an Exact job (explicit error, never the job, never a mutation)
     assert!(e.get(5).is_err());
     assert!(e.cancel(5).is_err());
     assert_eq!(e.get_ref(a, 5).unwrap().state, JobState::Ready);
@@ -62,7 +62,7 @@ fn same_job_id_in_the_same_exact_channel_on_two_shards_is_ambiguous_and_never_mu
     let a = e.resolve_channel("a", true).unwrap();
     let (k1, k2) = two_keys(a, 4);
     e.push_ref(a, req(9, &k1)).unwrap();
-    e.push_ref(a, req(9, &k2)).unwrap(); // l'unicité est locale au shard (D165/D195)
+    e.push_ref(a, req(9, &k2)).unwrap(); // uniqueness is local to the shard (D165/D195)
     for err in [e.get_ref(a, 9).unwrap_err(), e.cancel_ref(a, 9).unwrap_err()] {
         assert!(err.message.starts_with("ambiguous:"), "{err:?}");
         assert_ne!(err.code, ErrorCode::NotFound);
@@ -77,7 +77,7 @@ fn same_job_id_in_two_exact_channels_is_resolved_by_scope() {
     let a = e.resolve_channel("a", true).unwrap();
     let b = e.resolve_channel("b", true).unwrap();
     let (ka, _) = two_keys(a, 4);
-    // même id, placé sur deux shards différents si possible ; le périmètre de channel lève l'ambiguïté
+    // same id, placed on two different shards if possible; the channel scope removes the ambiguity
     let kb = (0..300u32).map(|i| format!("z{i}").into_bytes()).find(|k| shard_for_ref(b, k, 4) != shard_for_ref(a, &ka, 4)).unwrap();
     e.push_ref(a, req(7, &ka)).unwrap();
     e.push_ref(b, req(7, &kb)).unwrap();
@@ -120,13 +120,13 @@ fn reservation_operations_are_channel_independent_and_reject_stale_or_forged_ide
     let ex = e.try_claim_many_ref(a, 60_000, 10, BIG).unwrap();
     let lc = e.try_claim_many_ref(lg, 60_000, 10, BIG).unwrap();
     assert_eq!((ex.len(), lc.len()), (4, 4));
-    // Extend valide ; jeton d'un autre job (fencing seul) refusé
+    // valid Extend; token of another job (fencing alone) refused
     assert!(e.extend_lease(res(&ex[0]), 120_000).is_ok());
     let forged = Reservation { job_id: ex[1].job_id, reservation_id: ex[1].reservation_id, fencing_token: ex[0].fencing_token };
     assert!(e.extend_lease(forged, 1000).is_err());
     let wrong_job = Reservation { job_id: ex[2].job_id, reservation_id: ex[1].reservation_id, fencing_token: ex[1].fencing_token };
     assert!(e.ack(wrong_job).is_err(), "job_id et reservation_id doivent désigner la même réservation");
-    // Nack Retry : le job redevient réclamable par son channel Exact uniquement, avec une nouvelle réservation
+    // Nack Retry: the job becomes claimable again by its Exact channel only, with a new reservation
     e.nack(res(&ex[0]), NackKind::Retry { delay_ms: Some(0) }).unwrap();
     let again = e.try_claim_many_within(1, 60_000, 10, BIG).unwrap();
     assert!(again.iter().all(|j| j.job_id > 100), "Legacy ne récupère jamais un job Exact");
@@ -137,7 +137,7 @@ fn reservation_operations_are_channel_independent_and_reject_stale_or_forged_ide
     assert!(e.extend_lease(res(&ex[0]), 1000).is_err());
     assert!(e.nack(res(&ex[0]), NackKind::Fail).is_err());
     assert_eq!(e.get_ref(a, ex[0].job_id).unwrap().state, JobState::Claimed, "aucune mutation par la réservation obsolète");
-    // AckBatch mixte Legacy/Exact avec une réservation obsolète : résultats individuels
+    // mixed Legacy/Exact AckBatch with a stale reservation: individual results
     let out = e.ack_many(vec![res(&ex[1]), res(&lc[0]), res(&ex[0]), res(&re[0])]);
     assert!(out[0].is_none() && out[1].is_none() && out[3].is_none());
     assert!(out[2].is_some(), "l'élément obsolète est refusé sans bloquer les autres");

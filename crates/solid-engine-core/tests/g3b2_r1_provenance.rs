@@ -1,5 +1,5 @@
-//! G3-b2-R1 (D1290) : témoins WI-P10, WI-P11, WI-P12 (partiel), WI-P13, WI-P14. Préparés, NON EXÉCUTÉS à ce stade.
-//! Chaque cas distingue un refus à l'exécution d'une précondition non atteinte (les `expect` de préparation).
+//! G3-b2-R1 (D1290): witnesses WI-P10, WI-P11, WI-P12 (partial), WI-P13, WI-P14. Prepared, NOT EXECUTED at this stage.
+//! Each case distinguishes a runtime refusal from an unmet precondition (the setup `expect`s).
 use solid_engine_core::config::{Config, Durability};
 use solid_engine_core::incarnation::file::{bind_recovery, establish};
 use solid_engine_core::incarnation::{DirAuthority, GrantError};
@@ -42,7 +42,7 @@ fn req(id: u128) -> PushRequest {
     PushRequest { job_id: id, channel_id: 1, priority: 0, max_attempts: 3, delay_ms: 0, partition_key: vec![], payload: vec![1] }
 }
 
-/// WI-P10 : grant légitime d'un stockage A, même numéro de shard, présenté au shard d'un stockage B.
+/// WI-P10: legitimate grant of storage A, same shard number, presented to the shard of storage B.
 #[test]
 fn wi_p10_grant_from_foreign_storage_is_refused() {
     let (a, b) = (Root::new("p10a"), Root::new("p10b"));
@@ -50,16 +50,16 @@ fn wi_p10_grant_from_foreign_storage_is_refused() {
     let shard_a = bound_shard(&auth_a, &a.shard_dir());
     let mut shard_b = bound_shard(&auth_b, &b.shard_dir());
     let (grant_a, _) = establish(&auth_a, &a.shard_dir(), &shard_a).expect("précondition : établissement légitime de A");
-    // Les deux shards sont vides : NotAboveState serait satisfait ; seule la provenance doit refuser.
+    // Both shards are empty: NotAboveState would be satisfied; only provenance must refuse.
     assert!(grant_a.incarnation() > shard_b.max_fence_incarnation(), "précondition : NotAboveState satisfait");
     assert_eq!(shard_b.establish_incarnation(grant_a), Err(GrantError::ForeignShardInstance));
     assert_eq!(shard_b.incarnation(), 0);
-    // L'autorité A ne peut ni établir pour le shard lié à B, ni écrire dans le répertoire de B.
+    // Authority A can neither establish for the shard bound to B, nor write into B's directory.
     assert!(establish(&auth_a, &b.shard_dir(), &shard_b).is_err());
     assert!(establish(&auth_b, &a.shard_dir(), &shard_b).is_err());
 }
 
-/// WI-P10 (variante) : même objet Shard, autorité différente de celle de sa récupération.
+/// WI-P10 (variant): same Shard object, authority different from that of its recovery.
 #[test]
 fn wi_p10b_grant_from_other_authority_for_same_shard_object_is_refused() {
     let (a, b) = (Root::new("p10ba"), Root::new("p10bb"));
@@ -69,7 +69,7 @@ fn wi_p10b_grant_from_other_authority_for_same_shard_object_is_refused() {
     assert!(format!("{err:?}").contains("non lié"), "{err:?}");
 }
 
-/// WI-P11 : Shard fabriqué vide (non lié) ou état minoré face à un répertoire qui contient de l'état.
+/// WI-P11: Shard fabricated empty (unbound) or understated state facing a directory that contains state.
 #[test]
 fn wi_p11_artificially_minored_evidence_is_refused() {
     let r = Root::new("p11");
@@ -77,14 +77,14 @@ fn wi_p11_artificially_minored_evidence_is_refused() {
     std::fs::write(r.shard_dir().join("wal-00000000000000000001.log"), [0u8; 64]).unwrap();
     let unbound = Shard::new(0, durable_cfg());
     assert!(establish(&auth, &r.shard_dir(), &unbound).is_err(), "shard non lié refusé");
-    // Lié mais vide, INCARNATION absent, répertoire non vide : refus (migration non attestée). Précondition : variable absente.
+    // Bound but empty, INCARNATION absent, non-empty directory: refusal (unattested migration). Precondition: variable absent.
     assert!(std::env::var("SOLID_ENGINE_INCARNATION_MIGRATE").is_err(), "précondition : migration non attestée");
     let bound = bound_shard(&auth, &r.shard_dir());
     assert!(establish(&auth, &r.shard_dir(), &bound).is_err(), "had_state observé dans le répertoire, non fourni");
     assert!(!r.shard_dir().join("INCARNATION").exists(), "aucun fichier écrit en cas de refus");
 }
 
-/// WI-P12 (partiel, cœur) : l'exclusivité dure tant que l'autorité vit ; le grant ne la prolonge pas.
+/// WI-P12 (partial, core): exclusivity lasts as long as the authority lives; the grant does not extend it.
 #[test]
 fn wi_p12_authority_holds_exclusivity_until_dropped() {
     let r = Root::new("p12");
@@ -98,7 +98,7 @@ fn wi_p12_authority_holds_exclusivity_until_dropped() {
     DirAuthority::acquire(&r.0).expect("verrou libéré après la dernière référence");
 }
 
-/// WI-P13 : alias (lien symbolique, `..`) et rattachement au contexte.
+/// WI-P13: aliases (symbolic link, `..`) and attachment to the context.
 #[cfg(unix)]
 #[test]
 fn wi_p13_directory_aliases_are_resolved_not_compared_lexically() {
@@ -106,23 +106,23 @@ fn wi_p13_directory_aliases_are_resolved_not_compared_lexically() {
     let auth = DirAuthority::acquire(&a.0).unwrap();
     std::os::unix::fs::symlink(a.shard_dir(), a.0.join("alias")).unwrap();
     std::os::unix::fs::symlink(b.shard_dir(), a.0.join("escape")).unwrap();
-    // Alias légitime : même répertoire canonique, établissement dans shard-0.
+    // Legitimate alias: same canonical directory, establishment in shard-0.
     let mut s = Shard::new(0, durable_cfg());
     bind_recovery(&auth, &a.0.join("alias"), &mut s).expect("alias vers un enfant direct de la racine");
     let dotted = a.0.join("shard-0").join("..").join("shard-0");
     let (g, _) = establish(&auth, &dotted, &s).expect("composant parent résolu");
     assert!(a.shard_dir().join("INCARNATION").exists());
     s.establish_incarnation(g).unwrap();
-    // Évasion par lien symbolique vers un autre stockage : refus, malgré un préfixe lexical sous la racine.
+    // Escape via symbolic link to another storage: refusal, despite a lexical prefix under the root.
     let mut t = Shard::new(0, durable_cfg());
     assert!(bind_recovery(&auth, &a.0.join("escape"), &mut t).is_err());
     assert!(!b.shard_dir().join("INCARNATION").exists());
-    // Racine elle-même ou petit-enfant : seul le niveau racine / enfant direct est admis.
+    // Root itself or grandchild: only the root level / direct child is admitted.
     std::fs::create_dir_all(a.shard_dir().join("deep")).unwrap();
     assert!(bind_recovery(&auth, &a.shard_dir().join("deep"), &mut Shard::new(0, durable_cfg())).is_err());
 }
 
-/// WI-P14 : aucune mutation métier externe avant établissement (durable) ; contrôle Memory.
+/// WI-P14: no external business mutation before (durable) establishment; Memory control.
 #[test]
 fn wi_p14_business_mutations_refused_before_establishment() {
     let mut s = Shard::new(0, durable_cfg());
@@ -135,7 +135,7 @@ fn wi_p14_business_mutations_refused_before_establishment() {
     refused(s.extend_lease(res, 100, 10).unwrap_err());
     refused(s.cancel(1, 10).unwrap_err());
     assert!(s.is_empty(), "aucune mutation");
-    // Contrôle : Memory reste opérationnel sans grant durable.
+    // Control: Memory stays operational without a durable grant.
     let mut m = Shard::new(0, Arc::new(Config::default()));
     m.push(req(1), 10).unwrap();
     m.cancel(1, 11).unwrap();

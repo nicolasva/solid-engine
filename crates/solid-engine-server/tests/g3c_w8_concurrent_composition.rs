@@ -1,7 +1,7 @@
-//! G3-c / W8 (D1593, D1622, T3) : composition concurrente du canal intégré (réacteurs -> lanes SPSC -> shards) sur de vraies connexions TCP.
-//! Complète, sans les répéter, d1390/d1463 (saturation), d1391/d1465 (extinction) de `g3b2_r1_tcp_spsc_safety` et les campagnes Loom de la primitive.
-//! Propriétés : publication, consommation, application, autorisation, causalité D2 par connexion, conservation des jobs sous concurrence,
-//! absence de double réservation, bornes (journal sans dépassement, FULL = 0 sous charge nominale), extinction propre.
+//! G3-c / W8 (D1593, D1622, T3): concurrent composition of the integrated channel (reactors -> SPSC lanes -> shards) over real TCP connections.
+//! Complements, without repeating, d1390/d1463 (saturation), d1391/d1465 (shutdown) of `g3b2_r1_tcp_spsc_safety` and the Loom campaigns of the primitive.
+//! Properties: publication, consumption, application, authorization, per-connection D2 causality, job conservation under concurrency,
+//! no double reservation, bounds (journal without overflow, FULL = 0 under nominal load), clean shutdown.
 #![cfg(target_os = "linux")]
 mod g3b2_tcp_common;
 use g3b2_tcp_common as c;
@@ -66,7 +66,7 @@ fn run(mode: Durability) -> Vec<String> {
                             o.push_recv.insert(job_id(p, rid as u128 - 100), t);
                             accepted_n.fetch_add(1, SeqCst);
                         }
-                        // Refus de saturation de lane : légitime (d1390/d1463) ; la propriété vérifiée est « refusé => jamais publié ».
+                        // Lane saturation refusal: legitimate (d1390/d1463); the verified property is "refused => never published".
                         Some((rid, Response::Error(e), _)) if e.code == ErrorCode::Overloaded => o.refused.push(job_id(p, rid as u128 - 100)),
                         other => o.bad.push(format!("conn{p}: réponse Push inattendue {other:?}")),
                     }
@@ -159,7 +159,7 @@ fn run(mode: Durability) -> Vec<String> {
             if !(ts < pubs && pubs < app[0].seq && app[0].seq < aut[0].seq && aut[0].seq < tr) {
                 v.push(format!("{tag}: push {id} ordre envoi<publication<application<autorisation<réception violé ({ts},{pubs},{},{},{tr})", app[0].seq, aut[0].seq));
             }
-            // D2 : même connexion, même clé donc même shard et même lane ; l'application suit l'ordre d'envoi.
+            // D2: same connection, same key hence same shard and same lane; application follows send order.
             if app[0].seq <= last {
                 v.push(format!("{tag}: conn{p} causalité D2 violée à i={i} (application {} <= {last})", app[0].seq));
             }
@@ -190,14 +190,14 @@ fn run(mode: Durability) -> Vec<String> {
         if !(ts < app[0].seq && app[0].seq < aut[0].seq && aut[0].seq < tr) {
             v.push(format!("{tag}: ack {id} ordre envoi<application<autorisation<réception violé"));
         }
-        // Causalité entre commandes : le claim (réponse reçue à t_cl) suit l'application du push ; l'ack suit le claim.
+        // Causality between commands: the claim (response received at t_cl) follows the push application; the ack follows the claim.
         match push_apply.get(id) {
             Some(&pa) if pa < *t_cl && *t_cl < ts => {}
             other => v.push(format!("{tag}: job {id} causalité push<claim<ack violée (push_apply={other:?}, claim_recv={t_cl}, ack_send={ts})")),
         }
     }
 
-    // Extinction : plus rien à réserver, puis arrêt propre.
+    // Shutdown: nothing left to reserve, then clean stop.
     let mut cn = c::Conn::new(&server);
     match cn.call(1, &Request::ClaimBatch { channel_id: CH, lease_ms: 1000, max: 16, wait_ms: 0 }).0 {
         Response::ClaimBatch(j) if j.is_empty() => {}

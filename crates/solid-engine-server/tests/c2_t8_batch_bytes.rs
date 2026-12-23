@@ -1,6 +1,6 @@
-//! E9-H3 C2-T8 : octets WAL réservables avant mutation (push, batches, rotation, expiration intercalée).
-//! Caractérisation seule, moteur inchangé. Les octets attendus sont calculés par la formule `Record::wire_len`
-//! (36 + payload) ; les octets réels viennent d'un parcours des fichiers `wal-*.log` (records, types, séquences).
+//! E9-H3 C2-T8: WAL bytes reservable before mutation (push, batches, rotation, interleaved expiration).
+//! Characterization only, engine unchanged. Expected bytes are computed by the `Record::wire_len` formula
+//! (36 + payload); actual bytes come from a walk of the `wal-*.log` files (records, types, sequences).
 //! `cargo test --release -p solid-engine-server --test c2_t8_batch_bytes -- --ignored --nocapture --test-threads=1`
 use solid_engine_core::config::{Config, Durability};
 use solid_engine_core::*;
@@ -68,7 +68,7 @@ struct Wal {
     file_bytes: u64,
     segs: u64,
     max_seg: u64,
-    /// (type, seq, job_id) dans l'ordre du fichier.
+    /// (type, seq, job_id) in file order.
     recs: Vec<(u8, u64, u128)>,
     record_bytes: u64,
 }
@@ -125,7 +125,7 @@ fn present(c: &mut C, id: u128) -> bool {
 #[test]
 #[ignore]
 fn c2_t8_batch_bytes() {
-    // T8-A / T8-B : push unitaire, payload minimal et maximal.
+    // T8-A / T8-B: single push, minimal and maximal payload.
     let env = Env::new("ab", 1, 0, 0);
     let (srv, mut c) = env.start(None);
     let b = walk(&env.root, 1);
@@ -146,7 +146,7 @@ fn c2_t8_batch_bytes() {
     drop(c);
     srv.shutdown();
 
-    // T8-C : batch de 256 pushs, de 257, et bornes en octets du corps d'une trame.
+    // T8-C: batch of 256 pushes, of 257, and byte bounds of a frame body.
     let env = Env::new("c", 1, 0, 0);
     let (srv, mut c) = env.start(None);
     let b = walk(&env.root, 1);
@@ -174,12 +174,12 @@ fn c2_t8_batch_bytes() {
     drop(c);
     srv.shutdown();
 
-    // T8-D : frontière de rotation (plafond dur 8 KiB).
+    // T8-D: rotation boundary (hard cap 8 KiB).
     let hard = 8192;
     let env = Env::new("d", 1, 4096, hard);
     let (srv, mut c) = env.start(None);
     let mut id = 0u128;
-    // Remplir le segment actif jusqu'à ≈ 6,5 KiB avec des pushs de 1000 o (1063 o).
+    // Fill the active segment up to ≈ 6.5 KiB with 1000-byte pushes (1063 bytes).
     while walk(&env.root, 1).max_seg < 6000 {
         id += 1;
         c.call(&Request::PushJob(preq(id, 1000))).unwrap();
@@ -187,7 +187,7 @@ fn c2_t8_batch_bytes() {
     let active = |w: &Wal| w.max_seg;
     let b = walk(&env.root, 1);
     println!("C2T8   T8-D segment actif avant batch = {} o ({} segments)", active(&b), b.segs);
-    // D1 : batch qui tient exactement dans le restant ou le dépasse de peu.
+    // D1: batch that fits exactly in the remainder or exceeds it slightly.
     let rest = hard - active(&b);
     let n_fit = (rest / push_wire(500)) as u128;
     let batch: Vec<_> = (0..n_fit + 1).map(|i| preq(100_000 + i, 500)).collect();
@@ -195,13 +195,13 @@ fn c2_t8_batch_bytes() {
     push_batch(&mut c, batch);
     let a = walk(&env.root, 1);
     show(&format!("T8-D1 batch franchissant la frontière (restant={rest})"), exp, &b, &a, hard);
-    // D2 : batch plus gros que le plafond dur : écrit seul dans un segment vide.
+    // D2: batch larger than the hard cap: written alone in an empty segment.
     let b = a;
     let batch: Vec<_> = (0..12u128).map(|i| preq(200_000 + i, 1000)).collect();
     push_batch(&mut c, batch);
     let a = walk(&env.root, 1);
     show("T8-D2 batch de 12×1000 o (> plafond dur)", 12 * push_wire(1000), &b, &a, hard);
-    // D3 : un seul push plus gros que le plafond dur.
+    // D3: a single push larger than the hard cap.
     let b = a;
     c.call(&Request::PushJob(preq(300_000, 20_000))).unwrap();
     let a = walk(&env.root, 1);
@@ -214,7 +214,7 @@ fn c2_t8_batch_bytes() {
     drop(c);
     srv.shutdown();
 
-    // T8-E : 4 shards, clients concurrents, somme des octets.
+    // T8-E: 4 shards, concurrent clients, sum of bytes.
     let env = Env::new("e", 4, 0, 0);
     let (srv, c0) = env.start(None);
     drop(c0);
@@ -241,7 +241,7 @@ fn c2_t8_batch_bytes() {
     show("T8-E 8 clients × 20 batches × 100 sur 4 shards", 8 * 20 * 100 * push_wire(64), &b, &a, 0);
     drop(srv);
 
-    // T8-F : batch partiellement invalide (doublon, payload trop grand), plafond de payload 64 o.
+    // T8-F: partially invalid batch (duplicate, payload too large), payload cap 64 bytes.
     let env = Env::new("f", 1, 0, 0);
     let (srv, mut c) = env.start(Some(64));
     c.call(&Request::PushJob(preq(1, 8))).unwrap();
@@ -261,7 +261,7 @@ fn c2_t8_batch_bytes() {
     drop(c);
     srv.shutdown();
 
-    // T8-G : claim batch 256, ack batch partiellement invalide (réservations rejouées).
+    // T8-G: claim batch 256, partially invalid ack batch (replayed reservations).
     let env = Env::new("g", 1, 0, 0);
     let (srv, mut c) = env.start(None);
     push_batch(&mut c, (1..=250).map(|i| preq(i, 16)).collect());
@@ -287,7 +287,7 @@ fn c2_t8_batch_bytes() {
     drop(c);
     srv.shutdown();
 
-    // T8-H : expirations de lease intercalées avec des batches de push.
+    // T8-H: lease expirations interleaved with push batches.
     let env = Env::new("h", 1, 0, 0);
     let (srv, mut c) = env.start(None);
     push_batch(&mut c, (1..=200).map(|i| preq(i, 16)).collect());
@@ -312,7 +312,7 @@ fn c2_t8_batch_bytes() {
     let retries = new.iter().filter(|r| r.0 == 5).count();
     let dead = new.iter().filter(|r| r.0 == 6).count();
     let pushes = new.iter().filter(|r| r.0 == 1).count();
-    // Un record d'expiration (type 5/6) entre deux pushs du même batch (id >> 20 identique) ?
+    // An expiration record (type 5/6) between two pushes of the same batch (same id >> 20)?
     let mut inside = 0;
     for w in new.windows(3) {
         if w[0].0 == 1 && w[2].0 == 1 && (w[1].0 == 5 || w[1].0 == 6) && (w[0].2 >> 20) == (w[2].2 >> 20) && (w[0].2 >> 20) != 0 {

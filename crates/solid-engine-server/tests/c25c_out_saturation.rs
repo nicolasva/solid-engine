@@ -1,6 +1,6 @@
-//! C2.5-c4 / D522 : saturation réelle de la sortie classique (`SOLID_ENGINE_OUT_LIMIT=4`, processus dédié : limite lue une fois).
-//! Socket simulée bloquée : la file de sortie se remplit, le lecteur cesse d'admettre ; puis la socket échoue (fermeture avec porteurs
-//! présents). Oracles indépendants : jobs présents dans le moteur (admissions), octets acceptés, `out_queue_peak`, compteurs d'abandon.
+//! C2.5-c4 / D522: real saturation of the classic output (`SOLID_ENGINE_OUT_LIMIT=4`, dedicated process: limit read once).
+//! Simulated socket blocked: the output queue fills up, the reader stops admitting; then the socket fails (closure with carriers
+//! present). Independent oracles: jobs present in the engine (admissions), bytes accepted, `out_queue_peak`, abandon counters.
 #![cfg(feature = "snapshot-fault-injection")]
 use solid_engine_core::config::Config;
 use solid_engine_core::*;
@@ -37,7 +37,7 @@ impl Drop for Blocked {
 
 #[test]
 fn c4_out_saturation_stops_admission_then_closes_with_carriers_present() {
-    // D573 : la limite peut être imposée de l'extérieur pour vérifier la borne `peak <= limite + MAX_IN_FLIGHT + 1` (défaut : 4).
+    // D573: the limit can be imposed from outside to verify the bound `peak <= limit + MAX_IN_FLIGHT + 1` (default: 4).
     let limit: usize = std::env::var("SOLID_ENGINE_OUT_LIMIT").ok().and_then(|v| v.parse().ok()).unwrap_or(4);
     std::env::set_var("SOLID_ENGINE_OUT_LIMIT", limit.to_string());
     let n: u128 = 1000;
@@ -57,7 +57,7 @@ fn c4_out_saturation_stops_admission_then_closes_with_carriers_present() {
     let e = engine.clone();
     let h = std::thread::spawn(move || serve_connection_for_witness(e, std::io::Cursor::new(req), w));
     let count = || (1..=n).filter(|id| engine.get(*id).is_ok()).count();
-    // Admissions stabilisées : deux lectures identiques à 200 ms d'intervalle (observation, pas preuve causale).
+    // Admissions stabilized: two identical reads 200 ms apart (observation, not causal proof).
     let t = Instant::now();
     let mut last = usize::MAX;
     let admitted_blocked = loop {
@@ -70,13 +70,13 @@ fn c4_out_saturation_stops_admission_then_closes_with_carriers_present() {
     };
     let peak = out_queue_peak();
     println!("C4 saturation : admis_pendant_blocage={admitted_blocked}/{n} peak_file={peak} limite={limit}");
-    // Borne dérivée : à la dernière vérification de `wait_room` la file porte < limite réponses, au plus 256 requêtes (MAX_IN_FLIGHT) sont
-    // admises mais non terminées, et le lecteur en admet au plus une de plus avant de revérifier.
+    // Derived bound: at the last `wait_room` check the queue carries < limit responses, at most 256 requests (MAX_IN_FLIGHT) are
+    // admitted but not finished, and the reader admits at most one more before re-checking.
     assert!(peak <= limit + 256 + 1, "responsabilités de sortie admises {peak} > limite {limit} + MAX_IN_FLIGHT 256 + 1");
     assert!(!h.is_finished(), "lecteur suspendu par la contre-pression");
     assert!(admitted_blocked < n as usize, "la saturation a stoppé l'admission");
     let before = (OUT_ABANDONED_QUEUED.load(Ordering::SeqCst), OUT_ABANDONED_ZERO.load(Ordering::SeqCst), OUT_ABANDONED_PARTIAL.load(Ordering::SeqCst));
-    release.store(true, Ordering::SeqCst); // la socket échoue : fermeture avec porteurs présents
+    release.store(true, Ordering::SeqCst); // the socket fails: closure with carriers present
     h.join().unwrap();
     let t = Instant::now();
     while !closed.load(Ordering::SeqCst) && t.elapsed() < Duration::from_secs(5) {

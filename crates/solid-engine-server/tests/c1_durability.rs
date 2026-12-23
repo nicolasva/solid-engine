@@ -1,7 +1,7 @@
-//! E9-H3 C1 : validation de la rétention à N générations de snapshots (SOLID_ENGINE_SNAPSHOT_RETAIN_GENERATIONS).
-//! La matrice se pilote par l'environnement du processus de test : SOLID_ENGINE_SNAPSHOT_WORKER (0/1, lu une fois
-//! par processus), SOLID_ENGINE_SNAPSHOT_RETAIN_GENERATIONS (1/2) et SE_TEST_STRICT (0/1).
-//! Comparaison exacte des JobView (états, tentatives, canal, priorité) avant/après chaque récupération.
+//! E9-H3 C1: validation of retention over N snapshot generations (SOLID_ENGINE_SNAPSHOT_RETAIN_GENERATIONS).
+//! The matrix is driven by the test process environment: SOLID_ENGINE_SNAPSHOT_WORKER (0/1, read once
+//! per process), SOLID_ENGINE_SNAPSHOT_RETAIN_GENERATIONS (1/2) and SE_TEST_STRICT (0/1).
+//! Exact JobView comparison (states, attempts, channel, priority) before/after each recovery.
 use solid_engine_core::config::{Config, Durability};
 use solid_engine_core::*;
 use solid_engine_protocol::client::Client;
@@ -58,7 +58,7 @@ fn views(c: &mut Client<std::net::TcpStream>, max: u128) -> State {
     out
 }
 
-/// Pousse 1..=n ; tous les 7 pushs, claim puis ack de 3 jobs (transitions Ready -> Reserved -> Completed).
+/// Pushes 1..=n; every 7 pushes, claim then ack 3 jobs (Ready -> Reserved -> Completed transitions).
 fn workload(c: &mut Client<std::net::TcpStream>, from: u128, to: u128) {
     for id in from..=to {
         assert!(matches!(c.call(&push_req(id)).unwrap(), Response::Push(_)));
@@ -96,7 +96,7 @@ fn snaps(dir: &Path) -> Vec<u64> {
 fn assert_chain(dir: &Path, tag: &str) {
     let (s, w) = (snaps(dir), seqs(&shard_dir(dir), "wal-", ".log"));
     assert!(!s.is_empty() && !w.is_empty(), "{tag}: snapshots={s:?} segments={w:?}");
-    // 2 générations : le WAL couvre la plus ancienne ; politique historique : la plus récente seulement.
+    // 2 generations: the WAL covers the oldest; historical policy: only the most recent.
     let reference = if gens() >= 2 { s[0] } else { *s.last().unwrap() };
     assert!(w[0] <= reference + 1, "{tag}: le WAL ne couvre pas la génération de référence {reference} (S={s:?}, segments={w:?})");
 }
@@ -136,7 +136,7 @@ fn first_run(dir: &Path, n: u128) -> State {
     st
 }
 
-// Série 1 : exécution propre, nombre de générations, chaîne WAL, récupération exacte.
+// Series 1: clean run, number of generations, WAL chain, exact recovery.
 #[test]
 fn s1_clean_run_keeps_expected_generations_and_recovers_exactly() {
     let _g = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
@@ -149,7 +149,7 @@ fn s1_clean_run_keeps_expected_generations_and_recovers_exactly() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
-// Série 2 : S1, S2 durables ; S3 renommé puis échec de sync_dir (le shard s'arrête) ; reprise ; publications suivantes.
+// Series 2: S1, S2 durable; S3 renamed then sync_dir failure (the shard stops); resume; subsequent publications.
 #[test]
 fn s2_sync_dir_failure_then_next_publication() {
     let _g = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
@@ -176,7 +176,7 @@ fn s2_sync_dir_failure_then_next_publication() {
         SNAPSHOT_FAIL_AT.store(0, Ordering::SeqCst);
         server.shutdown();
     }
-    // Aucune suppression fondée sur S3 : les anciens snapshots et les segments de l'avant-injection subsistent.
+    // No deletion based on S3: the old snapshots and the pre-injection segments remain.
     let after = snaps(&dir);
     assert!(snaps_before.iter().all(|s| after.contains(s)), "snapshots avant {snaps_before:?} après {after:?}");
     let wal_after = seqs(&shard_dir(&dir), "wal-", ".log");
@@ -184,7 +184,7 @@ fn s2_sync_dir_failure_then_next_publication() {
     assert!(after.len() > snaps_before.len(), "S3 visible mais non confirmé");
     let backup = fresh_dir("s2-b");
     copy_dir(&dir, &backup);
-    // Reprise : tous les ACK présents ; en strict aucun ACK perdu.
+    // Resume: all ACKs present; in strict, no ACK lost.
     let st = restart_views(&dir, acked + 20).unwrap();
     let present = (1..=acked).filter(|i| st.contains_key(i)).count() as u128;
     if strict() {
@@ -192,7 +192,7 @@ fn s2_sync_dir_failure_then_next_publication() {
     } else {
         assert!(present + 5000 >= acked);
     }
-    // Publications suivantes (S4...) : nettoyage correct, récupération exacte.
+    // Subsequent publications (S4...): correct cleanup, exact recovery.
     let next = {
         let server = Server::start(config(&dir)).unwrap();
         let mut c = Client::connect_tcp(server.tcp_addr().unwrap()).unwrap();
@@ -206,7 +206,7 @@ fn s2_sync_dir_failure_then_next_publication() {
     assert_chain(&dir, "s2 après S4");
     assert!(snaps(&dir).len() <= gens() + 1);
     assert_eq!(restart_views(&dir, next.1).unwrap(), next.0);
-    // Le snapshot S3 supprimé après coup (non persistant) : la copie de sauvegarde reste récupérable.
+    // Snapshot S3 removed after the fact (non-persistent): the backup copy remains recoverable.
     let s3 = *snaps(&backup).last().unwrap();
     std::fs::remove_file(snap_path(&backup, s3)).unwrap();
     let st = restart_views(&backup, acked + 20).unwrap();
@@ -217,7 +217,7 @@ fn s2_sync_dir_failure_then_next_publication() {
     let _ = std::fs::remove_dir_all(&backup);
 }
 
-// Série 3 : 3+ générations, nettoyage stable, arrêt ; corruption du snapshot récent (en-tête, contenu, troncature).
+// Series 3: 3+ generations, stable cleanup, shutdown; corruption of the recent snapshot (header, content, truncation).
 #[test]
 fn s3_corrupt_newest_snapshot_falls_back_exactly() {
     let _g = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
@@ -260,7 +260,7 @@ fn s3_corrupt_newest_snapshot_falls_back_exactly() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
-// Série 4 : SIGKILL (abort) après la n-ième suppression individuelle du nettoyage.
+// Series 4: SIGKILL (abort) after the n-th individual deletion of the cleanup.
 #[test]
 fn s4_sigkill_after_each_deletion_keeps_a_complete_chain() {
     let _g = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
@@ -304,7 +304,7 @@ fn s4_sigkill_after_each_deletion_keeps_a_complete_chain() {
             child.try_wait().unwrap().is_some()
         };
         if !died {
-            // Le worker fusionne des snapshots : moins de suppressions, rang non atteint (jamais silencieux, voir la fin).
+            // The worker merges snapshots: fewer deletions, rank not reached (never silent, see the end).
             let _ = child.kill();
             let _ = child.wait();
             skipped.push(nth);
@@ -323,7 +323,7 @@ fn s4_sigkill_after_each_deletion_keeps_a_complete_chain() {
         }
         let contiguous = (1..=present).all(|i| st.contains_key(&i));
         assert!(contiguous, "nth={nth} : trou dans les jobs présents");
-        // Avec 2 générations et au moins 2 snapshots : corruption du plus récent après le crash.
+        // With 2 generations and at least 2 snapshots: corruption of the most recent after the crash.
         if gens() >= 2 && s.len() >= 2 {
             let newest = *s.last().unwrap();
             let p = snap_path(&backup, newest);

@@ -1,7 +1,7 @@
-//! C-2.3 option B — contrôle léger du chemin `push_async` / mailbox (mode Memory, 1 shard, aucune garantie durable en jeu).
-//! Fichier identique dans l'arbre de référence et dans l'arbre B. Exécution explicite :
+//! C-2.3 option B — light check of the `push_async` / mailbox path (Memory mode, 1 shard, no durability guarantee involved).
+//! Identical file in the reference tree and in tree B. Explicit run:
 //! `cargo test --release -p solid-engine-server --test c23b_perf_light -- --ignored --nocapture --test-threads=1`
-//! Variables : C23P_THREADS (défaut 8), C23P_SECS (défaut 4), C23P_TAG.
+//! Variables: C23P_THREADS (default 8), C23P_SECS (default 4), C23P_TAG.
 use solid_engine_core::config::{Config, Durability};
 use solid_engine_core::*;
 use solid_engine_server::Engine;

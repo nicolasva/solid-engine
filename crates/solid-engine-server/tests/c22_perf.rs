@@ -1,4 +1,4 @@
-//! C2.2 perf : ClaimBatch256 (petits payloads) et ClaimBatch100 (payload 64 KiB), compilable à l'identique sur C2.1 et C2.2.
+//! C2.2 perf : ClaimBatch256 (small payloads) and ClaimBatch100 (64 KiB payload), compiles identically on C2.1 and C2.2.
 //! Variables : AB_MODE, AB_SHARDS (4), AB_CLIENTS (8), AB_JOBS (100000), AB_BIG_JOBS (4000).
 
 use solid_engine_core::config::{Config, Durability};

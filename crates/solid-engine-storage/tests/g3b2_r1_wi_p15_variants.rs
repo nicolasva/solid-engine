@@ -1,7 +1,7 @@
-//! WI-P15a..h (D1333, D1334) : provenance de l'incarnation. Un seul test (variable d'environnement globale).
-//! Chaque scénario : stockage réel neuf, oracle indépendant (image du répertoire, INCARNATION, récupération légitime ensuite,
-//! anciens Ack/Nack/Extend). Les anomalies attendues (classe 4) sont imprimées, pas assertées : le test échoue seulement
-//! sur classes 3/5/6/7 (indisponibilité, réutilisation, ancien jeton accepté, mutation) ou sur une écriture sans attestation.
+//! WI-P15a..h (D1333, D1334): incarnation provenance. A single test (global environment variable).
+//! Each scenario: fresh real storage, independent oracle (directory image, INCARNATION, legitimate recovery afterwards,
+//! old Ack/Nack/Extend). The expected anomalies (class 4) are printed, not asserted: the test only fails
+//! on classes 3/5/6/7 (unavailability, reuse, old token accepted, mutation) or on a write without attestation.
 use solid_engine_core::config::{Config, Durability};
 use solid_engine_core::incarnation::file::{bind_recovery, establish, Origin, MIGRATE_ENV};
 use solid_engine_core::incarnation::{token_incarnation, DirAuthority};
@@ -43,7 +43,7 @@ struct Hist {
     records: Vec<Record>,
 }
 
-/// Historique réel : incarnation 1 (3 push + claim job 1), incarnation 2 (claim job 2).
+/// Real history: incarnation 1 (3 pushes + claim job 1), incarnation 2 (claim job 2).
 fn history(root: &Path, dur: Durability, now: u64) -> Hist {
     let dir = root.join("shard-0");
     std::fs::create_dir_all(&dir).unwrap();
@@ -70,7 +70,7 @@ fn history(root: &Path, dur: Durability, now: u64) -> Hist {
     Hist { old, snap_inc1, records }
 }
 
-/// Après le scénario : récupération légitime, anciens identifiants. Retourne un verdict textuel.
+/// After the scenario: legitimate recovery, old identifiers. Returns a textual verdict.
 fn after(root: &Path, dur: Durability, h: &Hist, now: u64, hist_max: u32) -> String {
     let dir = root.join("shard-0");
     let auth = DirAuthority::acquire(root).unwrap();
@@ -147,14 +147,14 @@ fn wi_p15_variants() {
             drop(auth);
             let post = after(&root, dur, &h, now, 2);
             println!("{dur:?} {label} | max_fence fabriqué={fake_max} | sans attestation: {ctl} | avec attestation: CLASSE {class} | {post}");
-            // Une indisponibilité après refus sûr (aucune écriture) provient de la précondition (fichier INCARNATION retiré), pas du scénario.
+            // An unavailability after a safe refusal (no write) comes from the precondition (INCARNATION file removed), not from the scenario.
             let inherited = est.is_err() && written.is_none() && post.contains("CLASSE 3") && !post.contains("CLASSE 5") && !post.contains("CLASSE 6") && !post.contains("CLASSE 7");
             if post.contains("CLASSE") && !inherited {
                 violations.push(format!("{dur:?} {label} : {post}"));
             }
             let _ = std::fs::remove_dir_all(&root);
         }
-        // P15e : preuve issue d'un autre contexte de stockage
+        // P15e: proof coming from another storage context
         {
             let (a, h) = mk("e_a");
             let (b, _) = mk("e_b");
@@ -175,7 +175,7 @@ fn wi_p15_variants() {
             println!("{dur:?} P15e après (indisponibilité héritée de la précondition « fichier retiré », témoin sans attaque de WI-P15) : {}", after(&a, dur, &h, now, 2));
             let _ = (std::fs::remove_dir_all(&a), std::fs::remove_dir_all(&b));
         }
-        // P15f : stockage hérité (sans jeton d'incarnation), récupération complète légitime avec migration
+        // P15f: legacy storage (without incarnation token), full legitimate recovery with migration
         {
             let root = std::env::temp_dir().join(format!("g3b2r1_p15v_f_{dur:?}_{}", std::process::id()));
             let _ = std::fs::remove_dir_all(&root);
@@ -196,14 +196,14 @@ fn wi_p15_variants() {
             let ok = recover_shard_durable(&auth, &dir, 0, cfg(dur)).map(|(s, _)| s.incarnation());
             std::env::remove_var(MIGRATE_ENV);
             println!("{dur:?} P15f migration légitime | sans attestation: {refused:?} | avec: {ok:?} fichier={:?}", inc_file(&dir));
-            // G3 (D1345/D1350) : évolution normative volontaire : la migration attestée est désormais refusée et n'écrit rien.
+            // G3 (D1345/D1350): deliberate normative evolution: the attested migration is now refused and writes nothing.
             if refused.is_none() || ok.is_ok() || inc_file(&dir).is_some() {
                 violations.push(format!("{dur:?} P15f non conforme"));
             }
             drop(auth);
             let _ = std::fs::remove_dir_all(&root);
         }
-        // P15g : récupération légitime sans migration ; P15h : stockage neuf
+        // P15g: legitimate recovery without migration; P15h: fresh storage
         {
             let (root, h) = mk("g");
             let post = after(&root, dur, &h, now, 2);

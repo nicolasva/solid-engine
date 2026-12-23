@@ -1,6 +1,6 @@
-//! C2.4-c3 / D194 : oracle de routage indépendant. Les vecteurs ci-dessous ont été calculés par `route_oracle.py` (FNV-1a réécrit en
-//! Python, aucun appel à l'implémentation Rust) et figés ici ; ils couvrent plusieurs nombres de shards, ids, clés (dont une clé vide
-//! et une clé job-id sur 16 octets). Toute dérive du placement des données existantes fait échouer ce test.
+//! C2.4-c3 / D194: independent routing oracle. The vectors below were computed by `route_oracle.py` (FNV-1a rewritten in
+//! Python, no call to the Rust implementation) and frozen here; they cover several shard counts, ids, keys (including an empty key
+//! and a 16-byte job-id key). Any drift in the placement of existing data fails this test.
 use solid_engine_core::channel_ref::ChannelRef;
 use solid_engine_core::*;
 
@@ -362,7 +362,7 @@ fn legacy_vectors_match_the_independent_oracle_and_ref_routing() {
 
 #[test]
 fn oracle_vectors_contain_placement_collisions_between_distinct_identities() {
-    // 5 identités sur 4 shards : au moins une paire distincte partage un shard (principe des tiroirs) ; l'identité reste distincte.
+    // 5 identities on 4 shards: at least one distinct pair shares a shard (pigeonhole principle); the identity remains distinct.
     let placed: Vec<(u32, usize)> = EXACT_VECTORS.iter().filter(|v| v.1 == b"key" && v.2 == 4).map(|v| (v.0, v.3)).collect();
     assert_eq!(placed.len(), 5);
     let collide = placed.iter().any(|a| placed.iter().any(|b| a.0 != b.0 && a.1 == b.1));

@@ -1,5 +1,5 @@
-//! C1 complément : témoins ciblés (observation uniquement ; chaque fait est imprimé `C1C <témoin> <clé>=<valeur>`).
-//! Fichier ajouté dans des copies isolées ; aucune modification de `src/`.
+//! C1 complement: targeted witnesses (observation only; each fact is printed `C1C <witness> <key>=<value>`).
+//! File added in isolated copies; no modification of `src/`.
 
 use solid_engine_core::config::{Config, Durability};
 use solid_engine_core::*;
@@ -123,7 +123,7 @@ fn env_tag() -> String {
     )
 }
 
-/// File d'envoi/réception noyau (tx:rx) de chaque extrémité d'une connexion locale, lue dans /proc/net/tcp.
+/// Kernel send/receive queue (tx:rx) of each end of a local connection, read from /proc/net/tcp.
 fn queues(client_port: u16) -> String {
     let mut v = vec![];
     for f in ["/proc/net/tcp", "/proc/net/tcp6"] {
@@ -146,7 +146,7 @@ fn queues(client_port: u16) -> String {
     v.join(" ")
 }
 
-/// Connexion TCP dont le tampon de réception est réduit AVANT connect (fenêtre annoncée minimale).
+/// TCP connection whose receive buffer is reduced BEFORE connect (minimal advertised window).
 fn slow_conn(addr: SocketAddr, rcvbuf: i32) -> (TcpStream, i32) {
     let SocketAddr::V4(a) = addr else { panic!("ipv4 attendu") };
     unsafe {
@@ -168,7 +168,7 @@ fn slow_conn(addr: SocketAddr, rcvbuf: i32) -> (TcpStream, i32) {
 }
 
 // ---------------------------------------------------------------------------------------------------------
-// T-RES1-NE : ancien tuple rejoué en NACK et EXTEND sur une nouvelle connexion, après redémarrage.
+// T-RES1-NE: old tuple replayed as NACK and EXTEND on a new connection, after restart.
 #[test]
 fn c1c_res1_nack_extend() {
     let w = "RES1NE";
@@ -212,7 +212,7 @@ fn c1c_res1_nack_extend() {
 }
 
 // ---------------------------------------------------------------------------------------------------------
-// T-RES1-K9 : arrêt non gracieux (SIGKILL du processus fils) juste après la réponse d'un Claim.
+// T-RES1-K9: ungraceful stop (SIGKILL of the child process) right after a Claim response.
 fn free_port() -> u16 {
     let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
     l.local_addr().unwrap().port()
@@ -253,7 +253,7 @@ fn c1c_res1_kill9() {
             let mut child = spawn_server(&d, mode, sync_ms, port);
             let mut c = conn_addr(addr);
             out(w, &format!("{k}.push1"), push(&mut c, pr(7, 1, b"", b"gen1")));
-            // laisse la fenêtre de sync passer : le Push doit être durable avant le Claim (précondition, pas une faute)
+            // let the sync window pass: the Push must be durable before the Claim (precondition, not a fault)
             std::thread::sleep(Duration::from_millis(sync_ms * 2 + 300));
             let t1 = claim(&mut c, 1, 600_000).unwrap();
             let t_claim = Instant::now();
@@ -290,13 +290,13 @@ fn c1c_res1_kill9() {
 }
 
 // ---------------------------------------------------------------------------------------------------------
-// T-W9 : pression réelle sur Conn.out (client à SO_RCVBUF minimal qui ne lit pas).
+// T-W9: real pressure on Conn.out (client with minimal SO_RCVBUF that does not read).
 #[test]
 fn c1c_w9_pressure() {
     let w = "W9";
     out(w, "env", env_tag());
-    const N: usize = 500; // plafond : 500 requêtes
-    const SZ: usize = 100 * 1024; // 500 × 100 KiB ≈ 48,8 MiB < 60 MiB
+    const N: usize = 500; // cap: 500 requests
+    const SZ: usize = 100 * 1024; // 500 × 100 KiB ≈ 48.8 MiB < 60 MiB
     let d = dir("w9");
     let s = Server::start(cfg(&d, Durability::Memory, 1)).unwrap();
     let mut ctl = conn(&s);
@@ -327,7 +327,7 @@ fn c1c_w9_pressure() {
         out(w, &format!("t{t}ms.kernel_queues"), queues(port));
         assert!(rss < 500 * 1024, "plafond RSS atteint : arrêt");
     }
-    // lecture complète, sans limite de débit côté client, bornée à 20 s au total
+    // full read, without client-side rate limit, bounded to 20 s in total
     sc.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
     let mut got = 0usize;
     let mut bytes = 0usize;
@@ -364,7 +364,7 @@ fn c1c_w9_pressure() {
 const MAX_BODY: usize = 128 * 1024 * 1024;
 
 // ---------------------------------------------------------------------------------------------------------
-// T-W5-PW : écriture partielle réelle du serveur (réponse ClaimBatch ≈ 8 MiB vers un client à fenêtre minimale).
+// T-W5-PW: real partial write by the server (ClaimBatch response ≈ 8 MiB to a client with a minimal window).
 #[test]
 fn c1c_w5_partial() {
     let w = "W5PW";
@@ -432,7 +432,7 @@ fn c1c_w5_partial() {
 }
 
 // ---------------------------------------------------------------------------------------------------------
-// T-AS7 : ShuttingDown renvoyé alors que la commande a pu être exécutée.
+// T-AS7: ShuttingDown returned although the command may have been executed.
 #[test]
 fn c1c_as7_shutdown_race() {
     let w = "AS7";
@@ -506,7 +506,7 @@ fn c1c_as7_shutdown_race() {
 }
 
 // ---------------------------------------------------------------------------------------------------------
-// T-W3F : un shard devient indisponible (échec d'écriture WAL sélectif via RLIMIT_FSIZE), Get/Cancel par id.
+// T-W3F: a shard becomes unavailable (selective WAL write failure via RLIMIT_FSIZE), Get/Cancel by id.
 fn max_file_size(p: &std::path::Path) -> u64 {
     let mut m = 0;
     if let Ok(rd) = std::fs::read_dir(p) {

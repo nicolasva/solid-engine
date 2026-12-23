@@ -1,5 +1,5 @@
-//! Un seul snapshot en vol par shard. Fichier dédié : les interrupteurs d'injection sont globaux au processus,
-//! les tests sont donc sérialisés.
+//! A single snapshot in flight per shard. Dedicated file: injection switches are process-global,
+//! so the tests are serialized.
 use solid_engine_core::config::{Config, Durability};
 use solid_engine_core::*;
 use solid_engine_protocol::client::Client;
@@ -63,7 +63,7 @@ fn job_state(c: &mut Client<std::net::TcpStream>, id: u128) -> Option<JobState> 
     }
 }
 
-/// Writer lent, producteur rapide : sans single-flight les snapshots s'empilent, avec il n'y en a jamais plus d'un par shard.
+/// Slow writer, fast producer: without single-flight snapshots pile up, with it there is never more than one per shard.
 #[test]
 fn slow_writer_keeps_at_most_one_snapshot_in_flight_per_shard() {
     let _g = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
@@ -88,9 +88,9 @@ fn slow_writer_keeps_at_most_one_snapshot_in_flight_per_shard() {
     reset_hooks();
 }
 
-/// Des mutations (pushes, annulations) arrivent pendant que le writer écrit lentement : le prochain snapshot et le WAL
-/// restant doivent reconstituer exactement l'état, ce qui n'est vrai que si la séquence de chaque snapshot
-/// est celle de l'état encodé.
+/// Mutations (pushes, cancellations) arrive while the writer writes slowly: the next snapshot and the remaining WAL
+/// must reconstruct the state exactly, which is only true if the sequence of each snapshot
+/// is that of the encoded state.
 #[test]
 fn mutations_during_slow_snapshots_survive_restart() {
     let _g = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
@@ -122,8 +122,8 @@ fn mutations_during_slow_snapshots_survive_restart() {
     }
 }
 
-/// Échec d'écriture d'un snapshot : le shard passe en erreur, le drapeau « en vol » est libéré,
-/// et les jobs déjà synchronisés restent récupérables (aucune troncature du WAL au-delà de l'état persisté).
+/// Snapshot write failure: the shard goes into error, the "in flight" flag is released,
+/// and already-synchronized jobs remain recoverable (no WAL truncation beyond the persisted state).
 #[test]
 fn failed_snapshot_fails_the_shard_and_keeps_synced_jobs() {
     let _g = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
@@ -135,13 +135,13 @@ fn failed_snapshot_fails_the_shard_and_keeps_synced_jobs() {
         for id in 1..=20u128 {
             assert!(matches!(c.call(&push(id)).unwrap(), Response::Push(_)));
         }
-        // Le fsync périodique rend les 20 premiers jobs durables avant la panne.
+        // The periodic fsync makes the first 20 jobs durable before the failure.
         std::thread::sleep(Duration::from_millis(200));
         SNAPSHOT_DELAY_MS.store(300, SeqCst);
         for id in 21..=45u128 {
             assert!(matches!(c.call(&push(id)).unwrap(), Response::Push(_)));
         }
-        // Un snapshot est en vol, bloqué dans le délai : la panne le fait échouer.
+        // A snapshot is in flight, blocked in the delay: the failure makes it fail.
         std::thread::sleep(Duration::from_millis(50));
         assert_eq!(SNAPSHOTS_IN_FLIGHT.load(SeqCst), 1);
         INJECT_IO_ERROR.store(true, SeqCst);
@@ -163,7 +163,7 @@ fn failed_snapshot_fails_the_shard_and_keeps_synced_jobs() {
             assert!(Instant::now() < deadline, "drapeau en vol non libéré après échec");
             std::thread::sleep(Duration::from_millis(5));
         }
-        // L'état d'échec est définitif, même une fois le disque revenu.
+        // The failure state is final, even once the disk is back.
         assert!(matches!(c.call(&push(id + 1)).unwrap(), Response::Error(e) if e.code == ErrorCode::Internal));
         server.shutdown();
     }

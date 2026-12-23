@@ -46,13 +46,13 @@ fn restart_preserves_confirmed_jobs_across_snapshots() {
     }
 }
 
-// Les snapshots sont écrits par le thread WAL pendant que le shard continue : l'état reconstruit doit rester exact.
+// Snapshots are written by the WAL thread while the shard keeps running: the rebuilt state must remain exact.
 fn restart_across_snapshots(tag: &str, mode: Durability) {
     let dir = temp_dir(tag);
     {
         let server = Server::start(config(&dir, mode)).unwrap();
         let mut c = Client::connect_tcp(server.tcp_addr().unwrap()).unwrap();
-        // Plus de 50 enregistrements par shard : au moins un snapshot est pris en cours de route.
+        // More than 50 records per shard: at least one snapshot is taken along the way.
         for id in 1..=300u128 {
             assert!(matches!(c.call(&push(id)).unwrap(), Response::Push(_)));
         }
@@ -93,7 +93,7 @@ impl Daemon {
     }
 
     fn start_cfg(dir: &PathBuf, snapshot_every_records: u64, durability: &str, single_flight: bool) -> Self {
-        // Nom court : `sun_path` est limité à 104 octets sur macOS et `$TMPDIR` y est déjà long.
+        // Short name: `sun_path` is limited to 104 bytes on macOS and `$TMPDIR` is already long there.
         let sock = dir.join("e.sock");
         let cfg_path = dir.join("engine.toml");
         let toml = format!(
@@ -110,7 +110,7 @@ impl Daemon {
             .stderr(Stdio::null())
             .spawn()
             .unwrap();
-        // Le socket n'est lié qu'une fois la récupération terminée.
+        // The socket is only bound once recovery has finished.
         let deadline = Instant::now() + Duration::from_secs(10);
         while Client::connect_unix(&sock).is_err() {
             assert!(Instant::now() < deadline, "server did not start");
@@ -150,14 +150,14 @@ fn sigkill_keeps_confirmed_pushes_and_fences_the_old_worker() {
     assert_eq!(c.call(&Request::AckJob(reservation(&acked))).unwrap(), Response::Ack);
     daemon.sigkill();
 
-    // Redémarrages répétés après un SIGKILL.
+    // Repeated restarts after a SIGKILL.
     for round in 0..2 {
         let daemon = Daemon::start(&dir);
         let mut c = daemon.client();
         let Response::Stats(s) = c.call(&Request::GetQueueStats { channel_id: Some(1) }).unwrap() else { panic!() };
         assert_eq!((s.ready, s.claimed, s.completed), (19, 0, 1), "round {round}");
         if round == 0 {
-            // Le job réservé avant le crash est de nouveau disponible ; l'ancien worker est rejeté.
+            // The job reserved before the crash is available again; the old worker is rejected.
             let Response::Error(e) = c.call(&Request::AckJob(reservation(&old))).unwrap() else { panic!() };
             assert_eq!(e.code, ErrorCode::StaleReservation);
             let Response::Job(v) = c.call(&Request::GetJob { job_id: old.job_id }).unwrap() else { panic!() };
@@ -177,8 +177,8 @@ fn count_files(dir: &std::path::Path, pred: &dyn Fn(&std::path::Path) -> bool) -
         .sum()
 }
 
-/// Vrai SIGKILL pendant que des snapshots sont écrits en continu (un tous les 20 enregistrements par shard) :
-/// à chaque redémarrage, tout job dont le push a été confirmé doit exister, et rien d'autre que des pushes envoyés.
+/// Real SIGKILL while snapshots are written continuously (one every 20 records per shard):
+/// at each restart, every job whose push was confirmed must exist, and nothing other than sent pushes.
 #[test]
 fn sigkill_during_continuous_snapshots_loses_no_confirmed_push() {
     use std::sync::{Arc, Mutex};
@@ -189,7 +189,7 @@ fn sigkill_during_continuous_snapshots_loses_no_confirmed_push() {
     for iter in 0..25u64 {
         let daemon = Daemon::start_with(&dir, 20);
         {
-            // Après récupération : tout job confirmé est présent, et le total ne dépasse pas ce qui a été envoyé.
+            // After recovery: every confirmed job is present, and the total does not exceed what was sent.
             let mut c = daemon.client();
             let ids = confirmed.lock().unwrap().clone();
             for id in &ids {
@@ -221,7 +221,7 @@ fn sigkill_during_continuous_snapshots_loses_no_confirmed_push() {
         with_snaps += usize::from(count_files(&data, &|p| p.extension().is_some_and(|e| e == "snap")) > 0);
         daemon.sigkill();
         for h in handles {
-            // Le dernier identifiant tenté par ce thread a pu être écrit sans confirmation.
+            // The last identifier attempted by this thread may have been written without confirmation.
             sent_max = sent_max.max(h.join().unwrap());
         }
         next_id += 4 * 100_000;
@@ -260,11 +260,11 @@ fn bit_get(bits: &[u64], id: u128) -> bool {
     bits[(id >> 6) as usize] >> (id & 63) & 1 == 1
 }
 
-/// Ensemble récupérable d'après le disque après un SIGKILL. Oracle volontairement indépendant de `recover_shard` : CRC32,
-/// format de snapshot et de record réimplémentés ici. Règle : dernier snapshot valide, puis records WAL de seq consécutive
-/// jusqu'au premier record invalide, tronqué ou rupture de séquence. Ce scénario ne fait que des `PushJob` : tout autre
-/// type de record, tout état autre que `Ready` ou tout canal/payload inattendu est compté dans `unexpected`
-/// (pas de transition ni de rétention à modéliser ici).
+/// Set recoverable from disk after a SIGKILL. Deliberately independent oracle from `recover_shard`: CRC32,
+/// snapshot and record format reimplemented here. Rule: last valid snapshot, then WAL records with consecutive seq
+/// up to the first invalid or truncated record or sequence break. This scenario only does `PushJob`: any other
+/// record type, any state other than `Ready` or any unexpected channel/payload is counted in `unexpected`
+/// (no transition or retention to model here).
 struct Recoverable {
     ids: Vec<u64>,
     unexpected: u64,
@@ -354,11 +354,11 @@ fn recoverable_from_disk(data: &std::path::Path) -> Recoverable {
     r
 }
 
-/// Contrôles négatifs (variable `INV_MUTATE`, à n'utiliser que pour démontrer que les invariants échouent) :
-/// - `trunc` : tronque le dernier segment WAL du shard 0 après la lecture de l'oracle ;
-/// - `forge` : réécrit l'identifiant du dernier record rejoué du shard 0 AVEC un CRC valide, donc sans fin de WAL apparente :
-///   le nombre de jobs récupérés reste identique, seul l'ensemble exact des identifiants diffère ;
-/// - `oracle` : retire un identifiant de l'oracle (vérifie que la comparaison détecte aussi un écart dans ce sens).
+/// Negative controls (`INV_MUTATE` variable, to be used only to demonstrate that the invariants fail):
+/// - `trunc`: truncates the last WAL segment of shard 0 after the oracle is read;
+/// - `forge`: rewrites the identifier of the last replayed record of shard 0 WITH a valid CRC, hence with no apparent WAL end:
+///   the number of recovered jobs stays identical, only the exact set of identifiers differs;
+/// - `oracle`: removes an identifier from the oracle (checks that the comparison also detects a gap in that direction).
 fn apply_mutation(kind: &str, data: &std::path::Path, oracle: &mut Recoverable) {
     match kind {
         "trunc" => {
@@ -394,17 +394,17 @@ fn apply_mutation(kind: &str, data: &std::path::Path, oracle: &mut Recoverable) 
     }
 }
 
-/// Même scénario en `balanced` avec un seul snapshot en vol par shard. L'acquittement précède l'écriture et le fsync du WAL :
-/// un job acquitté peut disparaître avec le dernier lot non écrit. Le pourcentage de pertes est donc un indicateur
-/// (performance, risque opérationnel) affiché mais n'est pas un critère de correction : il dépend de la plateforme
-/// (≈0,6 % sous Linux, ≈4 % sous macOS, jusqu'à ≈8 % observé). La correction est vérifiée par des invariants calculés
-/// contre un oracle lu sur le disque après chaque SIGKILL (voir `recoverable_from_disk`) :
-///  I1 tout Push acquitté dont le record est récupérable est retrouvé, à l'état exact (Ready, canal 1, payload 16 octets) ;
-///  I2 toute perte d'un Push acquitté correspond à un record absent du préfixe récupérable ;
-///  I3 aucun job retrouvé sans record récupérable ;
-///  I4 l'ensemble récupéré est exactement l'ensemble récupérable (chaque identifiant du disque est retrouvé, et le total
-///     des jobs du moteur est égal à la taille de cet ensemble : ni ajout, ni omission) ;
-/// et les jobs récupérés sans ACK client (requête en vol au kill) sont comptés à part, au plus un par producteur et par kill.
+/// Same scenario in `balanced` with a single snapshot in flight per shard. The acknowledgment precedes the WAL write and fsync:
+/// an acknowledged job may disappear with the last unwritten batch. The loss percentage is therefore an indicator
+/// (performance, operational risk) that is displayed but is not a correctness criterion: it depends on the platform
+/// (≈0.6% on Linux, ≈4% on macOS, up to ≈8% observed). Correctness is verified by invariants computed
+/// against an oracle read from disk after each SIGKILL (see `recoverable_from_disk`):
+///  I1 every acknowledged Push whose record is recoverable is found, in its exact state (Ready, channel 1, 16-byte payload);
+///  I2 every loss of an acknowledged Push corresponds to a record absent from the recoverable prefix;
+///  I3 no job found without a recoverable record;
+///  I4 the recovered set is exactly the recoverable set (every identifier on disk is found, and the engine's total
+///     job count equals the size of that set: no addition, no omission);
+/// and the jobs recovered without a client ACK (request in flight at the kill) are counted separately, at most one per producer and per kill.
 #[test]
 fn sigkill_during_continuous_snapshots_balanced_single_flight_recovers_consistently() {
     use std::sync::{Arc, Mutex};
@@ -451,7 +451,7 @@ fn sigkill_during_continuous_snapshots_balanced_single_flight_recovers_consisten
                     }
                 }
             }
-            // Records valides sur disque sans ACK client : ils doivent être retrouvés (I4), mais ne sont pas des acquittements.
+            // Valid records on disk without a client ACK: they must be found (I4), but are not acknowledgments.
             let mut unacked_now = 0u64;
             for (w, word) in oracle.ids.iter().enumerate() {
                 let mut rest = word & !conf_bits[w];

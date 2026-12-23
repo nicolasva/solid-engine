@@ -1,11 +1,11 @@
-//! C2.1 / ENGINE_GEN : marqueur durable de niveau moteur (`data_dir/ENGINE_GEN`) attestant que le répertoire a déjà été
-//! exploité par un moteur AD-5 (fichiers `shard-N/INCARNATION`).
+//! C2.1 / ENGINE_GEN: durable engine-level marker (`data_dir/ENGINE_GEN`) attesting that the directory has already been
+//! used by an AD-5 engine (`shard-N/INCARNATION` files).
 //!
-//! Format v1, 24 octets, little-endian :
-//! `magic "SEGEN001"(8) | version u32 = 1 (4) | réservé u32 = 0 (4) | shards u32 (4) | crc32 des 20 premiers octets (4)`.
-//! Publication : `ENGINE_GEN.tmp` écrit, `sync_all`, `rename`, `sync_dir`. Seul un retour `Ok` de `publish` prouve la
-//! durabilité ; la simple présence du fichier n'est jamais une preuve. Publié EN DERNIER (après l'établissement des
-//! INCARNATION de tous les shards) et avant toute admission. Un fichier corrompu n'est jamais réinitialisé.
+//! Format v1, 24 bytes, little-endian:
+//! `magic "SEGEN001"(8) | version u32 = 1 (4) | reserved u32 = 0 (4) | shards u32 (4) | crc32 of the first 20 bytes (4)`.
+//! Publication: `ENGINE_GEN.tmp` written, `sync_all`, `rename`, `sync_dir`. Only an `Ok` return from `publish` proves
+//! durability; the mere presence of the file is never proof. Published LAST (after the INCARNATION of all shards is
+//! established) and before any admission. A corrupted file is never reinitialized.
 
 use super::{incarnation, sync_dir, StorageError};
 use std::fs::{self, File};
@@ -52,7 +52,7 @@ pub fn decode(shards: u32, data: &[u8]) -> Result<(), String> {
     Ok(())
 }
 
-/// Hooks de panne (tests uniquement) : `SOLID_ENGINE_TEST_GEN_FAULT=<write|sync_file|rename|sync_dir|after_sync_dir>:<err|crash>`.
+/// Fault hooks (tests only): `SOLID_ENGINE_TEST_GEN_FAULT=<write|sync_file|rename|sync_dir|after_sync_dir>:<err|crash>`.
 #[cfg(feature = "snapshot-fault-injection")]
 fn fault(point: &str) -> io::Result<()> {
     if let Ok(v) = std::env::var("SOLID_ENGINE_TEST_GEN_FAULT") {
@@ -84,8 +84,8 @@ enum Inc {
     Valid,
 }
 
-/// Pré-contrôle en lecture seule (admissions fermées, `LOCK` détenu). Retourne `true` si ENGINE_GEN doit être publié
-/// une fois tous les shards établis. Aucune écriture, aucune suppression.
+/// Read-only pre-check (admissions closed, `LOCK` held). Returns `true` if ENGINE_GEN must be published
+/// once all shards are established. No write, no deletion.
 pub fn precheck(dir: &Path, shards: usize) -> Result<bool, StorageError> {
     let gen = match fs::read(dir.join(FILE)) {
         Ok(data) => match decode(shards as u32, &data) {
@@ -122,7 +122,7 @@ pub fn precheck(dir: &Path, shards: usize) -> Result<bool, StorageError> {
     if present == 0 {
         return Ok(true);
     }
-    // ENGINE_GEN absent, au moins un INCARNATION valide : publication interrompue ou migration interrompue.
+    // ENGINE_GEN absent, at least one valid INCARNATION: interrupted publication or interrupted migration.
     if !migrate {
         return refuse(format!(
             "{FILE} absent, {present}/{shards} {} présent(s) : initialisation ou migration interrompue ; reprise manuelle requise ({}=1), ouverture refusée",
@@ -138,7 +138,7 @@ pub fn precheck(dir: &Path, shards: usize) -> Result<bool, StorageError> {
     Ok(true)
 }
 
-/// Publie durablement ENGINE_GEN. À appeler après l'établissement de tous les INCARNATION et avant toute admission.
+/// Durably publishes ENGINE_GEN. To be called after all INCARNATION files are established and before any admission.
 pub fn publish(dir: &Path, shards: usize) -> Result<(), StorageError> {
     let (path, tmp) = (dir.join(FILE), dir.join(TMP));
     let bytes = encode(shards as u32);

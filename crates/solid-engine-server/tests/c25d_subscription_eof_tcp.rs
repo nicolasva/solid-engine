@@ -1,7 +1,7 @@
-//! C2.5-d / HG-1, HG-3 : abonnement Hyperlane d'une connexion fermée. Barrière CAUSALE : le client fait `shutdown(Write)` puis lit jusqu'à
-//! l'EOF serveur ; le `PushJob` n'est émis qu'APRÈS cet EOF. Une réservation ultérieure du dispatcher serait une nouvelle réservation après
-//! fermeture (hors porte avant correction). Oracle de l'effet : `GetJob` (état Claimed). La fenêtre de 400 ms ne détecte qu'une réservation tardive.
-//! Chemin choisi par l'environnement (classique ; SOLID_ENGINE_REACTORS=1 ; + SOLID_ENGINE_REACTOR_DIRECT=1 avec 2 shards).
+//! C2.5-d / HG-1, HG-3: Hyperlane subscription of a closed connection. CAUSAL barrier: the client does `shutdown(Write)` then reads until
+//! server EOF; the `PushJob` is emitted only AFTER this EOF. A later reservation by the dispatcher would be a new reservation after
+//! closure (outside the gate before the fix). Effect oracle: `GetJob` (Claimed state). The 400 ms window only detects a late reservation.
+//! Path chosen by the environment (classic; SOLID_ENGINE_REACTORS=1; + SOLID_ENGINE_REACTOR_DIRECT=1 with 2 shards).
 //! `cargo test --release -p solid-engine-server --test c25d_subscription_eof_tcp -- --nocapture --test-threads=1`
 use solid_engine_core::config::Config;
 use solid_engine_core::*;
@@ -31,7 +31,7 @@ fn c25d_subscription_closed_before_push_never_reserves() {
     }
     let server = Server::start(cfg).unwrap();
     let addr = server.tcp_addr().unwrap().to_string();
-    // Contrôle positif : un abonnement vivant réserve bien un job poussé après son enregistrement.
+    // Positive control: a live subscription does reserve a job pushed after its registration.
     {
         let mut live = TcpStream::connect(&addr).unwrap();
         write_frame(&mut live, &Request::Subscribe { channel_id: 1, lease_ms: 60_000, credits: 64 }.to_frame(1)).unwrap();
@@ -50,7 +50,7 @@ fn c25d_subscription_closed_before_push_never_reserves() {
     sub.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
     let f = read_frame(&mut sub, 1 << 20).unwrap();
     assert_eq!(Response::decode(f.msg_type, &f.body).unwrap(), Response::Subscribed, "abonnement enregistré");
-    // Laisse le dispatcher entrer dans son attente (ou le réacteur dans son tour) avant la fermeture.
+    // Lets the dispatcher enter its wait (or the reactor its turn) before closing.
     std::thread::sleep(Duration::from_millis(20));
     sub.shutdown(std::net::Shutdown::Write).unwrap();
     sub.set_read_timeout(Some(Duration::from_secs(10))).unwrap();

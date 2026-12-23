@@ -17,14 +17,14 @@ crc32fast.workspace = true
 [features]
 default = ["split-done"]
 dense-done = []
-# Validation uniquement (désactivée par défaut) : permet de supprimer volontairement les réveils de donneur.
+# Validation only (disabled by default): allows deliberately suppressing donor wake-ups.
 test-hooks = []
-# Validation uniquement (désactivée par défaut) : expose `Shard::force_next_birth`, `Capacity::force_idle_for_test` et `Capacity::set_explicit_sync` (G3-c, D1582/D1583). La lecture et la variable SOLID_ENGINE_WAL_CAPACITY_EXPLICIT_SYNC restent opérationnelles.
+# Validation only (disabled by default): exposes `Shard::force_next_birth`, `Capacity::force_idle_for_test` and `Capacity::set_explicit_sync` (G3-c, D1582/D1583). Reading and the SOLID_ENGINE_WAL_CAPACITY_EXPLICIT_SYNC variable remain operational.
 test-state-hooks = []
 slot64 = []
-# Validation uniquement (désactivée par défaut, jamais en build ordinaire) : expose `Shard::set_incarnation` et `IncarnationGrant::for_test`.
+# Validation only (disabled by default, never in an ordinary build): exposes `Shard::set_incarnation` and `IncarnationGrant::for_test`.
 test-support = []
-# Validation uniquement : hooks de panne SOLID_ENGINE_TEST_INC_FAULT de l'établissement d'incarnation (jamais en production).
+# Validation only: SOLID_ENGINE_TEST_INC_FAULT panic hooks of incarnation establishment (never in production).
 snapshot-fault-injection = []
 split-done = ["dense-done"]
 

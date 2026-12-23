@@ -1,5 +1,5 @@
-//! C2.4-c3 / D128 : le serveur branche le registre CHANNELS validé sur la recovery de chaque shard.
-//! Témoins de logique sur répertoires de test ; aucune qualification physique.
+//! C2.4-c3 / D128: the server wires the validated CHANNELS registry into each shard's recovery.
+//! Logic witnesses on test directories; no physical qualification.
 use solid_engine_core::channel_ref::ChannelRef;
 use solid_engine_core::config::{Config, Durability};
 use solid_engine_core::*;
@@ -28,7 +28,7 @@ fn req(id: u128) -> PushRequest {
     PushRequest { job_id: id, channel_id: 0, priority: 0, max_attempts: 2, delay_ms: 0, partition_key: b"k".to_vec(), payload: vec![1; 5] }
 }
 
-/// Écrit un WAL shard-0 contenant des PushExact vers les canaux 1 et `extra`, avec un registre publiant `published` noms.
+/// Writes a shard-0 WAL containing PushExact to channels 1 and `extra`, with a registry publishing `published` names.
 fn build(root: &PathBuf, published: &[&str], extra: u32) {
     let lock = lock_data_dir(root, 1).unwrap();
     let reg = Arc::new(ChannelRegistry::open(&lock, root, 1, 100).unwrap());
@@ -115,7 +115,7 @@ fn memory_mode_has_volatile_registry_without_files() {
     e.shutdown();
 }
 
-/// D174/D175 : tout identifiant observable (lookup ou retour de création) est déjà publié pour la validation sans verrou.
+/// D174/D175: every observable identifier (lookup or creation return) is already published for lock-free validation.
 #[test]
 fn published_mark_is_never_behind_an_observable_reference() {
     let reg = Arc::new(ChannelRegistry::in_memory(10_000));

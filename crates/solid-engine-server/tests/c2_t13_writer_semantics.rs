@@ -1,5 +1,5 @@
-//! E9-H3 C2-T13 : sémantique observable du writer asynchrone (audit + caractérisation, moteur non modifié).
-//! Points de blocage globaux au processus (HOLD_SYNC, INJECT_IO_ERROR) : scénarios séquentiels dans un seul test.
+//! E9-H3 C2-T13 : observable semantics of the asynchronous writer (audit + characterization, engine unmodified).
+//! Process-global blocking points (HOLD_SYNC, INJECT_IO_ERROR): sequential scenarios in a single test.
 //! `cargo test --release -p solid-engine-server --test c2_t13_writer_semantics -- --nocapture --test-threads=1`
 use solid_engine_core::config::{Config, Durability};
 use solid_engine_core::*;
@@ -66,8 +66,8 @@ const PATIENCE: Duration = Duration::from_secs(5);
 
 #[test]
 fn c2_t13_writer_semantics() {
-    // A. strict : une lecture voit une mutation dont le fsync n'est pas terminé (visibilité avant durabilité) ;
-    //    l'ACK de l'écriture, lui, reste retenu.
+    // A. strict: a read sees a mutation whose fsync has not completed (visibility before durability);
+    //    the write's ACK, however, stays held back.
     {
         let (server, mut w, dir) = start(Durability::Strict, "a");
         let mut r = TcpStream::connect(server.tcp_addr().unwrap()).unwrap();
@@ -92,7 +92,7 @@ fn c2_t13_writer_semantics() {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
-    // B. balanced : l'ACK part pendant que le fsync est retenu (conforme au contrat balanced).
+    // B. balanced: the ACK is sent while the fsync is held back (consistent with the balanced contract).
     {
         let (server, mut w, dir) = start(Durability::Balanced, "b");
         HOLD_SYNC.store(1, SeqCst);
@@ -109,8 +109,8 @@ fn c2_t13_writer_semantics() {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
-    // C. strict, fsync en échec : les 20 clients reçoivent Internal ; que contient le WAL au redémarrage ?
-    //    (erreur ≠ non appliqué : le résultat est indéterminé pour le client)
+    // C. strict, failing fsync: the 20 clients receive Internal; what does the WAL contain at restart?
+    //    (error ≠ not applied: the outcome is indeterminate for the client)
     {
         let (server, mut s, dir) = start(Durability::Strict, "c");
         HOLD_SYNC.store(1, SeqCst);

@@ -1,5 +1,5 @@
-//! C1 : témoins d'observation (aucune assertion de verdict ; chaque fait est imprimé `C1 <témoin> <clé>=<valeur>`).
-//! Fichier ajouté dans des copies isolées ; aucune modification de `src/`.
+//! C1: observation witnesses (no verdict assertion; each fact is printed `C1 <witness> <key>=<value>`).
+//! File added in isolated copies; no modification of `src/`.
 
 use solid_engine_core::config::{Config, Durability};
 use solid_engine_core::*;
@@ -229,7 +229,7 @@ fn w1_reservation_reuse() {
         out(w, &format!("{name}.T2"), t2s);
         let same = t2.as_ref().map(|j| (j.reservation_id, j.fencing_token) == (t1.reservation_id, t1.fencing_token));
         out(w, &format!("{name}.T1_equals_T2"), same);
-        // Reconnexion TCP réelle puis injection de l'ancienne identité
+        // Real TCP reconnection then injection of the old identity
         let mut c2 = conn(&s);
         out(w, &format!("{name}.ack_with_T1_on_new_connection"), ack(&mut c2, res(&t1)));
         out(w, &format!("{name}.get7_after_T1_ack"), view(&mut c2, 7));
@@ -266,20 +266,20 @@ fn w3_d2_collisions() {
         }
     }
     out(w, "shards(pa,same,other)", (sh(pa), sh(&same), sh(&other)));
-    // a : même channel, même partition
+    // a: same channel, same partition
     out(w, "a.first", push(&mut c, pr(0xa, 1, pa, b"a1")));
     out(w, "a.again", push(&mut c, pr(0xa, 1, pa, b"a2")));
     out(w, "a.get", view(&mut c, 0xa));
-    // b : channel différent
+    // b: different channel
     out(w, "b.ch1", push(&mut c, pr(0xb, 1, pa, b"b1")));
     out(w, "b.ch2", push(&mut c, pr(0xb, 2, pa, b"b2")));
     out(w, "b.get", view(&mut c, 0xb));
     out(w, "b.stats_ch1", stats(&mut c, Some(1)));
     out(w, "b.stats_ch2", stats(&mut c, Some(2)));
-    // c : partition différente, même shard
+    // c: different partition, same shard
     out(w, "c.first", push(&mut c, pr(0xc, 1, pa, b"c1")));
     out(w, "c.same_shard_other_partition", push(&mut c, pr(0xc, 1, &same, b"c2")));
-    // d : partition différente, shards différents
+    // d: different partition, different shards
     out(w, "d.first", push(&mut c, pr(0xd, 1, pa, b"d1")));
     out(w, "d.other_shard", push(&mut c, pr(0xd, 1, &other, b"d2")));
     out(w, "d.get", view(&mut c, 0xd));
@@ -292,7 +292,7 @@ fn w3_d2_collisions() {
         "claim_all_ch1",
         all.iter().map(|j| format!("{:#x}:{}", j.job_id, String::from_utf8_lossy(&j.payload))).collect::<Vec<_>>(),
     );
-    // e : disparition puis recréation
+    // e: disappearance then recreation
     out(w, "e.first", push(&mut c, pr(0xe, 3, pa, b"e1")));
     let j = claim(&mut c, 3, 60_000).unwrap();
     out(w, "e.T1", (j.reservation_id, j.fencing_token));
@@ -325,14 +325,14 @@ fn w5_lost_response() {
         let mut raw = TcpStream::connect(s.tcp_addr().unwrap()).unwrap();
         let f = Request::ClaimNextJob { channel_id: 1, lease_ms: 700, wait_ms: 0 }.to_frame(1);
         write_frame(&mut raw, &f).unwrap();
-    } // fermeture sans lecture
+    } // close without reading
     std::thread::sleep(Duration::from_millis(300));
     out(w, "5a.after_close.get", view(&mut obs, 5));
     out(w, "5a.after_close.stats", stats(&mut obs, None));
     std::thread::sleep(Duration::from_millis(1500));
     out(w, "5a.after_lease.get", view(&mut obs, 5));
     out(w, "5a.after_lease.stats", stats(&mut obs, None));
-    // 5b : grosse réponse coupée
+    // 5b: large response cut off
     for i in 0..20u128 {
         let _ = push(&mut obs, pr(100 + i, 2, b"", &vec![b'z'; 512 * 1024]));
     }
@@ -428,7 +428,7 @@ fn w9_out_saturation() {
         out(w, &format!("t{}s.stats", t + 1), stats(&mut obs, Some(1)));
         out(w, &format!("t{}s.rss_kb", t + 1), rss_kb());
     }
-    // le client n'a lu aucun octet : drainage borné puis fermeture
+    // the client read no bytes: bounded draining then close
     slow.set_read_timeout(Some(Duration::from_millis(500))).unwrap();
     let mut frames = 0;
     while let Ok(f) = read_frame(&mut slow, 64 << 20) {

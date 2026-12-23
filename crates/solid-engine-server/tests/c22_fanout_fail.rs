@@ -1,5 +1,5 @@
-//! C2.2 F1 : fanout avec un shard indisponible (reactor direct mort par panique injectée). Linux, SOLID_ENGINE_REACTORS=1 et SOLID_ENGINE_REACTOR_DIRECT=1.
-//! Sortie : `FF <scénario> <clé>=<valeur>`.
+//! C2.2 F1: fanout with an unavailable shard (direct reactor dead from an injected panic). Linux, SOLID_ENGINE_REACTORS=1 and SOLID_ENGINE_REACTOR_DIRECT=1.
+//! Output: `FF <scenario> <key>=<value>`.
 #![cfg(target_os = "linux")]
 use solid_engine_core::config::{Config, Durability};
 use solid_engine_core::*;
@@ -78,7 +78,7 @@ fn show(r: &solid_engine_core::Result<Vec<ClaimedJob>>) -> String {
 
 #[test]
 fn ff_dead_shard_scenarios() {
-    // FF1 : s0 mort ; s1..s3 sains avec jobs représentables : résultat partiel valide, aucune erreur.
+    // FF1: s0 dead; s1..s3 healthy with representable jobs: valid partial result, no error.
     let (s, _) = rig("a", &[(0, &[10, 10]), (1, &[10, 10, 10]), (2, &[10, 10, 10]), (3, &[10, 10, 10])], 0);
     let r = s.engine().try_claim_fanout(1, 60_000, 8);
     println!("FF FF1 {}", show(&r));
@@ -88,7 +88,7 @@ fn ff_dead_shard_scenarios() {
     assert_eq!(ids.len(), j.len());
     s.shutdown();
 
-    // FF2 : s0 mort ; seul job : 500 o sur s1 (> part locale 349, <= budget total) : réservé, pas de faux PayloadTooLarge.
+    // FF2: s0 dead; only job: 500 B on s1 (> local share 349, <= total budget): reserved, no false PayloadTooLarge.
     let (s, _) = rig("b", &[(0, &[10]), (1, &[500])], 0);
     let r = s.engine().try_claim_fanout(1, 60_000, 8);
     println!("FF FF2 {}", show(&r));
@@ -96,7 +96,7 @@ fn ff_dead_shard_scenarios() {
     assert_eq!(j.len(), 1);
     s.shutdown();
 
-    // FF3 (job > budget total) : non constructible, la garde WD6 refuse la réouverture avec un max_payload réduit.
+    // FF3 (job > total budget): not constructible, the WD6 guard refuses reopening with a reduced max_payload.
 
     // FF3b : s0 mort, autres shards vides : jamais « file vide » certaine.
     let (s, _) = rig("c2", &[(0, &[10])], 0);
@@ -105,8 +105,8 @@ fn ff_dead_shard_scenarios() {
     assert!(r.is_err(), "faux « aucun job » alors qu'un shard est KO");
     s.shutdown();
 
-    // FF4 : s0 mort ; s1 : 1 job de 300, s2 : 1 job de 1001 (coût 1049 > budget résiduel 1048).
-    // Repli après réservation effective : budget résiduel seul ; le gros job ne doit pas être réservé.
+    // FF4: s0 dead; s1: 1 job of 300, s2: 1 job of 1001 (cost 1049 > residual budget 1048).
+    // Fallback after effective reservation: residual budget only; the big job must not be reserved.
     let (s, _) = rig("d", &[(0, &[10]), (1, &[300]), (2, &[1001])], 0);
     let e = s.engine();
     let r = e.try_claim_fanout(1, 60_000, 8);
@@ -116,7 +116,7 @@ fn ff_dead_shard_scenarios() {
     assert!(j.iter().all(|x| x.payload.len() != 1001), "réservation hors budget résiduel");
     s.shutdown();
 
-    // FF4b : même disposition, job de 1000 (coût 1048 == budget résiduel) : réservé, corps exactement au plafond.
+    // FF4b: same layout, job of 1000 (cost 1048 == residual budget): reserved, body exactly at the ceiling.
     let (s, _) = rig("d2", &[(0, &[10]), (1, &[300]), (2, &[1000])], 0);
     let r = s.engine().try_claim_fanout(1, 60_000, 8);
     println!("FF FF4b {}", show(&r));
@@ -124,7 +124,7 @@ fn ff_dead_shard_scenarios() {
     assert_eq!((j.len(), cost(&j)), (2, CAP));
     s.shutdown();
 
-    // FF5 : s0 mort ; s1 : 1 job de 300 ; s2 : 1 job de 500 : réservés ensemble (348 + 548 <= 1396).
+    // FF5: s0 dead; s1: 1 job of 300; s2: 1 job of 500: reserved together (348 + 548 <= 1396).
     let (s, _) = rig("e", &[(0, &[10]), (1, &[300]), (2, &[500])], 0);
     let r = s.engine().try_claim_fanout(1, 60_000, 8);
     println!("FF FF5 {}", show(&r));

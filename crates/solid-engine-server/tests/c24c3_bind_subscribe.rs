@@ -1,7 +1,7 @@
-//! C2.4-c3-g : liaison de session Exact (R12-1, D225–D228) et Subscribe/Dispatch Exact (D230–D231).
-//! Garanties du serveur : aucune trame Exact avant une liaison valide à l'instance courante ; un refus ne mute rien et invalide
-//! la liaison. Obligation du client : conserver l'association (référence, nom, instance) — la liaison ne prouve pas la provenance
-//! de chaque `ChannelRef` présentée après une liaison valide (D226).
+//! C2.4-c3-g: Exact session binding (R12-1, D225–D228) and Exact Subscribe/Dispatch (D230–D231).
+//! Server guarantees: no Exact frame before a binding valid for the current instance; a refusal mutates nothing and invalidates
+//! the binding. Client obligation: keep the association (reference, name, instance) — the binding does not prove the provenance
+//! of each `ChannelRef` presented after a valid binding (D226).
 use solid_engine_core::channel_ref::ChannelRef;
 use solid_engine_core::config::Config;
 use solid_engine_core::*;
@@ -73,9 +73,9 @@ fn every_exact_frame_is_refused_before_binding_without_any_effect() {
         assert_eq!(code, ErrorCode::BadRequest);
         assert!(m.starts_with("exact session not bound"), "{f:?}: {m}");
     }
-    // Legacy intact sans liaison
+    // Legacy intact without a binding
     assert!(matches!(call(&mut s, &Request::PushJob(PushRequest { channel_id: 1, ..job(7) })), Response::Push(_)));
-    // rien n'a été créé : une connexion liée ne voit aucun channel "x"
+    // nothing was created: a bound connection sees no channel "x"
     let mut b = bound(&server);
     assert_eq!(msg_of(call(&mut b, &Request::ResolveChannel { name: "x".into() })).0, ErrorCode::NotFound);
     server.shutdown();
@@ -98,7 +98,7 @@ fn foreign_zero_or_stale_instance_is_refused_and_invalidates_the_binding() {
     }
     assert_eq!(bind(&mut s, t), Response::Bound);
     let _ = create(&mut s, "n");
-    // une liaison refusée invalide la liaison existante : aucune mutation ne passe ensuite
+    // a refused binding invalidates the existing binding: no mutation goes through afterwards
     assert!(matches!(bind(&mut s, t ^ 1), Response::Error(_)));
     assert!(msg_of(call(&mut s, &Request::CreateChannel { name: "m".into() })).1.starts_with("exact session not bound"));
     let mut b = bound(&server);
@@ -124,7 +124,7 @@ fn two_servers_give_the_same_numeric_id_to_different_names_and_a_foreign_token_i
     let (mut ca, mut cb) = (bound(&a), bound(&b));
     let (ra, rb) = (create(&mut ca, "payments"), create(&mut cb, "emails"));
     assert_eq!(ra, rb, "même identifiant numérique pour deux noms différents : le risque de R12-1");
-    // un client lié à B avec le jeton de A est refusé : il ne peut pas utiliser la référence issue de A
+    // a client bound to B with A's token is refused: it cannot use the reference coming from A
     let mut s = conn(&b);
     let ta = token(&mut conn(&a));
     assert!(msg_of(bind(&mut s, ta)).1.starts_with("instance mismatch"));
@@ -139,7 +139,7 @@ fn two_servers_give_the_same_numeric_id_to_different_names_and_a_foreign_token_i
 fn restart_and_other_data_dir_change_the_instance_token() {
     let mut tokens = Vec::new();
     for i in 0..3 {
-        let server = start(); // Memory : les identifiants numériques sont réattribués depuis 1
+        let server = start(); // Memory: numeric identifiers are reassigned from 1
         let mut s = conn(&server);
         tokens.push(token(&mut s));
         let mut b = bound(&server);
@@ -149,7 +149,7 @@ fn restart_and_other_data_dir_change_the_instance_token() {
     tokens.sort();
     tokens.dedup();
     assert_eq!(tokens.len(), 3, "un jeton par ouverture de moteur, y compris dans le même processus");
-    // un répertoire de données différent est une autre ouverture : jeton différent, liaison de l'ancien jeton refusée
+    // a different data directory is another opening: different token, binding with the old token refused
     let dir = std::env::temp_dir().join(format!("c3-bind-{}", std::process::id()));
     let mut cfg = Config::default();
     cfg.server.tcp_addr = Some("127.0.0.1:0".into());
@@ -184,10 +184,10 @@ fn subscribe_exact_dispatches_only_its_channel_within_credits() {
         assert!(matches!(call(&mut c, &Request::PushJobExact { channel: ex, req: job(i) }), Response::Push(_)));
     }
     assert!(matches!(call(&mut c, &Request::PushJobExact { channel: other, req: job(100) }), Response::Push(_)));
-    // un job Legacy sur channel_id 1 : ne doit jamais arriver sur un abonnement Exact (même valeur numérique)
+    // a Legacy job on channel_id 1: must never reach an Exact subscription (same numeric value)
     assert!(matches!(call(&mut c, &Request::PushJob(PushRequest { channel_id: 1, ..job(200) })), Response::Push(_)));
     let mut s = bound(&server);
-    // référence non publiée : refus, aucune souscription ni crédit consommé
+    // unpublished reference: refusal, no subscription or credit consumed
     let ghost = ChannelRef::exact(99).unwrap();
     assert_eq!(msg_of(call(&mut s, &Request::SubscribeExact { channel: ghost, lease_ms: 60_000, credits: 5 })).0, ErrorCode::BadRequest);
     write_frame(&mut s, &Request::Credit { credits: 1 }.to_frame(6)).unwrap();
@@ -207,7 +207,7 @@ fn subscribe_exact_dispatches_only_its_channel_within_credits() {
         let res = Reservation { job_id: j.job_id, reservation_id: j.reservation_id, fencing_token: j.fencing_token };
         assert_eq!(call(&mut c, &Request::AckJob(res)), Response::Ack);
     }
-    // l'autre channel Exact et le Legacy sont intacts
+    // the other Exact channel and the Legacy one are intact
     let Response::Stats(st) = call(&mut c, &Request::GetQueueStatsExact { channel: other }) else { panic!() };
     assert_eq!(st.ready, 1);
     assert!(matches!(call(&mut c, &Request::GetJob { job_id: 200 }), Response::Job(_)));

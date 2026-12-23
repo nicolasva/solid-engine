@@ -1,4 +1,4 @@
-//! R1-A (Linux, reactors propriétaires des shards) : fermeture atomique des mailboxes et interaction avec la pression.
+//! R1-A (Linux, shard-owning reactors): atomic closing of mailboxes and interaction with pressure.
 //! `cargo test --release -p solid-engine-server --features snapshot-fault-injection --test r1a_reactor -- --test-threads=1`
 #![cfg(target_os = "linux")]
 mod v3c1_common;
@@ -12,7 +12,7 @@ use v3c1_common::*;
 const B: usize = 1;
 
 fn rig_w(tag: &str) -> (Arc<Engine>, std::path::PathBuf, u64, usize) {
-    // Lu une seule fois par le moteur : même valeur pour tous les tests de ce binaire.
+    // Read only once by the engine: same value for all tests of this binary.
     std::env::set_var("SOLID_ENGINE_SNAPSHOT_WORKER", "1");
     fault::REACTOR_PANIC_NEEDS_CMD.store(true, SeqCst);
     rig_mode(tag, true)
@@ -33,7 +33,7 @@ fn finish(e: Arc<Engine>, root: std::path::PathBuf) {
     env_off();
 }
 
-/// Un `PressureWake` accepté (`Sent`) puis drainé par `close_and_drain` : le cycle `Wanted` ne reste pas bloqué.
+/// A `PressureWake` accepted (`Sent`) then drained by `close_and_drain`: the `Wanted` cycle does not stay blocked.
 #[test]
 fn r1a_wake_accepted_then_drained_aborts_the_cycle_without_timeout() {
     let (e, root, _cap, big) = rig_w("r1w");
@@ -49,13 +49,13 @@ fn r1a_wake_accepted_then_drained_aborts_the_cycle_without_timeout() {
     wait("jeton du cycle abandonné libéré", 5, || diag(&e).pressure_token == 0);
     let d = diag(&e);
     assert_eq!((d.pressure_token_acquired, d.pressure_token_released, d.pressure_wanted_timeout), (1, 1, 0));
-    // Un autre donneur sain est sélectionné et C est admis, sans attendre un timeout.
+    // Another healthy donor is selected and C is admitted, without waiting for a timeout.
     healthy_donor_serves_c_ex(&e, 2, false);
     assert!(t.elapsed() < Duration::from_secs(20));
     finish(e, root);
 }
 
-/// P2 en intégration : reactor mort pendant que le snapshot worker publie ; le jeton reste détenu jusqu'à la fin du disque.
+/// P2 in integration: reactor dead while the snapshot worker publishes; the token stays held until the disk work finishes.
 #[test]
 fn r1a_p2_reactor_death_while_worker_publishes_keeps_the_ticket() {
     let (e, root, _cap, big) = rig_w("r1p2");
@@ -94,7 +94,7 @@ fn r1a_panic_with_empty_mailbox_closes_the_shard() {
     finish(e, root);
 }
 
-/// Toutes les commandes en file lors de la panique reçoivent une réponse (sans la frontière `catch_unwind` : elles restent orphelines).
+/// All commands queued at the time of the panic receive a response (without the `catch_unwind` boundary: they stay orphaned).
 #[test]
 fn r1a_panic_refuses_every_queued_command() {
     let (e, root, _cap, _big) = rig_w("r1q");
@@ -114,7 +114,7 @@ fn r1a_panic_refuses_every_queued_command() {
     finish(e, root);
 }
 
-/// Pendant la destruction du reactor (après `SealOnDrop`), la mailbox refuse déjà de façon synchrone.
+/// During the reactor's destruction (after `SealOnDrop`), the mailbox already refuses synchronously.
 #[test]
 fn r1a_mailbox_is_sealed_while_the_reactor_is_still_being_destroyed() {
     let (e, root, _cap, _big) = rig_w("r1d");
@@ -144,7 +144,7 @@ fn r1a_mailbox_is_sealed_while_the_reactor_is_still_being_destroyed() {
     finish(e, root);
 }
 
-/// Arrêt normal avec des commandes encore soumises : chaque commande reçoit une réponse.
+/// Normal shutdown with commands still submitted: each command receives a response.
 #[test]
 fn r1a_normal_shutdown_leaves_no_orphan_reply() {
     let (e, root, _cap, _big) = rig_w("r1s");

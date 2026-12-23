@@ -1,7 +1,7 @@
-//! camp35-E1 : fautes aux frontières de publication du worker de snapshot (mode balanced).
-//! Contrôle : la récupération réussit et les jobs présents forment un préfixe contigu des Push émis
-//! (1 shard, 1 client). En balanced, un SIGKILL peut perdre des Push déjà acquittés ; aucune corruption
-//! ni rupture de séquence ne doit apparaître.
+//! camp35-E1: faults at the snapshot worker publication boundaries (balanced mode).
+//! Check: recovery succeeds and the jobs present form a contiguous prefix of the emitted Pushes
+//! (1 shard, 1 client). In balanced, a SIGKILL may lose already-acknowledged Pushes; no corruption
+//! or sequence break must appear.
 use solid_engine_core::config::{Config, Durability};
 use solid_engine_core::*;
 use solid_engine_protocol::client::Client;
@@ -14,10 +14,10 @@ use std::sync::atomic::Ordering;
 use std::sync::Mutex;
 use std::time::{Duration, Instant};
 
-// SNAPSHOT_FAIL_AT est global au processus : les tests de ce fichier ne doivent pas s'exécuter en parallèle.
+// SNAPSHOT_FAIL_AT is process-global: the tests in this file must not run in parallel.
 static SERIAL: Mutex<()> = Mutex::new(());
 
-// SE_TEST_STRICT=1 : mêmes scénarios en durabilité strict (matrice C1).
+// SE_TEST_STRICT=1: same scenarios under strict durability (C1 matrix).
 fn strict() -> bool {
     std::env::var("SE_TEST_STRICT").is_ok_and(|v| v == "1")
 }
@@ -36,7 +36,7 @@ fn config(dir: &Path) -> Config {
     cfg
 }
 
-/// Renvoie le nombre de jobs présents ; échoue si l'ensemble n'est pas le préfixe 1..=k de 1..=max.
+/// Returns the number of jobs present; fails if the set is not the prefix 1..=k of 1..=max.
 fn check_recovery(dir: &Path, max: u128, tag: &str) -> u128 {
     let server = Server::start(config(dir)).unwrap_or_else(|e| panic!("{tag}: la récupération échoue : {e:?}"));
     let mut c = Client::connect_tcp(server.tcp_addr().unwrap()).unwrap();
@@ -182,8 +182,8 @@ fn worker_rapid_restart_cycles_release_lock_and_keep_prefix() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
-/// Séquence déterministe : le snapshot A (lent) est en vol, B est mis en attente à 40 records, 5 Push
-/// arrivent encore, puis B est publié. Après un arrêt propre, les 45 jobs doivent être présents.
+/// Deterministic sequence: snapshot A (slow) is in flight, B is held at 40 records, 5 more Pushes
+/// arrive, then B is published. After a clean shutdown, the 45 jobs must be present.
 #[test]
 fn worker_pending_snapshot_keeps_records_appended_after_its_state() {
     let _serial = SERIAL.lock().unwrap_or_else(|e| e.into_inner());

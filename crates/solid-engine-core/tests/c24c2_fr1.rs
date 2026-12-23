@@ -1,7 +1,7 @@
-//! C2.4-c2 / D97 : témoins DÉTERMINISTES de F-R1 (la purge d'une trace terminale n'est pas journalisée).
-//! Scénario : création A (id X) -> Done -> purge -> création B (même X, même channel ou autre) -> crash/récupération.
-//! Chaque scénario est légalement atteignable par l'API publique du shard (aucune injection) sauf les deux tests marqués « ARTIFICIEL ».
-//! Ce sont des témoins d'exécution sur le modèle du shard (pas de disque, pas de crash physique).
+//! C2.4-c2 / D97: DETERMINISTIC witnesses of F-R1 (the purge of a terminal trace is not journaled).
+//! Scenario: creation A (id X) -> Done -> purge -> creation B (same X, same or other channel) -> crash/recovery.
+//! Each scenario is legally reachable through the shard's public API (no injection) except the two tests marked "ARTIFICIAL".
+//! These are execution witnesses on the shard model (no disk, no physical crash).
 use solid_engine_core::config::{Config, Durability};
 use solid_engine_core::record::Record;
 use solid_engine_core::shard::Shard;
@@ -16,7 +16,7 @@ fn cfg() -> Arc<Config> {
     c.storage.durability = Durability::Memory;
     c.jobs.completed_retention_ms = 100;
     c.jobs.dead_retention_ms = 100;
-    c.jobs.retry.jitter = 0.0; // reproductibilité : le jitter de backoff est aléatoire
+    c.jobs.retry.jitter = 0.0; // reproducibility: the backoff jitter is random
     Arc::new(c)
 }
 
@@ -27,9 +27,9 @@ fn req(ch: u16, tag: u8) -> PushRequest {
 struct Run {
     live: Shard,
     log: Vec<Record>,
-    /// (longueur du log, vue vivante de X) après chaque opération.
+    /// (log length, live view of X) after each operation.
     marks: Vec<(usize, Option<JobView>, u64)>,
-    /// (blob, longueur du log) pris à des instants nommés.
+    /// (blob, log length) taken at named instants.
     snaps: Vec<(&'static str, Vec<u8>, usize)>,
     purged_observed: bool,
     stale_refused: bool,
@@ -48,7 +48,7 @@ impl Run {
     }
 }
 
-/// A (channel `ca`) -> claim -> ack -> [purge] -> B (channel `cb`) -> claim -> jeton périmé de A refusé -> ack B.
+/// A (channel `ca`) -> claim -> ack -> [purge] -> B (channel `cb`) -> claim -> stale token of A refused -> ack B.
 fn scenario(ca: u16, cb: u16) -> Run {
     let mut r = Run { live: Shard::new(0, cfg()), log: vec![], marks: vec![], snaps: vec![], purged_observed: false, stale_refused: false };
     r.live.set_logging(true);
@@ -62,7 +62,7 @@ fn scenario(ca: u16, cb: u16) -> Run {
     r.mark(1002);
     assert_eq!(r.live.get(X, 1002).unwrap().state, JobState::Completed);
     r.snap("S0 après Done(A), avant purge");
-    // Tant que la trace est retenue, une réutilisation est un doublon (même channel) ou un conflit (autre channel) : jamais une création.
+    // As long as the trace is retained, a reuse is a duplicate (same channel) or a conflict (other channel): never a creation.
     let early = r.live.push(req(cb, 0xB), 1050);
     if ca == cb {
         assert!(early.unwrap().duplicate, "trace retenue : doublon, pas une création");
@@ -70,7 +70,7 @@ fn scenario(ca: u16, cb: u16) -> Run {
         assert!(early.is_err(), "trace retenue : conflit d'id");
     }
     assert!(r.live.take_log().is_empty(), "un doublon/conflit n'écrit aucun record");
-    // Purge (non journalisée) au premier tick passé l'échéance.
+    // Purge (not journaled) at the first tick past the deadline.
     r.live.tick(1202);
     r.purged_observed = r.live.get(X, 1202).is_err();
     r.mark(1202);
@@ -80,11 +80,11 @@ fn scenario(ca: u16, cb: u16) -> Run {
     r.mark(1300);
     let b = r.live.claim(cb, 150, 1301).unwrap().expect("B réservé");
     assert_ne!(b.reservation_id, a.reservation_id);
-    // Le fencing_token d'une nouvelle création repart de `incarnation << 32` : il peut légitimement être égal à celui de A. C'est le compteur
-    // `reservation_id` (monotone par shard) qui distingue les jetons ; `validate` compare les deux champs.
+    // A new creation's fencing_token restarts from `incarnation << 32`: it may legitimately equal A's. It is the
+    // `reservation_id` counter (monotonic per shard) that distinguishes tokens; `validate` compares both fields.
     assert_eq!(b.fencing_token, a.fencing_token);
     r.mark(1301);
-    // Mutation tardive de A (légalement tentable par un ancien worker) : refusée, B inchangé.
+    // Late mutation of A (legally attemptable by an old worker): refused, B unchanged.
     r.stale_refused = r.live.ack(tok_a, 1302).is_err() && r.live.nack(tok_a, NackKind::Retry { delay_ms: None }, 1302).is_err();
     r.mark(1302);
     let v = r.live.get(X, 1302).unwrap();
@@ -110,7 +110,7 @@ fn check(ca: u16, cb: u16) {
     let created = r.live.get(X, end).unwrap();
     assert_eq!(created.channel_id, cb, "l'état final vivant est bien celui de B");
 
-    // 1. Rejeu complet.
+    // 1. Full replay.
     let mut full = Shard::new(0, c.clone());
     for (i, rec) in r.log.iter().enumerate() {
         full.apply(rec).unwrap_or_else(|e| panic!("rejeu refusé au record {i} ({rec:?}) : {e}"));
@@ -118,8 +118,8 @@ fn check(ca: u16, cb: u16) {
     full.tick(end);
     assert!(views_equal(&full.get(X, end).ok(), &live_end), "rejeu complet : identité/état de B");
 
-    // 2. Crash après chaque opération (préfixe du WAL) : après tick à l'instant de l'opération, l'état est exactement celui du vivant.
-    //    Entre la purge vivante et la création B, le rejeu brut peut garder la trace de A (F-R1) : le tick de reprise la purge.
+    // 2. Crash after each operation (WAL prefix): after a tick at the operation's instant, the state is exactly the live one.
+    //    Between the live purge and the creation of B, raw replay may keep A's trace (F-R1): the recovery tick purges it.
     let mut tolerated = 0;
     for (len, live_view, at) in &r.marks {
         let mut p = Shard::new(0, c.clone());
@@ -137,7 +137,7 @@ fn check(ca: u16, cb: u16) {
     }
     assert!(tolerated <= 1, "au plus l'instant de purge diffère (trace de A conservée)");
 
-    // 3. Snapshot (avant et après la purge, avec B, B terminé) + suffixe.
+    // 3. Snapshot (before and after the purge, with B, B finished) + suffix.
     for (name, blob, pos) in &r.snaps {
         let mut s = Shard::from_snapshot(0, c.clone(), blob).unwrap_or_else(|e| panic!("{name}: snapshot illisible : {e}"));
         for rec in &r.log[*pos..] {
@@ -158,8 +158,8 @@ fn fr1_reuse_after_purge_other_channel() {
     check(1, 2);
 }
 
-/// ARTIFICIEL (non atteignable : le vivant ne produit jamais ce record). Un Push de B daté AVANT l'échéance de la trace de A doit être refusé
-/// au rejeu sans aucune mutation (aucune fusion, aucun écrasement de A).
+/// ARTIFICIAL (not reachable: the live engine never produces this record). A Push of B dated BEFORE the deadline of A's trace must be refused
+/// on replay with no mutation (no merge, no overwrite of A).
 #[test]
 fn fr1_artificial_push_before_retention_is_refused_without_mutation() {
     let r = scenario(1, 2);
@@ -175,8 +175,8 @@ fn fr1_artificial_push_before_retention_is_refused_without_mutation() {
     assert_eq!(s.get(X, 1002).unwrap(), before, "A inchangé");
 }
 
-/// ARTIFICIEL. Un record 2 à 7 d'une incarnation antérieure rejoué après B vise B (le record ne porte que job_id) : l'ordre du WAL est une
-/// précondition, que le vivant garantit par le refus des jetons périmés (vérifié dans `check`, `stale_refused`).
+/// ARTIFICIAL. A record 2 to 7 from an earlier incarnation replayed after B targets B (the record only carries job_id): the WAL order is a
+/// precondition, which the live engine guarantees by refusing stale tokens (checked in `check`, `stale_refused`).
 #[test]
 fn fr1_artificial_late_record_of_a_hits_b_so_order_is_a_precondition() {
     let r = scenario(1, 2);
@@ -187,12 +187,12 @@ fn fr1_artificial_late_record_of_a_hits_b_so_order_is_a_precondition() {
         s.apply(rec).unwrap();
     }
     assert_eq!(s.get(X, 1301).unwrap().state, JobState::Claimed);
-    s.apply(&Record::Ack { job_id: X, at: 1301 }).unwrap(); // « Ack de A » rejoué hors ordre
+    s.apply(&Record::Ack { job_id: X, at: 1301 }).unwrap(); // "Ack of A" replayed out of order
     assert_eq!(s.get(X, 1301).unwrap().state, JobState::Completed, "agit sur B : d'où la précondition d'ordre");
 }
 
-/// ARTIFICIEL (non atteignable : le vivant refuse un job actif d'un autre channel par `id_conflict`). Un second Push de même id, mêmes
-/// created_at et payload mais d'un AUTRE channel, rejoué sur le job actif, ne doit être ni absorbé comme doublon ni fusionné : refus sans mutation.
+/// ARTIFICIAL (not reachable: the live engine refuses an active job of another channel via `id_conflict`). A second Push with the same id, same
+/// created_at and payload but a DIFFERENT channel, replayed onto the active job, must be neither absorbed as a duplicate nor merged: refusal with no mutation.
 #[test]
 fn fr1_artificial_push_of_other_channel_on_active_job_is_refused() {
     let mut s = Shard::new(0, cfg());
@@ -204,9 +204,9 @@ fn fr1_artificial_push_of_other_channel_on_active_job_is_refused() {
     assert_eq!(s.get(X, 1001).unwrap().channel_id, 1, "l'identité du job actif est inchangée");
 }
 
-/// RÉEL (atteignable : `now` provient de `SystemTime`, sans garde de monotonie). Constat F-R2 (commit 6f93622 : le rejeu REFUSAIT ce Push).
-/// Après la correction par `purge_hw`, le vivant date B de l'échéance de la trace purgée et le rejeu l'accepte. Voir `c24c2_fr2.rs` pour la
-/// qualification complète.
+/// REAL (reachable: `now` comes from `SystemTime`, with no monotonicity guard). Finding F-R2 (commit 6f93622: replay REFUSED this Push).
+/// After the `purge_hw` fix, the live engine dates B from the purged trace's deadline and replay accepts it. See `c24c2_fr2.rs` for the
+/// full qualification.
 #[test]
 fn fr2_wall_clock_regression_after_purge_now_replays() {
     let mut live = Shard::new(0, cfg());
@@ -215,9 +215,9 @@ fn fr2_wall_clock_regression_after_purge_now_replays() {
     live.push(req(1, 0xA), 1000).unwrap();
     let a = live.claim(1, 150, 1001).unwrap().unwrap();
     live.ack(Reservation { job_id: a.job_id, reservation_id: a.reservation_id, fencing_token: a.fencing_token }, 1002).unwrap();
-    live.tick(1200); // trace de A purgée (échéance 1102)
+    live.tick(1200); // A's trace purged (deadline 1102)
     assert!(live.get(X, 1200).is_err());
-    let out = live.push(req(2, 0xB), 1050).unwrap(); // l'horloge a reculé de 150 ms
+    let out = live.push(req(2, 0xB), 1050).unwrap(); // the clock went back 150 ms
     assert!(!out.duplicate);
     let log = live.take_log();
     let mut replay = Shard::new(0, cfg());

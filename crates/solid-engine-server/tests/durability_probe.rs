@@ -1,8 +1,8 @@
-//! camp34 phase 3D (investigation, `--ignored`) : copie instrumentée de
+//! camp34 phase 3D (investigation, `--ignored`): instrumented copy of
 //! `sigkill_during_continuous_snapshots_balanced_single_flight_recovers_consistently` (durability.rs).
-//! Même boucle, mêmes durées et même assertion finale (seuil de 5 % inchangé) ; elle ajoute, par itération,
-//! la classification des pertes d'après les WAL et snapshots réellement présents sur disque après le SIGKILL
-//! et le retard du writer échantillonné par le serveur (SOLID_ENGINE_WAL_LAG, désactivable par PROBE_LAG=0).
+//! Same loop, same durations and same final assertion (5 % threshold unchanged); it adds, per iteration,
+//! the classification of losses based on the WALs and snapshots actually present on disk after the SIGKILL
+//! and the writer lag sampled by the server (SOLID_ENGINE_WAL_LAG, can be disabled with PROBE_LAG=0).
 use solid_engine_core::*;
 use solid_engine_protocol::client::Client;
 use solid_engine_protocol::{Request, Response};
@@ -120,7 +120,7 @@ struct Disk {
     bad_records: u64,
 }
 
-/// Records WAL valides (CRC) jusqu'au premier invalide, par shard, et motif d'identifiants dans les snapshots.
+/// Valid WAL records (CRC) up to the first invalid one, per shard, and identifier pattern in the snapshots.
 fn read_disk(data: &Path) -> Disk {
     let mut d = Disk { push: vec![0; WORDS], snap_pattern: vec![0; WORDS], torn_bytes: 0, bad_records: 0 };
     let mut table = [0u32; 256];
@@ -141,7 +141,7 @@ fn read_disk(data: &Path) -> Disk {
                 for i in 0..b.len().saturating_sub(16) {
                     if b[i + 4..i + 16].iter().all(|&x| x == 0) {
                         let id = u32::from_le_bytes(b[i..i + 4].try_into().unwrap());
-                        // L'identifiant 128 bits figure aussi comme payload dans le record : deux occurrences proches.
+                        // The 128-bit identifier also appears as the payload in the record: two nearby occurrences.
                         let end = (i + 100).min(b.len());
                         let twice = end > i + 32 && b[i + 16..end].windows(16).any(|w| w == &b[i..i + 16]);
                         if twice && (1..(1 << 26)).contains(&id) {
@@ -185,7 +185,7 @@ fn balanced_loss_probe() {
     let confirmed: Arc<Mutex<Vec<u128>>> = Arc::new(Mutex::new(Vec::new()));
     let (mut next_id, mut sent_max) = (1u128, 0u128);
     let (mut lost_total, mut checked_total) = (0usize, 0usize);
-    // Etat du disque juste après le dernier SIGKILL, et description de l'itération tuée.
+    // Disk state right after the last SIGKILL, and description of the killed iteration.
     let mut disk: Option<Disk> = None;
     let mut prev: Option<(u64, u128, Vec<[u64; 4]>, usize, [u128; 4])> = None;
     let (mut lost_wal, mut lost_snap, mut lost_neither, mut lost_old) = (0usize, 0usize, 0usize, 0usize);

@@ -1,8 +1,8 @@
-//! G3-c / T4 (D1594-D1596) : trace bornée du défaut d'extinction (R-G3B2-SHUTDOWN-DELIVERY-1 / -ABSENT-1) sur de NOUVELLES identités.
-//! Aucune modification du moteur (D1618) : seules les estampilles du journal de test existant (`spsc_hooks`) et l'état durable après redémarrage sont observés.
-//! Étapes D1595 observables : publication, consommation, application, autorisation (journal) ; envoi/réponse (client) ; présence durable (redémarrage).
-//! Étapes NON observables sans instrumentation du moteur : réception/décodage, admission, acquisition de responsabilité, livraison, clôture, restitution physique.
-//! Budget : `G3C_T4_BUDGET_SECS` (défaut 1200). Arrêt dès la première manifestation « sans réponse et absent ». Aucune déduction NotExecuted de l'absence de réponse.
+//! G3-c / T4 (D1594-D1596): bounded trace of the shutdown defect (R-G3B2-SHUTDOWN-DELIVERY-1 / -ABSENT-1) on NEW identities.
+//! No engine modification (D1618): only the stamps of the existing test journal (`spsc_hooks`) and the durable state after restart are observed.
+//! Observable D1595 steps: publication, consumption, application, authorization (journal); send/response (client); durable presence (restart).
+//! Steps NOT observable without engine instrumentation: reception/decoding, admission, responsibility acquisition, delivery, closure, physical release.
+//! Budget: `G3C_T4_BUDGET_SECS` (default 1200). Stops at the first "no response and absent" manifestation. No NotExecuted deduction from the absence of a response.
 #![cfg(target_os = "linux")]
 mod g3b2_tcp_common;
 use g3b2_tcp_common as c;
@@ -31,7 +31,7 @@ fn key_for(shard: usize, shards: usize, ch: u16) -> Vec<u8> {
     (0u32..).map(|i| i.to_le_bytes().to_vec()).find(|k| shard_for(ch, k, shards) == shard).unwrap()
 }
 
-/// Retourne (violations, absents caractérisés, lignes de trace).
+/// Returns (violations, characterized absences, trace lines).
 fn iteration(var: Variant, it: u64) -> (Vec<String>, BTreeMap<String, usize>, Vec<String>) {
     let _g = c::serial();
     let d = std::env::temp_dir().join(format!("g3c-t4-{}-{}-{it}", std::process::id(), now_ms()));
@@ -83,7 +83,7 @@ fn iteration(var: Variant, it: u64) -> (Vec<String>, BTreeMap<String, usize>, Ve
         }
     }
     drop(conns);
-    let evs = h::events(); // avant le redémarrage : `start` vide le journal
+    let evs = h::events(); // before the restart: `start` empties the journal
     let sent = sent.lock().unwrap().clone();
 
     let server = c::start(2, var.mode, Some(&d));

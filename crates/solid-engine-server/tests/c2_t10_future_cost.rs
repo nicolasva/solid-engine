@@ -1,5 +1,5 @@
-//! E9-H3 C2-T10 : coût WAL futur d'un job (retries, extends, expirations). Caractérisation seule, moteur inchangé,
-//! aucune saturation. Modèle testé : 95 + 60·claims + 52·retries + 44·extends + 44·terminal (payload 32 o).
+//! E9-H3 C2-T10: future WAL cost of a job (retries, extends, expirations). Characterization only, engine unchanged,
+//! no saturation. Tested model: 95 + 60·claims + 52·retries + 44·extends + 44·terminal (32-byte payload).
 //! `cargo test --release -p solid-engine-server --test c2_t10_future_cost -- --ignored --nocapture --test-threads=1`
 use solid_engine_core::config::{Config, Durability};
 use solid_engine_core::record::Record;
@@ -71,13 +71,13 @@ fn runs(types: &[u8]) -> String {
 enum End {
     Ack,
     Fail,
-    /// Retry explicite (nack) à chaque tentative.
+    /// Explicit retry (nack) on each attempt.
     NackRetry,
-    /// La lease expire à chaque tentative.
+    /// The lease expires on each attempt.
     Expire,
 }
 
-/// Mène un job jusqu'à son état terminal ; retourne (types, octets, états finaux, claims).
+/// Drives a job to its terminal state; returns (types, bytes, final states, claims).
 fn life(s: &mut Shard, id: u128, max: u32, end: End, extends: u32, now: &mut u64) -> (Vec<u8>, u64) {
     let (mut types, mut bytes) = (vec![], 0u64);
     s.push(preq(id, max), *now).unwrap();
@@ -127,7 +127,7 @@ fn c2_t10_shard_level() {
         let (t, b) = life(&mut s, 1, 1, end, 0, &mut now);
         row("T10-A", &format!("max_attempts=1, fin par {lab}"), &t, b, PUSH + CLAIM + TERM);
     }
-    // T10-B : max_attempts=5, trois façons de consommer les tentatives.
+    // T10-B: max_attempts=5, three ways to consume the attempts.
     for (lab, end) in [("expirations", End::Expire), ("nack retry", End::NackRetry), ("ack à la 1ʳᵉ tentative", End::Ack)] {
         let mut s = shard(|c| c.jobs.retry.base_delay_ms = 10);
         let (t, b) = life(&mut s, 1, 5, end, 0, &mut now);
@@ -137,7 +137,7 @@ fn c2_t10_shard_level() {
         };
         row("T10-B", &format!("max_attempts=5, {lab}"), &t, b, model);
     }
-    // T10-C : croissance avec max_attempts.
+    // T10-C: growth with max_attempts.
     println!("C2T10 T10-C   coût d'un job qui épuise ses tentatives (nack retry) ; formule 112·N + 87 :");
     for n in [1u32, 2, 5, 10, 50, 100, 1000, 10_000] {
         let mut s = shard(|c| c.jobs.retry.base_delay_ms = 1);
@@ -147,7 +147,7 @@ fn c2_t10_shard_level() {
     }
     println!("C2T10 T10-C   max_attempts=u32::MAX : coût théorique = 112×4294967295+87 = {} o (≈ {:.0} GiB) par job, non exécuté", 112u64 * u32::MAX as u64 + 87, (112u64 * u32::MAX as u64) as f64 / (1u64 << 30) as f64);
 
-    // T10-D : extends répétés (même échéance : l'extend ne raccourcit jamais, donc ne change rien).
+    // T10-D: repeated extends (same deadline: the extend never shortens, so changes nothing).
     println!("C2T10 T10-D   extends répétés sur une seule lease (lease 3 600 000 ms, extend lease_ms=1, même instant) :");
     for k in [1u32, 10, 1_000, 100_000] {
         let mut s = shard(|_| {});
@@ -172,7 +172,7 @@ fn c2_t10_shard_level() {
         );
     }
 
-    // T10-E : mélanges aléatoires (graine fixe), modèle comparé à l'écriture réelle.
+    // T10-E: random mixes (fixed seed), model compared to the actual write.
     let mut seed = 0x9E3779B97F4A7C15u64;
     let mut rnd = |m: u64| {
         seed ^= seed << 13;
@@ -194,7 +194,7 @@ fn c2_t10_shard_level() {
             _ => End::Expire,
         };
         let (t, b) = life(&mut s, id, max, end, ext, &mut now);
-        // Modèle : tentatives réellement consommées.
+        // Model: attempts actually consumed.
         let attempts = match end {
             End::Ack | End::Fail => 1,
             _ => max as u64,
@@ -222,7 +222,7 @@ fn c2_t10_shard_level() {
     );
 }
 
-// ---------- T10-F : quatre shards, charge concurrente ----------
+// ---------- T10-F: four shards, concurrent load ----------
 
 struct Env {
     root: PathBuf,
@@ -313,7 +313,7 @@ fn c2_t10_four_shards() {
                             }
                             ok &= matches!(c.call(&Request::NackJob { reservation: r, kind: NackKind::Retry { delay_ms: Some(0) } }), Ok(Response::Nack)) && { nacks.fetch_add(1, Ordering::Relaxed); true };
                         }
-                        _ => {} // laissé expirer
+                        _ => {} // left to expire
                     }
                     if !ok {
                         errs.fetch_add(1, Ordering::Relaxed);
@@ -354,7 +354,7 @@ fn c2_t10_four_shards() {
     srv.shutdown();
     let (n, fb) = walk(&env.root, 4);
     let b = bytes_of(&n);
-    // Attendu par classe (id % 4) : 0 → 199 ; 1 et 3 → 423 ; 2 → 687.
+    // Expected per class (id % 4): 0 → 199; 1 and 3 → 423; 2 → 687.
     let expected = per_thread as u64 * 4 / 4 * (199 + 423 + 687 + 423);
     println!("C2T10 T10-F   terminaux={done}/{total} en {:?} (Completed={completed}, Dead={dead}) ; erreurs client={}", t0.elapsed(), errs.load(Ordering::Relaxed));
     println!(
@@ -368,7 +368,7 @@ fn c2_t10_four_shards() {
     );
     println!("C2T10 T10-F   octets WAL records={b} (fichiers={fb}) ; attendu par modèle={expected} ; écart={}", b as i64 - expected as i64);
 
-    // Récupération : état identique et aucune finalisation supplémentaire.
+    // Recovery: identical state and no additional finalization.
     let srv = env.start();
     let mut c = Client::connect_tcp(srv.tcp_addr().unwrap()).unwrap();
     let (mut dead2, mut comp2) = (0, 0);

@@ -1,4 +1,4 @@
-//! Affinité de claim (SOLID_ENGINE_CLAIM_AFFINITY) : aucun job ne doit être perdu, dupliqué ni affamé.
+//! Claim affinity (SOLID_ENGINE_CLAIM_AFFINITY): no job must be lost, duplicated or starved.
 use solid_engine_core::config::Config;
 use solid_engine_core::*;
 use solid_engine_protocol::client::Client;
@@ -38,7 +38,7 @@ fn consumers_reach_jobs_pushed_elsewhere_and_a_busy_connection_does_not_starve_t
     let server = Server::start(cfg).unwrap();
     let addr = server.tcp_addr().unwrap().to_string();
 
-    // A produit 64 jobs, uniquement sur des shards autres que celui de C, puis se tait.
+    // A produces 64 jobs, only on shards other than C's, then goes quiet.
     let shards = Config::default().engine.shards;
     let c_shard = shard_for(1, b"c", shards);
     let foreign: Vec<u8> = (0..=255u8).filter(|k| shard_for(1, &[*k], shards) != c_shard).take(8).collect();
@@ -48,8 +48,8 @@ fn consumers_reach_jobs_pushed_elsewhere_and_a_busy_connection_does_not_starve_t
         assert!(matches!(a.call(&push(id, &key)).unwrap(), Response::Push(_)));
     }
 
-    // C pousse et consomme en boucle dans sa propre partition : sans balayage tournant,
-    // il ne verrait jamais les jobs de A.
+    // C pushes and consumes in a loop within its own partition: without a rotating sweep,
+    // it would never see A's jobs.
     let mut c = Client::connect_tcp(&addr).unwrap();
     let mut seen = HashSet::new();
     let mut foreign_by_c = 0;
@@ -69,7 +69,7 @@ fn consumers_reach_jobs_pushed_elsewhere_and_a_busy_connection_does_not_starve_t
     }
     assert!(foreign_by_c > 0, "C n'a jamais atteint les jobs des autres partitions");
 
-    // B ne pousse jamais : il doit trouver tout le reste, quel que soit le shard.
+    // B never pushes: it must find everything else, whatever the shard.
     let mut b = Client::connect_tcp(&addr).unwrap();
     while let Some(j) = claim(&mut b) {
         assert!(seen.insert(j.job_id), "job {} livré deux fois", j.job_id);

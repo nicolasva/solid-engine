@@ -1,4 +1,4 @@
-//! C2.4-c1 : cohérence du démarrage avec META marqué et registre CHANNELS (validation avant toute admission).
+//! C2.4-c1: startup consistency with marked META and CHANNELS registry (validation before any admission).
 use solid_engine_core::config::{Config, Durability};
 use solid_engine_server::Server;
 use solid_engine_storage::channels::{ChannelRegistry, DEFAULT_QUOTA};
@@ -35,7 +35,7 @@ fn start(dir: &Path) -> Result<Server, String> {
     Server::start(cfg(dir)).map_err(|e| e.to_string())
 }
 
-/// Crée un répertoire marqué avec un registre contenant « a » ; le verrou est relâché avant de rendre la main.
+/// Creates a marked directory with a registry containing "a"; the lock is released before handing back control.
 fn exact_dir(tag: &str) -> Dir {
     let d = Dir::new(tag);
     {

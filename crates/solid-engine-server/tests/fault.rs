@@ -1,4 +1,4 @@
-//! Injection d'erreurs d'I/O WAL. Fichier dédié : le drapeau d'injection est global au processus.
+//! WAL I/O error injection. Dedicated file: the injection flag is process-global.
 use solid_engine_core::config::{Config, Durability};
 use solid_engine_core::*;
 use solid_engine_protocol::client::Client;
@@ -37,19 +37,19 @@ fn is_internal(r: &Response) -> bool {
 
 #[test]
 fn wal_io_errors_fail_the_shard_for_good() {
-    // strict : l'erreur est signalée sur la requête elle-même, jamais de faux succès.
+    // strict: the error is reported on the request itself, never a false success.
     let server = start(Durability::Strict, "strict");
     let mut c = Client::connect_tcp(server.tcp_addr().unwrap()).unwrap();
     assert!(matches!(c.call(&push(1)).unwrap(), Response::Push(_)));
     INJECT_IO_ERROR.store(true, Ordering::SeqCst);
     assert!(is_internal(&c.call(&push(2)).unwrap()));
-    // L'état d'échec est définitif, même si le disque « revient ».
+    // The failure state is final, even if the disk "comes back".
     INJECT_IO_ERROR.store(false, Ordering::SeqCst);
     assert!(is_internal(&c.call(&push(3)).unwrap()));
     assert!(is_internal(&c.call(&Request::GetQueueStats { channel_id: None }).unwrap()));
     server.shutdown();
 
-    // balanced : l'erreur est détectée de façon asynchrone ; fenêtre bornée, puis échec définitif.
+    // balanced: the error is detected asynchronously; bounded window, then final failure.
     let server = start(Durability::Balanced, "balanced");
     let mut c = Client::connect_tcp(server.tcp_addr().unwrap()).unwrap();
     assert!(matches!(c.call(&push(1)).unwrap(), Response::Push(_)));

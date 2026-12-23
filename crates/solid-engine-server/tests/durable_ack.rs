@@ -1,6 +1,6 @@
-//! Frontière de durabilité : en `strict`, aucun succès avant le fsync du shard concerné.
-//! Fichier dédié : les points de blocage et l'injection d'erreur sont globaux au processus,
-//! donc tous les scénarios tournent séquentiellement dans un seul test.
+//! Durability boundary: in `strict`, no success before the fsync of the relevant shard.
+//! Dedicated file: blocking points and error injection are process-global,
+//! so all scenarios run sequentially in a single test.
 use solid_engine_core::config::{Config, Durability};
 use solid_engine_core::*;
 use solid_engine_protocol::{read_frame, write_frame, Request, Response};
@@ -62,7 +62,7 @@ fn key_for_shard(shard: usize, shards: usize) -> Vec<u8> {
 
 #[test]
 fn success_is_never_sent_before_the_fsync_of_its_own_shard() {
-    // A. fsync retenu : aucune réponse tant qu'il n'est pas terminé, toutes ensuite.
+    // A. fsync held back: no response until it completes, all of them afterwards.
     {
         let (server, mut s) = start(Durability::Strict, 1, "a");
         HOLD_SYNC.store(1, SeqCst);
@@ -79,7 +79,7 @@ fn success_is_never_sent_before_the_fsync_of_its_own_shard() {
         server.shutdown();
     }
 
-    // B. fsync en échec : aucun succès pour le lot, et le shard reste en échec.
+    // B. failing fsync: no success for the batch, and the shard stays failed.
     {
         let (server, mut s) = start(Durability::Strict, 1, "b");
         HOLD_SYNC.store(1, SeqCst);
@@ -100,7 +100,7 @@ fn success_is_never_sent_before_the_fsync_of_its_own_shard() {
         server.shutdown();
     }
 
-    // C. deux shards : le fsync de l'un ne libère pas les réponses de l'autre.
+    // C. two shards: one shard's fsync does not release the other's responses.
     {
         let (server, mut s) = start(Durability::Strict, 2, "c");
         let (key0, key1) = (key_for_shard(0, 2), key_for_shard(1, 2));
@@ -119,7 +119,7 @@ fn success_is_never_sent_before_the_fsync_of_its_own_shard() {
         server.shutdown();
     }
 
-    // D. contraste : en balanced, la réponse précède le fsync (perte possible, documentée).
+    // D. contrast: in balanced, the response precedes the fsync (loss possible, documented).
     {
         let (server, mut s) = start(Durability::Balanced, 1, "d");
         HOLD_SYNC.store(1, SeqCst);

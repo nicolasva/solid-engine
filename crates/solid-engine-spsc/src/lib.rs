@@ -1,14 +1,14 @@
-//! Primitive SPSC interne minimale (G3-b1, D1144–D1149). Aucune dépendance au moteur métier.
+//! Minimal internal SPSC primitive (G3-b1, D1144–D1149). No dependency on the business engine.
 //!
-//! Contrat (S1) :
-//! - `tail = (pos << 1) | SEAL` ; le consommateur scelle par `fetch_or` ; le producteur publie par CAS sur `tail`.
-//!   Publication et scellé sont donc linéarisés sur le même mot atomique : aucune publication après scellé.
-//! - Le slot est initialisé AVANT le CAS ; sous garde RAII (`SlotGuard`). CAS réussi => responsabilité transférée.
-//!   CAS refusé => le producteur reprend exactement son `T` (`Err(Closed(v))`). Panique => la garde détruit `T` une fois.
-//! - Positions modulo `M = 2^pos_bits` (63 au maximum, 1 bit réservé au scellé). Distance `(tail-head) & (M-1)`.
-//! - Endpoints non `Clone`, non `Sync` (`Send` si `T: Send`), usage par `&mut self`.
+//! Contract (S1):
+//! - `tail = (pos << 1) | SEAL`; the consumer seals via `fetch_or`; the producer publishes via CAS on `tail`.
+//!   Publication and seal are therefore linearized on the same atomic word: no publication after the seal.
+//! - The slot is initialized BEFORE the CAS; under an RAII guard (`SlotGuard`). Successful CAS => responsibility transferred.
+//!   Refused CAS => the producer takes back exactly its `T` (`Err(Closed(v))`). Panic => the guard destroys `T` once.
+//! - Positions modulo `M = 2^pos_bits` (63 at most, 1 bit reserved for the seal). Distance `(tail-head) & (M-1)`.
+//! - Endpoints are not `Clone`, not `Sync` (`Send` if `T: Send`), used through `&mut self`.
 //!
-//! Tous les blocs `unsafe` sont marqués `SAFETY:` avec leur précondition.
+//! All `unsafe` blocks are marked `SAFETY:` with their precondition.
 
 pub mod capacity;
 pub mod sync;
@@ -20,7 +20,7 @@ use sync::{fence, Arc, AtomicBool, AtomicU64, Cell, Ordering};
 
 const SEAL: u64 = 1;
 
-/// Taille de l'en-tête d'une lane (hors slots), en octets.
+/// Size of a lane header (excluding slots), in bytes.
 pub fn lane_header_bytes<T>() -> usize {
     std::mem::size_of::<Lane<T>>()
 }
@@ -37,7 +37,7 @@ struct Lane<T> {
     mask: u64, // M - 1
 }
 
-// SAFETY: l'accès aux slots est arbitré par head/tail (Release/Acquire) ; chaque slot a un unique propriétaire à tout instant.
+// SAFETY: slot access is arbitrated by head/tail (Release/Acquire); each slot has a single owner at any instant.
 unsafe impl<T: Send> Send for Lane<T> {}
 unsafe impl<T: Send> Sync for Lane<T> {}
 
@@ -49,9 +49,9 @@ pub enum ConfigError {
 
 #[derive(Debug, PartialEq, Eq)]
 pub enum PushError<T> {
-    /// Lane pleine : `T` restitué, non publié.
+    /// Lane full: `T` handed back, not published.
     Full(T),
-    /// Lane scellée : `T` restitué, non publié, définitif.
+    /// Lane sealed: `T` handed back, not published, final.
     Closed(T),
 }
 
@@ -67,12 +67,12 @@ pub struct Consumer<T> {
     _not_sync: PhantomData<std::cell::Cell<()>>,
 }
 
-/// Lane de production : 63 bits de position.
+/// Production lane: 63 position bits.
 pub fn channel<T>(cap: usize) -> Result<(Producer<T>, Consumer<T>), ConfigError> {
     channel_with(cap, 63)
 }
 
-/// `pos_bits` réduit : exerce les frontières de wraparound (D1148). Exige `2^pos_bits >= 2*cap`.
+/// Reduced `pos_bits`: exercises the wraparound boundaries (D1148). Requires `2^pos_bits >= 2*cap`.
 pub fn channel_with<T>(cap: usize, pos_bits: u32) -> Result<(Producer<T>, Consumer<T>), ConfigError> {
     if cap == 0 || !cap.is_power_of_two() {
         return Err(ConfigError::CapacityNotPowerOfTwo);
@@ -95,8 +95,8 @@ pub fn channel_with<T>(cap: usize, pos_bits: u32) -> Result<(Producer<T>, Consum
     ))
 }
 
-/// Garde de slot : couvre l'intervalle « initialisé, non publié ». Si elle est détruite armée (panique ou retour anticipé),
-/// elle reprend et détruit exactement le `T` du slot.
+/// Slot guard: covers the "initialized, not published" interval. If it is dropped armed (panic or early return),
+/// it takes back and destroys exactly the slot's `T`.
 struct SlotGuard<'a, T> {
     lane: &'a Lane<T>,
     idx: usize,
@@ -106,7 +106,7 @@ struct SlotGuard<'a, T> {
 impl<T> Drop for SlotGuard<'_, T> {
     fn drop(&mut self) {
         if self.armed && !cfg!(feature = "mut_no_guard") {
-            // SAFETY: le slot a été initialisé par ce producteur et n'est pas publié (armed) ; le consommateur n'y touche jamais.
+            // SAFETY: the slot was initialized by this producer and is not published (armed); the consumer never touches it.
             let v = self.lane.slots[self.idx].with_mut(|p| unsafe { ptr::read(p).assume_init() });
             drop(v);
         }
@@ -129,14 +129,14 @@ impl<T> Producer<T> {
             return Err(PushError::Full(v));
         }
         let idx = (pos & (lane.cap - 1)) as usize;
-        // SAFETY: slot libre : (pos - head) mod M < cap, et head observé en Acquire => le consommateur a fini de lire ce slot.
+        // SAFETY: free slot: (pos - head) mod M < cap, and head observed with Acquire => the consumer has finished reading this slot.
         lane.slots[idx].with_mut(|p| unsafe { ptr::write(p, MaybeUninit::new(v)) });
         let mut guard = SlotGuard { lane, idx, armed: true };
         #[cfg(feature = "test-hooks")]
         if PANIC_BEFORE_CAS.load(std::sync::atomic::Ordering::SeqCst) {
             panic!("g3b1: panique injectée entre initialisation et publication");
         }
-        // La boucle ne reboucle que sous la feature mutante `mut_publish_after_seal`.
+        // The loop only loops back under the mutant feature `mut_publish_after_seal`.
         loop {
             let new = (((t >> 1) + 1) & lane.mask) << 1 | (t & SEAL);
             match lane.tail.0.compare_exchange(t, new, Ordering::AcqRel, Ordering::Acquire) {
@@ -147,12 +147,12 @@ impl<T> Producer<T> {
                 }
                 Err(cur) => {
                     if cfg!(feature = "mut_publish_after_seal") {
-                        t = cur; // MUTANT : republie malgré le scellé
+                        t = cur; // MUTANT: republishes despite the seal
                         continue;
                     }
-                    // Seul le scellé peut avoir changé `tail` (le producteur est l'unique écrivain de la position).
+                    // Only the seal can have changed `tail` (the producer is the sole writer of the position).
                     guard.armed = false;
-                    // SAFETY: CAS refusé => slot jamais publié, toujours initialisé par nous ; on reprend `T` exactement une fois.
+                    // SAFETY: CAS refused => slot never published, still initialized by us; we take back `T` exactly once.
                     let v = lane.slots[idx].with_mut(|p| unsafe { ptr::read(p).assume_init() });
                     return Err(if cfg!(feature = "mut_wrong_error") { PushError::Full(v) } else { PushError::Closed(v) });
                 }
@@ -160,7 +160,7 @@ impl<T> Producer<T> {
         }
     }
 
-    /// Nombre de publications réussies (compteur local monotone, sert de frontière causale D2).
+    /// Number of successful publications (monotonic local counter, serves as the D2 causal boundary).
     pub fn published_total(&self) -> u64 {
         self.published
     }
@@ -187,7 +187,7 @@ impl<T> Consumer<T> {
         let next = (h + 1) & lane.mask;
         #[cfg(feature = "mut_early_reuse")]
         lane.head.0.store(next, Ordering::Release);
-        // SAFETY: (tail_pos != head) lu en Acquire => le slot est publié et exclusivement au consommateur jusqu'à head++.
+        // SAFETY: (tail_pos != head) read with Acquire => the slot is published and exclusive to the consumer until head++.
         let v = lane.slots[idx].with_mut(|p| unsafe { ptr::read(p).assume_init() });
         #[cfg(not(feature = "mut_early_reuse"))]
         lane.head.0.store(next, Ordering::Release);
@@ -195,7 +195,7 @@ impl<T> Consumer<T> {
         Some(v)
     }
 
-    /// Y a-t-il une commande publiée visible ? (sert à la revérification avant sommeil)
+    /// Is there a visible published command? (used for the re-check before sleeping)
     pub fn has_work(&self) -> bool {
         let lane = &*self.lane;
         (lane.tail.0.load(Ordering::Acquire) >> 1) != lane.head.0.load(Ordering::Relaxed)
@@ -209,8 +209,8 @@ impl<T> Consumer<T> {
         self.lane.producer_gone.0.load(Ordering::Acquire)
     }
 
-    /// Scelle définitivement, puis résout chaque commande publiée avant le scellé, dans l'ordre FIFO.
-    /// Séparation physique / métier : `resolve` porte la résolution métier ; ce module ne fait que transférer la responsabilité.
+    /// Seals permanently, then resolves each command published before the seal, in FIFO order.
+    /// Physical / business separation: `resolve` carries the business resolution; this module only transfers responsibility.
     pub fn close_and_drain(&mut self, mut resolve: impl FnMut(T)) {
         let sealed = self.lane.tail.0.fetch_or(SEAL, Ordering::AcqRel) >> 1;
         while self.lane.head.0.load(Ordering::Relaxed) != sealed {
@@ -221,7 +221,7 @@ impl<T> Consumer<T> {
         }
     }
 
-    /// Draine jusqu'à la frontière `frontier` (compteur de publications) : D2. Retourne le nombre de commandes résolues.
+    /// Drains up to the `frontier` boundary (publication counter): D2. Returns the number of commands resolved.
     pub fn drain_until(&mut self, frontier: u64, mut resolve: impl FnMut(T)) -> u64 {
         let mut n = 0;
         while self.popped < frontier {
@@ -239,7 +239,7 @@ impl<T> Consumer<T> {
 
 impl<T> Drop for Consumer<T> {
     fn drop(&mut self) {
-        // Destruction physique seule : les commandes restantes sont détruites ; le moteur doit utiliser `close_and_drain` avant.
+        // Physical destruction only: the remaining commands are destroyed; the engine must use `close_and_drain` beforehand.
         self.close_and_drain(drop);
     }
 }
@@ -250,11 +250,11 @@ impl<T> Drop for Lane<T> {
         let mut h = self.head.0.load(Ordering::Acquire);
         #[cfg(feature = "mut_double_drop")]
         if h > 0 {
-            h -= 1; // MUTANT : détruit à nouveau le dernier slot déjà consommé
+            h -= 1; // MUTANT: destroys the last already-consumed slot again
         }
         while h != tail {
             let idx = (h & (self.cap - 1)) as usize;
-            // SAFETY: `&mut self` : plus aucun endpoint ; les slots [head, tail) sont publiés et non consommés.
+            // SAFETY: `&mut self`: no endpoint left; slots [head, tail) are published and unconsumed.
             let v = self.slots[idx].with_mut(|p| unsafe { ptr::read(p).assume_init() });
             drop(v);
             h = (h + 1) & self.mask;
@@ -262,7 +262,7 @@ impl<T> Drop for Lane<T> {
     }
 }
 
-/// Passerelle de réveil (D1153). Le producteur ne rend JAMAIS `pending` ; le consommateur le rend après toute lecture de la mailbox.
+/// Wake-up gateway (D1153). The producer NEVER returns `pending`; the consumer returns it after every mailbox read.
 pub struct WakeGate {
     sleeping: AtomicBool,
     pending: AtomicBool,
@@ -275,7 +275,7 @@ impl Default for WakeGate {
 }
 
 impl WakeGate {
-    /// Côté producteur, après une publication réussie. `send` tente d'émettre le jeton (mailbox bornée) ; son échec est ignoré.
+    /// Producer side, after a successful publication. `send` tries to emit the token (bounded mailbox); its failure is ignored.
     pub fn after_publish(&self, send: impl FnOnce() -> bool) {
         #[cfg(not(feature = "mut_no_fence"))]
         fence(Ordering::SeqCst);
@@ -289,20 +289,20 @@ impl WakeGate {
         }
     }
 
-    /// Côté consommateur : à appeler avant de revérifier les lanes puis de bloquer sur la mailbox.
+    /// Consumer side: to be called before re-checking the lanes then blocking on the mailbox.
     pub fn prepare_sleep(&self) {
         self.sleeping.store(true, Ordering::Relaxed);
         #[cfg(not(feature = "mut_no_fence"))]
         fence(Ordering::SeqCst);
     }
 
-    /// Renoncement au sommeil (travail trouvé à la revérification).
+    /// Giving up on sleeping (work found at the re-check).
     pub fn cancel_sleep(&self) {
         self.sleeping.store(false, Ordering::Relaxed);
     }
 
-    /// Après toute lecture de la mailbox (jeton, ancien jeton ou commande ordinaire) : `pending` est TOUJOURS rendu.
-    /// `wake_token` n'est consulté que par le mutant « design A » (rendre `pending` seulement sur jeton de réveil).
+    /// After every mailbox read (token, old token or ordinary command): `pending` is ALWAYS returned.
+    /// `wake_token` is only consulted by the "design A" mutant (returning `pending` only on a wake-up token).
     pub fn after_mailbox_read_of(&self, wake_token: bool) {
         self.sleeping.store(false, Ordering::Relaxed);
         #[cfg(feature = "mut_producer_returns_pending")]

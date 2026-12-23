@@ -1,5 +1,5 @@
-//! Compteurs de coordination (diagnostic). Désactivés sauf si `SOLID_ENGINE_COUNTERS_FILE` est défini.
-//! Chaque thread accumule localement et publie par lots : aucun atomique partagé sur le chemin chaud.
+//! Coordination counters (diagnostic). Disabled unless `SOLID_ENGINE_COUNTERS_FILE` is set.
+//! Each thread accumulates locally and publishes in batches: no shared atomic on the hot path.
 
 use std::io::Read;
 use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
@@ -87,10 +87,10 @@ const CLOCK_THREAD_CPUTIME_ID: i32 = 16;
 #[cfg(not(target_os = "macos"))]
 const CLOCK_THREAD_CPUTIME_ID: i32 = 3;
 
-/// Temps CPU (utilisateur + noyau) consommé par le thread appelant, en ns.
+/// CPU time (user + kernel) consumed by the calling thread, in ns.
 pub fn thread_cpu_ns() -> u64 {
     let mut ts = Timespec { tv_sec: 0, tv_nsec: 0 };
-    // SAFETY : `ts` est valide pour l'écriture pendant l'appel.
+    // SAFETY: `ts` is valid for writing during the call.
     if unsafe { clock_gettime(CLOCK_THREAD_CPUTIME_ID, &mut ts) } == 0 {
         ts.tv_sec as u64 * 1_000_000_000 + ts.tv_nsec as u64
     } else {
@@ -99,7 +99,7 @@ pub fn thread_cpu_ns() -> u64 {
 }
 
 impl Tally {
-    /// Rattache ce thread à un rôle : son temps CPU sera ajouté au compteur `role` à chaque publication.
+    /// Attaches this thread to a role: its CPU time will be added to the `role` counter at each publication.
     pub fn with_cpu_role(mut self, role: C) -> Self {
         if self.on {
             self.cpu = Some((role, thread_cpu_ns()));
@@ -118,7 +118,7 @@ impl Tally {
         }
     }
 
-    /// À appeler à chaque tour de boucle : publie tous les 256 tours.
+    /// To be called at each loop iteration: publishes every 256 iterations.
     #[inline]
     pub fn tick(&mut self) {
         if self.on {
@@ -152,7 +152,7 @@ impl Drop for Tally {
     }
 }
 
-/// Compte les appels `read` (appels système) et les octets lus.
+/// Counts `read` calls (system calls) and bytes read.
 pub struct CountingReader<R> {
     pub inner: R,
     tally: Tally,
@@ -199,11 +199,11 @@ extern "C" {
     fn malloc_trim(pad: usize) -> i32;
 }
 
-/// Délai minimal entre deux `malloc_trim` effectifs.
+/// Minimum delay between two effective `malloc_trim` calls.
 #[cfg(all(target_os = "linux", target_env = "gnu"))]
 const TRIM_MIN_INTERVAL: std::time::Duration = std::time::Duration::from_secs(1);
 
-/// Intervalle des diagnostics mémoire (`SOLID_ENGINE_MEM_STATS_MS`, 5000 ms par défaut).
+/// Interval of memory diagnostics (`SOLID_ENGINE_MEM_STATS_MS`, 5000 ms by default).
 pub fn mem_stats_interval() -> std::time::Duration {
     static V: std::sync::OnceLock<std::time::Duration> = std::sync::OnceLock::new();
     *V.get_or_init(|| std::time::Duration::from_millis(std::env::var("SOLID_ENGINE_MEM_STATS_MS").ok().and_then(|v| v.parse().ok()).unwrap_or(5000)))
@@ -216,9 +216,9 @@ static TRIM_REQUESTED: std::sync::atomic::AtomicBool = std::sync::atomic::Atomic
 #[cfg(all(target_os = "linux", target_env = "gnu"))]
 static TRIM_THREAD: std::sync::OnceLock<std::thread::Thread> = std::sync::OnceLock::new();
 
-/// Demande un `malloc_trim(0)` (rend à l'OS la mémoire libre de l'arène glibc, que `free` ne restitue pas seul après une
-/// grosse purge). Non bloquant : un thread dédié, hors des shards, exécute au plus un trim par `TRIM_MIN_INTERVAL`
-/// et fusionne les demandes concurrentes. Le thread n'est pas attendu à l'arrêt.
+/// Requests a `malloc_trim(0)` (returns the free memory of the glibc arena to the OS, which `free` alone does not release after a
+/// large purge). Non-blocking: a dedicated thread, outside the shards, runs at most one trim per `TRIM_MIN_INTERVAL`
+/// and merges concurrent requests. The thread is not awaited at shutdown.
 #[cfg(all(target_os = "linux", target_env = "gnu"))]
 pub fn trim_memory() {
     use std::sync::atomic::Ordering::*;
@@ -232,7 +232,7 @@ pub fn trim_memory() {
                         std::thread::park();
                     }
                     let t = std::time::Instant::now();
-                    // SAFETY : appel sans pointeur, thread-safe côté glibc.
+                    // SAFETY: call without pointer, thread-safe on the glibc side.
                     unsafe { malloc_trim(0) };
                     TRIM_MAX_US.fetch_max(t.elapsed().as_micros() as u64, Relaxed);
                     TRIMS.fetch_add(1, Relaxed);
@@ -274,15 +274,15 @@ fn snap_stats() -> String {
         (0..4).map(|i| SNAP_DEFERRED_BY_SHARD[i].load(Relaxed).to_string()).collect::<Vec<_>>().join("/"),
         (0..4).map(|i| SNAP_DONE_BY_SHARD[i].load(Relaxed).to_string()).collect::<Vec<_>>().join("/"),
         (0..4).map(|i| SNAP_BACKLOG_NOW[i].load(Relaxed).to_string()).collect::<Vec<_>>().join("/"),
-        // Diagnostic expérimental (SOLID_ENGINE_DISPATCH_TRACE) : histogrammes des phases de snapshot ; vide sinon.
+        // Experimental diagnostic (SOLID_ENGINE_DISPATCH_TRACE): snapshot phase histograms; empty otherwise.
         if wal_trace::on() { format!(" snap_len_sum={} {}", SNAP_LEN_SUM.load(Relaxed), wal_trace::report()) } else { String::new() }
     )
 }
 
-/// RSS et état de l'allocateur glibc (octets) : `in_use` = alloué, `free_held` = libéré mais conservé par l'allocateur.
+/// RSS and glibc allocator state (bytes): `in_use` = allocated, `free_held` = freed but retained by the allocator.
 #[cfg(all(target_os = "linux", target_env = "gnu"))]
 pub fn process_memory() -> String {
-    // SAFETY : appel sans argument, structure renvoyée par valeur.
+    // SAFETY: call without argument, structure returned by value.
     let m = unsafe { mallinfo2() };
     use std::sync::atomic::Ordering::Relaxed;
     format!("rss_bytes={} malloc_in_use={} malloc_free_held={} malloc_arena={} malloc_mmapped={} trims={} trim_max_us={} {}", rss_bytes(), m.uordblks, m.fordblks, m.arena, m.hblkhd, TRIMS.load(Relaxed), TRIM_MAX_US.load(Relaxed), snap_stats())

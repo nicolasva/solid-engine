@@ -1,6 +1,6 @@
-//! P4-c2 : témoins unitaires de conservation de la capacité de sortie (classique). Oracle : identités et dispositions des
-//! porteurs `Resv`, mesurées par un compteur indépendant (`LIVE`) incrémenté/décrémenté par le test lui-même, et non
-//! seulement le retour final de `OutQueue.bytes` à zéro.
+//! P4-c2: unit witnesses of output capacity conservation (classic). Oracle: identities and dispositions of the
+//! `Resv` carriers, measured by an independent counter (`LIVE`) incremented/decremented by the test itself, and not
+//! merely the final return of `OutQueue.bytes` to zero.
 use super::*;
 use solid_engine_core::config::Config;
 use std::sync::atomic::Ordering::SeqCst;
@@ -33,7 +33,7 @@ fn bytes(q: &OutQueue) -> usize {
     q.bytes.load(SeqCst)
 }
 
-/// D831 : dernière admission, premier refus, reprise, absence de dépassement, absence de double consommation (octets).
+/// D831: last admission, first refusal, resumption, no overshoot, no double consumption (bytes).
 #[test]
 fn u1_byte_boundary_exact() {
     let q = queue(1000, 1000);
@@ -48,12 +48,12 @@ fn u1_byte_boundary_exact() {
     assert_eq!(bytes(&q), 1000);
     q.release(1000);
     assert_eq!(bytes(&q), 0);
-    // saturation arithmétique : n énorme ne doit pas déborder en admission
+    // saturating arithmetic: a huge n must not overflow in admission
     assert!(!q.try_reserve(usize::MAX));
     assert_eq!(bytes(&q), 0);
 }
 
-/// D831 : limite en trames, indépendante des octets. `wait_room` suspend au seuil et reprend à la première restitution.
+/// D831: frame limit, independent of bytes. `wait_room` suspends at the threshold and resumes at the first release.
 #[test]
 fn u2_frame_boundary_exact_independent_of_bytes() {
     let q = queue(2, 1 << 30);
@@ -92,7 +92,7 @@ fn u3_byte_limit_suspends_reader_independent_of_frames() {
     assert_eq!(bytes(&q), 0);
 }
 
-/// D822/D834 : la capacité réservée est restituée exactement une fois, à la destruction du porteur (pas avant).
+/// D822/D834: the reserved capacity is released exactly once, when the carrier is destroyed (not before).
 #[test]
 fn u4_resv_single_release_at_drop() {
     let q = queue(100, 1000);
@@ -110,8 +110,8 @@ fn u4_resv_single_release_at_drop() {
     assert_eq!(bytes(&q), 0);
 }
 
-/// D822 : ordre réel dans le chemin callback : la trame est imputée AVANT la libération de la réservation (jamais de
-/// sous-comptage, surcomptage transitoire borné par n + coût).
+/// D822: real order in the callback path: the frame is charged BEFORE the reservation is released (never an
+/// undercount, transient overcount bounded by n + cost).
 #[test]
 fn u5_send_charges_frame_before_resv_released() {
     let q = queue(100, 10_000);
@@ -130,7 +130,7 @@ fn u5_send_charges_frame_before_resv_released() {
     drop(f);
 }
 
-/// D828/D834 « perte du porteur » : un porteur détruit par panique restitue sa capacité exactement une fois.
+/// D828/D834 "carrier loss": a carrier destroyed by panic releases its capacity exactly once.
 #[test]
 fn u6_resv_released_on_panic_unwind() {
     let q = queue(100, 1000);
@@ -145,8 +145,8 @@ fn u6_resv_released_on_panic_unwind() {
     assert_eq!(bytes(&q), 0, "restitution unique lors du déroulement");
 }
 
-/// D825/D829 : writer mort (file fermée) : une attente de capacité se débloque, `wait_room` aussi ; un porteur détruit
-/// après fermeture ne sous-déborde pas ; l'envoi échoue et défait exactement sa charge.
+/// D825/D829: dead writer (closed queue): a capacity wait unblocks, `wait_room` too; a carrier destroyed
+/// after closure does not underflow; the send fails and undoes exactly its charge.
 #[test]
 fn u7_closed_queue_unblocks_waiters_and_no_underflow() {
     let q = queue(100, 1000);
@@ -170,7 +170,7 @@ fn u7_closed_queue_unblocks_waiters_and_no_underflow() {
     assert_eq!(q.depth.load(SeqCst), 0);
 }
 
-/// D832 : relation OUT_BYTES >= claim_response_max_bytes + 64 Kio, frontière exacte, configuration maximale (32 Mio).
+/// D832: relation OUT_BYTES >= claim_response_max_bytes + 64 KiB, exact boundary, maximum configuration (32 MiB).
 #[test]
 fn u8_config_boundary_and_maximum() {
     let mut cfg = Config::default();
@@ -185,14 +185,14 @@ fn u8_config_boundary_and_maximum() {
     // saturation de l'addition
     cfg.limits.claim_response_max_bytes = usize::MAX;
     assert!(validate_out_budget_with(&cfg, usize::MAX - 1).is_err());
-    // défaut : 8 Mio + 64 Kio sont compatibles avec 32 Mio
+    // default: 8 MiB + 64 KiB are compatible with 32 MiB
     let d = Config::default();
     assert!(validate_out_budget_with(&d, 32 << 20).is_ok());
     assert!(validate_out_budget_with(&d, d.limits.claim_response_max_bytes + OUT_SLACK - 1).is_err());
 }
 
-/// D832 : une réponse admissible n'est pas définitivement impossible à produire faute de budget : pour toute
-/// configuration valide et toute limite >= need, la réservation d'une requête tient dans une file vide.
+/// D832: an admissible response is not permanently impossible to produce for lack of budget: for any
+/// valid configuration and any limit >= need, a request's reservation fits in an empty queue.
 #[test]
 fn u9_reserve_never_exceeds_budget_for_valid_configs() {
     let caps = [64 * 1024, 1 << 20, 8 << 20, 32 << 20];
@@ -227,7 +227,7 @@ fn u9_reserve_never_exceeds_budget_for_valid_configs() {
     assert!(checked >= 20);
 }
 
-// ---- Écriture partielle, déconnexion et mort du writer, via serve_connection (doublures contrôlées) ----
+// ---- Partial write, disconnection and writer death, via serve_connection (controlled doubles) ----
 
 use solid_engine_protocol::{write_frame, Request};
 use std::sync::mpsc::{channel, Receiver, Sender};
@@ -258,13 +258,13 @@ impl Read for Rd {
 
 #[derive(Default)]
 struct Wst {
-    inner: Mutex<(usize, bool, bool)>, // (octets acceptés, libéré, échec demandé)
+    inner: Mutex<(usize, bool, bool)>, // (bytes accepted, released, failure requested)
     cv: Condvar,
     calls: std::sync::atomic::AtomicUsize,
     dead: std::sync::atomic::AtomicBool,
 }
 
-/// Premier appel : accepte `first` octets (écriture partielle prouvée par l'offset). Les suivants bloquent jusqu'à libération.
+/// First call: accepts `first` bytes (partial write proven by the offset). Subsequent ones block until released.
 struct SlowW {
     st: Arc<Wst>,
     first: usize,
@@ -347,9 +347,9 @@ fn wait_for(what: &str, f: impl Fn() -> bool) {
     }
 }
 
-/// D830 : témoin causal d'écriture partielle. Le writer a livré un préfixe (l'en-tête, 20 octets, pour une grande trame) d'une réponse de ~20 Ko puis bloque : l'offset
-/// prouve la partialité ; le coût complet de la réponse reste imputé tant que le tampon est vivant ; la restitution est
-/// unique et intervient après l'écriture complète ; la lecture reprend alors.
+/// D830: causal witness of partial write. The writer delivered a prefix (the header, 20 bytes, for a large frame) of a ~20 KB response then blocks: the offset
+/// proves the partiality; the response's full cost stays charged while the buffer is alive; the release is
+/// unique and occurs after the complete write; reading then resumes.
 #[test]
 fn u10_partial_write_keeps_full_buffer_accounted_until_complete() {
     let c = conn_with_big_job(20_000, 1000);
@@ -376,16 +376,16 @@ fn u10_partial_write_keeps_full_buffer_accounted_until_complete() {
     c.engine.shutdown();
 }
 
-/// D829 : déconnexion du client (EOF lecteur) pendant l'écriture partielle : le lecteur se termine, le tampon reste imputé
-/// tant que le writer vit (responsabilité physique), puis la capacité est restituée une fois l'écriture terminée ; le job
-/// engagé par la requête reste réservé (lease) et n'est pas résolu par la déconnexion.
+/// D829: client disconnection (reader EOF) during the partial write: the reader terminates, the buffer stays charged
+/// as long as the writer lives (physical responsibility), then the capacity is released once the write completes; the job
+/// engaged by the request stays reserved (lease) and is not resolved by the disconnection.
 #[test]
 fn u11_disconnect_during_partial_write() {
     let mut c = conn_with_big_job(20_000, 1000);
     c.tx.as_ref().unwrap().send(req_bytes(&Request::ClaimBatch { channel_id: 1, lease_ms: 60_000, max: 1, wait_ms: 0 }, 6)).unwrap();
     wait_for("écriture partielle", || c.st.calls.load(SeqCst) >= 2);
     c.tx.take();
-    c.h.take().unwrap().join().unwrap(); // lecteur terminé, writer toujours bloqué
+    c.h.take().unwrap().join().unwrap(); // reader terminated, writer still blocked
     assert!(!c.st.dead.load(SeqCst), "writer encore vivant");
     assert!(bytes(&c.q) >= 20_000, "tampon vivant : capacité non restituée");
     let st = c.engine.get(1).unwrap();
@@ -400,8 +400,8 @@ fn u11_disconnect_during_partial_write() {
     c.engine.shutdown();
 }
 
-/// D825 : mort du writer (erreur d'écriture) avec réponse partielle : la file est fermée, les attentes sont libérées, le job
-/// engagé conserve son lease (aucune résolution implicite), la connexion suivante est servie.
+/// D825: writer death (write error) with partial response: the queue is closed, waits are released, the engaged
+/// job keeps its lease (no implicit resolution), the next connection is served.
 #[test]
 fn u12_writer_failure_after_partial_write() {
     let mut c = conn_with_big_job(20_000, 1000);
@@ -414,7 +414,7 @@ fn u12_writer_failure_after_partial_write() {
     }
     wait_for("file fermée", || c.q.closed.load(SeqCst));
     wait_for("writer détruit", || c.st.dead.load(SeqCst));
-    // le lecteur se débloque dès la prochaine trame (F-3 connu : il bloquait en lecture), puis se termine
+    // the reader unblocks on the next frame (known F-3: it used to block on read), then terminates
     let _ = c.tx.as_ref().unwrap().send(req_bytes(&Request::GetJob { job_id: 1 }, 8));
     c.tx.take();
     c.h.take().unwrap().join().unwrap();

@@ -1,4 +1,4 @@
-//! C2-T20-C1b-B : `sync_dir` explicite sous pression de capacité (E1-E10).
+//! C2-T20-C1b-B: explicit `sync_dir` under capacity pressure (E1-E10).
 //! `cargo test --release -p solid-engine-server --features snapshot-fault-injection --test c2_t20c1b_explicit_sync -- --nocapture --test-threads=1`
 //! Variables d'environnement globales : `--test-threads=1`.
 use solid_engine_core::capacity::Diag;
@@ -38,7 +38,7 @@ fn diag(e: &Engine) -> Diag {
     e.capacity_diag().expect("contrôleur actif")
 }
 
-/// Attend que le writer ait vidé son backlog : le diag doit rester identique sur plusieurs échantillons.
+/// Waits until the writer has drained its backlog: the diag must stay identical over several samples.
 fn settle(e: &Engine) {
     let key = |d: &Diag| (d.used, d.credited_live, d.released_bytes, d.pending_sync_bytes, d.u_push);
     let (mut last, mut stable) = (key(&diag(e)), 0);
@@ -86,8 +86,8 @@ fn init_bytes(tag: &str) -> u64 {
     init
 }
 
-/// Rafale de 300 Push sous plafond de `n` Push, puis 2 s d'inactivité, puis 200 nouvelles tentatives client.
-/// Retourne (admis_rafale, diag après rafale, admis_après, diag final).
+/// Burst of 300 Push under a ceiling of `n` Push, then 2 s of inactivity, then 200 new client attempts.
+/// Returns (admitted_burst, diag after burst, admitted_after, final diag).
 fn burst_then_idle(tag: &str, mode: Durability, n: u64) -> (usize, Diag, usize, Diag) {
     let init = init_bytes(tag);
     let root = dir(tag);
@@ -111,7 +111,7 @@ fn burst_then_idle(tag: &str, mode: Durability, n: u64) -> (usize, Diag, usize, 
     (a, d1, b, d2)
 }
 
-/// E1 + E2 + E7 : plafonds 210 / 330 (blocage par pending), 260 (octets vifs, C1c), 450 (aucun blocage).
+/// E1 + E2 + E7 : caps 210 / 330 (blocked by pending), 260 (live bytes, C1c), 450 (no blocking).
 #[test]
 fn e1_e2_ceilings_recovery_and_no_useless_sync() {
     for mode in [Durability::Strict, Durability::Balanced] {
@@ -127,15 +127,15 @@ fn e1_e2_ceilings_recovery_and_no_useless_sync() {
             assert_eq!(d.release_rejected + d.double_release_rejected + d.illegal_transition, 0);
             assert!(d.explicit_sync_failures == 0);
             assert_eq!(off.3.explicit_syncs + off.3.explicit_sync_requests, 0, "flag off : aucune I/O explicite");
-            // E2 : aucun sync_dir sans refus récupérable (pending suffisant pour couvrir le déficit).
+            // E2: no sync_dir without a recoverable refusal (enough pending to cover the deficit).
             assert!(d.explicit_sync_requests <= d.refused_recoverable_by_sync);
             if d.refused_recoverable_by_sync == 0 {
                 assert_eq!(d.explicit_syncs + d.explicit_sync_requests, 0, "E2 : aucun sync_dir inutile");
             }
-            // E1 : jamais pire que sans C1b-B ; le blocage par pending doit disparaître quand il existe.
-            // Balanced : la rafale dépend du timing du snapshot asynchrone (bruit OFF/OFF mesuré, cf. noise_balanced_260).
+            // E1: never worse than without C1b-B; the blocking by pending must disappear when it exists.
+            // Balanced: the burst depends on the timing of the async snapshot (OFF/OFF noise measured, see noise_balanced_260).
             assert!(mode == Durability::Balanced || on.0 + on.2 >= off.0 + off.2, "E1 : régression ({}+{} vs {}+{})", on.0, on.2, off.0, off.2);
-            // Après récupération, ce qui reste bloqué ne vient plus du pending : le reliquat relève de C1c.
+            // After recovery, what remains blocked no longer comes from pending: the remainder belongs to C1c.
             println!("   ON final : pending {} refus restants récupérables {}", d.pending_sync_bytes, d.refused_recoverable_by_sync);
             if mode == Durability::Strict && off.2 == 0 && off.1.pending_sync_bytes > 0 {
                 assert!(on.0 > off.0, "E1 : blocage par pending non levé");
@@ -150,7 +150,7 @@ fn with_env_ret<T>(release: bool, explicit: bool, f: impl FnOnce() -> T) -> T {
     out.unwrap()
 }
 
-/// E3 : 1000 refus concurrents → très peu de barriers.
+/// E3: 1000 concurrent refusals → very few barriers.
 #[test]
 fn e3_storm_of_refusals_is_coalesced() {
     with_env(true, true, || {
@@ -181,14 +181,14 @@ fn e3_storm_of_refusals_is_coalesced() {
     });
 }
 
-/// E5 : sync_dir explicite en échec → aucune restitution, back-off respecté (pas de tempête), puis reprise.
+/// E5: explicit sync_dir fails → no restitution, back-off respected (no storm), then resume.
 #[test]
 fn e5_failed_explicit_sync_never_releases_and_backs_off() {
     with_env(true, true, || {
         let init = init_bytes("e5");
         let root = dir("e5");
         let e = start(&root, Durability::Strict, init + 95 * 210, 200);
-        // 205 Push : un snapshot a supprimé des segments (pending) sans que le plafond 210 ait encore refusé.
+        // 205 Push: a snapshot removed segments (pending) before the 210 ceiling had refused anything.
         for i in 1..=205u128 {
             let _ = e.push(req(i));
         }
@@ -227,7 +227,7 @@ fn e5_failed_explicit_sync_never_releases_and_backs_off() {
     });
 }
 
-/// E6 : fail-stop (unlink échoué dans le writer) → aucun crédit rendu au-delà du prouvé, pas de sync explicite en fail-stop.
+/// E6: fail-stop (unlink failed in the writer) → no credit returned beyond what is proven, no explicit sync in fail-stop.
 #[test]
 fn e6_fail_stop_releases_nothing_more() {
     with_env(true, true, || {
@@ -249,7 +249,7 @@ fn e6_fail_stop_releases_nothing_more() {
     });
 }
 
-/// E10 : lecture concurrente du diagnostic : jamais d'âge > 0 sans segment pendant une campagne avec sync explicite.
+/// E10: concurrent reading of the diagnostic: never an age > 0 without a segment during a campaign with explicit sync.
 #[test]
 fn e10_diag_is_consistent_under_explicit_sync() {
     with_env(true, true, || {
@@ -285,8 +285,8 @@ fn pct(v: &mut Vec<u64>, q: usize) -> u64 {
     v.get(v.len().saturating_sub(1) * q / 100).copied().unwrap_or(0)
 }
 
-/// Banc apparié, 20 paires alternées (flag off/on), latences brutes en µs : p50/p95/p99 poolés par bras et médiane
-/// des p99 par paire, débit, barriers explicites. `ordinary` : plafond large ; `pressure` : plafond 210 (refus inclus).
+/// Paired bench, 20 alternating pairs (flag off/on), raw latencies in µs: p50/p95/p99 pooled per arm and median
+/// of per-pair p99s, throughput, explicit barriers. `ordinary`: large ceiling; `pressure`: ceiling 210 (refusals included).
 /// `cargo test ... p99 -- --ignored --nocapture --test-threads=1`
 #[test]
 #[ignore]

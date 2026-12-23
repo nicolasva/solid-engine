@@ -1,5 +1,5 @@
-//! C2.4-c3 / c3-c : opérations internes Exact (Push, ClaimMany) via `Engine::push_ref` / `try_claim_many_ref`. Logique et persistance
-//! sur répertoires de test ; aucune trame réseau Exact n'existe encore.
+//! C2.4-c3 / c3-c: internal Exact operations (Push, ClaimMany) via `Engine::push_ref` / `try_claim_many_ref`. Logic and persistence
+//! on test directories; no Exact network frame exists yet.
 use solid_engine_core::channel_ref::ChannelRef;
 use solid_engine_core::config::{Config, Durability};
 use solid_engine_core::*;
@@ -41,7 +41,7 @@ fn exact_and_legacy_with_same_numeric_id_are_isolated_across_shards() {
     assert!(leg.iter().all(|j| j.job_id > 1000), "aucun job Exact sur un claim Legacy");
     let legacy_api = e.try_claim_many_within(1, 1000, 10, BIG).unwrap();
     assert!(legacy_api.is_empty(), "l'API Legacy n'atteint jamais l'identité Exact");
-    // l'ACK repose sur l'identité complète de réservation, sans channel
+    // the ACK relies on the full reservation identity, without a channel
     for j in &got {
         e.ack(Reservation { job_id: j.job_id, reservation_id: j.reservation_id, fencing_token: j.fencing_token }).unwrap();
     }
@@ -56,7 +56,7 @@ fn unpublished_exact_reference_is_refused_without_effect() {
     assert_eq!(e.push_ref(ghost, req(1, b"k")).unwrap_err().code, ErrorCode::BadRequest);
     assert_eq!(e.try_claim_many_ref(ghost, 1000, 10, BIG).unwrap_err().code, ErrorCode::BadRequest);
     assert!(e.get(1).is_err(), "aucun job créé");
-    // une fois publié, l'identifiant devient utilisable
+    // once published, the identifier becomes usable
     let b = e.resolve_channel("b", true).unwrap();
     assert_eq!(b, ghost);
     e.push_ref(ghost, req(1, b"k")).unwrap();
@@ -73,7 +73,7 @@ fn auto_id_duplicate_and_conflict_rules_hold_for_exact() {
     assert!(!d.duplicate);
     assert!(e.push_ref(a, req(5, b"k")).unwrap().duplicate, "même id, même channel : doublon");
     e.shutdown();
-    // Unicité d'id locale au shard (D2-locale, aucun index global) : le conflit inter-channels n'est détecté que sur le même shard.
+    // Shard-local id uniqueness (D2-local, no global index): the cross-channel conflict is detected only on the same shard.
     let e = Engine::start(cfg(None, 1, Durability::Memory)).unwrap();
     let (a, b) = (e.resolve_channel("a", true).unwrap(), e.resolve_channel("b", true).unwrap());
     e.push_ref(a, req(5, b"k")).unwrap();
@@ -111,7 +111,7 @@ fn legacy_ref_goes_through_the_historical_path() {
     e.shutdown();
 }
 
-/// D194 : un répertoire Exact créé avec N shards est refusé avec un autre nombre de shards ; aucun job n'est déplacé ni muté.
+/// D194: an Exact directory created with N shards is refused with a different number of shards; no job is moved or mutated.
 #[test]
 fn exact_directory_is_refused_with_a_different_shard_count() {
     let root = tmp("shardcfg");

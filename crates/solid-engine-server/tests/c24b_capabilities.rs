@@ -1,4 +1,4 @@
-//! C2.4-b : `GetCapabilities` (type 18) sur la boucle de connexion classique : lecture pure, après Auth, rien d'implémenté annoncé.
+//! C2.4-b: `GetCapabilities` (type 18) on the classic connection loop: pure read, after Auth, nothing unimplemented advertised.
 use solid_engine_core::config::Config;
 use solid_engine_core::*;
 use solid_engine_protocol::client::Client;
@@ -46,7 +46,7 @@ fn announces_the_real_limits_and_nothing_unimplemented() {
     assert_eq!(get(&a, cap::ENRICHED_OPS).0, cap::STATUS_UNSUPPORTED);
     assert_eq!(get(&a, cap::DISPATCH).0, cap::STATUS_SUPPORTED);
     server.shutdown();
-    // Configuration par défaut : le plancher de 4 Mio des lots s'applique sur ce chemin.
+    // Default configuration: the 4 MiB batch floor applies on this path.
     let (server, addr) = start(|_| {});
     let mut c = Client::connect_tcp(&addr).unwrap();
     assert_eq!(get(&caps(&mut c), cap::MAX_REQUEST_BODY).1, 4 << 20);

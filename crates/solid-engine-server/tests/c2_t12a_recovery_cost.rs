@@ -1,6 +1,6 @@
-//! E9-H3 C2-T12-a : coût de `finish_recovery` (phase B) au redémarrage, sans contrôleur ni saturation.
-//! Le « plafond » est purement théorique : il n'influence ni l'admission ni les écritures ; il sert à exprimer
-//! les écritures de phase B en fraction d'un plafond égal à la taille du WAL avant redémarrage.
+//! E9-H3 C2-T12-a : cost of `finish_recovery` (phase B) at restart, without controller or saturation.
+//! The "ceiling" is purely theoretical: it affects neither admission nor writes; it is used to express
+//! phase B writes as a fraction of a ceiling equal to the WAL size before restart.
 //! `cargo test --release -p solid-engine-server --test c2_t12a_recovery_cost -- --ignored --nocapture --test-threads=1`
 use solid_engine_core::config::{Config, Durability};
 use solid_engine_core::*;
@@ -160,6 +160,6 @@ fn run(tag: &str, shards: usize, jobs: u128, rotate: Option<(u64, u64)>) {
 fn c2_t12a_recovery_cost() {
     run("S1", 1, 1_000, None);
     run("S2", 4, 40_000, None);
-    // Même charge avec rotation fine : la phase B (un seul append par shard) crée-t-elle des segments ?
+    // Same load with fine-grained rotation: does phase B (a single append per shard) create segments?
     run("S3", 4, 40_000, Some((64 * 1024, 128 * 1024)));
 }

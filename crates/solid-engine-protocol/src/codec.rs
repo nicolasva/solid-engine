@@ -1,7 +1,7 @@
 use std::fmt;
 use std::io::{self, Read, Write};
 
-pub const MAGIC: u32 = 0x474E_4553; // "SENG" en little-endian
+pub const MAGIC: u32 = 0x474E_4553; // "SENG" in little-endian
 pub const VERSION: u8 = 1;
 pub const HEADER_LEN: usize = 20;
 const CRC_LEN: usize = 4;
@@ -9,7 +9,7 @@ const CRC_LEN: usize = 4;
 #[derive(Debug)]
 pub enum ProtocolError {
     Io(io::Error),
-    /// Fin de flux propre entre deux messages.
+    /// Clean end of stream between two messages.
     Eof,
     BadMagic,
     UnsupportedVersion(u8),
@@ -74,7 +74,7 @@ fn frame_crc(header: &[u8; HEADER_LEN], body: &[u8]) -> [u8; CRC_LEN] {
     hasher.finalize().to_le_bytes()
 }
 
-/// Ajoute la trame à `buf` en une seule copie du corps (pas de tampon intermédiaire).
+/// Appends the frame to `buf` with a single copy of the body (no intermediate buffer).
 pub fn append_frame(buf: &mut Vec<u8>, f: &Frame) {
     let header = frame_header(f);
     buf.reserve(HEADER_LEN + f.body.len() + CRC_LEN);
@@ -83,7 +83,7 @@ pub fn append_frame(buf: &mut Vec<u8>, f: &Frame) {
     buf.extend_from_slice(&frame_crc(&header, &f.body));
 }
 
-/// Écrit `pending` puis la trame sans copier son corps (écriture vectorisée) ; gère les écritures partielles.
+/// Writes `pending` then the frame without copying its body (vectored write); handles partial writes.
 pub fn write_pending_and_frame<W: Write>(w: &mut W, pending: &[u8], f: &Frame) -> Result<(), ProtocolError> {
     let header = frame_header(f);
     let crc = frame_crc(&header, &f.body);

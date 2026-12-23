@@ -1,6 +1,6 @@
-//! E9-H3 C2-T9-c : campagne hybride. Le vrai `Shard::tick` (horloge explicite) produit les transitions autonomes ;
-//! leurs records (type, taille, nombre) sont rejoués dans le modèle de financement D7 avec capacité libre = 0.
-//! Moteur inchangé : le plafond est simulé par le modèle, il n'existe pas dans le moteur.
+//! E9-H3 C2-T9-c: hybrid campaign. The real `Shard::tick` (explicit clock) produces the autonomous transitions;
+//! their records (type, size, count) are replayed in the D7 funding model with free capacity = 0.
+//! Engine unchanged: the cap is simulated by the model, it does not exist in the engine.
 //! `cargo test --release -p solid-engine-server --test c2_t9c_tick_funding -- --nocapture --test-threads=1`
 use solid_engine_core::config::Config;
 use solid_engine_core::record::Record;
@@ -33,7 +33,7 @@ fn drain(s: &mut Shard) -> Vec<(u8, u128, u64)> {
     s.take_log().iter().map(|r: &Record| (r.record_type(), r.job_id(), r.wire_len())).collect()
 }
 
-/// Comptabilité D7 alimentée par les records réellement observés.
+/// D7 accounting fed by the records actually observed.
 #[derive(Default)]
 struct Led {
     l: u64,
@@ -62,14 +62,14 @@ impl Led {
         self.p += bytes;
         self.chk();
     }
-    /// Claim observé : 60 écrits + crédit de 52 déposé.
+    /// Observed claim: 60 written + 52 credit deposited.
     fn claim(&mut self, s: usize, job: u128, claim_bytes: u64) {
         self.p += claim_bytes;
         self.o += CREDIT;
         self.credits.insert((s, job), CREDIT);
         self.chk();
     }
-    /// Record autonome ou terminal d'une lease : consomme le crédit une seule fois.
+    /// Autonomous or terminal record of a lease: consumes the credit exactly once.
     fn consume(&mut self, s: usize, job: u128, bytes: u64) {
         match self.credits.remove(&(s, job)) {
             Some(c) if bytes <= c => {
@@ -80,7 +80,7 @@ impl Led {
             }
             Some(_) => self.unfunded += 1,
             None => {
-                // aucun crédit (déjà consommé ou jamais déposé) : écriture non financée
+                // no credit (already consumed or never deposited): unfunded write
                 self.double += 1;
                 self.p += bytes;
             }
@@ -89,7 +89,7 @@ impl Led {
     }
 }
 
-/// Prépare des shards avec jobs claimés ; la capacité libre est ensuite nulle (L = used).
+/// Prepares shards with claimed jobs; free capacity is then zero (L = used).
 fn setup(shards: usize, per: u128, maxes: &dyn Fn(usize, u128) -> u32, lease: u32) -> (Vec<Shard>, Led, Vec<(usize, ClaimedJob)>) {
     let mut ss: Vec<Shard> = (0..shards).map(shard).collect();
     let mut led = Led::default();
@@ -110,7 +110,7 @@ fn setup(shards: usize, per: u128, maxes: &dyn Fn(usize, u128) -> u32, lease: u3
             claimed.push((si, c));
         }
     }
-    led.l = led.used(); // capacité libre = 0
+    led.l = led.used(); // free capacity = 0
     led.violations = 0;
     led.max_used = led.used();
     (ss, led, claimed)
@@ -165,7 +165,7 @@ fn c2_t9c3_four_shards_mixed() {
     let (mut ss, mut led, claimed) = setup(4, 25, &|s, i| 1 + ((s as u128 + i) % 3) as u32, 300);
     let (u0, n) = (led.used(), claimed.len() as u64);
     let mut total = 0;
-    // l'expiration est déclenchée par des chemins différents selon le shard (tick, get, stats, push)
+    // expiration is triggered by different paths depending on the shard (tick, get, stats, push)
     for (si, s) in ss.iter_mut().enumerate() {
         match si {
             0 => s.tick(301),
@@ -182,12 +182,12 @@ fn c2_t9c3_four_shards_mixed() {
     }
     for (si, s) in ss.iter_mut().enumerate() {
         let recs = replay(si, s, &mut led);
-        // le push du shard 3 écrit un Push (63+32=95), à financer par l'admission, pas par un crédit
+        // shard 3's push writes a Push (63+32=95), to be funded by admission, not by a credit
         let (own, extra): (Vec<&(u8, u128, u64)>, Vec<&(u8, u128, u64)>) = recs.iter().partition(|r| r.0 == RETRY || r.0 == DEAD);
         total += own.len();
         println!("C2T9c3 shard {si} : {} transitions autonomes, autres records={}", own.len(), extra.len());
         if si == 3 {
-            // retire le Push du modèle : écrit en dehors du crédit
+            // removes the Push from the model: written outside the credit
             led.double -= extra.len() as u64;
             led.p -= extra.iter().map(|r| r.2).sum::<u64>();
         }
@@ -207,7 +207,7 @@ fn c2_t9c4_second_tick_idempotent_and_late_client_ops() {
         let _ = ss[0].get(1, t);
         let _ = ss[0].stats(None, t);
     }
-    // opérations tardives de clients sur les anciennes réservations : refusées, aucun record
+    // late client operations on the old reservations: refused, no record
     let mut refused = 0;
     for (_, c) in &claimed {
         refused += ss[0].ack(rsv(c), 6_000).is_err() as u32;
@@ -222,7 +222,7 @@ fn c2_t9c4_second_tick_idempotent_and_late_client_ops() {
 
 #[test]
 fn c2_t9c5_client_terminal_ops_vs_credit() {
-    // Observation pour la question Nack : records produits par les opérations client sur une lease active.
+    // Observation for the Nack question: records produced by client operations on an active lease.
     let mut out = vec![];
     for (name, max) in [("nack Retry", 5), ("nack Fail", 5), ("nack Retry, dernière tentative", 1), ("ack", 5), ("extend", 5), ("cancel Claimed", 5)] {
         let (mut ss, mut led, claimed) = setup(1, 1, &|_, _| max, 300);
@@ -236,7 +236,7 @@ fn c2_t9c5_client_terminal_ops_vs_credit() {
                 ss[0].extend_lease(c, 300, 10).unwrap();
             }
             _ => {
-                // le moteur refuse l'annulation d'un job Claimed : aucun record
+                // the engine refuses to cancel a Claimed job: no record
                 assert!(ss[0].cancel(c.job_id, 10).is_err());
                 assert!(drain(&mut ss[0]).is_empty());
                 out.push(format!("{name}: refusé (InvalidState), 0 record"));
@@ -244,7 +244,7 @@ fn c2_t9c5_client_terminal_ops_vs_credit() {
             }
         }
         if name == "extend" {
-            // un extend écrit 44 o sans consommer le crédit : débit neuf (D7), le crédit de 52 reste
+            // an extend writes 44 bytes without consuming the credit: new debit (D7), the 52 credit remains
             let recs = drain(&mut ss[0]);
             led.write(recs.iter().map(|r| r.2).sum());
             out.push(format!("extend: {} rec, {} o = débit neuf, crédit conservé O={}", recs.len(), recs.iter().map(|r| r.2).sum::<u64>(), led.o));
@@ -262,7 +262,7 @@ fn c2_t9c5_client_terminal_ops_vs_credit() {
 
 #[test]
 fn c2_t9c6_scheduled_retry_activation_is_free() {
-    // Retry avec backoff : le Retry (52) est écrit au nack ; l'activation du job planifié ne doit rien écrire.
+    // Retry with backoff: the Retry (52) is written at nack; activation of the scheduled job must write nothing.
     let (mut ss, mut led, claimed) = setup(1, 1, &|_, _| 5, 300);
     ss[0].nack(rsv(&claimed[0].1), NackKind::Retry { delay_ms: Some(10_000) }, 10).unwrap();
     let a = replay(0, &mut ss[0], &mut led);
@@ -274,9 +274,9 @@ fn c2_t9c6_scheduled_retry_activation_is_free() {
 
 #[test]
 fn c2_t9c7_negative_control_without_credit() {
-    // Sans crédit de 52 octets : les expirations ne sont plus financées, le contrôle doit le voir.
+    // Without the 52-byte credit: expirations are no longer funded, the check must see it.
     let (mut ss, mut led, _) = setup(1, 10, &|_, _| 5, 300);
-    led.credits.clear(); // simule l'absence de crédit déposé au claim
+    led.credits.clear(); // simulates the absence of a credit deposited at claim
     let o = led.o;
     led.o = 0;
     led.l -= o;

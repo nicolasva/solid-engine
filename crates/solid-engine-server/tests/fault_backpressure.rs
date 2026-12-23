@@ -1,5 +1,5 @@
-//! camp31 : le budget d'octets WAL ne doit ni bloquer le shard ni masquer une erreur du writer.
-//! Fichier dédié : le drapeau d'injection et la variable de budget sont globaux au processus.
+//! camp31: the WAL byte budget must neither block the shard nor mask a writer error.
+//! Dedicated file: the injection flag and the budget variable are process-global.
 use solid_engine_core::config::{Config, Durability};
 use solid_engine_core::*;
 use solid_engine_protocol::client::Client;
@@ -22,7 +22,7 @@ fn push(id: u128) -> Request {
 }
 
 fn start() -> Server {
-    // Budget d'un octet : chaque fournée attend que la précédente soit écrite (cas le plus contraint).
+    // One-byte budget: each batch waits for the previous one to be written (most constrained case).
     std::env::set_var("SOLID_ENGINE_WAL_MAX_PENDING_BYTES", "1");
     let dir = std::env::temp_dir().join(format!("solid-engine-bytes-{}-{}", std::process::id(), now_ms()));
     let mut cfg = Config::default();

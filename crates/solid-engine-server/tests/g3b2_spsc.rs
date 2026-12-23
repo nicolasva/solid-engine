@@ -1,5 +1,5 @@
-//! G3-b2 : témoins ciblés de l'intégration SPSC expérimentale (D1181, D1192). À exécuter avec `--test-threads=1` :
-//! les compteurs et l'environnement sont globaux au processus.
+//! G3-b2: targeted witnesses of the experimental SPSC integration (D1181, D1192). Run with `--test-threads=1`:
+//! counters and environment are process-global.
 //! `cargo test -p solid-engine-server --features spsc-test-hooks,snapshot-fault-injection --test g3b2_spsc -- --test-threads=1`
 
 use solid_engine_core::config::{Config, Durability};
@@ -93,9 +93,9 @@ fn t02_on_full_cycle_push_claim_ack() {
     e.shutdown();
 }
 
-// ------------------------------------------------------------------ W-ORD réel
+// ------------------------------------------------------------------ real W-ORD
 
-/// Push -> Get et Push -> Cancel, soumis SANS attendre la réponse du Push (pipelining).
+/// Push -> Get and Push -> Cancel, submitted WITHOUT waiting for the Push response (pipelining).
 #[test]
 fn t03_word_push_then_get_and_cancel_pipelined() {
     let _g = serial();
@@ -121,7 +121,7 @@ fn t03_word_push_then_get_and_cancel_pipelined() {
     e.shutdown();
 }
 
-/// Push -> ClaimBatch pipelined : le lot doit contenir les jobs publiés avant.
+/// Push -> ClaimBatch pipelined: the batch must contain the jobs published before.
 #[test]
 fn t04_word_push_then_claim_batch() {
     let _g = serial();
@@ -146,7 +146,7 @@ fn t04_word_push_then_claim_batch() {
     e.shutdown();
 }
 
-/// Thread temporaire (gated_wait) : la frontière est posée par le réacteur avant le spawn.
+/// Temporary thread (gated_wait): the boundary is set by the reactor before the spawn.
 #[test]
 fn t05_word_push_then_temp_thread_with_fence() {
     let _g = serial();
@@ -166,7 +166,7 @@ fn t05_word_push_then_temp_thread_with_fence() {
     e.shutdown();
 }
 
-/// Claim -> Ack/Extend (même lane, FIFO) et Ack -> Get (SPSC -> MPSC).
+/// Claim -> Ack/Extend (same lane, FIFO) and Ack -> Get (SPSC -> MPSC).
 #[test]
 fn t06_word_claim_ack_extend_then_get() {
     let _g = serial();
@@ -194,7 +194,7 @@ fn t06_word_claim_ack_extend_then_get() {
     e.shutdown();
 }
 
-/// MPSC antérieur -> SPSC dépendant : Cancel(X) soumis AVANT Push(X) doit voir NotFound (ordre historique).
+/// Earlier MPSC -> dependent SPSC: Cancel(X) submitted BEFORE Push(X) must see NotFound (historical order).
 #[test]
 fn t07_word_mpsc_then_spsc_reverse() {
     let _g = serial();
@@ -215,7 +215,7 @@ fn t07_word_mpsc_then_spsc_reverse() {
     e.shutdown();
 }
 
-// ------------------------------------------------------------------ saturation, équité, producteur indépendant
+// ------------------------------------------------------------------ saturation, fairness, independent producer
 
 #[test]
 fn t08_saturation_refuses_without_loss_and_control_progresses() {
@@ -228,10 +228,10 @@ fn t08_saturation_refuses_without_loss_and_control_progresses() {
     for i in 1..=300u128 {
         push_async_tx(&e, pr(i), &tx);
     }
-    // Les 44 refus sont immédiats : non-admission, rendue par valeur.
+    // The 44 refusals are immediate: non-admission, returned by value.
     let refused: Vec<_> = (0..44).map(|_| rx.recv_timeout(Duration::from_secs(5)).expect("refus immédiat")).collect();
     assert!(refused.iter().all(|(_, r)| r.as_ref().err().is_some_and(|e| e.is_not_executed() && e.code == ErrorCode::Overloaded)));
-    // Commande de contrôle (MPSC) soumise pendant la saturation : elle progresse dès la libération.
+    // Control command (MPSC) submitted during saturation: it progresses as soon as capacity is freed.
     let (ctx, crx) = channel();
     e.test_cancel_async(0, 999_999, move |r| ctx.send(r).unwrap());
     stall.release();
@@ -261,11 +261,11 @@ fn t09_isolation_between_shards_and_independent_producer() {
     }
     let refused = (0..44).filter(|_| rx.recv_timeout(Duration::from_secs(5)).unwrap().1.is_err()).count();
     assert_eq!(refused, 44);
-    // Shard 1 : aucune influence de la saturation du shard 0.
+    // Shard 1: no influence from shard 0's saturation.
     for i in 1000..1020u128 {
         e.push(pr_key(i, &k1)).unwrap();
     }
-    // Producteur indépendant (lane propre) sur le shard 0 saturé pour le producteur 0 : sa lane est libre.
+    // Independent producer (own lane) on shard 0 saturated for producer 0: its lane is free.
     let e2 = e.clone();
     let other = std::thread::spawn(move || {
         assert!(e2.install_lane_producers(1));
@@ -287,7 +287,7 @@ fn t09_isolation_between_shards_and_independent_producer() {
     e.shutdown();
 }
 
-// ------------------------------------------------------------------ réveil
+// ------------------------------------------------------------------ wakeup
 
 #[test]
 fn t10_wakeup_liveness_after_idle() {
@@ -307,7 +307,7 @@ fn t10_wakeup_liveness_after_idle() {
     e.shutdown();
 }
 
-// ------------------------------------------------------------------ extinction et restitution
+// ------------------------------------------------------------------ shutdown and restitution
 
 #[test]
 fn t11_shutdown_refuses_unconsumed_commands_by_value() {
@@ -330,13 +330,13 @@ fn t11_shutdown_refuses_unconsumed_commands_by_value() {
         let err = r.expect_err(&format!("job {id} publié non consommé : jamais exécuté après arrêt"));
         assert!(err.is_not_executed(), "refus par valeur, non-exécution prouvée");
     }
-    // Lane scellée : plus aucune publication, refus immédiat.
+    // Sealed lane: no more publication, immediate refusal.
     push_async_tx(&e, pr(99), &tx);
     let (_, r) = rx.recv_timeout(Duration::from_secs(5)).unwrap();
     assert!(r.unwrap_err().is_not_executed());
 }
 
-// ------------------------------------------------------------------ mode direct (W9) et capacité
+// ------------------------------------------------------------------ direct mode (W9) and capacity
 
 #[test]
 fn t12_direct_mode_excluded_and_capacity_refused_before_admission() {

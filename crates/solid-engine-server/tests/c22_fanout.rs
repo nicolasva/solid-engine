@@ -1,6 +1,6 @@
-//! C2.2 B2 : qualification des fanouts parallèles (`try_claim_fanout` / HYPER_FANOUT, `try_claim_dispatch_fanout` / CLAIM_FANOUT).
-//! Sortie : `FAN <scénario> <clé>=<valeur>`. Appels directs à l'API de l'Engine (les fanouts sont activés par variable d'environnement
-//! côté serveur ; ici l'API publique est exercée sans dépendre de l'environnement).
+//! C2.2 B2: qualification of parallel fanouts (`try_claim_fanout` / HYPER_FANOUT, `try_claim_dispatch_fanout` / CLAIM_FANOUT).
+//! Output: `FAN <scenario> <key>=<value>`. Direct calls to the Engine API (fanouts are enabled by an environment variable
+//! on the server side; here the public API is exercised without depending on the environment).
 use solid_engine_core::config::{Config, Durability};
 use solid_engine_core::*;
 use solid_engine_protocol::client::Client as Cli;
@@ -11,7 +11,7 @@ use std::path::{Path, PathBuf};
 
 type Client = Cli<std::net::TcpStream>;
 
-/// Depuis WD6, un état récupéré incompatible avec `max_payload_bytes` est refusé à l'ouverture.
+/// Since WD6, a recovered state incompatible with `max_payload_bytes` is refused at open.
 fn assert_refused_at_open(c: Config) {
     let e = Server::start(c).err().expect("ouverture refusée (WD6)");
     assert!(e.to_string().contains("recovered state incompatible with the current configuration"), "{e}");
@@ -59,7 +59,7 @@ fn cost(j: &[ClaimedJob]) -> usize {
 #[test]
 fn fan_hyper_claim_fanout() {
     const CAP: usize = 1400; // part locale = 1396 / 4 = 349
-    // F1 : un seul job de 500 o (coût 548 > 349 mais <= 1396) : doit être réservé, pas refusé comme « trop gros ».
+    // F1: a single 500 B job (cost 548 > 349 but <= 1396): must be reserved, not refused as "too big".
     let s = Server::start(cfg(None, 600, CAP)).unwrap();
     let e = s.engine().clone();
     let mut c = conn(&s);
@@ -69,7 +69,7 @@ fn fan_hyper_claim_fanout() {
     assert_eq!(got.len(), 1);
     s.shutdown();
 
-    // F2 : charges mixtes, tous les shards ; conservation, aucun doublon, aucun blocage permanent.
+    // F2: mixed loads, all shards; conservation, no duplicate, no permanent blocking.
     let s = Server::start(cfg(None, 600, CAP)).unwrap();
     let e = s.engine().clone();
     let mut c = conn(&s);
@@ -105,7 +105,7 @@ fn fan_hyper_claim_fanout() {
     assert_eq!(seen.len(), total, "un job est resté bloqué");
     s.shutdown();
 
-    // F3 : concurrence (8 threads), mêmes invariants.
+    // F3: concurrency (8 threads), same invariants.
     let s = Server::start(cfg(None, 600, CAP)).unwrap();
     let e = s.engine().clone();
     let mut c = conn(&s);
@@ -139,12 +139,12 @@ fn fan_hyper_claim_fanout() {
     assert_eq!((all.len(), uniq.len()), (240, 240));
     s.shutdown();
 
-    // F4 : shards vides, aucune réservation.
+    // F4: empty shards, no reservation.
     let s = Server::start(cfg(None, 600, CAP)).unwrap();
     assert!(s.engine().try_claim_fanout(1, 60_000, 8).unwrap().is_empty());
     s.shutdown();
 
-    // F5 : job intrinsèquement trop gros (config rétrécie après coup) : PayloadTooLarge, aucun effet, puis progression une fois élargi.
+    // F5: intrinsically too-big job (config narrowed afterwards): PayloadTooLarge, no effect, then progress once widened.
     let d = dir("f5");
     let s = Server::start(cfg(Some(&d), 4096, 8 << 20)).unwrap();
     let mut c = conn(&s);
@@ -182,7 +182,7 @@ fn fan_dispatch_fanout() {
     assert_eq!(n, 24);
     s.shutdown();
 
-    // D2 : tête trop volumineuse (intrinsèque) : refus sans réservation.
+    // D2: head too large (intrinsic): refusal without reservation.
     let d = dir("d2");
     let s = Server::start(cfg(Some(&d), 4096, 8 << 20)).unwrap();
     let mut c = conn(&s);
@@ -191,7 +191,7 @@ fn fan_dispatch_fanout() {
     assert_refused_at_open(cfg(Some(&d), 100, 200));
 }
 
-/// F2 : point d'entrée public `claim_stream` avec SOLID_ENGINE_HYPER_FANOUT (variable lue à chaque appel) : même borne.
+/// F2: public entry point `claim_stream` with SOLID_ENGINE_HYPER_FANOUT (variable read on each call): same bound.
 #[test]
 fn fan_claim_stream_hyper_entry_point() {
     const CAP: usize = 1400;

@@ -1,5 +1,5 @@
-//! D1339 : sémantique publique de `recover_shard` (non durable) sous configuration Memory / Balanced / Strict.
-//! Imprime la matrice des admissions ; identique sur la référence 0942afdc et le candidat sauf écart documenté.
+//! D1339: public semantics of `recover_shard` (non-durable) under Memory / Balanced / Strict configuration.
+//! Prints the admissions matrix; identical on reference 0942afdc and the candidate except for documented deviations.
 use solid_engine_core::config::{Config, Durability};
 use solid_engine_core::{NackKind, PushRequest, Reservation};
 use solid_engine_storage::recover_shard;
@@ -28,9 +28,9 @@ fn recover_shard_non_durable_admission_matrix() {
     }
 }
 
-/// D1353/D1369 : contrat révisé (rupture de compatibilité volontaire G3). `recover_shard` rend un shard de récupération :
-/// durable (Balanced/Strict) = AUCUNE mutation métier externe (Push, Claim, Ack, Nack, Extend, Cancel refusés, état inchangé) ;
-/// Memory = Push et Cancel inchangés (acceptés), Claim/Ack/Nack/Extend refusés (`shard_not_operational`).
+/// D1353/D1369: revised contract (deliberate G3 compatibility break). `recover_shard` returns a recovery shard:
+/// durable (Balanced/Strict) = NO external business mutation (Push, Claim, Ack, Nack, Extend, Cancel refused, state unchanged);
+/// Memory = Push and Cancel unchanged (accepted), Claim/Ack/Nack/Extend refused (`shard_not_operational`).
 #[test]
 fn recover_shard_contract_g3() {
     for dur in [Durability::Memory, Durability::Balanced, Durability::Strict] {

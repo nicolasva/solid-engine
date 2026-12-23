@@ -1,7 +1,7 @@
-//! C2-F cas B, campagne B2 : un snapshot peut-il rendre durable une mutation dont l'écriture WAL a échoué ?
-//! Injection existante : `INJECT_IO_ERROR` (append et fsync du WAL échouent ; l'écriture des snapshots non), donc un
-//! job poussé après l'injection n'est JAMAIS dans le WAL : s'il réapparaît après redémarrage, un snapshot l'a rendu durable.
-//! Lancer avec et sans `SOLID_ENGINE_SNAPSHOT_WORKER=1` (variable lue une fois par processus). Ignoré par défaut.
+//! C2-F case B, campaign B2: can a snapshot make durable a mutation whose WAL write failed?
+//! Existing injection: `INJECT_IO_ERROR` (WAL append and fsync fail; snapshot writes do not), so a
+//! job pushed after the injection is NEVER in the WAL: if it reappears after restart, a snapshot made it durable.
+//! Run with and without `SOLID_ENGINE_SNAPSHOT_WORKER=1` (variable read once per process). Ignored by default.
 use solid_engine_core::config::{Config, Durability};
 use solid_engine_core::*;
 use solid_engine_protocol::client::Client;
@@ -116,7 +116,7 @@ fn run(case: &Case, mode: Durability) -> Vec<String> {
     if !leaked.is_empty() {
         fails.push(format!("{tag} : {} jobs jamais journalisés sont durables (snapshot ?) : {:?}", leaked.len(), &leaked[..leaked.len().min(5)]));
     }
-    // En balanced l'ACK précède l'écriture : le retard du writer au moment de l'injection est un résultat attendu du contrat, pas une anomalie.
+    // In balanced mode the ACK precedes the write: the writer lag at the time of injection is an expected outcome of the contract, not an anomaly.
     let strict = mode == Durability::Strict;
     if strict && !lost.is_empty() {
         fails.push(format!("{tag} : {} jobs confirmés avant l'injection perdus : {:?}", lost.len(), &lost[..lost.len().min(5)]));

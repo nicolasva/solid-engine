@@ -1,4 +1,4 @@
-//! Multiplexage : réponses hors ordre et déconnexions avec 256 requêtes en vol, dans les 3 modes.
+//! Multiplexing: out-of-order responses and disconnections with 256 requests in flight, in the 3 modes.
 use solid_engine_core::config::{Config, Durability};
 use solid_engine_core::*;
 use solid_engine_protocol::client::Client;
@@ -52,7 +52,7 @@ fn responses_arrive_out_of_order_and_match_their_request_id() {
     for mode in MODES {
         let (server, addr) = start(mode, 1024);
         let mut s = connect(&addr);
-        // Un claim en attente sur une queue vide répond après 400 ms, après toutes les écritures.
+        // A pending claim on an empty queue responds after 400 ms, after all the writes.
         const SLOW: u64 = 1000;
         let slow = Request::ClaimNextJob { channel_id: 9, lease_ms: 1000, wait_ms: 400 };
         write_frame(&mut s, &slow.to_frame(SLOW)).unwrap();
@@ -81,22 +81,22 @@ fn responses_arrive_out_of_order_and_match_their_request_id() {
 #[test]
 fn abrupt_disconnects_with_256_in_flight_leak_nothing() {
     for mode in MODES {
-        // Limite basse : une connexion fuitée finirait par refuser les suivantes.
+        // Low limit: a leaked connection would eventually refuse the following ones.
         let (server, addr) = start(mode, 4);
         for round in 0..24u64 {
             let mut s = connect(&addr);
             for i in 0..256u64 {
                 write_frame(&mut s, &push(((round + 1) as u128) << 32 | i as u128, 1).to_frame(i)).unwrap();
             }
-            // Coupure à des étapes différentes : tout de suite, ou après quelques réponses.
+            // Cut at different stages: right away, or after a few responses.
             for _ in 0..(round % 4) * 20 {
                 read_frame(&mut s, 1 << 20).unwrap();
             }
             s.shutdown(Shutdown::Both).unwrap();
             drop(s);
-            works(&addr); // les autres connexions continuent de fonctionner
+            works(&addr); // the other connections keep working
         }
-        // Les 24 connexions coupées ont été libérées : la limite de 4 n'est pas atteinte.
+        // The 24 cut connections have been freed: the limit of 4 is not reached.
         let deadline = std::time::Instant::now() + Duration::from_secs(5);
         let mut held: Vec<TcpStream> = Vec::new();
         while held.len() < 4 {
@@ -108,7 +108,7 @@ fn abrupt_disconnects_with_256_in_flight_leak_nothing() {
                 Err(_) => std::thread::sleep(Duration::from_millis(50)),
             }
         }
-        // Les requêtes déjà acceptées peuvent avoir été exécutées : le moteur reste cohérent.
+        // Requests already accepted may have been executed: the engine stays consistent.
         drop(held);
         std::thread::sleep(Duration::from_millis(100));
         let mut c = Client::connect_tcp(&addr).unwrap_or_else(|_| panic!("{mode:?}"));

@@ -1,16 +1,16 @@
-//! camp32 : banc de propriétés étendu. Cycle de vie complet (Retry, Nack, Extend, expirations, ACK tardifs),
-//! plusieurs shards, redémarrages interrompus, et matrice de coupures autour des snapshots.
-//! Temps virtuel : chaque opération reçoit un `now` explicite, le modèle rejoue les mêmes échéances.
+//! camp32: extended property bench. Full lifecycle (Retry, Nack, Extend, expirations, late ACKs),
+//! several shards, interrupted restarts, and a cut matrix around snapshots.
+//! Virtual time: each operation gets an explicit `now`, the model replays the same deadlines.
 //!
-//! Variables : `CAMP32_SEEDS` (défaut 200), `CAMP32_BASE` (défaut 0). Chaque échec cite sa seed.
-//! Les compteurs de points d'injection atteints sont affichés en fin de test (`--nocapture`).
+//! Variables: `CAMP32_SEEDS` (default 200), `CAMP32_BASE` (default 0). Each failure cites its seed.
+//! The counters of injection points reached are printed at the end of the test (`--nocapture`).
 
 use solid_engine_core::config::{BackoffStrategy, Config};
 use solid_engine_core::shard::Shard;
 use solid_engine_core::*;
 use solid_engine_storage::{recover_shard as recover_raw, StorageError, Wal, INJECT_IO_ERROR};
 
-/// C2.1 : `recover_shard` rend un état non opérationnel ; transition explicite vers l'incarnation 1 pour le banc.
+/// C2.1: `recover_shard` returns a non-operational state; explicit transition to incarnation 1 for the bench.
 fn recover_shard(dir: &Path, id: u16, cfg: Arc<Config>) -> std::result::Result<(Shard, Wal), StorageError> {
     let (mut shard, wal) = recover_raw(dir, id, cfg)?;
     shard.set_incarnation(1);
@@ -24,7 +24,7 @@ use std::sync::{Arc, Mutex};
 
 const MAGIC_LEN: u64 = 8;
 const RETRY_DELAY_MS: u64 = 500;
-// Le drapeau d'injection est global au processus : les tests du fichier sont sérialisés.
+// The injection flag is process-global: the tests in this file are serialized.
 static SERIAL: Mutex<()> = Mutex::new(());
 
 static HITS: [AtomicU64; 14] = [const { AtomicU64::new(0) }; 14];
@@ -82,7 +82,7 @@ fn cfg() -> Arc<Config> {
     c.jobs.retry.strategy = BackoffStrategy::Fixed;
     c.jobs.retry.base_delay_ms = RETRY_DELAY_MS;
     c.jobs.retry.jitter = 0.0;
-    // Les jobs terminés ne doivent jamais expirer pendant le test (le temps virtuel est petit).
+    // Finished jobs must never expire during the test (virtual time is small).
     c.jobs.completed_retention_ms = 100_000_000_000_000;
     c.jobs.dead_retention_ms = 100_000_000_000_000;
     Arc::new(c)
@@ -109,7 +109,7 @@ fn truncate(path: &Path, len: u64) {
     OpenOptions::new().write(true).open(path).unwrap().set_len(len).unwrap();
 }
 
-/// Modèle de référence : une réimplémentation indépendante des règles de cycle de vie.
+/// Reference model: an independent reimplementation of the lifecycle rules.
 #[derive(Clone, Debug, PartialEq)]
 struct J {
     state: JobState,
@@ -167,8 +167,8 @@ impl Model {
         self.jobs.iter().map(|(k, j)| (*k, (j.state, j.attempts))).collect()
     }
 
-    /// Vue attendue après un redémarrage (horloge réelle ≫ temps virtuel) : les réservations sont
-    /// abandonnées (retry immédiat, ou Dead si les tentatives sont épuisées), les échéances sont atteintes.
+    /// Expected view after a restart (real clock ≫ virtual time): reservations are
+    /// abandoned (immediate retry, or Dead if attempts are exhausted), deadlines are reached.
     fn recovered(&self) -> View {
         self.jobs
             .iter()
@@ -210,7 +210,7 @@ struct Sh {
     synced: usize,
     next_id: u128,
     claims: Vec<ClaimedJob>,
-    /// Tous les états vus par le modèle (après récupération), pour les cas où seul « jamais inventé » est exigé.
+    /// All states seen by the model (after recovery), for cases where only "never invented" is required.
     history: Vec<View>,
 }
 
@@ -276,7 +276,7 @@ impl Sh {
                 }
             }
             7..=11 => {
-                // Réservation quelconque parmi toutes celles délivrées : valide, expirée ou périmée (ACK tardif).
+                // Arbitrary reservation among all those delivered: valid, expired or stale (late ACK).
                 if self.claims.is_empty() {
                     return;
                 }
@@ -333,7 +333,7 @@ impl Sh {
         }
     }
 
-    /// Compare l'état vivant du moteur au modèle (les deux avancent à `now`).
+    /// Compares the engine's live state with the model (both advance to `now`).
     fn check_live(&mut self, now: u64, seed: u64) {
         self.model.tick(now);
         let got = observed(&mut self.shard, self.next_id.saturating_sub(1), now);
@@ -359,12 +359,12 @@ fn check_recover(d: &Path, want: &View, want_seq: Option<u64>, upto: u128, what:
     let (mut shard, wal) = recover_shard(d, 0, cfg()).unwrap_or_else(|e| panic!("seed {seed} {what}: {e:?}"));
     assert_eq!(&observed(&mut shard, upto, 4_000_000_000_000), want, "seed {seed} {what}");
     if let Some(s) = want_seq {
-        // finish_recovery journalise des Retry/Dead/promotions : la séquence ne peut qu'avancer.
+        // finish_recovery journals Retry/Dead/promotions: the sequence can only advance.
         assert!(wal.last_seq() >= s, "seed {seed} {what}: séquence récupérée {} < préfixe {s}", wal.last_seq());
     }
 }
 
-/// Frontières d'enregistrement valides, calculées indépendamment du moteur (en-tête 32 o, CRC 4 o).
+/// Valid record boundaries, computed independently of the engine (32 B header, 4 B CRC).
 fn record_boundaries(path: &Path) -> Vec<u64> {
     let b = fs::read(path).unwrap();
     let mut off = MAGIC_LEN as usize;
@@ -392,20 +392,20 @@ fn crash_checks(sh: &Sh, rng: &mut Rng, seed: u64, tag: &str) {
         copy_dir(&sh.dir.0, &d.0);
         d
     };
-    // SIGKILL : tout ce qui est écrit survit. Perte du non-synchronisé : l'état synchronisé est exact.
+    // SIGKILL: everything written survives. Loss of the unsynced part: the synced state is exact.
     for (l, what) in [(len, "sigkill"), (sh.entries[sh.synced].len, "synced")] {
         let d = copy(what);
         truncate(&files(&d.0, "wal-").pop().unwrap(), l);
         let e = prefix_entry(sh, l);
         check_recover(&d.0, &e.view, Some(e.seq), upto, &format!("{tag} {what}"), seed);
     }
-    // Écritures partielles à des positions arbitraires.
+    // Partial writes at arbitrary positions.
     for _ in 0..4 {
         let l = MAGIC_LEN + rng.below(len - MAGIC_LEN + 1);
         let d = copy("partial");
         let bounds = record_boundaries(&files(&d.0, "wal-").pop().unwrap());
         truncate(&files(&d.0, "wal-").pop().unwrap(), l);
-        // Q-C10 option A : hors frontière d'enregistrement, la queue est refusée et les octets restent intacts.
+        // Q-C10 option A: off a record boundary, the tail is refused and the bytes stay intact.
         if l > MAGIC_LEN && !bounds.contains(&l) {
             let seg = files(&d.0, "wal-").pop().unwrap();
             let before = fs::read(&seg).unwrap();
@@ -418,16 +418,16 @@ fn crash_checks(sh: &Sh, rng: &mut Rng, seed: u64, tag: &str) {
         check_recover(&d.0, &e.view, Some(e.seq), upto, &format!("{tag} partial len={l}"), seed);
         hit(9);
     }
-    // Redémarrages interrompus : recoveries successives, chacune suivie d'une nouvelle coupure plus courte.
+    // Interrupted restarts: successive recoveries, each followed by a new, shorter cut.
     {
         let d = copy("chain");
         let seg = files(&d.0, "wal-").pop().unwrap();
         let mut cur = len;
-        // Après une récupération, le fichier contient en plus des records de récupération qui ne changent pas la vue :
-        // on suit donc le préfixe effectif plutôt que la longueur brute.
+        // After a recovery, the file additionally contains recovery records that do not change the view:
+        // so we follow the effective prefix rather than the raw length.
         let mut eff = prefix_entry(sh, len);
         for round in 0..3 {
-            // Coupures sur frontières d'enregistrement uniquement : les autres sont refusées (Q-C10 option A).
+            // Cuts on record boundaries only: the others are refused (Q-C10 option A).
             let bounds: Vec<u64> = record_boundaries(&seg).into_iter().filter(|&x| x <= cur).collect();
             let l = bounds[rng.below(bounds.len() as u64) as usize];
             truncate(&seg, l);
@@ -438,7 +438,7 @@ fn crash_checks(sh: &Sh, rng: &mut Rng, seed: u64, tag: &str) {
             cur = fs::metadata(&seg).unwrap().len();
             hit(10);
         }
-        // Le journal récupéré reste appendable : un nouveau Push survit à un nouveau crash.
+        // The recovered journal remains appendable: a new Push survives a new crash.
         let (mut shard, mut wal) = recover_shard(&d.0, 0, cfg()).unwrap();
         let id = sh.next_id;
         shard
@@ -454,7 +454,7 @@ fn crash_checks(sh: &Sh, rng: &mut Rng, seed: u64, tag: &str) {
         drop((shard, wal));
         check_recover(&d.0, &want, None, id, &format!("{tag} appendable"), seed);
     }
-    // Bit flip : erreur explicite, ou état déjà vu par le modèle ; jamais un état inventé.
+    // Bit flip: explicit error, or a state already seen by the model; never an invented state.
     for _ in 0..3 {
         let d = copy("flip");
         let seg = files(&d.0, "wal-").pop().unwrap();
@@ -476,11 +476,11 @@ fn crash_checks(sh: &Sh, rng: &mut Rng, seed: u64, tag: &str) {
     }
 }
 
-/// Matrice de coupures autour d'un snapshot : chaque état intermédiaire possible doit se récupérer exactement.
+/// Cut matrix around a snapshot: every possible intermediate state must recover exactly.
 fn snapshot_crash_matrix(before: &Path, sh: &Sh, expect: &View, seed: u64) {
     let after = &sh.dir.0;
     let upto = sh.next_id.saturating_sub(1);
-    // Snapshot sans effet (aucun record depuis le précédent) : rien à couper.
+    // No-op snapshot (no record since the previous one): nothing to cut.
     let Some(snap) = files(after, "snap-").pop().filter(|p| files(before, "snap-").pop().as_ref().map(|b| b.file_name()) != Some(p.file_name())) else {
         return;
     };
@@ -490,24 +490,24 @@ fn snapshot_crash_matrix(before: &Path, sh: &Sh, expect: &View, seed: u64) {
         fs::copy(&snap, d.join(snap.file_name().unwrap())).unwrap();
     };
     let mut variants: Vec<(&str, usize, TempDir)> = vec![];
-    // Avant la publication : seul un .tmp partiel existe.
+    // Before publication: only a partial .tmp exists.
     let d = TempDir::new("snap-tmp");
     copy_dir(before, &d.0);
     let data = fs::read(&snap).unwrap();
     fs::write(d.0.join(format!("{}.tmp", snap.file_name().unwrap().to_string_lossy())), &data[..data.len() / 2]).unwrap();
     variants.push(("tmp_partiel", 7, d));
-    // Snapshot publié, ancien segment encore là, nouveau segment absent.
+    // Snapshot published, old segment still there, new segment missing.
     let d = TempDir::new("snap-pub");
     copy_dir(before, &d.0);
     add_snap(&d.0);
     variants.push(("publie_sans_nouveau_segment", 4, d));
-    // Nouveau segment créé, ancien pas encore supprimé.
+    // New segment created, old one not yet deleted.
     let d = TempDir::new("snap-seg");
     copy_dir(before, &d.0);
     add_snap(&d.0);
     fs::copy(&new_seg, d.0.join(new_seg.file_name().unwrap())).unwrap();
     variants.push(("nouveau_segment_cree", 5, d));
-    // Nouveau segment à peine créé : en-tête magique partiel.
+    // New segment just created: partial magic header.
     for k in [0u64, 3, 7] {
         let d = TempDir::new("snap-magic");
         copy_dir(before, &d.0);
@@ -515,13 +515,13 @@ fn snapshot_crash_matrix(before: &Path, sh: &Sh, expect: &View, seed: u64) {
         let p = d.0.join(new_seg.file_name().unwrap());
         fs::copy(&new_seg, &p).unwrap();
         truncate(&p, k);
-        // Q-C10 : segment créé interrompu et segment tronqué sont indiscernables ; refus, octets intacts.
+        // Q-C10: an interrupted segment creation and a truncated segment are indistinguishable; refusal, bytes intact.
         let before = fs::read(&p).unwrap();
         assert!(recover_shard(&d.0, 0, cfg()).is_err(), "seed {seed}: en-tête magique partiel ({k} o) accepté");
         assert_eq!(fs::read(&p).unwrap(), before, "seed {seed}: octets modifiés par le refus");
         hit(6);
     }
-    // Ancien snapshot non encore supprimé (si présent avant).
+    // Old snapshot not yet deleted (if present before).
     if let Some(old) = files(before, "snap-").pop() {
         let d = TempDir::new("snap-old");
         copy_dir(&sh.dir.0, &d.0);
@@ -529,11 +529,11 @@ fn snapshot_crash_matrix(before: &Path, sh: &Sh, expect: &View, seed: u64) {
         variants.push(("ancien_snapshot_garde", 8, d));
     }
     for (what, h, d) in variants {
-        // Le snapshot recouvre exactement l'état courant : peu importe la variante, l'état récupéré est celui-là.
+        // The snapshot covers exactly the current state: whatever the variant, the recovered state is that one.
         check_recover(&d.0, expect, Some(want_seq), upto, &format!("snapshot {what}"), seed);
         hit(h);
     }
-    // Snapshot corrompu une fois le WAL antérieur supprimé : erreur explicite, jamais d'état inventé.
+    // Corrupted snapshot once the earlier WAL is deleted: explicit error, never an invented state.
     let d = TempDir::new("snap-bad");
     copy_dir(after, &d.0);
     let p = files(&d.0, "snap-").pop().unwrap();
@@ -568,7 +568,7 @@ fn one_seed(seed: u64) {
             let injected = fault_at.filter(|(s, t, _)| *s == step && *t == i);
             match injected {
                 Some((_, _, 0)) => {
-                    // Erreur d'écriture : propagée, rien n'est écrit ; le moteur serait en échec.
+                    // Write error: propagated, nothing is written; the engine would be in failure.
                     INJECT_IO_ERROR.store(true, Ordering::SeqCst);
                     let r = sh.persist(false, seed);
                     INJECT_IO_ERROR.store(false, Ordering::SeqCst);
@@ -606,7 +606,7 @@ fn one_seed(seed: u64) {
     for (i, sh) in shards.iter().enumerate() {
         crash_checks(sh, &mut rng, seed, &format!("shard{i}/{n_shards}"));
     }
-    // Isolation : chaque shard récupère son propre état, indépendamment des autres, dans le même répertoire de test.
+    // Isolation: each shard recovers its own state, independently of the others, in the same test directory.
     for sh in shards.iter() {
         let e = &sh.entries[sh.entries.len() - 1];
         check_recover(&sh.dir.0, &e.view, Some(e.seq), sh.next_id.saturating_sub(1), "isolation shard", seed);

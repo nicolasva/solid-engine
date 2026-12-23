@@ -1,8 +1,8 @@
-//! camp33-MEM (diagnostic, `--ignored`) : décompose la mémoire du serveur sous charge puis au repos.
-//! Série 1 Hz (`MEMS`) : RSS/VmHWM/RssAnon/RssFile (/proc), jobs Done, tables, rétention, allocateur glibc, buffers de snapshot.
-//! Variables : MEM_LABEL, MEM_SECS, MEM_REST, MEM_RATE, MEM_PAYLOAD, MEM_RET_MS, MEM_EVERY, MEM_SF, MEM_DUR, MEM_SHARDS,
-//! MEM_ENV (`K=V,K=V` passées au serveur), MEM_CONSUME (0 = aucun consommateur).
-//! Lancer : cargo test --release -p solid-engine-server --test mem_profile -- --ignored --nocapture
+//! camp33-MEM (diagnostic, `--ignored`): breaks down the server memory under load then at rest.
+//! 1 Hz series (`MEMS`): RSS/VmHWM/RssAnon/RssFile (/proc), Done jobs, tables, retention, glibc allocator, snapshot buffers.
+//! Variables: MEM_LABEL, MEM_SECS, MEM_REST, MEM_RATE, MEM_PAYLOAD, MEM_RET_MS, MEM_EVERY, MEM_SF, MEM_DUR, MEM_SHARDS,
+//! MEM_ENV (`K=V,K=V` passed to the server), MEM_CONSUME (0 = no consumer).
+//! Run: cargo test --release -p solid-engine-server --test mem_profile -- --ignored --nocapture
 use solid_engine_core::*;
 use solid_engine_protocol::client::Client;
 use solid_engine_protocol::{Request, Response};
@@ -38,7 +38,7 @@ fn status(pid: u32) -> HashMap<String, u64> {
 
 #[derive(Default)]
 struct Diag {
-    // dernier rapport par shard/thread
+    // last report per shard/thread
     reports: HashMap<String, HashMap<&'static str, u64>>,
     proc: HashMap<&'static str, u64>,
     last_proc: String,
@@ -95,7 +95,7 @@ fn mem_profile() {
         ),
     )
     .unwrap();
-    // MEM_WRAP : préfixe de commande (ex. `heaptrack -o /f/ht`), pour profiler les allocations.
+    // MEM_WRAP: command prefix (e.g. `heaptrack -o /f/ht`), to profile allocations.
     let wrap = envs("MEM_WRAP", "");
     let mut words = wrap.split_whitespace();
     let mut cmd = match words.next() {
@@ -301,7 +301,7 @@ fn dur_ms(s: &str) -> f64 {
     }
 }
 
-/// Après SIGKILL : volume WAL/snapshots conservé, records à rejouer, temps de récupération et de reprise du service.
+/// After SIGKILL: retained WAL/snapshot volume, records to replay, recovery time and service resume time.
 fn recover_report(label: &str, dir: &std::path::Path, cfg: &std::path::Path, sock: &std::path::Path) {
     fn walk(d: &std::path::Path, out: &mut Vec<std::path::PathBuf>) {
         for e in std::fs::read_dir(d).unwrap().flatten() {

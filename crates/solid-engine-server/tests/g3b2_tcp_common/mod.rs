@@ -1,5 +1,5 @@
-//! G3-b2-R1 / D1302 : aides communes des témoins TCP réels (Linux, réacteurs epoll, SPSC activé par l'environnement au démarrage).
-//! Aucun appel direct à `Engine` : chaque requête traverse une vraie connexion TCP, le réacteur, la lane (ou la mailbox) et le shard.
+//! G3-b2-R1 / D1302: shared helpers for the real TCP witnesses (Linux, epoll reactors, SPSC enabled by the environment at startup).
+//! No direct call to `Engine`: each request goes through a real TCP connection, the reactor, the lane (or the mailbox) and the shard.
 use solid_engine_core::config::{Config, Durability};
 use solid_engine_core::*;
 use solid_engine_protocol::{read_frame, write_frame, Request, Response};
@@ -19,7 +19,7 @@ pub fn serial() -> std::sync::MutexGuard<'static, ()> {
     LOCK.lock().unwrap_or_else(|e| e.into_inner())
 }
 
-/// `G3B2_TCP_MODE=on` (défaut) : SPSC activé explicitement au démarrage. `off` : mêmes réacteurs, MPSC seul.
+/// `G3B2_TCP_MODE=on` (default): SPSC explicitly enabled at startup. `off`: same reactors, MPSC only.
 pub fn spsc_on() -> bool {
     INIT.call_once(|| {
         std::env::set_var("SOLID_ENGINE_REACTORS", "2");
@@ -67,13 +67,13 @@ impl Conn {
         s.set_nodelay(true).unwrap();
         Conn { s }
     }
-    /// Estampille d'envoi AVANT l'écriture : tout événement serveur de cette requête a un `seq` supérieur.
+    /// Send stamp BEFORE the write: any server event of this request has a higher `seq`.
     pub fn send(&mut self, rid: u64, req: &Request) -> u64 {
         let t = h::tick();
         write_frame(&mut self.s, &req.to_frame(rid)).unwrap();
         t
     }
-    /// Estampille de réception APRÈS la lecture de la trame.
+    /// Receive stamp AFTER reading the frame.
     pub fn recv(&mut self, wait: Duration) -> Option<(u64, Response, u64)> {
         self.s.set_read_timeout(Some(wait)).unwrap();
         let f = read_frame(&mut self.s, 1 << 24).ok()?;

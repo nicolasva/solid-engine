@@ -21,17 +21,17 @@ fn push(id: u128) -> Request {
     })
 }
 
-/// Une souscription Hyperlane dont le client cesse de lire pendant qu'il inonde la connexion de requêtes :
-/// la file de réponses atteint la limite et le lecteur suspend la lecture. Dès que le client reprend la lecture,
-/// les `Pong` et les `Dispatch` en attente doivent arriver, puis un `AckBatch` et un `Credit` envoyés ensuite
-/// doivent progresser (timeout de lecture : un blocage fait échouer le test au lieu de le suspendre).
+/// A Hyperlane subscription whose client stops reading while flooding the connection with requests:
+/// the response queue reaches the limit and the reader suspends reading. As soon as the client resumes reading,
+/// the pending `Pong`s and `Dispatch`es must arrive, then an `AckBatch` and a `Credit` sent afterwards
+/// must progress (read timeout: a hang fails the test instead of suspending it).
 #[test]
 fn subscription_progresses_after_response_queue_saturation() {
-    // Hyperlane n'est pris en charge par le réacteur que dans le mode direct (Fusion).
+    // Hyperlane is only supported by the reactor in direct mode (Fusion).
     if std::env::var("SOLID_ENGINE_REACTORS").is_ok() && std::env::var("SOLID_ENGINE_REACTOR_DIRECT").is_err() {
         return;
     }
-    // Lu une seule fois par processus : ce fichier ne contient qu'un test.
+    // Read only once per process: this file contains a single test.
     std::env::set_var("SOLID_ENGINE_OUT_LIMIT", LIMIT.to_string());
     let mut cfg = Config::default();
     cfg.server.tcp_addr = Some("127.0.0.1:0".into());
@@ -61,7 +61,7 @@ fn subscription_progresses_after_response_queue_saturation() {
         std::io::Write::flush(&mut w).unwrap();
         w
     });
-    // Lecture suspendue : la file de réponses se remplit jusqu'à la limite.
+    // Reading suspended: the response queue fills up to the limit.
     std::thread::sleep(Duration::from_secs(3));
 
     let (mut pongs, mut jobs, mut reservations) = (0u64, 0usize, Vec::new());
@@ -82,8 +82,8 @@ fn subscription_progresses_after_response_queue_saturation() {
         }
     }
     let mut writer = flood.join().unwrap().into_inner().unwrap();
-    // Le `Credit` envoyé derrière l'inondation est traité une fois la file résorbée : 100 jobs de plus arrivent.
-    // L'`AckBatch` qui suit doit lui aussi être traité et répondu.
+    // The `Credit` sent behind the flood is processed once the queue drains: 100 more jobs arrive.
+    // The following `AckBatch` must also be processed and answered.
     write_frame(&mut writer, &Request::AckBatch(reservations.clone()).to_frame(42)).unwrap();
     let (mut acked, mut more) = (false, 0usize);
     while !acked || jobs + more < 300 {

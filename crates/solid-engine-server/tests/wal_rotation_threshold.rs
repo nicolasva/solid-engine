@@ -1,5 +1,5 @@
-//! E9-B6G : rotation WAL par seuil (expérimentale). En strict, tout Push acquitté avant un arrêt brutal
-//! (SIGKILL ou abort aux frontières de rotation) doit être présent après récupération, sans trou de séquence.
+//! E9-B6G: threshold-based WAL rotation (experimental). In strict mode, every Push acknowledged before a hard stop
+//! (SIGKILL or abort at rotation boundaries) must be present after recovery, with no sequence gap.
 use solid_engine_core::config::{Config, Durability};
 use solid_engine_core::*;
 use solid_engine_protocol::client::Client;
@@ -55,7 +55,7 @@ fn connect(sock: &Path) -> Client<std::os::unix::net::UnixStream> {
     }
 }
 
-/// Récupère le répertoire dans ce processus ; renvoie le nombre de jobs présents après avoir vérifié le préfixe 1..=k.
+/// Recovers the directory in this process; returns the number of jobs present after checking the 1..=k prefix.
 fn recover(dir: &Path, max: u128, tag: &str) -> u128 {
     let mut cfg = Config::default();
     cfg.server.tcp_addr = Some("127.0.0.1:0".into());

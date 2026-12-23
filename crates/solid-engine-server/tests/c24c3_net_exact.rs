@@ -1,5 +1,5 @@
-//! C2.4-c3-e : trames Exact sur TCP (chemin portable `net::handle`). Exact est annoncé (c3-g) ; ces témoins
-//! qualifient seulement le comportement de ces trames, pas une capacité négociée.
+//! C2.4-c3-e: Exact frames over TCP (portable path `net::handle`). Exact is advertised (c3-g); these witnesses
+//! qualify only the behavior of these frames, not a negotiated capability.
 use solid_engine_core::channel_ref::ChannelRef;
 use solid_engine_core::config::Config;
 use solid_engine_core::*;
@@ -15,7 +15,7 @@ fn start() -> (Server, Client<std::net::TcpStream>) {
     bind(&mut c);
     (server, c)
 }
-/// Liaison explicite de la connexion à l'instance (R12-1) : jeton lu dans `GetCapabilities`.
+/// Explicit binding of the connection to the instance (R12-1): token read from `GetCapabilities`.
 fn bind(c: &mut Client<std::net::TcpStream>) {
     let Response::Capabilities(caps) = c.call(&Request::GetCapabilities).unwrap() else { panic!() };
     assert_eq!(c.call(&Request::BindExactInstance { instance: caps.instance }).unwrap(), Response::Bound);
@@ -55,14 +55,14 @@ fn exact_push_claim_ack_roundtrip_and_isolation_from_legacy() {
     let (ex, _) = create(&mut c, "orders");
     let Response::Push(o) = c.call(&Request::PushJobExact { channel: ex, req: job(1) }).unwrap() else { panic!() };
     assert_eq!(o.job_id, 1);
-    // un job Legacy de même id numérique de channel (1) ne se mélange pas
+    // a Legacy job with the same numeric channel id (1) does not get mixed up
     assert!(matches!(c.call(&Request::PushJob(PushRequest { channel_id: 1, ..job(2) })).unwrap(), Response::Push(_)));
     let Response::Claim(Some(j)) = c.call(&Request::ClaimNextJobExact { channel: ex, lease_ms: 5000, wait_ms: 0 }).unwrap() else { panic!() };
     assert_eq!(j.job_id, 1);
     assert_eq!(c.call(&Request::ClaimNextJobExact { channel: ex, lease_ms: 5000, wait_ms: 0 }).unwrap(), Response::Claim(None));
     let Response::Claim(Some(l)) = c.call(&Request::ClaimNextJob { channel_id: 1, lease_ms: 5000, wait_ms: 0 }).unwrap() else { panic!() };
     assert_eq!(l.job_id, 2, "le claim Legacy ne rend jamais un job Exact");
-    // l'ACK repose sur l'identité de réservation, trame Legacy inchangée
+    // the ACK relies on the reservation identity, Legacy frame unchanged
     let res = Reservation { job_id: j.job_id, reservation_id: j.reservation_id, fencing_token: j.fencing_token };
     assert_eq!(c.call(&Request::AckJob(res)).unwrap(), Response::Ack);
     server.shutdown();
@@ -90,7 +90,7 @@ fn exact_batches_and_unpublished_reference_refused_before_mutation() {
 #[test]
 fn legacy_reference_inside_an_exact_frame_is_rejected_without_effect() {
     let (server, mut c) = start();
-    // trame CLAIM_NEXT_JOB_EXACT portant une référence Legacy (id 1) : refusée au décodage, jamais réinterprétée
+    // CLAIM_NEXT_JOB_EXACT frame carrying a Legacy reference (id 1): refused at decoding, never reinterpreted
     let mut body = 1u32.to_le_bytes().to_vec();
     body.extend([0u8; 8]);
     let f = Frame { msg_type: msg::CLAIM_NEXT_JOB_EXACT, flags: 0, request_id: 7, body };
@@ -98,7 +98,7 @@ fn legacy_reference_inside_an_exact_frame_is_rejected_without_effect() {
     write_frame(&mut s, &f).unwrap();
     let resp = read_frame(&mut s, 1 << 20).unwrap();
     assert_eq!(resp.msg_type, msg::ERROR);
-    // le serveur reste sain
+    // the server stays healthy
     assert_eq!(c.call(&Request::Ping).unwrap(), Response::Pong);
     server.shutdown();
 }
@@ -111,7 +111,7 @@ fn exact_is_announced_with_its_session_contract() {
     assert_eq!(get(solid_engine_protocol::cap::CHANNEL_IDENTITY_MODES).value, 0b11);
     assert_eq!((get(solid_engine_protocol::cap::EXACT_SESSION_BIND).status, get(solid_engine_protocol::cap::EXACT_SESSION_BIND).value), (solid_engine_protocol::cap::STATUS_SUPPORTED, 1));
     assert_ne!(caps.instance, 0);
-    // Cohérence D235 : DISPATCH annoncé <=> SubscribeExact servi sur ce chemin (les réacteurs Linux n'annoncent pas DISPATCH).
+    // D235 consistency: DISPATCH advertised <=> SubscribeExact served on this path (Linux reactors do not advertise DISPATCH).
     let (ch, _) = create(&mut c, "cap");
     let r = c.call(&Request::SubscribeExact { channel: ch, lease_ms: 1000, credits: 1 }).unwrap();
     if get(solid_engine_protocol::cap::DISPATCH).value == 1 {

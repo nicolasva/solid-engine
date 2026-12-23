@@ -1,5 +1,5 @@
-//! Points de panne déterministes (tests unitaires uniquement) : `fault("point")` renvoie une erreur E/S injectée si le thread courant l'a armée.
-//! Hors `cfg(test)` : no-op sans coût. Une injection de faute n'est pas une qualification du stockage physique.
+//! Deterministic fault points (unit tests only): `fault("point")` returns an injected I/O error if the current thread has armed it.
+//! Outside `cfg(test)`: zero-cost no-op. A fault injection is not a qualification of physical storage.
 
 use std::fs::File;
 use std::io;
@@ -39,9 +39,9 @@ pub(crate) fn armed(_: &str) -> bool {
     false
 }
 
-/// Synchronisation du fichier d'enregistrements CHANNELS. En test : compte les appels, exécute le crochet du thread (qui peut observer
-/// l'état publié ou bloquer) puis échoue si le point `sync_fail` est armé, sans appeler `sync_all`. Témoin logiciel du contrat
-/// « sync avant publication » (D85) : il ne qualifie pas la persistance physique.
+/// Synchronization of the CHANNELS records file. In test: counts the calls, runs the thread's hook (which may observe
+/// the published state or block), then fails if the `sync_fail` point is armed, without calling `sync_all`. Software witness of the
+/// "sync before publication" contract (D85): it does not qualify physical persistence.
 #[cfg(test)]
 pub(crate) fn sync_record(f: &File) -> io::Result<()> {
     SYNC_CALLS.with(|c| c.set(c.get() + 1));

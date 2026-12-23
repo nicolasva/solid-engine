@@ -1,5 +1,5 @@
-//! Les compteurs WAL par shard sont associés au bon shard au-delà de 16 shards (aucune fusion des shards 15+).
-//! Fichier dédié : les compteurs sont globaux au processus.
+//! Per-shard WAL counters are attributed to the right shard beyond 16 shards (no merging of shards 15+).
+//! Dedicated file: the counters are process-global.
 use solid_engine_core::config::{Config, Durability};
 use solid_engine_core::*;
 use solid_engine_protocol::client::Client;
@@ -26,7 +26,7 @@ fn counters_follow_their_shard_beyond_16() {
 
     let snapshot = || -> Vec<(u64, u64)> { (0..SHARDS).map(|s| (BYTES_SENT[s].load(Relaxed), LAG_SENT[s].load(Relaxed))).collect() };
     let before = snapshot();
-    // 10 jobs sur le shard 16, 20 sur le shard 31, 5 sur le shard 15 ; aucun ailleurs.
+    // 10 jobs on shard 16, 20 on shard 31, 5 on shard 15; none elsewhere.
     let plan = [(15usize, 5usize), (16, 10), (31, 20)];
     let mut next = 1u128;
     for (shard, count) in plan {
@@ -64,7 +64,7 @@ fn counters_follow_their_shard_beyond_16() {
             _ => assert_eq!(delta(s), (0, 0), "le shard {s} n'a rien reçu"),
         }
     }
-    // Un enregistrement par job, tous de même taille : octets proportionnels au nombre de jobs de chaque shard.
+    // One record per job, all the same size: bytes proportional to each shard's job count.
     assert_eq!(delta(15).1, 5);
     assert_eq!(delta(16).1, 10);
     assert_eq!(delta(31).1, 20);

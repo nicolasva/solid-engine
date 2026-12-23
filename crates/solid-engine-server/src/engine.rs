@@ -1,5 +1,5 @@
-//! Runtime du moteur : un thread par shard (shared-nothing), mailboxes bornées,
-//! routage des commandes et réveil événementiel des workers en attente.
+//! Engine runtime: one thread per shard (shared-nothing), bounded mailboxes,
+//! command routing and event-driven wakeup of waiting workers.
 
 use crate::wal_observer;
 use solid_engine_core::config::{Config, Durability};
@@ -15,14 +15,14 @@ use std::sync::{Arc, Condvar, Mutex};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
-/// Canal de réponse d'une commande : un callback appelé une seule fois par le thread qui
-/// libère la réponse (shard ou writer WAL). Il doit rester court et ne jamais bloquer.
+/// Reply channel of a command: a callback invoked exactly once by the thread that
+/// releases the reply (shard or WAL writer). It must stay short and never block.
 ///
-/// Garde C-2.3 (option B) : détruit sans `send`, un `Reply` n'appelle JAMAIS son callback (Drop). Il transfère son finaliseur
-/// vers le bac de récupération du thread courant (voir `Recovery`), finalisé hors Drop, hors unwind et hors verrou.
+/// Guard C-2.3 (option B): when destroyed without `send`, a `Reply` NEVER calls its callback (Drop). It transfers its finalizer
+/// to the recovery bin of the current thread (see `Recovery`), finalized outside Drop, outside unwind and outside any lock.
 pub struct Reply<T: 'static>(Option<Box<dyn Callback<T>>>);
 
-/// Finaliseur effacé en `T` : seule la voie d'erreur est utilisable par la récupération.
+/// Finalizer erased over `T`: only the error path is usable by recovery.
 trait Fail: Send {
     fn fail(self: Box<Self>, e: EngineError);
 }
@@ -61,7 +61,7 @@ impl<T: Send + 'static> Reply<T> {
 }
 
 impl<T: 'static> Drop for Reply<T> {
-    /// Transfert pur, sans callback ni verrou ni atomique sur le chemin nominal (`None` : une branche).
+    /// Pure transfer, with no callback, lock or atomic on the nominal path (`None`: one branch).
     fn drop(&mut self) {
         if let Some(cb) = self.0.take() {
             transfer_reply(cb);
@@ -75,15 +75,15 @@ struct Recovery {
 }
 
 thread_local! {
-    /// Bac de récupération du thread courant : armé uniquement par un thread propriétaire (shard, reactor). Local au thread :
-    /// aucun registre global, aucun verrou.
+    /// Recovery bin of the current thread: armed only by an owning thread (shard, reactor). Thread-local:
+    /// no global registry, no lock.
     static RECOVERY: std::cell::RefCell<Recovery> = const { std::cell::RefCell::new(Recovery { armed: false, items: Vec::new() }) };
 }
 
 /// Oracles C-2.3-B.
 pub static REPLY_TRANSFERRED: AtomicU64 = AtomicU64::new(0);
 pub static REPLY_RECOVERED: AtomicU64 = AtomicU64::new(0);
-/// `Reply` armé détruit hors d'un thread propriétaire : aucune récupération possible (déconnexion de canal seule).
+/// Armed `Reply` destroyed outside an owning thread: no recovery possible (channel disconnection only).
 pub static REPLY_DROPPED_UNOWNED: AtomicU64 = AtomicU64::new(0);
 pub static REPLY_TRANSFER_FAILED: AtomicU64 = AtomicU64::new(0);
 
@@ -93,13 +93,13 @@ fn reserve_one(items: &mut Vec<Box<dyn Fail>>) -> std::result::Result<(), std::c
     items.try_reserve(1)
 }
 
-/// Injection déterministe d'un échec de réservation (validation Q-OOM, jamais de vrai OOM) ; absente des binaires ordinaires.
+/// Deterministic injection of a reservation failure (Q-OOM validation, never a real OOM); absent from ordinary binaries.
 #[cfg(feature = "snapshot-fault-injection")]
 fn reserve_one(items: &mut Vec<Box<dyn Fail>>) -> std::result::Result<(), std::collections::TryReserveError> {
     use std::io::Write;
     if fault::FAIL_TRANSFER_RESERVE.load(Ordering::SeqCst) {
         let _ = std::io::stderr().write_all(b"Q-OOM injection active: try_reserve(1) failure simulated\n");
-        // Erreur réelle de `try_reserve` obtenue sans allouer : capacité demandée impossible.
+        // Real `try_reserve` error obtained without allocating: requested capacity is impossible.
         return Vec::<u8>::new().try_reserve(usize::MAX);
     }
     items.try_reserve(1)
@@ -115,8 +115,8 @@ fn transfer_reply<T: 'static>(cb: Box<dyn Callback<T>>) {
                 None
             }
             Err(_) => {
-                // Fail-stop (Q-OOM) : la responsabilité ne peut plus être conservée ; la détruire en silence serait une perte.
-                // Arrêt du PROCESSUS entier (shards sains compris), sans allocation ni callback ; exception limitée à ce cas.
+                // Fail-stop (Q-OOM): the responsibility can no longer be kept; destroying it silently would be a loss.
+                // Stops the entire PROCESS (healthy shards included), without allocation or callback; exception limited to this case.
                 REPLY_TRANSFER_FAILED.fetch_add(1, Ordering::SeqCst);
                 std::process::abort()
             }
@@ -126,7 +126,7 @@ fn transfer_reply<T: 'static>(cb: Box<dyn Callback<T>>) {
             Some(f)
         }
     });
-    // Bac indisponible (thread en fin de vie) : destruction, déconnexion de canal comme avant, jamais d'appel ici.
+    // Bin unavailable (thread at end of life): destruction, channel disconnection as before, never a call here.
     if let Ok(Some(f)) = left {
         drop(f);
     } else if left.is_err() {
@@ -138,8 +138,8 @@ fn arm_recovery() {
     RECOVERY.with(|c| c.borrow_mut().armed = true);
 }
 
-/// Finalise (Unknown) tout ce que le thread a reçu en transfert, jusqu'à vide (transferts réentrants inclus). À appeler hors
-/// unwind, hors Drop, hors verrou, APRÈS `drop(rx)` (la std détruit le tampon du canal dans `drop(rx)`).
+/// Finalizes (Unknown) everything the thread received by transfer, until empty (reentrant transfers included). To be called outside
+/// unwind, outside Drop, outside any lock, AFTER `drop(rx)` (std destroys the channel buffer in `drop(rx)`).
 fn drain_recovery(unknown: &EngineError) {
     loop {
         let items = RECOVERY.with(|c| std::mem::take(&mut c.borrow_mut().items));
@@ -163,18 +163,18 @@ fn drain_recovery(unknown: &EngineError) {
     }
 }
 
-/// Dernier vidage puis désarmement : plus aucun transfert ne sera récupéré sur ce thread.
+/// Final drain then disarm: no further transfer will be recovered on this thread.
 fn disarm_recovery(unknown: &EngineError) {
     drain_recovery(unknown);
     RECOVERY.with(|c| c.borrow_mut().armed = false);
 }
 
 pub(crate) enum Cmd {
-    /// Le booléen marque un identifiant généré par le moteur (jamais un doublon explicite).
+    /// The boolean marks an identifier generated by the engine (never an explicit duplicate).
     Push(PushRequest, bool, Reply<AutoPush>),
     PushMany(Vec<(PushRequest, bool)>, Reply<Vec<Result<AutoPush>>>),
-    /// C2.4-c3 : push vers une référence Exact (déjà validée publiée par le moteur avant l'envoi). Variante distincte : aucune
-    /// modification du chemin Legacy.
+    /// C2.4-c3: push to an Exact reference (already validated as published by the engine before sending). Distinct variant: no
+    /// change to the Legacy path.
     PushManyRef(solid_engine_core::channel_ref::ChannelRef, Vec<(PushRequest, bool)>, Reply<Vec<Result<AutoPush>>>),
     PushRef(solid_engine_core::channel_ref::ChannelRef, PushRequest, bool, Reply<AutoPush>),
     ClaimManyRef {
@@ -188,11 +188,11 @@ pub(crate) enum Cmd {
     Claim {
         channel_id: u16,
         lease_ms: u32,
-        /// Porte d'annulation de la connexion demandeuse : arbitrée dans le tour du shard, avant la réservation.
+        /// Cancellation gate of the requesting connection: arbitrated within the shard's turn, before the reservation.
         gate: Option<Arc<CancelGate>>,
         reply: Reply<Option<ClaimedJob>>,
     },
-    /// `budget` : octets encodés disponibles pour les jobs de cette réponse (`claimed_job_cost`).
+    /// `budget`: encoded bytes available for the jobs of this reply (`claimed_job_cost`).
     ClaimMany {
         channel_id: u16,
         lease_ms: u32,
@@ -201,12 +201,12 @@ pub(crate) enum Cmd {
         gate: Option<Arc<CancelGate>>,
         reply: Reply<Vec<ClaimedJob>>,
     },
-    /// Comme `ClaimMany`, mais livre des trames `Dispatch` déjà encodées (payload copié une seule fois).
+    /// Like `ClaimMany`, but delivers already-encoded `Dispatch` frames (payload copied only once).
     ClaimDispatch {
         channel_id: u16,
         lease_ms: u32,
         max: usize,
-        /// Octets de corps maximaux de toute la ronde (P4-c) : `usize::MAX` = non borné (appels internes sans sortie réseau).
+        /// Maximum body bytes for the whole round (P4-c): `usize::MAX` = unbounded (internal calls with no network output).
         budget: usize,
         sent: Instant,
         gate: Option<Arc<CancelGate>>,
@@ -218,92 +218,92 @@ pub(crate) enum Cmd {
     Extend(Reservation, u32, Reply<u64>),
     Get(u128, Reply<JobView>),
     Cancel(u128, Reply<()>),
-    /// C2.3 : lecture avec jeton de naissance ; annulation conditionnée à l'identité observée (même tour du shard).
+    /// C2.3: read with birth token; cancellation conditioned on the observed identity (same shard turn).
     Observe(u128, Reply<Observation>),
     ObserveRef(ChannelRef, u128, Reply<ObservationRef>),
     CancelIfRef(Box<ObservationRef>, Reply<()>),
     StatsRef(ChannelRef, Reply<Stats>),
     CancelIf(Observation, Reply<()>),
     Stats(Option<u16>, Reply<Stats>),
-    /// V3-B2 : réveille le thread d'un shard donneur pour qu'il observe `Wanted` au `flush` qui suit. Sans réponse, sans
-    /// effet sur le shard, aucun record WAL ; `epoch` identifie le cycle demandé (un réveil ancien est sans effet).
+    /// V3-B2: wakes the thread of a donor shard so that it observes `Wanted` at the following `flush`. No reply, no
+    /// effect on the shard, no WAL record; `epoch` identifies the requested cycle (an old wakeup has no effect).
     PressureWake(u64),
-    /// SPSC expérimental : jeton de réveil du shard (aucune réponse, aucun effet métier).
+    /// Experimental SPSC: shard wakeup token (no reply, no business effect).
     LaneWake,
-    /// SPSC expérimental (D2) : le shard applique la lane `lane` (cycle `epoch`) jusqu'à `frontier` publications avant la suite.
+    /// Experimental SPSC (D2): the shard applies lane `lane` (cycle `epoch`) up to `frontier` publications before continuing.
     Barrier { lane: u32, epoch: u64, frontier: u64 },
-    /// Validation uniquement : bloque le thread du shard jusqu'à la libération de la porte.
+    /// Validation only: blocks the shard thread until the gate is released.
     #[cfg(feature = "snapshot-fault-injection")]
     TestStall(Arc<StallGate>),
     Shutdown,
 }
 
-/// Injections de pannes du writer (validation uniquement : feature `snapshot-fault-injection`, absente des builds de production).
+/// Writer fault injections (validation only: feature `snapshot-fault-injection`, absent from production builds).
 #[cfg(feature = "snapshot-fault-injection")]
 pub mod fault {
     use std::sync::atomic::{AtomicBool, AtomicUsize};
-    /// Le writer échoue (`fail`) à la réception du prochain message `Snapshot`, avant tout traitement.
+    /// The writer fails (`fail`) on receiving the next `Snapshot` message, before any processing.
     pub static FAIL_ON_SNAPSHOT_MSG: AtomicBool = AtomicBool::new(false);
-    /// `snapshot_begin` échoue au prochain appel (mode worker uniquement : seul chemin qui l'appelle).
+    /// `snapshot_begin` fails on the next call (worker mode only: the only path that calls it).
     pub static SNAPSHOT_BEGIN_FAIL: AtomicBool = AtomicBool::new(false);
-    /// L'envoi du job au worker de snapshot échoue au prochain appel (worker mort).
+    /// Sending the job to the snapshot worker fails on the next call (dead worker).
     pub static WORKER_SEND_FAIL: AtomicBool = AtomicBool::new(false);
-    /// Le writer de ce shard panique à la réception du prochain `Append`/`Commit` (`usize::MAX` = aucun).
+    /// The writer of this shard panics on receiving the next `Append`/`Commit` (`usize::MAX` = none).
     pub static PANIC_AT_APPEND: AtomicUsize = AtomicUsize::new(usize::MAX);
-    /// Le snapshot worker panique dans `publish` au prochain job (avant toute écriture).
-    /// C-2.3 : le writer panique après un sync réussi (preuve durable acquise), avant la libération des réponses.
+    /// The snapshot worker panics in `publish` on the next job (before any write).
+    /// C-2.3: the writer panics after a successful sync (durable proof acquired), before the replies are released.
     pub static WRITER_PANIC_AFTER_SYNC_OK: AtomicBool = AtomicBool::new(false);
-    /// C-2.3 : le prochain `flush` Commit tue d'abord le writer (message vide + panique) et attend la fin de son finaliseur,
-    /// puis tente l'envoi réel : `SendError` déterministe (le flag d'échec a été testé avant).
+    /// C-2.3: the next `flush` Commit first kills the writer (empty message + panic) and waits for its finalizer to finish,
+    /// then attempts the real send: deterministic `SendError` (the failure flag was tested beforehand).
     pub static KILL_WRITER_BEFORE_SEND: AtomicBool = AtomicBool::new(false);
-    /// AN-C-WD-01 : panique du thread du shard à la fin du prochain `flush` (après l'envoi), une seule fois.
+    /// AN-C-WD-01: shard thread panics at the end of the next `flush` (after the send), only once.
     pub static SHARD_PANIC_AFTER_FLUSH: AtomicBool = AtomicBool::new(false);
-    /// Nombre de finaliseurs de writer terminés (après `drop(rx)` et vidage d'`Orphans`).
+    /// Number of completed writer finalizers (after `drop(rx)` and draining of `Orphans`).
     pub static WRITER_FINALIZED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
-    /// Nombre de passages réels par la récupération `SendError` de `flush`.
+    /// Number of real passes through the `SendError` recovery of `flush`.
     pub static SEND_ERROR_RECOVERED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
     pub static WORKER_PANIC_IN_PUBLISH: AtomicBool = AtomicBool::new(false);
-    /// Idem, mais après `publish` réussi (le fichier est publié, le résultat est perdu par la panique).
+    /// Same, but after a successful `publish` (the file is published, the result is lost by the panic).
     pub static WORKER_PANIC_AFTER_PUBLISH: AtomicBool = AtomicBool::new(false);
-    /// L5 : le writer (sans worker) panique juste après avoir reçu le ticket d'un message `Snapshot`.
+    /// L5: the writer (without worker) panics right after receiving the ticket of a `Snapshot` message.
     pub static WRITER_PANIC_ON_SNAPSHOT_MSG: AtomicBool = AtomicBool::new(false);
-    /// L5 : le writer (avec worker) panique juste après l'envoi réussi du job au worker, avant toute mise à jour locale.
+    /// L5: the writer (with worker) panics right after successfully sending the job to the worker, before any local update.
     pub static WRITER_PANIC_AFTER_WORKER_SEND: AtomicBool = AtomicBool::new(false);
-    /// L5 : délai (ms) avant cette panique, pour laisser le worker mettre un `SnapDone` en file que le writer ne consommera jamais.
+    /// L5: delay (ms) before this panic, to let the worker queue a `SnapDone` that the writer will never consume.
     pub static WRITER_PANIC_AFTER_WORKER_SEND_DELAY_MS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
-    /// L5 : le writer panique dès qu'il reçoit un `SnapDone`, avant d'en avoir pris le ticket.
+    /// L5: the writer panics as soon as it receives a `SnapDone`, before taking its ticket.
     pub static WRITER_PANIC_ON_SNAPDONE: AtomicBool = AtomicBool::new(false);
-    /// L6 : le shard panique juste après la création du ticket (`begin` fait), avant l'envoi du snapshot.
+    /// L6: the shard panics right after the ticket is created (`begin` done), before the snapshot is sent.
     pub static SHARD_PANIC_AFTER_BEGIN: AtomicBool = AtomicBool::new(false);
-    /// R1-A : le reactor de ce shard panique au prochain `direct_flush` (avant `apply`) ; usage unique (`usize::MAX` = aucun).
+    /// R1-A: the reactor of this shard panics on the next `direct_flush` (before `apply`); single use (`usize::MAX` = none).
     pub static REACTOR_PANIC_SHARD: AtomicUsize = AtomicUsize::new(usize::MAX);
-    /// R1-A : si vrai, la panique n'a lieu que lorsque la mailbox contient au moins une commande.
-    /// P4-c2 / D926 : le reactor NON direct d'indice donné panique à son prochain tour de boucle ; usage unique (`usize::MAX` = aucun).
+    /// R1-A: if true, the panic only occurs when the mailbox contains at least one command.
+    /// P4-c2 / D926: the NON-direct reactor of the given index panics on its next loop turn; single use (`usize::MAX` = none).
     pub static REACTOR_NONDIRECT_PANIC: AtomicUsize = AtomicUsize::new(usize::MAX);
-    /// P4-c2 / D977 : plafonds réduits des threads temporaires (global, local par connexion) ; `usize::MAX` = valeur nominale.
+    /// P4-c2 / D977: reduced caps for temporary threads (global, local per connection); `usize::MAX` = nominal value.
     pub static WAIT_LIMIT_OVERRIDE: AtomicUsize = AtomicUsize::new(usize::MAX);
     pub static CONN_WAIT_LIMIT_OVERRIDE: AtomicUsize = AtomicUsize::new(usize::MAX);
-    /// Le prochain thread temporaire panique dans son travail (usage unique).
+    /// The next temporary thread panics in its work (single use).
     pub static TEMP_THREAD_PANIC: AtomicBool = AtomicBool::new(false);
-    /// D1029 : panique unique du collecteur (le collecteur reste ensuite mort pour le processus).
+    /// D1029: single collector panic (the collector then stays dead for the process).
     pub static REAPER_PANIC: AtomicBool = AtomicBool::new(false);
-    /// Acquisitions et restitutions de la capacité d'un thread temporaire (une paire locale + globale) : égales au repos.
+    /// Acquisitions and releases of a temporary thread's capacity (one local + global pair): equal at rest.
     pub static TEMP_ACQUIRED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
     pub static TEMP_RELEASED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
-    /// Threads temporaires dont le `join` a réussi (terminaison observée) : la restitution suit.
+    /// Temporary threads whose `join` succeeded (termination observed): the release follows.
     pub static TEMP_JOINED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
-    /// Refus par quota local, refus par plafond global.
+    /// Refusals by local quota, refusals by global cap.
     pub static TEMP_REFUSED_LOCAL: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
     pub static TEMP_REFUSED_GLOBAL: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
     pub static REACTOR_PANIC_NEEDS_CMD: AtomicBool = AtomicBool::new(true);
-    /// C-2.3 Linux : le reactor panique pendant `apply`, avant la commande d'indice k du lot ; valeur = (shard << 32) | k, usize::MAX = aucun.
+    /// C-2.3 Linux: the reactor panics during `apply`, before the command of index k of the batch; value = (shard << 32) | k, usize::MAX = none.
     pub static REACTOR_APPLY_PANIC: AtomicUsize = AtomicUsize::new(usize::MAX);
-    /// C-2.3 Linux : le reactor panique juste après `apply` si `pending` n'est pas vide, avant toute finalisation ; valeur = shard.
+    /// C-2.3 Linux: the reactor panics right after `apply` if `pending` is not empty, before any finalization; value = shard.
     pub static REACTOR_PANIC_AFTER_APPLY: AtomicUsize = AtomicUsize::new(usize::MAX);
     pub static FAIL_TRANSFER_RESERVE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
-    /// Q-START : panique du reactor avant `open` (démarrage échoué).
+    /// Q-START: reactor panic before `open` (failed startup).
     pub static START_PANIC_BEFORE_OPEN: AtomicBool = AtomicBool::new(false);
-    /// Q-START : panique du reactor après `open`, avant `ready` ; attend (borné) qu'une commande ait été admise dans la fenêtre.
+    /// Q-START: reactor panic after `open`, before `ready`; waits (bounded) until a command has been admitted in the window.
     pub static START_PANIC_AFTER_OPEN: AtomicBool = AtomicBool::new(false);
     pub static START_WINDOW_ADMITTED: AtomicBool = AtomicBool::new(false);
     pub fn reactor_start_hook(after_open: bool) {
@@ -322,10 +322,10 @@ pub mod fault {
             panic!("Q-START injected reactor panic after open, before ready");
         }
     }
-    /// R1-A : appelé pendant la destruction du reactor (après `SealOnDrop`), pour observer la mailbox pendant le unwind.
+    /// R1-A: called during reactor destruction (after `SealOnDrop`), to observe the mailbox during the unwind.
     pub static REACTOR_DROP_HOOK: std::sync::Mutex<Option<Box<dyn Fn(usize) + Send + Sync>>> = std::sync::Mutex::new(None);
-    /// AN-C-WD-02 : appelé par `shard_thread` quand le consommateur est encore ouvert mais ne lira plus rien :
-    /// étape 0 = après le dernier `try_recv` du chemin de panique, avant `drop(rx)` ; étape 1 = fin du chemin normal, `rx` encore vivant.
+    /// AN-C-WD-02: called by `shard_thread` when the consumer is still open but will read nothing more:
+    /// step 0 = after the last `try_recv` of the panic path, before `drop(rx)`; step 1 = end of the normal path, `rx` still alive.
     pub type DrainHook = std::sync::Arc<dyn Fn(usize, u8) + Send + Sync>;
     pub static SHARD_DRAIN_HOOK: std::sync::Mutex<Option<DrainHook>> = std::sync::Mutex::new(None);
     pub(crate) fn drain_hook(shard: usize, stage: u8) {
@@ -334,20 +334,20 @@ pub mod fault {
             h(shard, stage);
         }
     }
-    /// C-2.3 (M-NC-1) : retient d'autant de ms le writer après l'écriture d'un lot `Commit` (une seule fois), avant sync et libération.
+    /// C-2.3 (M-NC-1): holds the writer for that many ms after writing a `Commit` batch (only once), before sync and release.
     pub static WRITER_COMMIT_DELAY_MS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
-    /// C-2.3 (borne) : capacité du canal du writer et taille maximale d'un groupe, pour un harnais à capacité réduite (0 = valeur réelle).
+    /// C-2.3 (bound): writer channel capacity and maximum group size, for a reduced-capacity harness (0 = real value).
     pub static WAL_CHANNEL_CAP_OVERRIDE: AtomicUsize = AtomicUsize::new(0);
     pub static WAL_BATCH_CAP_OVERRIDE: AtomicUsize = AtomicUsize::new(0);
-    /// D1644 (témoins de coalescence) : nombre de syncs de groupes `Commit` et taille maximale (messages) d'un groupe.
+    /// D1644 (coalescing witnesses): number of `Commit` group syncs and maximum group size (messages).
     pub static COMMIT_SYNCS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
     pub static MAX_GROUP_MSGS: AtomicUsize = AtomicUsize::new(0);
 }
 
-/// Porte de blocage d'un shard (infrastructure de test, feature `snapshot-fault-injection`).
-/// G3-b2-R1 (qualification uniquement, feature `spsc-test-hooks`) : suspension déterministe entre la prise de l'instantané des
-/// lanes et la lecture de la mailbox, et journal borné des applications métier (Push / Cancel) avec leur source.
-/// Absent de tout build ordinaire : aucune instruction n'est émise sur le chemin chaud sans la feature.
+/// Blocking gate of a shard (test infrastructure, feature `snapshot-fault-injection`).
+/// G3-b2-R1 (qualification only, feature `spsc-test-hooks`): deterministic suspension between taking the snapshot of the
+/// lanes and reading the mailbox, and bounded log of business applications (Push / Cancel) with their source.
+/// Absent from any ordinary build: no instruction is emitted on the hot path without the feature.
 #[cfg(feature = "spsc-test-hooks")]
 pub mod spsc_hooks {
     use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -366,7 +366,7 @@ pub mod spsc_hooks {
     pub static OVERFLOW: AtomicU64 = AtomicU64::new(0);
     static JOURNAL: Mutex<Vec<(u8, u8, u128)>> = Mutex::new(Vec::new());
 
-    /// Arme une seule suspension et vide le journal.
+    /// Arms a single suspension and clears the log.
     pub fn arm() {
         JOURNAL.lock().unwrap().clear();
         OVERFLOW.store(0, Ordering::SeqCst);
@@ -387,9 +387,9 @@ pub mod spsc_hooks {
         RELEASED.store(true, Ordering::SeqCst);
     }
 
-    /// (source, genre, job_id) dans l'ordre d'application réelle sur le thread du shard.
+    /// (source, kind, job_id) in the actual application order on the shard thread.
     pub fn journal() -> Vec<(u8, u8, u128)> {
-        // Une saturation ferait disparaître des applications : le témoin est alors en échec, jamais conclusif.
+        // A saturation would make applications disappear: the witness then fails, never conclusive.
         assert_eq!(OVERFLOW.load(Ordering::SeqCst), 0, "journal saturé ({JOURNAL_CAP} entrées) : témoin non concluant");
         JOURNAL.lock().unwrap().clone()
     }
@@ -410,7 +410,7 @@ pub mod spsc_hooks {
     pub const STAGE_CONSUME: u8 = 3;
     pub const STAGE_APPLY: u8 = 4;
     pub const STAGE_AUTH: u8 = 5;
-    /// Refus de publication (lane pleine), enregistré avant le retour de l'erreur ; la commande n'est ni publiée ni appliquée.
+    /// Publication refusal (lane full), recorded before the error is returned; the command is neither published nor applied.
     pub const STAGE_FULL: u8 = 6;
     pub const EVENTS_CAP: usize = 65536;
 
@@ -418,13 +418,13 @@ pub mod spsc_hooks {
     static CONS_HOLD: [AtomicBool; HOLD_SHARDS] = [const { AtomicBool::new(false) }; HOLD_SHARDS];
     static CONS_HELD: [AtomicBool; HOLD_SHARDS] = [const { AtomicBool::new(false) }; HOLD_SHARDS];
 
-    /// D1411 : suspend (ou reprend) le thread consommateur du shard `shard` au début de son prochain tour.
-    /// Les lanes ne sont plus consommées ; ni capacités, ni admission réseau ne sont modifiées.
+    /// D1411: suspends (or resumes) the consumer thread of shard `shard` at the start of its next turn.
+    /// Lanes are no longer consumed; neither capacities nor network admission are modified.
     pub fn consumer_hold(shard: usize, on: bool) {
         CONS_HOLD[shard].store(on, Ordering::SeqCst);
     }
 
-    /// Bloque jusqu'à ce que le consommateur du shard soit effectivement suspendu.
+    /// Blocks until the shard's consumer is actually suspended.
     pub fn consumer_wait_held(shard: usize) {
         let t = Instant::now();
         while !CONS_HELD[shard].load(Ordering::SeqCst) {
@@ -452,7 +452,7 @@ pub mod spsc_hooks {
         static CUR: std::cell::Cell<(u8, u128)> = const { std::cell::Cell::new((0, 0)) };
     }
 
-    /// Événement de l'oracle causal : `seq` est un ordre total de journalisation, jamais un séquenceur métier.
+    /// Causal oracle event: `seq` is a total logging order, never a business sequencer.
     #[derive(Clone, Copy, Debug)]
     pub struct Event {
         pub seq: u64,
@@ -462,7 +462,7 @@ pub mod spsc_hooks {
         pub id: u128,
     }
 
-    /// Estampille de l'ordre de journalisation, utilisable par le client de test (envoi / réception).
+    /// Logging-order stamp, usable by the test client (send / receive).
     pub fn tick() -> u64 {
         SEQ.fetch_add(1, Ordering::SeqCst)
     }
@@ -472,7 +472,7 @@ pub mod spsc_hooks {
         EVENTS_OVERFLOW.store(0, Ordering::SeqCst);
     }
 
-    /// Un dépassement rend le témoin non concluant : jamais de perte silencieuse.
+    /// An overflow makes the witness inconclusive: never a silent loss.
     pub fn events() -> Vec<Event> {
         assert_eq!(EVENTS_OVERFLOW.load(Ordering::SeqCst), 0, "journal d'événements saturé ({EVENTS_CAP}) : témoin non concluant");
         EVENTS.lock().unwrap().clone()
@@ -482,7 +482,7 @@ pub mod spsc_hooks {
         record_at(tick(), stage, src, kind, id)
     }
 
-    /// Publication : l'estampille est prise AVANT l'opération (le consommateur peut agir avant le retour du producteur).
+    /// Publication: the stamp is taken BEFORE the operation (the consumer may act before the producer returns).
     pub(crate) fn record_at(seq: u64, stage: u8, src: u8, kind: u8, id: u128) {
         let mut e = EVENTS.lock().unwrap();
         if e.len() < EVENTS_CAP {
@@ -507,7 +507,7 @@ pub mod spsc_hooks {
     pub const K_LANEWAKE: u8 = 13;
     pub const K_OTHER: u8 = 99;
 
-    /// (genre, identité) : job pour Push/Ack/Nack/Extend/Cancel/Get, channel pour Claim.
+    /// (kind, identity): job for Push/Ack/Nack/Extend/Cancel/Get, channel for Claim.
     pub(crate) fn kind_of(cmd: &super::Cmd) -> (u8, u128) {
         use super::Cmd as C;
         match cmd {
@@ -528,7 +528,7 @@ pub mod spsc_hooks {
         }
     }
 
-    /// Tag de la commande en cours d'application sur ce thread de shard (lu par `defer` pour journaliser l'autorisation).
+    /// Tag of the command currently being applied on this shard thread (read by `defer` to log the authorization).
     pub(crate) fn current() -> (u8, u128) {
         CUR.with(|c| c.get())
     }
@@ -581,15 +581,15 @@ impl StallGate {
     }
 }
 
-/// Compteur de génération + condvar : les workers en attente sont réveillés quand un job
-/// devient disponible. La notification n'est jamais une source de vérité (le worker re-claim).
+/// Generation counter + condvar: waiting workers are woken when a job
+/// becomes available. The notification is never a source of truth (the worker re-claims).
 #[derive(Default)]
 struct Notifier {
     generation: Mutex<u64>,
     cv: Condvar,
-    /// Même compteur, lisible sans verrou (réacteurs Hyperlane).
+    /// Same counter, readable without a lock (Hyperlane reactors).
     ticks: AtomicU64,
-    /// Réacteurs à réveiller par eventfd : (drapeau « affamé », eventfd).
+    /// Reactors to wake via eventfd: ("starved" flag, eventfd).
     wakers: std::sync::RwLock<Vec<(Arc<AtomicBool>, i32)>>,
 }
 
@@ -622,7 +622,7 @@ impl Notifier {
     }
 }
 
-/// Boîte aux lettres d'un shard possédé par un réacteur (mode direct) : le réacteur la vide à chaque tour.
+/// Mailbox of a shard owned by a reactor (direct mode): the reactor drains it on every turn.
 #[cfg(any(test, target_os = "linux"))]
 pub(crate) struct Mailbox {
     queue: Mutex<Inner>,
@@ -632,13 +632,13 @@ pub(crate) struct Mailbox {
     no_wake_fd: AtomicBool,
 }
 
-/// `dead` et la file partagent le même verrou : `dead = true` est le point de linéarisation entre insertion et fermeture.
+/// `dead` and the queue share the same lock: `dead = true` is the linearization point between insertion and closing.
 #[cfg(any(test, target_os = "linux"))]
 struct Inner {
     cmds: Vec<Cmd>,
     dead: bool,
-    /// Lu par `open` seulement (jamais par `push`) : une fois vrai (ouverture ou fermeture), `open` est sans effet. Une mailbox
-    /// fermée ne peut donc jamais être rouverte, sans machine à états sur le chemin d'admission.
+    /// Read by `open` only (never by `push`): once true (opening or closing), `open` has no effect. A closed
+    /// mailbox can therefore never be reopened, without a state machine on the admission path.
     opened: bool,
 }
 
@@ -654,8 +654,8 @@ impl Mailbox {
         }
     }
 
-    /// Mailbox d'un shard direct : refuse toute commande (même chemin que `dead`, aucun test ajouté dans `push`) tant que
-    /// son consommateur armé n'a pas appelé `open`. Aucune commande ne peut donc être admise sans propriétaire de récupération.
+    /// Mailbox of a direct shard: refuses any command (same path as `dead`, no test added in `push`) until
+    /// its armed consumer has called `open`. No command can therefore be admitted without a recovery owner.
     fn new_unopened(capacity: usize) -> Self {
         let m = Self::new(capacity);
         {
@@ -666,8 +666,8 @@ impl Mailbox {
         m
     }
 
-    /// Ouvre les admissions ; appelé par le seul reactor propriétaire du shard, depuis l'intérieur du périmètre `catch_unwind`
-    /// (thread de récupération armé). À usage unique : sans effet après une ouverture ou une fermeture (`seal`, `close_and_drain`).
+    /// Opens admissions; called by the sole reactor owning the shard, from inside the `catch_unwind` perimeter
+    /// (armed recovery thread). Single use: no effect after an opening or a closing (`seal`, `close_and_drain`).
     #[cfg(any(test, target_os = "linux"))]
     pub(crate) fn open(&self) {
         let mut q = self.queue.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
@@ -682,8 +682,8 @@ impl Mailbox {
         self.wake_fd.store(fd, Ordering::SeqCst);
     }
 
-    /// Interdit toute nouvelle commande ; celles déjà présentes restent récupérables par `close_and_drain`.
-    /// Sans callback ni allocation : utilisable depuis un `Drop` pendant un unwind.
+    /// Forbids any new command; those already present remain recoverable by `close_and_drain`.
+    /// No callback or allocation: usable from a `Drop` during an unwind.
     #[cfg(all(feature = "snapshot-fault-injection", target_os = "linux"))]
     pub(crate) fn has_cmds(&self) -> bool {
         !self.queue.lock().unwrap_or_else(std::sync::PoisonError::into_inner).cmds.is_empty()
@@ -695,8 +695,8 @@ impl Mailbox {
         q.opened = true;
     }
 
-    /// Scelle la mailbox et rend les commandes qu'elle détient encore, exactement une fois : un second appel rend un
-    /// vecteur vide. Les réponses sont à finaliser par l'appelant, hors verrou.
+    /// Seals the mailbox and returns the commands it still holds, exactly once: a second call returns an
+    /// empty vector. The replies are to be finalized by the caller, outside the lock.
     #[cfg(any(test, target_os = "linux"))]
     fn close_and_drain(&self) -> Vec<Cmd> {
         let mut q = self.queue.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
@@ -706,7 +706,7 @@ impl Mailbox {
     }
 
     fn push(&self, cmd: Cmd) -> std::result::Result<(), TrySendError<Cmd>> {
-        // Mutex empoisonné : la commande est refusée, jamais acceptée dans un état inconnu.
+        // Poisoned mutex: the command is refused, never accepted in an unknown state.
         let Ok(mut q) = self.queue.lock() else {
             return Err(TrySendError::Disconnected(cmd));
         };
@@ -732,7 +732,7 @@ impl Mailbox {
         Ok(())
     }
 
-    /// Exécute les commandes reçues sur le shard ; renvoie vrai si un arrêt a été demandé.
+    /// Executes the commands received on the shard; returns true if a shutdown was requested.
     #[cfg(any(test, target_os = "linux"))]
     pub(crate) fn apply(
         &self,
@@ -741,11 +741,11 @@ impl Mailbox {
         failed: &Option<EngineError>,
         now: u64,
     ) -> bool {
-        // Empoisonnement : arrêt explicite, repris par la frontière du réacteur (comme l'ancien `unwrap`).
+        // Poisoning: explicit shutdown, picked up by the reactor boundary (like the former `unwrap`).
         let cmds = std::mem::take(&mut self.queue.lock().unwrap().cmds);
         #[cfg(not(feature = "snapshot-fault-injection"))]
         let stop = cmds.into_iter().fold(false, |stop, cmd| apply_cmd(shard, pending, failed, cmd, now) || stop);
-        // Validation C-2.3 Linux : panique au milieu du lot (commandes restantes détruites par l'unwind, thread armé).
+        // C-2.3 Linux validation: panic in the middle of the batch (remaining commands destroyed by the unwind, armed thread).
         #[cfg(feature = "snapshot-fault-injection")]
         let stop = cmds.into_iter().enumerate().fold(false, |stop, (i, cmd)| {
             let v = fault::REACTOR_APPLY_PANIC.load(Ordering::SeqCst);
@@ -764,12 +764,12 @@ pub use spsc::SpscOpts;
 #[cfg(feature = "spsc-stats")]
 pub use spsc::stats as spsc_stats;
 
-/// Drainage conservateur borné lorsque l'époque d'une lane ne correspond pas à celle de la frontière (cycle de vie).
+/// Bounded conservative drain when the epoch of a lane does not match that of the frontier (lifecycle).
 const SPSC_STALE_EPOCH_BOUND: usize = 1024;
 
 enum ShardTx {
-    /// Le second champ est l'estampille de début de lot du thread du shard (ms monotones, 0 = au repos) : lue seulement
-    /// avant admission par les balayages de réservation (P3-c, R-P3-1).
+    /// The second field is the batch-start stamp of the shard thread (monotonic ms, 0 = idle): read only
+    /// before admission by the reservation sweeps (P3-c, R-P3-1).
     Channel(SyncSender<Cmd>, Arc<AtomicU64>),
     #[cfg(any(test, target_os = "linux"))]
     Mailbox(Arc<Mailbox>),
@@ -784,8 +784,8 @@ impl ShardTx {
         }
     }
 
-    /// Envoi d'une commande de travail (`call`, `call_async`) : passe par la lane SPSC du thread courant si elle existe.
-    /// Sans lanes installées sur le thread (défaut) : strictement `try_send`.
+    /// Sending a work command (`call`, `call_async`): goes through the SPSC lane of the current thread if it exists.
+    /// Without lanes installed on the thread (default): strictly `try_send`.
     fn send_routed(&self, shard: usize, cmd: Cmd) -> std::result::Result<(), TrySendError<Cmd>> {
         match self {
             ShardTx::Channel(tx, _) => spsc::send(shard, tx, cmd),
@@ -794,7 +794,7 @@ impl ShardTx {
         }
     }
 
-    /// Le thread du shard est-il dans le même lot depuis au moins `CLAIM_STALL_SKIP_MS` ? (Faux pour un shard de réacteur.)
+    /// Has the shard thread been in the same batch for at least `CLAIM_STALL_SKIP_MS`? (False for a reactor shard.)
     fn stalled(&self) -> bool {
         match self {
             ShardTx::Channel(_, busy) => {
@@ -807,21 +807,21 @@ impl ShardTx {
     }
 }
 
-/// Millisecondes monotones depuis la première lecture, toujours >= 1.
+/// Monotonic milliseconds since the first read, always >= 1.
 fn mono_ms() -> u64 {
     static BASE: std::sync::OnceLock<Instant> = std::sync::OnceLock::new();
     BASE.get_or_init(Instant::now).elapsed().as_millis() as u64 + 1
 }
 
-/// Durée (ms) au-delà de laquelle un shard encore dans le même lot n'est plus visité par les balayages de réservation
-/// synchrones : la commande n'est pas admise, donc aucune responsabilité n'est engagée (refus `Overloaded` non exécuté,
-/// traité comme un shard saturé : jamais une absence de job affirmée).
+/// Duration (ms) beyond which a shard still in the same batch is no longer visited by the synchronous
+/// reservation sweeps: the command is not admitted, so no responsibility is engaged (unexecuted `Overloaded` refusal,
+/// treated as a saturated shard: never an asserted absence of job).
 pub static CLAIM_STALL_SKIP_MS: AtomicU64 = AtomicU64::new(100);
 
-/// Échéance (ms) d'une recherche exhaustive Get/Cancel ; au-delà, la recherche est incomplète (erreur technique).
+/// Deadline (ms) of an exhaustive Get/Cancel search; beyond it, the search is incomplete (technical error).
 pub static SWEEP_TIMEOUT_MS: AtomicU64 = AtomicU64::new(5_000);
 
-/// Issue distincte d'une recherche exhaustive ; l'adaptateur réseau n'intervient qu'à `into_result`.
+/// Distinct outcome of an exhaustive search; the network adapter only steps in at `into_result`.
 enum Sweep<T = Observation> {
     Absent,
     One(usize, T),
@@ -848,27 +848,27 @@ pub struct Engine {
     notifier: Arc<Notifier>,
     next_claim_shard: AtomicUsize,
     id_counter: AtomicU64,
-    /// Jeton d'instance (128 bits aléatoires, tiré à l'ouverture de ce moteur) : lie les connexions Exact (R12-1). 0 = indisponible.
+    /// Instance token (128 random bits, drawn when this engine is opened): binds Exact connections (R12-1). 0 = unavailable.
     instance: u128,
     shutting_down: AtomicBool,
     lock: Mutex<Option<DataDirLock>>,
-    /// Prototype Zero-Dispatch : shard 0 (et son WAL) confié au réacteur.
+    /// Zero-Dispatch prototype: shard 0 (and its WAL) entrusted to the reactor.
     #[cfg(any(test, target_os = "linux"))]
     direct: Mutex<Vec<Option<(Shard, Option<Durable>, Arc<Mailbox>)>>>,
-    /// SPSC expérimental : lanes des producteurs (réacteurs) non encore installées ; vide par défaut.
+    /// Experimental SPSC: producer (reactor) lanes not yet installed; empty by default.
     lane_prods: Mutex<Vec<Option<spsc::ProducerSide>>>,
-    /// C1 expérimental (Push-only) : None par défaut.
+    /// Experimental C1 (Push-only): None by default.
     capacity: Option<Arc<CapacityController>>,
-    /// C2.4-c3 : registre CHANNELS validé au démarrage (None en Memory ou sans répertoire de données).
+    /// C2.4-c3: CHANNELS registry validated at startup (None in Memory or without a data directory).
     registry: Option<Arc<solid_engine_storage::channels::ChannelRegistry>>,
 }
 
-/// Mode direct (shards confiés aux réacteurs) : Linux uniquement (et tests).
+/// Direct mode (shards entrusted to reactors): Linux only (and tests).
 pub(crate) fn direct_enabled() -> bool {
     cfg!(any(test, target_os = "linux")) && std::env::var("SOLID_ENGINE_REACTOR_DIRECT").is_ok()
 }
 
-/// Activation SPSC depuis l'environnement (démarrage uniquement). Défaut : désactivée. Hors Linux : MPSC maintenu.
+/// SPSC activation from the environment (startup only). Default: disabled. Outside Linux: MPSC kept.
 fn spsc_opts_from_env() -> std::result::Result<Option<SpscOpts>, String> {
     if std::env::var("SOLID_ENGINE_SPSC").as_deref() != Ok("1") {
         return Ok(None);
@@ -905,23 +905,23 @@ impl Engine {
         self.instance
     }
 
-    /// `SOLID_ENGINE_WAL_CAPACITY_BYTES=<limite>` active le contrôle expérimental de l'admission des Push (désactivé
-    /// sinon). Ce n'est PAS un plafond WAL global : les autres écritures ne sont pas financées.
-    /// Registre CHANNELS validé (lecture seule ; aucune création n'est exposée avant c3-opérations).
+    /// `SOLID_ENGINE_WAL_CAPACITY_BYTES=<limit>` enables the experimental control of Push admission (disabled
+    /// otherwise). This is NOT a global WAL cap: other writes are not funded.
+    /// Validated CHANNELS registry (read-only; no creation is exposed before c3-operations).
     pub fn channel_registry(&self) -> Option<&Arc<solid_engine_storage::channels::ChannelRegistry>> {
         self.registry.as_ref()
     }
 
-    /// C2.4-c3 / D131 : résolution ou création durable d'un nom de channel Exact. Chemin froid, hors Push/Claim/Ack : le verrou
-    /// du registre n'est jamais pris par une commande de job. Le retour n'a lieu qu'après la preuve de persistance
-    /// (marqueur META, en-tête et enregistrement CHANNELS synchronisés) ; en Memory ou sans registre : refus explicite.
+    /// C2.4-c3 / D131: durable resolution or creation of an Exact channel name. Cold path, outside Push/Claim/Ack: the registry
+    /// lock is never taken by a job command. The return only happens after proof of persistence
+    /// (META marker, header and CHANNELS record synchronized); in Memory or without a registry: explicit refusal.
     pub fn resolve_channel(&self, name: &str, create: bool) -> std::result::Result<solid_engine_core::channel_ref::ChannelRef, EngineError> {
         self.resolve_channel_flag(name, create).map(|(r, _)| r)
     }
 
-    /// Comme `resolve_channel`, avec l'indication « créé par cet appel ». `create = false` ne crée jamais de mapping. Une erreur
-    /// `Internal` après `create = true` est indéterminée (la persistance a pu aboutir) : la répétition est sans danger car la création
-    /// est idempotente par nom et ne touche aucun job ; le registre se ferme après une telle erreur (aucune réutilisation d'identité).
+    /// Like `resolve_channel`, with the "created by this call" indication. `create = false` never creates a mapping. An
+    /// `Internal` error after `create = true` is indeterminate (persistence may have succeeded): repeating is safe because creation
+    /// is idempotent by name and touches no job; the registry closes after such an error (no identity reuse).
     pub fn resolve_channel_flag(&self, name: &str, create: bool) -> std::result::Result<(solid_engine_core::channel_ref::ChannelRef, bool), EngineError> {
         use solid_engine_storage::channels::{ChannelError, Resolved};
         let reg = self.registry.as_ref().ok_or_else(|| EngineError::new(ErrorCode::BadRequest, "channels Exact indisponibles (registre absent)"))?;
@@ -937,8 +937,8 @@ impl Engine {
         }
     }
 
-    /// D174 : validation d'une référence AVANT toute mutation ou envoi de commande. Legacy : toujours acceptée (comportement
-    /// historique). Exact : doit être publiée ; une seule lecture atomique, aucun verrou ni allocation.
+    /// D174: validation of a reference BEFORE any mutation or command send. Legacy: always accepted (historical
+    /// behavior). Exact: must be published; a single atomic read, no lock or allocation.
     pub(crate) fn check_ref(&self, channel: solid_engine_core::channel_ref::ChannelRef) -> Result<()> {
         use solid_engine_core::channel_ref::ChannelKind;
         match channel.kind() {
@@ -950,8 +950,8 @@ impl Engine {
         }
     }
 
-    /// C2.4-c3 : push vers une référence Legacy ou Exact. Legacy : strictement le chemin historique (`push`). Exact : routage
-    /// `shard_for_ref`, aucun effet si la référence n'est pas publiée ; l'identité est portée par la commande jusqu'au shard.
+    /// C2.4-c3: push to a Legacy or Exact reference. Legacy: strictly the historical path (`push`). Exact: routing
+    /// `shard_for_ref`, no effect if the reference is not published; the identity is carried by the command up to the shard.
     pub fn push_ref(&self, channel: solid_engine_core::channel_ref::ChannelRef, mut req: PushRequest) -> Result<PushOutcome> {
         use solid_engine_core::channel_ref::ChannelKind;
         self.check_ref(channel)?;
@@ -966,7 +966,7 @@ impl Engine {
         rx.recv().unwrap_or_else(|_| Err(response_lost()))
     }
 
-    /// Lot Exact : refus de toute la requête avant mutation si la référence n'est pas publiée ; sinon un résultat par job.
+    /// Exact batch: the whole request is refused before mutation if the reference is not published; otherwise one result per job.
     pub fn push_many_ref(&self, channel: solid_engine_core::channel_ref::ChannelRef, mut reqs: Vec<PushRequest>) -> Result<Vec<Result<PushOutcome>>> {
         self.check_ref(channel)?;
         if let Some(id) = channel.legacy_id() {
@@ -980,7 +980,7 @@ impl Engine {
         Ok(rx.recv().unwrap_or_default())
     }
 
-    /// Réservation d'un job avec attente (`wait_ms`), Exact ou Legacy ; un seul job, soumis au budget de réponse.
+    /// Reservation of a job with waiting (`wait_ms`), Exact or Legacy; a single job, subject to the reply budget.
     pub fn claim_ref(&self, channel: solid_engine_core::channel_ref::ChannelRef, lease_ms: u32, wait_ms: u32) -> Result<Option<ClaimedJob>> {
         self.claim_ref_gated(channel, lease_ms, wait_ms, None)
     }
@@ -993,7 +993,7 @@ impl Engine {
         Ok(self.claim_batch_wait_ref_gated(channel, lease_ms, 1, wait_ms, gate)?.pop())
     }
 
-    /// `ClaimBatch` Exact : même boucle d'attente que `claim_batch_wait`, même budget d'octets.
+    /// Exact `ClaimBatch`: same waiting loop as `claim_batch_wait`, same byte budget.
     pub fn claim_batch_wait_ref(&self, channel: solid_engine_core::channel_ref::ChannelRef, lease_ms: u32, max: usize, wait_ms: u32) -> Result<Vec<ClaimedJob>> {
         self.claim_batch_wait_ref_gated(channel, lease_ms, max, wait_ms, None)
     }
@@ -1025,7 +1025,7 @@ impl Engine {
         }
     }
 
-    /// C2.4-c3 : réservation groupée sur une référence. Exact : balayage des shards identique à Legacy (`try_claim_many_within`).
+    /// C2.4-c3: grouped reservation on a reference. Exact: shard sweep identical to Legacy (`try_claim_many_within`).
     pub fn try_claim_many_ref(&self, channel: solid_engine_core::channel_ref::ChannelRef, lease_ms: u32, max: usize, budget: usize) -> Result<Vec<ClaimedJob>> {
         self.try_claim_many_ref_gated(channel, lease_ms, max, budget, None)
     }
@@ -1072,14 +1072,14 @@ impl Engine {
         Self::start_with_capacity(cfg, cap)
     }
 
-    /// Comme `start`, avec la limite fournie par l'appelant. Sans effet en mode Memory (aucun WAL).
+    /// Like `start`, with the limit supplied by the caller. No effect in Memory mode (no WAL).
     pub fn start_with_capacity(cfg: Config, capacity: Option<u64>) -> std::result::Result<Arc<Self>, String> {
         let spsc = spsc_opts_from_env()?;
         Self::start_inner(cfg, capacity, spsc)
     }
 
-    /// Activation expérimentale explicite des lanes SPSC (G3-b2), fixée pour toute la vie du moteur. Réservé aux
-    /// qualifications : le chemin par défaut (`start`) n'active rien sans `SOLID_ENGINE_SPSC=1`.
+    /// Explicit experimental activation of SPSC lanes (G3-b2), fixed for the whole life of the engine. Reserved for
+    /// qualifications: the default path (`start`) enables nothing without `SOLID_ENGINE_SPSC=1`.
     #[doc(hidden)]
     pub fn start_experimental_spsc(cfg: Config, opts: SpscOpts) -> std::result::Result<Arc<Self>, String> {
         if direct_enabled() {
@@ -1088,7 +1088,7 @@ impl Engine {
         Self::start_inner(cfg, None, Some(opts))
     }
 
-    /// Installe sur le thread courant les lanes du producteur `index` (réacteur). Une seule fois par producteur.
+    /// Installs the lanes of producer `index` (reactor) on the current thread. Only once per producer.
     #[doc(hidden)]
     pub fn install_lane_producers(&self, index: usize) -> bool {
         match self.lane_prods.lock().unwrap().get_mut(index).and_then(|s| s.take()) {
@@ -1100,28 +1100,28 @@ impl Engine {
         }
     }
 
-    /// Retire les lanes du thread courant (le producteur est détruit : la lane reste consommée jusqu'à son vidage).
+    /// Removes the lanes of the current thread (the producer is destroyed: the lane stays consumed until drained).
     #[doc(hidden)]
     pub fn uninstall_lane_producers(&self) {
         spsc::uninstall();
     }
 
-    /// Qualification uniquement : commande MPSC non éligible (Cancel) soumise sans attente, depuis le thread courant.
+    /// Qualification only: non-eligible MPSC command (Cancel) submitted without waiting, from the current thread.
     #[cfg(feature = "spsc-test-hooks")]
     #[doc(hidden)]
     pub fn test_cancel_async(&self, shard: usize, job_id: u128, done: impl FnOnce(Result<()>) + Send + 'static) {
         self.call_async(shard, |r| Cmd::Cancel(job_id, r), done);
     }
 
-    /// Qualification uniquement : taille planifiée (en-têtes + slots) des lanes, et taille de `Cmd`.
+    /// Qualification only: planned size (headers + slots) of the lanes, and size of `Cmd`.
     #[cfg(feature = "spsc-test-hooks")]
     #[doc(hidden)]
     pub fn spsc_plan_bytes(producers: usize, shards: usize, slots: usize) -> std::result::Result<(usize, usize), String> {
         solid_engine_spsc::capacity::plan::<Cmd>(producers, shards, slots).map(|b| (b, std::mem::size_of::<Cmd>())).map_err(|e| format!("{e:?}"))
     }
 
-    /// Couvre les publications SPSC du thread courant avant une requête multi-shard ou un thread temporaire (D2).
-    /// Refus = non-admission de la requête (aucune responsabilité engagée). Sans lanes : sans effet.
+    /// Covers the SPSC publications of the current thread before a multi-shard request or a temporary thread (D2).
+    /// Refusal = non-admission of the request (no responsibility engaged). Without lanes: no effect.
     #[doc(hidden)]
     pub fn lane_fence(&self) -> Result<()> {
         spsc::fence_all().map_err(|e| match e {
@@ -1137,8 +1137,8 @@ impl Engine {
         cfg.validate()?;
         let capacity = capacity.filter(|_| cfg.storage.durability != Durability::Memory).map(CapacityController::new);
         if let Some(c) = capacity.as_ref().filter(|c| c.pressure_enabled()) {
-            // Le contrôleur est global : une demande locale à un shard ne peut pas prouver qu'elle libère de la capacité
-            // pour un autre. Le snapshot sous pression est donc inactif au-delà d'un shard, et sans ses prérequis.
+            // The controller is global: a request local to one shard cannot prove that it frees capacity
+            // for another. Snapshot under pressure is therefore inactive beyond one shard, and without its prerequisites.
             let multi = cfg.engine.shards != 1
                 && std::env::var("SOLID_ENGINE_WAL_CAPACITY_PRESSURE_MULTISHARD").is_ok_and(|v| v == "1");
             c.set_pressure_multi(multi);
@@ -1155,14 +1155,14 @@ impl Engine {
             }
         }
         let cfg = Arc::new(cfg);
-        // C2.1 / ENGINE_GEN : pré-contrôle en lecture seule, admissions fermées ; `publish_gen` = ENGINE_GEN à publier une
-        // fois tous les INCARNATION établis.
+        // C2.1 / ENGINE_GEN: read-only pre-check, admissions closed; `publish_gen` = ENGINE_GEN to publish once
+        // all INCARNATIONs are established.
         let mut publish_gen = false;
         let mut validator: Option<solid_engine_storage::ExactValidator> = None;
         let mut authority: Option<Arc<solid_engine_core::incarnation::DirAuthority>> = None;
         let registry: Option<Arc<solid_engine_storage::channels::ChannelRegistry>>;
         let lock = match (&cfg.storage.durability, &cfg.storage.data_dir) {
-            // D176 : registre volatile (bijection, quota, non-réutilisation pendant la session), aucun fichier META/CHANNELS.
+            // D176: volatile registry (bijection, quota, non-reuse during the session), no META/CHANNELS file.
             (Durability::Memory, _) | (_, None) => {
                 registry = Some(Arc::new(solid_engine_storage::channels::ChannelRegistry::in_memory(solid_engine_storage::channels::DEFAULT_QUOTA)));
                 None
@@ -1171,7 +1171,7 @@ impl Engine {
                 let l = lock_data_dir(Path::new(dir), cfg.engine.shards).map_err(|e| e.to_string())?;
                 publish_gen = solid_engine_storage::engine_gen::precheck(Path::new(dir), cfg.engine.shards)
                     .map_err(|e| e.to_string())?;
-                // C2.4-c1 : validation de CHANNELS avant toute admission. Sans marqueur META : aucun accès (usage legacy inchangé).
+                // C2.4-c1: CHANNELS validation before any admission. Without a META marker: no access (legacy usage unchanged).
                 let reg = Arc::new(
                     solid_engine_storage::channels::ChannelRegistry::open(
                         &l,
@@ -1181,7 +1181,7 @@ impl Engine {
                     )
                     .map_err(|e| e.to_string())?,
                 );
-                // C2.4-c3 : le registre validé gouverne la recovery (références Exact des WAL/snapshots).
+                // C2.4-c3: the validated registry governs recovery (Exact references of the WALs/snapshots).
                 let r = reg.clone();
                 validator = Some(Arc::new(move |c| r.is_published(c)) as solid_engine_storage::ExactValidator);
                 registry = Some(reg);
@@ -1212,8 +1212,8 @@ impl Engine {
         };
         #[cfg(not(any(test, target_os = "linux")))]
         let spawned = cfg.engine.shards;
-        // SPSC : lanes créées avant tout thread de shard ; capacité refusée avant admission. Les mailboxes sont créées ici
-        // pour que les producteurs portent le même `SyncSender` que `ShardTx::Channel`.
+        // SPSC: lanes created before any shard thread; capacity refused before admission. The mailboxes are created here
+        // so that producers carry the same `SyncSender` as `ShardTx::Channel`.
         let mut chans: Vec<(SyncSender<Cmd>, Receiver<Cmd>)> = (0..spawned).map(|_| sync_channel(cfg.engine.mailbox_capacity)).collect();
         let mut lane_sets: Vec<Option<spsc::LaneSet>> = (0..spawned).map(|_| None).collect();
         let mut lane_prods = Vec::new();
@@ -1238,7 +1238,7 @@ impl Engine {
             let t = match spawned_thread {
                 Ok(t) => t,
                 Err(e) => {
-                    // G3-b2-R1 (D1354) : les shards déjà lancés sont arrêtés et joints avant de libérer le verrou du stockage.
+                    // G3-b2-R1 (D1354): shards already launched are stopped and joined before releasing the storage lock.
                     abort_start(&senders, &notifier, std::mem::take(&mut threads));
                     return Err(e.to_string());
                 }
@@ -1250,14 +1250,14 @@ impl Engine {
             threads.push(t);
         }
         drop(ready_tx);
-        // La récupération des shards est parallèle ; aucune connexion n'est acceptée avant la fin.
+        // Shard recovery is parallel; no connection is accepted before it ends.
         for _ in 0..spawned {
             let failed = match ready_rx.recv() {
                 Ok(Ok(())) => continue,
                 Ok(Err(e)) => e,
                 Err(_) => "a shard thread terminated during recovery".to_string(),
             };
-            // G3-b2-R1 : le verrou du stockage ne doit pas survivre à des threads qui pourraient encore écrire : on les arrête et on les joint.
+            // G3-b2-R1: the storage lock must not outlive threads that might still write: they are stopped and joined.
             abort_start(&senders, &notifier, std::mem::take(&mut threads));
             return Err(failed);
         }
@@ -1289,28 +1289,28 @@ impl Engine {
         }))
     }
 
-    /// C1c : le snapshot sous pression de capacité est-il réellement actif (flag, un seul shard, prérequis) ?
+    /// C1c: is snapshot under capacity pressure really active (flag, a single shard, prerequisites)?
     pub fn capacity_pressure_active(&self) -> bool {
         self.capacity.as_ref().is_some_and(|c| c.pressure_enabled())
     }
 
-    /// Diagnostic du contrôleur C1 (None si désactivé).
+    /// C1 controller diagnostic (None if disabled).
     pub fn capacity_diag(&self) -> Option<solid_engine_core::capacity::Diag> {
         self.capacity.as_ref().map(|c| c.diag())
     }
 
-    /// Crédits en attente de sync par shard (diagnostic).
+    /// Credits awaiting sync per shard (diagnostic).
     pub fn capacity_pending_by_shard(&self) -> Vec<(u16, u64)> {
         self.capacity.as_ref().map(|c| c.pending_by_shard()).unwrap_or_default()
     }
 
-    /// Contrôleur de capacité (validation uniquement : feature `snapshot-fault-injection`).
+    /// Capacity controller (validation only: feature `snapshot-fault-injection`).
     #[cfg(feature = "snapshot-fault-injection")]
     pub fn capacity_controller(&self) -> Option<Arc<solid_engine_core::capacity::CapacityController>> {
         self.capacity.clone()
     }
 
-    /// Validation uniquement : bloque le thread du shard jusqu'à `StallGate::release` (commande en file comme les autres).
+    /// Validation only: blocks the shard thread until `StallGate::release` (command queued like the others).
     #[cfg(feature = "snapshot-fault-injection")]
     pub fn stall_shard(&self, shard: usize) -> Arc<StallGate> {
         let gate = Arc::new(StallGate::default());
@@ -1318,7 +1318,7 @@ impl Engine {
         gate
     }
 
-    /// Validation uniquement : la Mailbox du shard ne signale plus son eventfd (le réacteur ne se réveille alors que par sondage).
+    /// Validation only: the shard's Mailbox no longer signals its eventfd (the reactor then only wakes by polling).
     #[cfg(all(feature = "snapshot-fault-injection", target_os = "linux"))]
     pub fn suppress_mailbox_wake_fd(&self, shard: usize, on: bool) {
         if let ShardTx::Mailbox(m) = &self.shards[shard] {
@@ -1341,7 +1341,7 @@ impl Engine {
         self.notifier.notify();
     }
 
-    /// Un réacteur « affamé » (abonnés sans job local) est réveillé quand un job devient prêt ailleurs.
+    /// A "starved" reactor (subscribers without a local job) is woken when a job becomes ready elsewhere.
     #[cfg(target_os = "linux")]
     pub(crate) fn register_waker(&self, hungry: Arc<AtomicBool>, fd: i32) {
         self.notifier.wakers.write().unwrap().push((hungry, fd));
@@ -1372,9 +1372,9 @@ impl Engine {
         self.shutting_down.load(Ordering::SeqCst)
     }
 
-    /// Appel d'un balayage de réservation synchrone : un shard dont le thread est dans le même lot depuis `CLAIM_STALL_SKIP_MS`
-    /// n'est pas sollicité. Non-admission prouvée (rien n'est envoyé) : aucune responsabilité engagée, aucun budget consommé ;
-    /// l'appelant traite le refus comme celui d'un shard saturé. Les commandes déjà admises ne sont jamais abandonnées.
+    /// Call of a synchronous reservation sweep: a shard whose thread has been in the same batch since `CLAIM_STALL_SKIP_MS`
+    /// is not solicited. Proven non-admission (nothing is sent): no responsibility engaged, no budget consumed;
+    /// the caller treats the refusal like that of a saturated shard. Already admitted commands are never abandoned.
     fn claim_call<T: Send + 'static>(&self, shard: usize, make: impl FnOnce(Reply<T>) -> Cmd) -> Result<T> {
         if self.shards[shard].stalled() {
             return Err(EngineError::not_executed(ErrorCode::Overloaded, "shard busy: not admitted"));
@@ -1393,7 +1393,7 @@ impl Engine {
         });
         match self.shards[shard].send_routed(shard, make(reply)) {
             Ok(()) => {}
-            // Refus = non-admission : la commande rendue est défusée (réponse d'erreur à l'appelant), jamais détruite armée.
+            // Refusal = non-admission: the returned command is defused (error reply to the caller), never destroyed armed.
             Err(TrySendError::Full(c)) => {
                 let e = EngineError::not_executed(ErrorCode::Overloaded, "shard mailbox is full");
                 refuse_cmd(c, &e);
@@ -1408,8 +1408,8 @@ impl Engine {
         rx.recv().map_err(|_| response_lost())?
     }
 
-    /// Variante sans attente : `done` est appelé quand la réponse est libérée (après le fsync
-    /// en `strict`). Il s'exécute sur un thread du moteur et ne doit donc jamais bloquer.
+    /// Variant without waiting: `done` is called when the reply is released (after the fsync
+    /// in `strict`). It runs on an engine thread and must therefore never block.
     fn call_async<T: Send + 'static>(
         &self,
         shard: usize,
@@ -1429,7 +1429,7 @@ impl Engine {
             Err(TrySendError::Full(c)) => (c, EngineError::not_executed(ErrorCode::Overloaded, "shard mailbox is full")),
             Err(TrySendError::Disconnected(c)) => (c, self.shard_gone()),
         };
-        // Non-admission : la commande rendue est défusée par sa propre réponse d'erreur (une seule fois, via `slot`).
+        // Non-admission: the returned command is defused by its own error reply (only once, via `slot`).
         refuse_cmd(cmd, &error);
         let done = slot.lock().unwrap().take();
         if let Some(done) = done {
@@ -1437,10 +1437,10 @@ impl Engine {
         }
     }
 
-    /// Erreur d'une commande refusée parce que son shard n'a plus de consommateur. Le code reste `ShuttingDown`
-    /// (protocole public inchangé) ; seul le message distingue un shard perdu d'un arrêt du moteur.
+    /// Error of a command refused because its shard no longer has a consumer. The code stays `ShuttingDown`
+    /// (public protocol unchanged); only the message distinguishes a lost shard from an engine shutdown.
     pub(crate) fn shard_gone(&self) -> EngineError {
-        // Commande rendue ou jamais consommée : non-admission prouvée dans tous les appels.
+        // Command returned or never consumed: non-admission proven in all calls.
         if self.is_shutting_down() {
             shutting_down().into_not_executed()
         } else {
@@ -1448,26 +1448,26 @@ impl Engine {
         }
     }
 
-    /// Fin de vie du consommateur de la mailbox `shard` (réacteur terminé, normalement ou par panique) : scelle,
-    /// récupère les commandes encore en file puis les finalise hors verrou, chacune isolée des autres.
-    /// Les commandes déjà extraites par le réacteur (pending, waiters) ne sont pas concernées (R1-B).
+    /// End of life of the consumer of mailbox `shard` (reactor terminated, normally or by panic): seals,
+    /// recovers the commands still queued, then finalizes them outside the lock, each isolated from the others.
+    /// Commands already extracted by the reactor (pending, waiters) are not concerned (R1-B).
     #[cfg(any(test, target_os = "linux"))]
     pub(crate) fn abandon_mailbox(&self, shard: usize, mb: &Mailbox, panicked: bool) {
         let cmds = mb.close_and_drain();
         let ctl = self.capacity.as_ref();
         if let (true, Some(c)) = (panicked, ctl) {
-            // Un cycle `Wanted` est abandonné, un cycle `InFlight` jamais touché ; le donneur mort n'est plus sélectionné.
+            // A `Wanted` cycle is abandoned, an `InFlight` cycle is never touched; the dead donor is no longer selected.
             c.pressure_handle(shard as u16).mark_terminal(c);
         }
         let error = self.shard_gone();
         let (n, mut failed) = (cmds.len(), 0u64);
         for cmd in cmds {
-            // Un `PressureWake` drainé ne libère rien ici : son cycle est déjà abandonné par `mark_terminal` (panic) ;
-            // hors panic, le dernier tour du reactor a appliqué toute la file.
+            // A drained `PressureWake` releases nothing here: its cycle is already abandoned by `mark_terminal` (panic);
+            // outside a panic, the reactor's last turn applied the whole queue.
             let r = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| refuse_cmd(cmd, &error)));
             if let Err(payload) = r {
                 failed += 1;
-                // La destruction du payload peut elle-même paniquer.
+                // Destroying the payload may itself panic.
                 let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(move || drop(payload)));
             }
         }
@@ -1479,7 +1479,7 @@ impl Engine {
         }
     }
 
-    /// Routage d'un push ; renvoie le shard et si l'identifiant vient d'être généré par le moteur.
+    /// Routing of a push; returns the shard and whether the identifier was just generated by the engine.
     pub(crate) fn push_shard(&self, req: &mut PushRequest) -> (usize, bool) {
         let auto = req.job_id == 0;
         if auto {
@@ -1493,7 +1493,7 @@ impl Engine {
         (shard, auto)
     }
 
-    /// Routage d'un push Exact ; même génération d'identifiant que `push_shard`, placement `shard_for_ref`.
+    /// Routing of an Exact push; same identifier generation as `push_shard`, `shard_for_ref` placement.
     pub(crate) fn push_shard_ref(&self, channel: solid_engine_core::channel_ref::ChannelRef, req: &mut PushRequest) -> (usize, bool) {
         let auto = req.job_id == 0;
         if auto {
@@ -1504,7 +1504,7 @@ impl Engine {
         (shard_for_ref(channel, key, self.shards.len()), auto)
     }
 
-    /// Équivalent Exact de `push_attempt` : même règle de réémission (collision d'identifiant automatique seulement, 16 essais).
+    /// Exact equivalent of `push_attempt`: same resend rule (automatic identifier collision only, 16 attempts).
     fn push_attempt_ref(
         self: &Arc<Self>,
         channel: solid_engine_core::channel_ref::ChannelRef,
@@ -1529,8 +1529,8 @@ impl Engine {
         shard
     }
 
-    /// Un essai de push. Une réémission n'a lieu que sur `AutoPush::Collision` (absence d'effet prouvée par le shard
-    /// propriétaire) ; toute autre issue (erreur, refus, arrêt, shard perdu) est rendue telle quelle. 16 essais au plus.
+    /// One push attempt. A resend only happens on `AutoPush::Collision` (absence of effect proven by the owning
+    /// shard); any other outcome (error, refusal, shutdown, lost shard) is returned as is. At most 16 attempts.
     fn push_attempt(
         self: &Arc<Self>,
         mut req: PushRequest,
@@ -1554,7 +1554,7 @@ impl Engine {
         shard
     }
 
-    /// Poignée `Arc` du moteur pour les réémissions asynchrones (le moteur n'existe que sous `Arc`, via `start`).
+    /// `Arc` handle of the engine for asynchronous resends (the engine only exists under `Arc`, via `start`).
     fn arc(&self) -> Arc<Self> {
         self.me.upgrade().expect("moteur détenu par un Arc")
     }
@@ -1567,7 +1567,7 @@ impl Engine {
         rx.recv().unwrap_or_else(|_| Err(response_lost()))
     }
 
-    /// Renvoie le shard visé, pour que l'appelant puisse y rattacher ses réservations suivantes.
+    /// Returns the targeted shard, so that the caller can attach its subsequent reservations to it.
     pub fn push_async(
         &self,
         req: PushRequest,
@@ -1576,10 +1576,10 @@ impl Engine {
         self.arc().push_attempt(req, 1, Box::new(done))
     }
 
-    /// Publication groupée : une commande par shard concerné (routage identique à `push`), résultats
-    /// individuels dans l'ordre d'entrée. Chaque groupe n'est libéré qu'une fois ses jobs durables ;
-    /// en cas d'échec d'un shard, seuls ses jobs sont en erreur (succès partiel possible, rejeu idempotent
-    /// grâce au `job_id`). Seuls les éléments à identifiant automatique en collision sont réémis, individuellement.
+    /// Grouped publication: one command per concerned shard (routing identical to `push`), individual
+    /// results in input order. Each group is only released once its jobs are durable;
+    /// if a shard fails, only its jobs are in error (partial success possible, idempotent replay
+    /// thanks to `job_id`). Only elements with a colliding automatic identifier are resent, individually.
     pub fn push_many_async(
         &self,
         reqs: Vec<PushRequest>,
@@ -1588,7 +1588,7 @@ impl Engine {
         self.push_many_core(None, reqs, done)
     }
 
-    /// Publication groupée Exact : la référence doit être publiée (vérifiée par l'appelant via `check_ref`).
+    /// Exact grouped publication: the reference must be published (checked by the caller via `check_ref`).
     pub(crate) fn push_many_async_ref(
         &self,
         channel: solid_engine_core::channel_ref::ChannelRef,
@@ -1598,7 +1598,7 @@ impl Engine {
         self.push_many_core(Some(channel), reqs, done)
     }
 
-    /// Noyau commun : `None` = Legacy (`channel_id` de chaque requête), `Some` = une référence Exact pour tout le lot.
+    /// Common core: `None` = Legacy (`channel_id` of each request), `Some` = one Exact reference for the whole batch.
     fn push_many_core(
         &self,
         channel: Option<solid_engine_core::channel_ref::ChannelRef>,
@@ -1707,12 +1707,12 @@ impl Engine {
         rx.recv().unwrap_or_default()
     }
 
-    /// Un essai de réservation sur tous les shards, en commençant par un shard tournant.
+    /// One reservation attempt on all shards, starting with a rotating shard.
     pub fn try_claim(&self, channel_id: u16, lease_ms: u32) -> Result<Option<ClaimedJob>> {
         self.try_claim_gated(channel_id, lease_ms, None)
     }
 
-    /// Comme `try_claim`, avec une porte d'annulation arbitrée par chaque shard dans le tour de la réservation (C3, D441).
+    /// Like `try_claim`, with a cancellation gate arbitrated by each shard within the reservation turn (C3, D441).
     pub(crate) fn try_claim_gated(&self, channel_id: u16, lease_ms: u32, gate: Option<Arc<CancelGate>>) -> Result<Option<ClaimedJob>> {
         let n = self.shards.len();
         let start = self.next_claim_shard.fetch_add(1, Ordering::Relaxed);
@@ -1727,7 +1727,7 @@ impl Engine {
             }) {
                 Ok(Some(job)) => return Ok(Some(job)),
                 Ok(None) => {}
-                // Un shard en échec ou saturé ne masque pas les jobs des autres.
+                // A failed or saturated shard does not mask the jobs of the others.
                 Err(e) if matches!(e.code, ErrorCode::Internal | ErrorCode::Overloaded) => {
                     note_sweep_error(&mut first_err, e);
                 }
@@ -1737,7 +1737,7 @@ impl Engine {
         first_err.map_or(Ok(None), Err)
     }
 
-    /// Réserve jusqu'à `max` jobs sans attendre, avec une seule commande par shard visité.
+    /// Reserves up to `max` jobs without waiting, with a single command per visited shard.
     pub fn try_claim_many(
         &self,
         channel_id: u16,
@@ -1747,12 +1747,12 @@ impl Engine {
         self.try_claim_many_within(channel_id, lease_ms, max, self.claim_budget())
     }
 
-    /// Octets disponibles pour les jobs d'une réponse `ClaimBatch` (plafond du corps moins le compteur).
+    /// Bytes available for the jobs of a `ClaimBatch` reply (body cap minus the counter).
     pub(crate) fn claim_budget(&self) -> usize {
         self.config().limits.claim_response_max_bytes.saturating_sub(CLAIM_BODY_HEADER_BYTES)
     }
 
-    /// Comme `try_claim_many`, sous un budget d'octets propre à la requête, transmis de shard en shard.
+    /// Like `try_claim_many`, under a byte budget specific to the request, passed from shard to shard.
     pub fn try_claim_many_within(
         &self,
         channel_id: u16,
@@ -1778,7 +1778,7 @@ impl Engine {
         let mut left = budget;
         let mut held = Held::default();
         for i in 0..n {
-            // Une obligation indéterminée garde sa charge potentielle : elle n'est pas réattribuée (D383).
+            // An indeterminate obligation keeps its potential charge: it is not reassigned (D383).
             let want = max.saturating_sub(jobs.len().saturating_add(held.count));
             if want == 0 {
                 break;
@@ -1814,7 +1814,7 @@ impl Engine {
         }
     }
 
-    /// Réserve jusqu'à `max` jobs, déjà encodés en trames `Dispatch` bornées en octets.
+    /// Reserves up to `max` jobs, already encoded as `Dispatch` frames bounded in bytes.
     pub fn try_claim_dispatch(
         &self,
         channel_id: u16,
@@ -1824,7 +1824,7 @@ impl Engine {
         self.try_claim_dispatch_gated(channel_id, lease_ms, max, usize::MAX, None)
     }
 
-    /// Variante arbitrée par une porte d'annulation (C2.5-d, HG-1) : l'entrée dans la porte et la réservation ont lieu dans le même tour du shard.
+    /// Variant arbitrated by a cancellation gate (C2.5-d, HG-1): entering the gate and the reservation happen in the same shard turn.
     pub(crate) fn try_claim_dispatch_gated(
         &self,
         channel_id: u16,
@@ -1840,7 +1840,7 @@ impl Engine {
         let mut first_err = None;
         let mut held = Held::default();
         for i in 0..n {
-            // Crédits d'un shard indéterminé : charge potentielle conservée, jamais réattribuée (D383, D420).
+            // Credits of an indeterminate shard: potential charge kept, never reassigned (D383, D420).
             let want = max.saturating_sub((got as usize).saturating_add(held.count));
             let room = budget.saturating_sub(bodies.iter().map(|b| b.len()).sum::<usize>());
             if want == 0 || room == 0 {
@@ -1877,8 +1877,8 @@ impl Engine {
         }
     }
 
-    /// Comme `try_claim_dispatch`, mais sollicite tous les shards en parallèle (quota équitable chacun,
-    /// somme bornée par `max`), puis complète séquentiellement si un shard a rempli son quota.
+    /// Like `try_claim_dispatch`, but solicits all shards in parallel (fair quota each,
+    /// sum bounded by `max`), then completes sequentially if a shard filled its quota.
     pub fn try_claim_dispatch_fanout(
         &self,
         channel_id: u16,
@@ -1897,7 +1897,7 @@ impl Engine {
         gate: Option<Arc<CancelGate>>,
     ) -> Result<Vec<solid_engine_protocol::DispatchBody>> {
         let n = self.shards.len();
-        // Un budget d'octets se consomme en séquence (somme <= budget) ; le parallèle n'est que pour l'usage non borné.
+        // A byte budget is consumed in sequence (sum <= budget); parallelism is only for unbounded use.
         if n == 1 || max < n * 2 || budget != usize::MAX {
             return self.try_claim_dispatch_gated(channel_id, lease_ms, max, budget, gate);
         }
@@ -1958,7 +1958,7 @@ impl Engine {
         Ok(bodies)
     }
 
-    /// Variante bloquante de `try_claim_dispatch` : attend un job jusqu'à `wait_ms`.
+    /// Blocking variant of `try_claim_dispatch`: waits for a job up to `wait_ms`.
     pub fn claim_dispatch_stream(
         &self,
         channel_id: u16,
@@ -2013,8 +2013,8 @@ impl Engine {
         }
     }
 
-    /// Hyperlane : réserve jusqu'à `max` jobs en sollicitant tous les shards en parallèle (un quota
-    /// équitable chacun), puis complète séquentiellement si des shards ont rempli leur quota.
+    /// Hyperlane: reserves up to `max` jobs by soliciting all shards in parallel (a fair
+    /// quota each), then completes sequentially if shards filled their quota.
     pub fn try_claim_fanout(
         &self,
         channel_id: u16,
@@ -2027,8 +2027,8 @@ impl Engine {
         }
         let quota = max.div_ceil(n);
         let start = self.next_claim_shard.fetch_add(1, Ordering::Relaxed);
-        // Les shards sont sollicités en parallèle : le budget est partitionné statiquement (somme <= budget),
-        // jamais partagé, pour qu'aucun dépassement ne résulte de l'addition des résultats.
+        // Shards are solicited in parallel: the budget is statically partitioned (sum <= budget),
+        // never shared, so that no overrun results from adding up the results.
         let budget = self.claim_budget();
         let share = budget / n;
         let (tx, rx) = std::sync::mpsc::channel();
@@ -2065,7 +2065,7 @@ impl Engine {
                 }
                 Err(e) => {
                     if !e.is_not_executed() {
-                        // Effet indéterminé : quota et part d'octets restent imputés (D383).
+                        // Indeterminate effect: quota and byte share remain charged (D383).
                         held.hold(want, share);
                     }
                     local_over |= is_claim_too_large(&e);
@@ -2074,14 +2074,14 @@ impl Engine {
             }
         }
         if jobs.is_empty() && held.count > 0 {
-            // Le budget entier n'est pas intact : pas de réexamen séquentiel.
+            // The whole budget is not intact: no sequential re-examination.
             return error.map_or(Ok(jobs), Err);
         }
         if jobs.is_empty() {
-            // Un refus de budget local (part = budget / n) n'est pas une preuve que le job ne tient pas dans le budget
-            // total : on le réexamine séquentiellement avec le budget entier avant de rendre PayloadTooLarge.
-            // Aucun shard n'a répondu par un job : aucune dépense antérieure, le budget entier est donc intact.
-            // Une erreur technique (non budgétaire) déjà observée n'est jamais effacée par un balayage vide.
+            // A local budget refusal (share = budget / n) is no proof that the job does not fit in the total
+            // budget: it is re-examined sequentially with the whole budget before returning PayloadTooLarge.
+            // No shard answered with a job: no prior spending, so the whole budget is intact.
+            // A technical (non-budget) error already observed is never erased by an empty sweep.
             return match error {
                 Some(e) if local_over => {
                     let technical = !is_claim_too_large(&e);
@@ -2104,8 +2104,8 @@ impl Engine {
         Ok(jobs)
     }
 
-    /// `ClaimBatch` portable : attend jusqu'à `wait_ms` qu'un job soit prêt puis en réserve jusqu'à `max`,
-    /// sous le budget d'octets de la réponse (le premier job y est soumis comme les autres).
+    /// Portable `ClaimBatch`: waits up to `wait_ms` for a job to be ready then reserves up to `max`,
+    /// under the byte budget of the reply (the first job is subject to it like the others).
     pub fn claim_batch_wait(
         &self,
         channel_id: u16,
@@ -2152,7 +2152,7 @@ impl Engine {
         }
     }
 
-    /// Hyperlane : attend (sans scrutation) qu'au moins un job soit prêt, puis en réserve jusqu'à `max`.
+    /// Hyperlane: waits (without polling) for at least one job to be ready, then reserves up to `max`.
     pub fn claim_stream(
         &self,
         channel_id: u16,
@@ -2187,8 +2187,8 @@ impl Engine {
         }
     }
 
-    /// Hyperlane (réacteurs) : réserve jusqu'à `max` jobs sur les shards autres que `skip`, sans bloquer.
-    /// Les shards sont visités l'un après l'autre par chaînage de callbacks.
+    /// Hyperlane (reactors): reserves up to `max` jobs on the shards other than `skip`, without blocking.
+    /// Shards are visited one after the other by chaining callbacks.
     #[cfg(test)]
     pub(crate) fn claim_many_async(
         self: &Arc<Self>,
@@ -2201,8 +2201,8 @@ impl Engine {
         self.claim_many_async_gated(channel_id, lease_ms, max, skip, None, done)
     }
 
-    /// Variante arbitrée par la porte de la connexion (C2.5-d, HG-3) : une obligation transférée avant la fermeture mais
-    /// exécutée après la publication de l'annulation est refusée (non exécutée).
+    /// Variant arbitrated by the connection's gate (C2.5-d, HG-3): an obligation transferred before closing but
+    /// executed after the cancellation is published is refused (not executed).
     #[cfg(any(test, target_os = "linux"))]
     pub(crate) fn claim_many_async_gated(
         self: &Arc<Self>,
@@ -2271,13 +2271,13 @@ impl Engine {
                 let mut first_err = first_err;
                 match r {
                     Ok(mut got) => {
-                        // Le budget restant suit la requête de shard en shard : une seule étape est en vol.
+                        // The remaining budget follows the request from shard to shard: only one step is in flight.
                         let a = ClaimManyArgs { budget: a.budget.saturating_sub(claimed_cost_sum(&got)), ..a };
                         acc.append(&mut got);
                         me.claim_many_step(a, i + 1, acc, first_err, done)
                     }
                     Err(e) if !e.is_not_executed() => {
-                        // Effet indéterminé : la charge potentielle reste imputée (D383).
+                        // Indeterminate effect: the potential charge remains charged (D383).
                         let mut a = a;
                         a.held.hold(want, grant);
                         note_claim_error(&mut first_err, e);
@@ -2298,7 +2298,7 @@ impl Engine {
         );
     }
 
-    /// Variante sans attente de `try_claim` : les shards sont parcourus par chaînage de callbacks.
+    /// Non-waiting variant of `try_claim`: shards are traversed by chaining callbacks.
     pub fn try_claim_async(
         self: &Arc<Self>,
         channel_id: u16,
@@ -2309,7 +2309,7 @@ impl Engine {
         self.claim_step(channel_id, lease_ms, start, 0, None, Box::new(done));
     }
 
-    /// Comme `try_claim_async`, mais en commençant par `start` (le balayage couvre toujours tous les shards).
+    /// Like `try_claim_async`, but starting at `start` (the sweep always covers all shards).
     pub fn try_claim_async_from(
         self: &Arc<Self>,
         channel_id: u16,
@@ -2355,7 +2355,7 @@ impl Engine {
         );
     }
 
-    /// Réservation bloquante jusqu'à `wait_ms` ; réveillée par les notifications des shards.
+    /// Blocking reservation up to `wait_ms`; woken by shard notifications.
     pub fn claim(
         &self,
         channel_id: u16,
@@ -2365,8 +2365,8 @@ impl Engine {
         self.claim_gated(channel_id, lease_ms, wait_ms, None)
     }
 
-    /// Réservation bloquante annulable : la décision d'annulation est arbitrée par le shard (`CancelGate`), le test
-    /// de `is_cancelled` ci-dessous ne sert qu'à libérer le thread d'attente.
+    /// Cancellable blocking reservation: the cancellation decision is arbitrated by the shard (`CancelGate`), the
+    /// `is_cancelled` test below only serves to free the waiting thread.
     pub(crate) fn claim_gated(
         &self,
         channel_id: u16,
@@ -2399,15 +2399,15 @@ impl Engine {
         }
     }
 
-    /// Attente bloquante quelconque hors du thread de lecture, sous la même capacité réservée avant `spawn` (D444, D458).
-    /// `done` est appelé exactement une fois (y compris en refus de capacité ou en échec de `spawn`).
+    /// Any blocking wait outside the read thread, under the same capacity reserved before `spawn` (D444, D458).
+    /// `done` is called exactly once (including on capacity refusal or `spawn` failure).
     pub(crate) fn spawn_wait<T: Send + 'static>(
         self: &Arc<Self>,
         conn: &Arc<CancelGate>,
         work: impl FnOnce(&Engine) -> Result<T> + Send + 'static,
         done: impl FnOnce(Result<T>) + Send + 'static,
     ) {
-        // Le collecteur est vérifié avant toute acquisition : sans lui, aucune capacité ne pourrait être restituée après terminaison.
+        // The collector is checked before any acquisition: without it, no capacity could be released after termination.
         let Some(reaper) = reaper().filter(|_| !REAPER_DEAD.load(Ordering::SeqCst)) else {
             return done(Err(EngineError::not_executed(ErrorCode::Overloaded, "cannot start thread collector")));
         };
@@ -2416,13 +2416,13 @@ impl Engine {
             Err(why) => return done(Err(EngineError::not_executed(ErrorCode::Overloaded, why))),
         };
         let me = self.clone();
-        // Le travail et `done` voyagent dans une cellule : un échec de `spawn` les rend à l'appelant, sans fuite de capacité.
+        // The work and `done` travel in a cell: a `spawn` failure hands them back to the caller, without capacity leak.
         let cell = Arc::new(Mutex::new(Some((work, done))));
         let c2 = cell.clone();
         let hint = reaper.clone();
         let body = move || {
-            // Ordre de destruction (inverse de la déclaration) : `me`, `c2`, retenue de test, puis l'indice de fin. La capacité n'est
-            // PAS possédée par le thread : elle reste engagée jusqu'au `join` réussi par le collecteur (P4-c2 / D1005).
+            // Destruction order (reverse of declaration): `me`, `c2`, test hold, then the end hint. The capacity is
+            // NOT owned by the thread: it stays engaged until the collector's successful `join` (P4-c2 / D1005).
             let _hint = ExitHint(hint);
             #[cfg(any(test, feature = "snapshot-fault-injection"))]
             let _tail = TailGuard::enter();
@@ -2432,7 +2432,7 @@ impl Engine {
             let me = me;
             let task = c2.lock().unwrap().take();
             if let Some((work, done)) = task {
-                // Une panique du travail laisse un effet indéterminé : la réponse n'est pas perdue (`done` toujours appelé).
+                // A panic in the work leaves an indeterminate effect: the reply is not lost (`done` is always called).
                 let r = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
                     #[cfg(feature = "snapshot-fault-injection")]
                     if fault::TEMP_THREAD_PANIC.swap(false, Ordering::SeqCst) {
@@ -2444,7 +2444,7 @@ impl Engine {
                 done(r);
             }
         };
-        // Injection ciblée d'un échec de création (un vrai échec système n'est pas reproductible) : le corps est détruit.
+        // Targeted injection of a creation failure (a real system failure is not reproducible): the body is destroyed.
         #[cfg(any(test, feature = "snapshot-fault-injection"))]
         SPAWN_TRACE.with(|t| {
             t.0.set(t.0.get() + 1);
@@ -2462,7 +2462,7 @@ impl Engine {
         #[cfg(not(any(test, feature = "snapshot-fault-injection")))]
         let spawned = std::thread::Builder::new().spawn(body);
         match spawned {
-            // Thread créé : les capacités et le handle passent ensemble au collecteur, qui ne les restitue qu'après `join`.
+            // Thread created: the capacities and the handle go together to the collector, which only releases them after `join`.
             Ok(handle) => {
                 let msg = ReaperMsg::Submit(TermCarrier { handle, slot });
                 #[cfg(any(test, feature = "snapshot-fault-injection"))]
@@ -2470,13 +2470,13 @@ impl Engine {
                 #[cfg(not(any(test, feature = "snapshot-fault-injection")))]
                 let sent = reaper.send(msg);
                 if let Err(std::sync::mpsc::SendError(ReaperMsg::Submit(p))) = sent {
-                    // Collecteur disparu : dette de terminaison. Le `TempSlot` (capacités globale et locale, et l'`Arc<CancelGate>` qu'il
-                    // retient) est oublié : jamais restitué ni réattribué, au plus un par capacité globale (≤ plafond) ; le `JoinHandle`
-                    // est détaché (le thread n'est plus observé). Ce n'est pas une résolution de responsabilité : la dette est comptée.
+                    // Collector gone: termination debt. The `TempSlot` (global and local capacities, and the `Arc<CancelGate>` it
+                    // holds) is forgotten: never released nor reassigned, at most one per global capacity (≤ cap); the `JoinHandle`
+                    // is detached (the thread is no longer observed). This is not a resolution of responsibility: the debt is counted.
                     forget_debt(p);
                 }
             }
-            // Aucun thread n'existe : restitution immédiate et unique, aucune mutation métier.
+            // No thread exists: immediate and single release, no business mutation.
             Err(_) => {
                 drop(slot);
                 if let Some((_, done)) = cell.lock().unwrap().take() {
@@ -2486,8 +2486,8 @@ impl Engine {
         }
     }
 
-    /// Attente de réservation hors des threads du moteur, sous une capacité réservée avant la création du thread (D444).
-    /// `done` est appelé une seule fois ; sans capacité, l'attente est refusée (`Overloaded`, non exécutée).
+    /// Reservation wait outside the engine threads, under a capacity reserved before thread creation (D444).
+    /// `done` is called only once; without capacity, the wait is refused (`Overloaded`, not executed).
     pub(crate) fn spawn_claim_wait(
         self: &Arc<Self>,
         channel_id: u16,
@@ -2500,12 +2500,12 @@ impl Engine {
         self.spawn_wait(&conn, move |e| e.claim_gated(channel_id, lease_ms, wait_ms, Some(gate)), done);
     }
 
-    /// Attend qu'un job soit disponible sur le canal, sans le réserver.
+    /// Waits for a job to be available on the channel, without reserving it.
     pub fn wait_for_job(&self, channel_id: u16, timeout_ms: u32) -> Result<bool> {
         self.wait_for_job_gated(channel_id, timeout_ms, None)
     }
 
-    /// Lecture pure : l'annulation de la porte de la connexion libère le thread temporaire sans effet métier à arbitrer.
+    /// Pure read: cancellation of the connection's gate frees the temporary thread with no business effect to arbitrate.
     pub(crate) fn wait_for_job_gated(&self, channel_id: u16, timeout_ms: u32, gate: Option<Arc<CancelGate>>) -> Result<bool> {
         let deadline = Instant::now() + Duration::from_millis(timeout_ms as u64);
         loop {
@@ -2532,7 +2532,7 @@ impl Engine {
         }
     }
 
-    /// Le shard propriétaire est encodé dans les 16 bits de poids fort du `reservation_id`.
+    /// The owning shard is encoded in the 16 high bits of the `reservation_id`.
     pub(crate) fn reservation_shard(&self, r: &Reservation) -> Result<usize> {
         let shard = (r.reservation_id >> 48) as usize;
         if shard < self.shards.len() {
@@ -2557,8 +2557,8 @@ impl Engine {
         }
     }
 
-    /// ACK groupés : une commande par shard concerné, résultats individuels dans l'ordre d'entrée.
-    /// Chaque groupe n'est libéré qu'une fois ses transitions durables (cf. `defer`).
+    /// Grouped ACKs: one command per concerned shard, individual results in input order.
+    /// Each group is only released once its transitions are durable (see `defer`).
     pub fn ack_many(&self, reservations: Vec<Reservation>) -> Vec<Option<EngineError>> {
         let (tx, rx) = std::sync::mpsc::channel();
         self.ack_many_async(reservations, move |results| {
@@ -2567,7 +2567,7 @@ impl Engine {
         rx.recv().unwrap_or_default()
     }
 
-    /// Variante sans attente : `done` reçoit les résultats (dans l'ordre d'entrée) une fois tous les groupes terminés.
+    /// Non-waiting variant: `done` receives the results (in input order) once all groups have finished.
     pub fn ack_many_async(
         &self,
         reservations: Vec<Reservation>,
@@ -2662,7 +2662,7 @@ impl Engine {
         self.call(s, |reply| Cmd::Extend(r, lease_ms, reply))
     }
 
-    /// Un seul shard : pas d'ambiguïté possible, chemin historique. Plusieurs shards : recherche exhaustive (D4).
+    /// A single shard: no possible ambiguity, historical path. Several shards: exhaustive search (D4).
     pub fn get(&self, job_id: u128) -> Result<JobView> {
         if self.shards.len() == 1 {
             return self.call(0, |r| Cmd::Get(job_id, r));
@@ -2670,9 +2670,9 @@ impl Engine {
         self.sweep(job_id).into_result().map(|(_, o)| o.view)
     }
 
-    /// Annulation : observation exhaustive, puis `CancelIf` sur le seul shard observé. Le jeton de naissance protège
-    /// l'identité locale contre disparition et recréation ; un homonyme apparu ailleurs après l'observation n'est pas
-    /// détectable sans coordination (R-C23-TOCTOU-1).
+    /// Cancellation: exhaustive observation, then `CancelIf` on the single observed shard. The birth token protects
+    /// the local identity against disappearance and recreation; a namesake appearing elsewhere after the observation is not
+    /// detectable without coordination (R-C23-TOCTOU-1).
     pub fn cancel(&self, job_id: u128) -> Result<()> {
         if self.shards.len() == 1 {
             return self.call(0, |r| Cmd::Cancel(job_id, r));
@@ -2681,7 +2681,7 @@ impl Engine {
         self.call(shard, |r| Cmd::CancelIf(obs, r))
     }
 
-    /// Validation : observation exhaustive (shard + jeton) puis annulation conditionnelle, séparées pour des barrières déterministes.
+    /// Validation: exhaustive observation (shard + token) then conditional cancellation, separated for deterministic barriers.
     #[doc(hidden)]
     pub fn observe_job(&self, job_id: u128) -> Result<(usize, Observation)> {
         if self.shards.len() == 1 {
@@ -2695,8 +2695,8 @@ impl Engine {
         self.call(shard, |r| Cmd::CancelIf(obs, r))
     }
 
-    /// Interroge tous les shards en parallèle (lecture seule), avec échéance globale : un shard mort ou muet donne une
-    /// recherche incomplète, jamais un blocage indéfini ni un faux NotFound.
+    /// Queries all shards in parallel (read-only), with a global deadline: a dead or mute shard yields an incomplete
+    /// search, never an indefinite block nor a false NotFound.
     fn sweep(&self, job_id: u128) -> Sweep {
         self.sweep_with(|r| Cmd::Observe(job_id, r))
     }
@@ -2738,8 +2738,8 @@ impl Engine {
         }
     }
 
-    /// Lecture Exact : périmètre `(channel, job_id)`, recherche exhaustive. Un job d'un autre channel n'est jamais retourné ;
-    /// une erreur technique ou une recherche incomplète n'est jamais convertie en `NotFound`.
+    /// Exact read: `(channel, job_id)` scope, exhaustive search. A job from another channel is never returned;
+    /// a technical error or an incomplete search is never converted into `NotFound`.
     pub fn get_ref(&self, channel: ChannelRef, job_id: u128) -> Result<JobViewRef> {
         self.check_ref(channel)?;
         if self.shards.len() == 1 {
@@ -2748,8 +2748,8 @@ impl Engine {
         self.sweep_with(|r| Cmd::ObserveRef(channel, job_id, r)).into_result().map(|(_, o)| o.view)
     }
 
-    /// Annulation Exact : observation dans le périmètre `(channel, job_id)` puis annulation conditionnelle dans le shard
-    /// propriétaire (jeton de naissance, incarnation et channel comparés dans le même tour du shard).
+    /// Exact cancellation: observation within the `(channel, job_id)` scope then conditional cancellation in the owning
+    /// shard (birth token, incarnation and channel compared in the same shard turn).
     pub fn cancel_ref(&self, channel: ChannelRef, job_id: u128) -> Result<()> {
         self.check_ref(channel)?;
         let (shard, obs) = if self.shards.len() == 1 {
@@ -2760,7 +2760,7 @@ impl Engine {
         self.call(shard, |r| Cmd::CancelIfRef(Box::new(obs), r))
     }
 
-    /// Statistiques d'un channel Exact : somme des shards, appelés séquentiellement (pas un instantané atomique).
+    /// Statistics of an Exact channel: sum over the shards, called sequentially (not an atomic snapshot).
     pub fn stats_ref(&self, channel: ChannelRef) -> Result<Stats> {
         self.check_ref(channel)?;
         let mut total = Stats::default();
@@ -2781,7 +2781,7 @@ impl Engine {
     fn generate_id(&self) -> u128 {
         let n = self.id_counter.fetch_add(1, Ordering::Relaxed) as u128;
         let t = now_ms() as u128;
-        // Mélange (splitmix64) pour éviter des identifiants séquentiels prévisibles.
+        // Mixing (splitmix64) to avoid predictable sequential identifiers.
         let mix = |mut x: u64| {
             x = x.wrapping_add(0x9E37_79B9_7F4A_7C15);
             x = (x ^ (x >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
@@ -2794,8 +2794,8 @@ impl Engine {
     }
 }
 
-/// Réponse perdue après admission de la commande (callback détruit sans envoi) : l'effet n'est ni établi ni exclu.
-/// `Internal`, jamais `ShuttingDown` : le SDK Rust lit tout code autre qu'`Internal` comme une preuve de non-réservation.
+/// Reply lost after admission of the command (callback destroyed without sending): the effect is neither established nor excluded.
+/// `Internal`, never `ShuttingDown`: the Rust SDK reads any code other than `Internal` as proof of non-reservation.
 fn response_lost() -> EngineError {
     EngineError::new(ErrorCode::Internal, "response lost after admission; outcome unknown (effect not proven)")
 }
@@ -2808,7 +2808,7 @@ static R1_PANICS: AtomicU64 = AtomicU64::new(0);
 static R1_DRAINED: AtomicU64 = AtomicU64::new(0);
 static R1_CALLBACK_PANICS: AtomicU64 = AtomicU64::new(0);
 
-/// Diagnostic : [réacteurs morts par panique, commandes drainées à la fermeture, callbacks en panic à la finalisation].
+/// Diagnostic: [reactors dead by panic, commands drained at shutdown, callbacks panicking at finalization].
 #[doc(hidden)]
 pub fn mailbox_close_counters() -> [u64; 3] {
     let l = Ordering::Relaxed;
@@ -2819,8 +2819,8 @@ pub(crate) fn shard_unavailable() -> EngineError {
     EngineError::not_executed(ErrorCode::ShuttingDown, "shard unavailable: its reactor terminated, command not executed")
 }
 
-/// Réponse différée jusqu'à ce que les enregistrements WAL de la fournée soient durables.
-/// Résultat d'un balayage asynchrone de réservation et nombre de réservations à effet non prouvé (charge conservée).
+/// Reply deferred until the WAL records of the batch are durable.
+/// Result of an asynchronous reservation sweep and number of reservations with unproven effect (charge kept).
 #[cfg(any(test, target_os = "linux"))]
 type ClaimManyDone = Box<dyn FnOnce(Result<Vec<ClaimedJob>>, usize) + Send>;
 type AckDone = Box<dyn FnOnce(Vec<Option<EngineError>>) + Send>;
@@ -2838,8 +2838,8 @@ struct ClaimManyArgs {
     gate: Option<Arc<CancelGate>>,
 }
 
-/// Priorité des erreurs d'un balayage de claim sans job obtenu : `ShuttingDown` > `Internal` > `Overloaded`.
-/// Une surcharge locale n'est jamais lue comme « aucun job » : le balayage la mémorise et continue.
+/// Error priority of a claim sweep that obtained no job: `ShuttingDown` > `Internal` > `Overloaded`.
+/// A local overload is never read as "no job": the sweep remembers it and continues.
 fn sweep_rank(e: &EngineError) -> u8 {
     match e.code {
         ErrorCode::Overloaded => 1,
@@ -2848,7 +2848,7 @@ fn sweep_rank(e: &EngineError) -> u8 {
     }
 }
 
-/// Refus de réservation parce que le prochain job ne tient pas dans la réponse : preuve d'absence d'effet.
+/// Reservation refusal because the next job does not fit in the reply: proof of absence of effect.
 fn claim_too_large() -> EngineError {
     EngineError::not_executed(ErrorCode::PayloadTooLarge, solid_engine_core::CLAIM_TOO_LARGE_MSG)
 }
@@ -2859,7 +2859,7 @@ fn is_claim_too_large(e: &EngineError) -> bool {
 
 static CLAIM_REFUSALS: AtomicU64 = AtomicU64::new(0);
 
-/// Diagnostic : journalise le 1er refus puis chaque puissance de deux (jamais par tentative).
+/// Diagnostic: logs the 1st refusal then every power of two (never per attempt).
 pub(crate) fn note_claim_refusal() {
     let n = CLAIM_REFUSALS.fetch_add(1, Ordering::Relaxed) + 1;
     if n.is_power_of_two() {
@@ -2867,7 +2867,7 @@ pub(crate) fn note_claim_refusal() {
     }
 }
 
-/// Nombre de réservations refusées faute de budget d'octets depuis le démarrage du processus.
+/// Number of reservations refused for lack of byte budget since process start.
 pub fn claim_refusals() -> u64 {
     CLAIM_REFUSALS.load(Ordering::Relaxed)
 }
@@ -2878,8 +2878,8 @@ fn claimed_cost_sum(jobs: &[ClaimedJob]) -> usize {
     })
 }
 
-/// Rang d'une erreur de balayage de réservation : une erreur à effet indéterminé n'est jamais masquée par une erreur
-/// prouvée (le SDK Rust lit tout code autre qu'`Internal` comme une preuve d'absence de réservation).
+/// Rank of a reservation sweep error: an indeterminate-effect error is never masked by a proven
+/// error (the Rust SDK reads any code other than `Internal` as proof of absence of reservation).
 fn claim_rank(e: &EngineError) -> u8 {
     if e.is_not_executed() { sweep_rank(e) } else { 4 }
 }
@@ -2890,7 +2890,7 @@ fn note_claim_error(slot: &mut Option<EngineError>, e: EngineError) {
     }
 }
 
-/// Comme `merge_terminal`, avec le rang des balayages de réservation.
+/// Like `merge_terminal`, with the rank of the reservation sweeps.
 fn merge_claim_terminal(first: Option<EngineError>, e: EngineError) -> EngineError {
     match first {
         Some(prev) if claim_rank(&prev) >= claim_rank(&e) => prev,
@@ -2898,7 +2898,7 @@ fn merge_claim_terminal(first: Option<EngineError>, e: EngineError) -> EngineErr
     }
 }
 
-/// Annulation acceptée avant réservation : preuve de non-exécution, jamais projetée au client (la connexion a disparu).
+/// Cancellation accepted before reservation: proof of non-execution, never projected to the client (the connection is gone).
 fn claim_cancelled() -> EngineError {
     EngineError::not_executed(ErrorCode::InvalidState, "claim cancelled before reservation")
 }
@@ -2907,15 +2907,15 @@ const GATE_CANCELLED: u64 = 1 << 63;
 const CANCEL_POLL: Duration = Duration::from_millis(100);
 static CANCEL_ACCEPTED: AtomicU64 = AtomicU64::new(0);
 
-/// Annulations acceptées (une par porte), pour l'observation des témoins.
+/// Accepted cancellations (one per gate), for observation by the witnesses.
 pub fn cancel_accepted_total() -> u64 {
     CANCEL_ACCEPTED.load(Ordering::SeqCst)
 }
 
-/// Arbitrage atomique annulation / réservation (C3, D441). Un seul mot : bit 63 = annulation demandée, bits bas =
-/// réservations en cours dans un tour de shard. `enter` (shard) et `cancel` (demandeur) sont ordonnés par ce mot :
-/// une réservation qui est entrée avant `cancel` précède l'annulation ; après `cancel`, `enter` échoue et aucune
-/// réservation n'a lieu. L'annulation n'est « acceptée » (compteur) que lorsque plus aucune réservation n'est en cours.
+/// Atomic cancellation / reservation arbitration (C3, D441). A single word: bit 63 = cancellation requested, low bits =
+/// reservations in progress within a shard turn. `enter` (shard) and `cancel` (requester) are ordered by this word:
+/// a reservation that entered before `cancel` precedes the cancellation; after `cancel`, `enter` fails and no
+/// reservation takes place. The cancellation is only "accepted" (counter) when no reservation is in progress anymore.
 #[derive(Default)]
 pub struct CancelGate(AtomicU64, AtomicUsize);
 
@@ -2928,7 +2928,7 @@ impl CancelGate {
         self.0.load(Ordering::SeqCst) & GATE_CANCELLED != 0
     }
 
-    /// Demande d'annulation, idempotente. Rend vrai si cet appel a fait basculer la porte.
+    /// Cancellation request, idempotent. Returns true if this call flipped the gate.
     pub fn cancel(&self) -> bool {
         let prev = self.0.fetch_or(GATE_CANCELLED, Ordering::SeqCst);
         if prev == 0 {
@@ -2943,22 +2943,22 @@ impl CancelGate {
             .is_ok()
     }
 
-    /// Réservations engagées (entrées, non sorties). Annulation publiée ≠ drainée (D455).
+    /// Engaged reservations (entered, not exited). Cancellation published ≠ drained (D455).
     pub fn engaged(&self) -> u64 {
         self.0.load(Ordering::SeqCst) & !GATE_CANCELLED
     }
 
-    /// Annulation publiée et plus aucune opération engagée.
+    /// Cancellation published and no operation engaged anymore.
     pub fn is_drained(&self) -> bool {
         self.0.load(Ordering::SeqCst) == GATE_CANCELLED
     }
 
-    /// Threads temporaires actuellement engagés pour la connexion propriétaire de cette porte (quota local, P4-c2 / D973).
+    /// Temporary threads currently engaged for the connection owning this gate (local quota, P4-c2 / D973).
     pub fn temp_threads(&self) -> usize {
         self.1.load(Ordering::SeqCst)
     }
 
-    /// Appelé exactement une fois par `enter` réussi (garantie par `EnterGuard`).
+    /// Called exactly once per successful `enter` (guaranteed by `EnterGuard`).
     fn exit(&self) {
         let prev = self.0.fetch_sub(1, Ordering::SeqCst);
         debug_assert!(prev & !GATE_CANCELLED != 0, "sortie sans entrée");
@@ -2968,7 +2968,7 @@ impl CancelGate {
     }
 }
 
-/// Sortie de porte garantie, y compris par déroulement après panique du travail engagé.
+/// Guaranteed gate exit, including by unwinding after a panic of the engaged work.
 struct EnterGuard<'a>(&'a CancelGate);
 
 impl Drop for EnterGuard<'_> {
@@ -2977,7 +2977,7 @@ impl Drop for EnterGuard<'_> {
     }
 }
 
-/// Annule la porte à la disparition de la connexion.
+/// Cancels the gate when the connection disappears.
 pub struct CancelOnDrop(pub Arc<CancelGate>);
 
 impl Drop for CancelOnDrop {
@@ -2986,24 +2986,24 @@ impl Drop for CancelOnDrop {
     }
 }
 
-/// Capacité agrégée des attentes bloquantes hors moteur (un thread par attente) : réservée avant le `spawn`.
+/// Aggregate capacity of blocking waits outside the engine (one thread per wait): reserved before `spawn`.
 pub(crate) const MAX_WAIT_THREADS: usize = 1024;
 static WAIT_THREADS: AtomicUsize = AtomicUsize::new(0);
 
 #[cfg(any(test, feature = "snapshot-fault-injection"))]
 thread_local! {
-    /// Local au thread appelant : n'affecte pas les tests parallèles.
+    /// Local to the calling thread: does not affect parallel tests.
     pub static FAIL_WAIT_SPAWN: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
-    /// D1029 : l'envoi du porteur au collecteur échoue (transfert impossible), pour le thread appelant.
+    /// D1029: sending the carrier to the collector fails (transfer impossible), for the calling thread.
     pub static FAIL_TRANSFER: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
-    /// D991 : (tentatives de `spawn`, tentatives faites alors que la connexion ne détenait aucune capacité locale), pour le thread appelant.
+    /// D991: (`spawn` attempts, attempts made while the connection held no local capacity), for the calling thread.
     pub static SPAWN_TRACE: (std::cell::Cell<u64>, std::cell::Cell<u64>) = const { (std::cell::Cell::new(0), std::cell::Cell::new(0)) };
 }
 
-/// D988 : retenue contrôlée, après la restitution de la capacité et avant la fin de la fermeture du thread.
+/// D988: controlled hold, after the capacity release and before the end of the thread's closing.
 #[cfg(any(test, feature = "snapshot-fault-injection"))]
 pub static TAIL_HOLD: AtomicBool = AtomicBool::new(false);
-/// Threads temporaires entrés dans leur fermeture et pas encore sortis (borne basse des threads OS vivants de cette famille).
+/// Temporary threads that entered their closing and have not yet exited (lower bound of live OS threads of this family).
 #[cfg(any(test, feature = "snapshot-fault-injection"))]
 pub static TEMP_ALIVE: AtomicUsize = AtomicUsize::new(0);
 
@@ -3028,7 +3028,7 @@ impl Drop for TailGuard {
     }
 }
 
-/// Capacités d'un thread temporaire et son `JoinHandle` : restitution unique, après `join` (P4-c2 / D1009). Non clonable.
+/// Capacities of a temporary thread and its `JoinHandle`: single release, after `join` (P4-c2 / D1009). Not cloneable.
 struct TermCarrier {
     handle: JoinHandle<()>,
     slot: TempSlot,
@@ -3036,7 +3036,7 @@ struct TermCarrier {
 
 enum ReaperMsg {
     Submit(TermCarrier),
-    /// Indice de fin de fermeture : n'est jamais une preuve de terminaison, seulement une raison de balayer plus tôt.
+    /// End-of-closing hint: never a proof of termination, only a reason to sweep earlier.
     Hint,
 }
 
@@ -3048,8 +3048,8 @@ impl Drop for ExitHint {
     }
 }
 
-/// Collecteur unique et permanent : jamais bloqué par un thread encore actif (`join` seulement après `is_finished`), jamais sur le
-/// chemin nominal des commandes. Sa file et sa liste sont bornées par les capacités engagées (≤ plafond global).
+/// Single permanent collector: never blocked by a still-active thread (`join` only after `is_finished`), never on the
+/// nominal command path. Its queue and list are bounded by the engaged capacities (≤ global cap).
 fn reaper() -> Option<std::sync::mpsc::Sender<ReaperMsg>> {
     static REAPER: std::sync::OnceLock<Option<std::sync::mpsc::Sender<ReaperMsg>>> = std::sync::OnceLock::new();
     REAPER
@@ -3060,13 +3060,13 @@ fn reaper() -> Option<std::sync::mpsc::Sender<ReaperMsg>> {
         .clone()
 }
 
-/// Dette de terminaison : porteurs dont la restitution ne sera jamais faite (collecteur mort ou transfert impossible).
-/// Bornée par le plafond global (chaque porteur détient une capacité globale) ; observable ; jamais remise à zéro.
+/// Termination debt: carriers whose release will never be made (dead collector or impossible transfer).
+/// Bounded by the global cap (each carrier holds a global capacity); observable; never reset.
 static TEMP_DEBT: AtomicUsize = AtomicUsize::new(0);
-/// Le collecteur s'est arrêté : plus aucune admission de thread temporaire (aucune nouvelle dette).
+/// The collector has stopped: no more temporary thread admission (no new debt).
 static REAPER_DEAD: AtomicBool = AtomicBool::new(false);
 
-/// Nombre de capacités globales définitivement conservées faute de terminaison observable (diagnostic de R-TJ-2).
+/// Number of global capacities permanently kept for lack of observable termination (R-TJ-2 diagnostic).
 pub fn temp_termination_debt() -> usize {
     TEMP_DEBT.load(Ordering::SeqCst)
 }
@@ -3074,11 +3074,11 @@ pub fn temp_termination_debt() -> usize {
 fn forget_debt(c: TermCarrier) {
     TEMP_DEBT.fetch_add(1, Ordering::SeqCst);
     std::mem::forget(c.slot);
-    // `c.handle` est détaché au `Drop`.
+    // `c.handle` is detached at `Drop`.
 }
 
-/// Porteurs détenus par le collecteur. Si le collecteur s'arrête (panique comprise), ils ne sont PAS restitués : leurs threads
-/// peuvent être vivants. Échec fermé : dette comptée, nouvelles admissions refusées.
+/// Carriers held by the collector. If the collector stops (panic included), they are NOT released: their threads
+/// may be alive. Fail closed: debt counted, new admissions refused.
 struct LiveSet(Vec<TermCarrier>);
 
 impl Drop for LiveSet {
@@ -3100,7 +3100,7 @@ fn reaper_loop(rx: std::sync::mpsc::Receiver<ReaperMsg>) {
                 Err(_) => return,
             }
         } else {
-            // Un indice sans thread encore balayé : la fin du thread est imminente ; sinon balayage de sûreté.
+            // A hint without a thread yet swept: the thread's end is imminent; otherwise safety sweep.
             let wait = if hints > reaped { Duration::from_millis(1) } else { Duration::from_millis(100) };
             match rx.recv_timeout(wait) {
                 Ok(m) => Some(m),
@@ -3122,7 +3122,7 @@ fn reaper_loop(rx: std::sync::mpsc::Receiver<ReaperMsg>) {
         while i < live.0.len() {
             if live.0[i].handle.is_finished() {
                 let TermCarrier { handle, slot } = live.0.swap_remove(i);
-                // `join` : preuve de terminaison du thread (panique comprise) ; la capacité n'est restituée qu'ensuite.
+                // `join`: proof of thread termination (panic included); the capacity is only released afterwards.
                 let _ = handle.join();
                 #[cfg(feature = "snapshot-fault-injection")]
                 fault::TEMP_JOINED.fetch_add(1, Ordering::SeqCst);
@@ -3135,13 +3135,13 @@ fn reaper_loop(rx: std::sync::mpsc::Receiver<ReaperMsg>) {
     }
 }
 
-/// D1013 : retenue contrôlée dans les destructeurs de variables locales au thread, donc APRÈS la fin de la fermeture
-/// (`is_finished` vrai) et avant la sortie effective du thread.
+/// D1013: controlled hold in the destructors of thread-local variables, hence AFTER the end of the closing
+/// (`is_finished` true) and before the thread's actual exit.
 #[cfg(any(test, feature = "snapshot-fault-injection"))]
 pub static TLS_HOLD: AtomicBool = AtomicBool::new(false);
 #[cfg(any(test, feature = "snapshot-fault-injection"))]
 pub static TLS_ALIVE: AtomicUsize = AtomicUsize::new(0);
-/// D1026 : retient un seul thread (le prochain armé) dans ses destructeurs TLS : 1 = demandé, 2 = retenu, 3 = libéré.
+/// D1026: holds a single thread (the next armed one) in its TLS destructors: 1 = requested, 2 = held, 3 = released.
 #[cfg(any(test, feature = "snapshot-fault-injection"))]
 pub static TLS_ONE: AtomicUsize = AtomicUsize::new(0);
 
@@ -3178,7 +3178,7 @@ pub fn wait_threads_in_use() -> usize {
     WAIT_THREADS.load(Ordering::SeqCst)
 }
 
-/// Quota local de threads temporaires par connexion (P4-c2 / D973) : 32, soit 1/32 du plafond global.
+/// Local quota of temporary threads per connection (P4-c2 / D973): 32, i.e. 1/32 of the global cap.
 pub(crate) const MAX_CONN_WAIT_THREADS: usize = 32;
 
 fn wait_limit() -> usize {
@@ -3203,7 +3203,7 @@ fn conn_wait_limit() -> usize {
     MAX_CONN_WAIT_THREADS
 }
 
-/// Capacité locale d'un thread temporaire, restituée au `Drop` (RAII, non clonable).
+/// Local capacity of a temporary thread, released on `Drop` (RAII, not cloneable).
 struct ConnSlot(Arc<CancelGate>);
 
 impl ConnSlot {
@@ -3220,8 +3220,8 @@ impl Drop for ConnSlot {
     }
 }
 
-/// Admission d'un thread temporaire : quota local de la connexion, puis plafond global. Aucune attente ; en cas de refus,
-/// la capacité locale déjà prise est restituée par `Drop`. Une seule acquisition par obligation.
+/// Admission of a temporary thread: connection's local quota, then global cap. No waiting; on refusal,
+/// the local capacity already taken is released by `Drop`. A single acquisition per obligation.
 pub(crate) struct TempSlot {
     _local: ConnSlot,
     _global: WaitSlot,
@@ -3271,8 +3271,8 @@ impl Drop for WaitSlot {
     }
 }
 
-/// Imputation d'un balayage de réservation (D383) : la charge potentielle d'une obligation à effet indéterminé reste
-/// imputée, en nombre de réservations et en octets, et n'est jamais réattribuée à un autre shard sans preuve.
+/// Charging of a reservation sweep (D383): the potential charge of an indeterminate-effect obligation remains
+/// charged, in number of reservations and in bytes, and is never reassigned to another shard without proof.
 #[derive(Clone, Copy, Default)]
 struct Held {
     count: usize,
@@ -3292,7 +3292,7 @@ fn note_sweep_error(slot: &mut Option<EngineError>, e: EngineError) {
     }
 }
 
-/// Erreur rendue quand `e` interrompt le balayage : la plus prioritaire, la première à rang égal.
+/// Error returned when `e` interrupts the sweep: the highest priority one, the first at equal rank.
 fn merge_terminal(first: Option<EngineError>, e: EngineError) -> EngineError {
     match first {
         Some(prev) if sweep_rank(&prev) >= sweep_rank(&e) => prev,
@@ -3302,10 +3302,10 @@ fn merge_terminal(first: Option<EngineError>, e: EngineError) -> EngineError {
 
 pub(crate) type Pending = Vec<Box<dyn FnOnce(Option<&EngineError>) + Send>>;
 
-/// Nombre maximal de commandes traitées avant un flush : borne la latence du group commit.
+/// Maximum number of commands processed before a flush: bounds the group commit latency.
 const MAX_BATCH: usize = 256;
-/// Plafond de l'attente active : une configuration aberrante ne doit pas saturer un cœur.
-/// Expérimental : une connexion commence ses claims par le shard de son dernier push.
+/// Cap on busy-waiting: an aberrant configuration must not saturate a core.
+/// Experimental: a connection starts its claims with the shard of its last push.
 pub(crate) fn claim_affinity() -> bool {
     static V: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *V.get_or_init(|| std::env::var("SOLID_ENGINE_CLAIM_AFFINITY").map_or(true, |v| v != "0"))
@@ -3313,7 +3313,7 @@ pub(crate) fn claim_affinity() -> bool {
 
 pub(crate) const MAX_SPIN_US: u64 = 100;
 
-/// Lit une durée de spin (µs) : valeur invalide → défaut, au-delà du plafond → plafond, avec avertissement.
+/// Reads a spin duration (µs): invalid value → default, above the cap → cap, with a warning.
 pub(crate) fn parse_spin_us(name: &str, raw: Option<&str>, default_us: u64) -> u64 {
     match raw {
         None => default_us,
@@ -3335,7 +3335,7 @@ fn env_spin_us(name: &str) -> u64 {
     parse_spin_us(name, std::env::var(name).ok().as_deref(), 0)
 }
 
-/// Durée d'attente active d'un shard avant de dormir (lue une seule fois).
+/// Busy-wait duration of a shard before sleeping (read only once).
 fn shard_spin_us() -> u64 {
     static V: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
     *V.get_or_init(|| {
@@ -3347,8 +3347,8 @@ fn shard_spin_us() -> u64 {
     })
 }
 
-/// Idem pour l'écrivain de réponses d'une connexion.
-/// Expérimental : attente maximale (µs) d'une trame supplémentaire avant d'écrire sur le réseau.
+/// Same for a connection's reply writer.
+/// Experimental: maximum wait (µs) for an additional frame before writing to the network.
 pub(crate) fn writer_linger_us() -> u64 {
     static V: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
     *V.get_or_init(|| env_spin_us("SOLID_ENGINE_WRITER_LINGER_US"))
@@ -3363,7 +3363,7 @@ static SPIN_ATTEMPTS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU6
 static SPIN_HITS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 static SPIN_SKIPPED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
-/// (tentatives de spin, spins ayant trouvé du travail, spins évités par la porte adaptative).
+/// (spin attempts, spins that found work, spins avoided by the adaptive gate).
 pub fn spin_stats() -> (u64, u64, u64) {
     use std::sync::atomic::Ordering::Relaxed;
     (
@@ -3373,7 +3373,7 @@ pub fn spin_stats() -> (u64, u64, u64) {
     )
 }
 
-/// Exposant maximal du recul (0 = spin fixe, 2 = jusqu'à 3 attentes sautées, 6 = 63).
+/// Maximum backoff exponent (0 = fixed spin, 2 = up to 3 skipped waits, 6 = 63).
 fn spin_backoff_cap() -> u32 {
     static V: std::sync::OnceLock<u32> = std::sync::OnceLock::new();
     *V.get_or_init(|| match std::env::var("SOLID_ENGINE_SPIN_BACKOFF") {
@@ -3389,8 +3389,8 @@ fn spin_backoff_cap() -> u32 {
     })
 }
 
-/// Spin adaptatif : après un échec (le message n'est pas arrivé pendant le spin), on saute les
-/// spins suivants avec un recul exponentiel plafonné ; un succès réarme le spin.
+/// Adaptive spin: after a failure (the message did not arrive during the spin), the following
+/// spins are skipped with a capped exponential backoff; a success rearms the spin.
 #[derive(Default)]
 pub(crate) struct SpinGate {
     skip: u32,
@@ -3398,7 +3398,7 @@ pub(crate) struct SpinGate {
 }
 
 impl SpinGate {
-    /// Budget de spin (µs) pour la prochaine attente ; 0 = dormir directement.
+    /// Spin budget (µs) for the next wait; 0 = sleep directly.
     pub(crate) fn budget(&mut self, base_us: u64) -> u64 {
         use std::sync::atomic::Ordering::Relaxed;
         if base_us == 0 {
@@ -3447,9 +3447,9 @@ fn reply_read<T>(tx: Reply<T>, failed: &Option<EngineError>, result: impl FnOnce
     });
 }
 
-/// C-2.3 : responsabilité exclusive (non clonable) des callbacks d'un lot `Commit`, de la création à la finalisation.
-/// Détruite sans `finish`, elle ne rappelle AUCUN callback (Drop sous unwind) : elle transfère le lot, en un
-/// `push` sous verrou court, vers `Orphans`, vidé par le finaliseur du writer hors unwind et hors verrou.
+/// C-2.3: exclusive responsibility (not cloneable) for the callbacks of a `Commit` batch, from creation to finalization.
+/// Destroyed without `finish`, it calls NO callback back (Drop under unwind): it transfers the batch, in a single
+/// `push` under a short lock, to `Orphans`, drained by the writer's finalizer outside unwind and outside any lock.
 #[derive(Default)]
 pub(crate) struct Orphans(Mutex<Vec<(Pending, bool)>>);
 
@@ -3457,8 +3457,8 @@ impl Orphans {
     fn lock(&self) -> std::sync::MutexGuard<'_, Vec<(Pending, bool)>> {
         self.0.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
     }
-    /// Prend toutes les responsabilités transférées. Aucune fermeture : un transfert ultérieur reste dans la file
-    /// jusqu'au prochain vidage (finaliseur du writer, puis `WalWriter::finish` après `join`, hors unwind).
+    /// Takes all transferred responsibilities. No closing: a later transfer stays in the queue
+    /// until the next drain (writer finalizer, then `WalWriter::finish` after `join`, outside unwind).
     fn take_all(&self) -> Vec<(Pending, bool)> {
         std::mem::take(&mut *self.lock())
     }
@@ -3469,7 +3469,7 @@ impl Orphans {
 }
 
 impl Drop for Orphans {
-    /// Oracle : une responsabilité encore présente à la destruction de la file n'a plus de propriétaire (jamais attendu).
+    /// Oracle: a responsibility still present when the queue is destroyed no longer has an owner (never expected).
     fn drop(&mut self) {
         let n: usize = self.lock().iter().map(|(p, _)| p.len()).sum();
         if n > 0 {
@@ -3487,7 +3487,7 @@ pub(crate) struct Responsible {
 }
 
 thread_local! {
-    /// Vrai pendant `Responsible::drop` : un callback exécuté ici est une violation (oracle `CALLBACK_FROM_DROP`).
+    /// True during `Responsible::drop`: a callback executed here is a violation (`CALLBACK_FROM_DROP` oracle).
     static IN_RESPONSIBLE_DROP: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 }
 
@@ -3501,7 +3501,7 @@ impl Responsible {
             t_new: Instant::now(),
         }
     }
-    /// À n'appeler qu'après un sync réussi couvrant le lot (preuve de durabilité acquise).
+    /// To be called only after a successful sync covering the batch (durability proof acquired).
     fn mark_durable(&mut self) {
         self.durable = true;
     }
@@ -3511,7 +3511,7 @@ impl Responsible {
 }
 
 impl Drop for Responsible {
-    /// Transfert pur : un `push` sous verrou court vers `Orphans`. Aucun callback, jamais (ni sous unwind, ni hors unwind).
+    /// Pure transfer: a `push` under a short lock to `Orphans`. No callback, ever (neither under unwind nor outside unwind).
     fn drop(&mut self) {
         if !self.items.is_empty() {
             let items = std::mem::take(&mut self.items);
@@ -3522,17 +3522,17 @@ impl Drop for Responsible {
     }
 }
 
-/// Oracles AN-C-WD-01 : doivent rester à zéro.
+/// Oracles AN-C-WD-01: must stay at zero.
 pub static CALLBACK_FROM_DROP: AtomicU64 = AtomicU64::new(0);
 pub static CALLBACK_WHILE_PANICKING: AtomicU64 = AtomicU64::new(0);
 pub static ORPHANS_LOST: AtomicU64 = AtomicU64::new(0);
 
 pub static WRITER_CALLBACK_PANICS: AtomicU64 = AtomicU64::new(0);
 pub static WRITER_ORPHANS_FINALIZED: AtomicU64 = AtomicU64::new(0);
-/// Callbacks finalisés par `WalWriter::finish` après `join` (transferts tardifs), hors unwind et hors `Drop`.
+/// Callbacks finalized by `WalWriter::finish` after `join` (late transfers), outside unwind and outside `Drop`.
 pub static WRITER_LATE_ORPHANS: AtomicU64 = AtomicU64::new(0);
 
-/// Appelle un callback en isolant sa panique : les callbacks restants du lot ne sont jamais perdus.
+/// Calls a callback while isolating its panic: the remaining callbacks of the batch are never lost.
 fn call_isolated(p: Box<dyn FnOnce(Option<&EngineError>) + Send>, f: Option<&EngineError>) {
     if IN_RESPONSIBLE_DROP.with(|c| c.get()) {
         CALLBACK_FROM_DROP.fetch_add(1, Ordering::SeqCst);
@@ -3542,12 +3542,12 @@ fn call_isolated(p: Box<dyn FnOnce(Option<&EngineError>) + Send>, f: Option<&Eng
     }
     if let Err(payload) = std::panic::catch_unwind(std::panic::AssertUnwindSafe(move || p(f))) {
         WRITER_CALLBACK_PANICS.fetch_add(1, Ordering::Relaxed);
-        // Le Drop de la charge utile peut lui-même paniquer : il ne doit pas s'échapper (callbacks restants du lot).
+        // The Drop of the payload may itself panic: it must not escape (remaining callbacks of the batch).
         let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(move || drop(payload)));
     }
 }
 
-/// Libère les callbacks d'un lot (dans l'ordre), chacun isolé. Aucun verrou n'est tenu pendant les appels.
+/// Releases the callbacks of a batch (in order), each isolated. No lock is held during the calls.
 fn finalize_batch(batch: Vec<Responsible>, failure: Option<&EngineError>) {
     for r in batch {
         let (items, _) = r.finish();
@@ -3559,20 +3559,20 @@ fn finalize_batch(batch: Vec<Responsible>, failure: Option<&EngineError>) {
 
 enum WalMsg {
     Append(Vec<solid_engine_core::record::Record>, Option<solid_engine_core::capacity::Credit>),
-    /// `strict` : les réponses sont libérées par le writer une fois la fournée durable.
+    /// `strict`: replies are released by the writer once the batch is durable.
     Commit(Vec<solid_engine_core::record::Record>, Responsible, Option<solid_engine_core::capacity::Credit>),
-    /// État encodé par le shard après l'envoi de tous les enregistrements qui le précèdent : la file étant
-    /// FIFO, le writer le rattache à la séquence exacte de l'état sans que le shard attende l'I/O.
+    /// State encoded by the shard after sending all the records that precede it: the queue being
+    /// FIFO, the writer attaches it to the exact sequence of the state without the shard waiting for I/O.
     Snapshot(Vec<u8>, Option<PressureTicket>),
-    /// camp35-E : fin de publication d'un snapshot par le worker (résultat, état rendu au writer).
+    /// camp35-E: end of a snapshot publication by the worker (result, state handed back to the writer).
     SnapDone(std::io::Result<()>, Vec<u8>, Option<PressureTicket>),
-    /// C1b-B : `sync_dir` explicite demandé sous pression de capacité ; la garde appartient à ce message.
+    /// C1b-B: explicit `sync_dir` requested under capacity pressure; the guard belongs to this message.
     DirSync(solid_engine_core::capacity::SyncGuard),
 }
 
-/// camp35-E EXPERIMENTAL (SOLID_ENGINE_SNAPSHOT_WORKER=1, désactivé par défaut) : la publication du snapshot
-/// (fichier tmp, sync_all, rename, sync du répertoire) est exécutée par un worker par shard ; le writer garde la
-/// frontière WAL, la rotation et le nettoyage des segments, et continue à écrire les Append entre-temps.
+/// camp35-E EXPERIMENTAL (SOLID_ENGINE_SNAPSHOT_WORKER=1, disabled by default): snapshot publication
+/// (tmp file, sync_all, rename, directory sync) is performed by one worker per shard; the writer keeps the WAL
+/// frontier, rotation and segment cleanup, and keeps writing Appends in the meantime.
 fn snapshot_worker_enabled() -> bool {
     static V: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *V.get_or_init(|| std::env::var("SOLID_ENGINE_SNAPSHOT_WORKER").is_ok_and(|v| v == "1"))
@@ -3585,19 +3585,19 @@ struct SnapWork {
     ticket: Option<PressureTicket>,
 }
 
-/// Droit unique de finaliser un cycle de snapshot sous pression. Ni `Clone` ni `Copy` : il est déplacé (shard, message,
-/// writer, job du worker) et ne peut être finalisé que par son détenteur. `finish`/`cancel` le consomment ; un `Drop`
-/// restant signale une destruction anormale (panique, canal fermé) : l'échec est publié (`terminal`) avant la libération
-/// du jeton. Le détenteur est toujours le dernier acteur capable d'agir sur les fichiers de ce cycle ; une I/O figée
-/// garde donc le jeton. Atomiques seulement : aucun verrou, pas de panique secondaire pendant un unwind.
+/// Sole right to finalize a snapshot cycle under pressure. Neither `Clone` nor `Copy`: it is moved (shard, message,
+/// writer, worker job) and can only be finalized by its holder. `finish`/`cancel` consume it; a remaining `Drop`
+/// signals an abnormal destruction (panic, closed channel): the failure is published (`terminal`) before the token
+/// is released. The holder is always the last actor able to act on the files of this cycle; a frozen I/O
+/// therefore keeps the token. Atomics only: no lock, no secondary panic during an unwind.
 ///
-/// Sémantique (état de départ requis : cycle `InFlight` d'identifiant `id` ; sinon l'appel est sans effet, idempotent) :
-/// - `finish(true)`  : `InFlight→Cooldown`, `p_completed += 1`, jeton global libéré ; jamais `terminal`.
-/// - `finish(false)` : idem avec `p_failed += 1` ; ne rend PAS le shard terminal (le détenteur s'en charge via `fail`).
-/// - `cancel()`      : `finish(false)` pour un abandon bénin sans effet disque ; ne publie rien sur l'état de stockage
-///   du shard (`failed`/`terminal` restent ceux du détenteur) : il ne peut donc pas masquer un échec de stockage.
-/// - `drop`          : `mark_terminal` PUIS `finish(false)` (leçon C1-2 : sinon un autre shard pourrait acquérir le jeton
-///   et choisir ce shard mort comme donneur). `mark_terminal` n'abandonne qu'un cycle `Wanted` : jamais un `InFlight`.
+/// Semantics (required start state: `InFlight` cycle with identifier `id`; otherwise the call has no effect, idempotent):
+/// - `finish(true)`  : `InFlight→Cooldown`, `p_completed += 1`, global token released; never `terminal`.
+/// - `finish(false)` : same with `p_failed += 1`; does NOT make the shard terminal (the holder does so via `fail`).
+/// - `cancel()`      : `finish(false)` for a benign abandonment with no disk effect; publishes nothing on the storage state
+///   of the shard (`failed`/`terminal` remain the holder's): it therefore cannot mask a storage failure.
+/// - `drop`          : `mark_terminal` THEN `finish(false)` (lesson C1-2: otherwise another shard could acquire the token
+///   and pick this dead shard as donor). `mark_terminal` only abandons a `Wanted` cycle: never an `InFlight` one.
 struct PressureTicket {
     id: Option<u64>,
     pressure: Arc<solid_engine_core::capacity::ShardPressure>,
@@ -3619,7 +3619,7 @@ impl PressureTicket {
         }
     }
 
-    /// Abandon bénin d'un cycle dont aucune opération disque n'a démarré (pas de `terminal`).
+    /// Benign abandonment of a cycle for which no disk operation has started (no `terminal`).
     fn cancel(self) {
         self.finish(false);
     }
@@ -3634,7 +3634,7 @@ impl Drop for PressureTicket {
     }
 }
 
-/// Libère les compteurs d'un snapshot terminé, abandonné ou en échec (mêmes effets que le chemin synchrone).
+/// Releases the counters of a completed, abandoned or failed snapshot (same effects as the synchronous path).
 fn snapshot_release(shard_id: usize, state: Vec<u8>, flag: Option<&std::sync::atomic::AtomicBool>) {
     SNAP_LIVE_CAP.fetch_sub(state.capacity(), std::sync::atomic::Ordering::Relaxed);
     drop(state);
@@ -3646,11 +3646,11 @@ fn snapshot_release(shard_id: usize, state: Vec<u8>, flag: Option<&std::sync::at
     }
 }
 
-/// Tests : snapshots envoyés au writer et non terminés (tous shards), et maximum observé.
+/// Tests: snapshots sent to the writer and not finished (all shards), and observed maximum.
 #[doc(hidden)]
 pub static SNAPSHOTS_IN_FLIGHT: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
 #[doc(hidden)]
-/// Diagnostic mémoire (camp33) : octets encodés / capacités des buffers de snapshot, en vol et au maximum.
+/// Memory diagnostic (camp33): encoded bytes / capacities of the snapshot buffers, in flight and at maximum.
 pub static SNAP_LEN_MAX: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
 pub static SNAP_CAP_MAX: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
 pub static SNAP_LIVE_CAP: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
@@ -3661,9 +3661,9 @@ pub static SNAP_LEN_SUM: std::sync::atomic::AtomicUsize = std::sync::atomic::Ato
 pub static SNAP_COUNT: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
 pub static SNAPSHOTS_IN_FLIGHT_MAX: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
 
-/// Limite globale expérimentale (`SOLID_ENGINE_SNAPSHOT_MAX_CONCURRENT`, 0 = illimité, défaut) de snapshots
-/// simultanés (encodage, file du writer et écriture) pour les shards qui passent par le writer.
-/// Un shard qui n'obtient pas de place reporte son snapshot au prochain lot, sans jamais attendre.
+/// Experimental global limit (`SOLID_ENGINE_SNAPSHOT_MAX_CONCURRENT`, 0 = unlimited, default) on simultaneous
+/// snapshots (encoding, writer queue and write) for shards going through the writer.
+/// A shard that gets no slot postpones its snapshot to the next batch, never waiting.
 fn snapshot_gate_limit() -> usize {
     static L: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
     *L.get_or_init(|| std::env::var("SOLID_ENGINE_SNAPSHOT_MAX_CONCURRENT").ok().and_then(|v| v.parse().ok()).unwrap_or(0))
@@ -3673,8 +3673,8 @@ pub static SNAP_GATE_DEFERRED: std::sync::atomic::AtomicUsize = std::sync::atomi
 pub static SNAP_BACKLOG_MAX: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 pub static SNAP_ENCODING_MAX: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
 pub static SNAP_ENCODING: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
-/// Compteurs par shard, alloués à la demande pour le nombre réel de shards (aucune limite fixe) et regroupés par
-/// producteur pour éviter le faux partage : le thread du shard écrit `prod`, le writer WAL écrit `cons`.
+/// Per-shard counters, allocated on demand for the real number of shards (no fixed limit) and grouped by
+/// producer to avoid false sharing: the shard thread writes `prod`, the WAL writer writes `cons`.
 #[derive(Default)]
 #[repr(align(64))]
 struct ProdCtr {
@@ -3703,10 +3703,10 @@ struct ShardCtr {
     snap: SnapCtr,
 }
 static SHARD_CTR: solid_engine_core::PerShard<ShardCtr> = solid_engine_core::PerShard::new();
-/// Plus grand nombre de shards dont un writer WAL a démarré dans ce processus (bornes des affichages de diagnostic).
+/// Largest number of shards whose WAL writer has started in this process (bounds of diagnostic displays).
 static WAL_SHARDS_SEEN: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
 
-/// Vue indexée par shard d'un champ de `ShardCtr` : `LAG_SENT[shard]` reste valable pour tout `shard < 65 536`.
+/// Per-shard indexed view of a `ShardCtr` field: `LAG_SENT[shard]` stays valid for any `shard < 65 536`.
 macro_rules! shard_field {
     ($name:ident, $ty:ident, $t:ty, $($f:ident).+) => {
         pub struct $ty;
@@ -3741,35 +3741,35 @@ fn snapshot_gate_release() {
     }
 }
 
-/// Modes `balanced` et `strict` : un thread unique possède le WAL (encodage, écriture, fsync).
-/// En `balanced` le shard répond sans attendre le disque ; en `strict` les réponses sont
-/// transmises au writer, qui les libère après un fsync commun à toutes les soumissions en attente.
-/// Le shard n'attend jamais le disque, et l'écriture et le fsync concurrents ne le ralentissent plus.
-/// Une erreur d'I/O est publiée dans `error` et fait passer le shard en échec.
-// EXPERIMENTAL (camp28) : retard du writer par shard, lu à 10 Hz si SOLID_ENGINE_WAL_LAG est défini.
-/// Plafond par défaut, par shard, des octets WAL envoyés au writer et pas encore écrits (0 = illimité).
+/// `balanced` and `strict` modes: a single thread owns the WAL (encoding, writing, fsync).
+/// In `balanced` the shard replies without waiting for the disk; in `strict` the replies are
+/// handed to the writer, which releases them after an fsync common to all pending submissions.
+/// The shard never waits for the disk, and concurrent writing and fsync no longer slow it down.
+/// An I/O error is published in `error` and puts the shard in failure.
+// EXPERIMENTAL (camp28): per-shard writer lag, read at 10 Hz if SOLID_ENGINE_WAL_LAG is defined.
+/// Default per-shard cap on WAL bytes sent to the writer and not yet written (0 = unlimited).
 pub const DEFAULT_MAX_PENDING_WAL_BYTES: u64 = 67_108_864;
 
-/// Octets WAL envoyés au writer du shard et pas encore écrits (ne décroît pas si l'écriture échoue).
+/// WAL bytes sent to the shard's writer and not yet written (does not decrease if the write fails).
 pub fn pending_wal_bytes(shard: usize) -> u64 {
     let l = std::sync::atomic::Ordering::Relaxed;
     SHARD_CTR.peek(shard).map_or(0, |c| {
         c.prod.bytes_sent.load(l).saturating_sub(c.cons.bytes_written.load(l))
     })
 }
-/// Maximum observé de (octets envoyés non écrits + fournée en cours d'envoi) et taille maximale d'une fournée.
+/// Observed maximum of (bytes sent not written + batch being sent) and maximum batch size.
 pub static BYTES_PEND_MAX: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 pub static BYTES_BATCH_MAX: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 pub static BP_WAIT_US: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
-/// Diagnostic du writer (camp35, feature `wal-diagnostics`). Sans la feature, les fonctions ci-dessous sont des
-/// no-op en ligne : le chemin du writer ne porte ni compteurs, ni journal, ni thread d'échantillonnage.
+/// Writer diagnostics (camp35, feature `wal-diagnostics`). Without the feature, the functions below are inline
+/// no-ops: the writer path carries neither counters, nor log, nor sampling thread.
 #[cfg(feature = "wal-diagnostics")]
 mod diag {
     use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
     use std::time::Instant;
 
-    /// Compteurs de snapshots [demandés, fusionnés, démarrés, réussis, échoués], tous shards.
+    /// Snapshot counters [requested, merged, started, succeeded, failed], all shards.
     pub static SNAP_CNT: [AtomicU64; 5] = [const { AtomicU64::new(0) }; 5];
     pub fn snap_cnt(i: usize) {
         SNAP_CNT[i].fetch_add(1, Relaxed);
@@ -3780,7 +3780,7 @@ mod diag {
     #[derive(Default)]
     pub struct DiagRow([AtomicU64; DIAG_FIELDS]);
     static DIAG_ROWS: solid_engine_core::PerShard<DiagRow> = solid_engine_core::PerShard::new();
-    /// `DIAG[shard]` : champs du writer du shard, alloués à la demande (aucune limite fixe de shards).
+    /// `DIAG[shard]`: the shard's writer fields, allocated on demand (no fixed shard limit).
     pub struct DIAG;
     impl std::ops::Index<usize> for DIAG {
         type Output = [AtomicU64; DIAG_FIELDS];
@@ -3790,8 +3790,8 @@ mod diag {
         }
     }
 
-    /// camp35-D : journal d'événements du writer (shard, genre 0=append 1=sync 2=snapshot, début µs, durée µs).
-    /// Les appends < 100 µs ne sont pas journalisés (ils sont comptés dans l'histogramme `DIAG_H`).
+    /// camp35-D: writer event log (shard, kind 0=append 1=sync 2=snapshot, start µs, duration µs).
+    /// Appends < 100 µs are not logged (they are counted in the `DIAG_H` histogram).
     pub static DIAG_EV: std::sync::Mutex<Vec<(u8, u8, u64, u64)>> = std::sync::Mutex::new(Vec::new());
     pub static DIAG_H: [[AtomicU64; 24]; 4] = [const { [const { AtomicU64::new(0) }; 24] }; 4];
 
@@ -3885,7 +3885,7 @@ fn start_lag_printer(shards: usize) {
 
 #[cfg(feature = "wal-diagnostics")]
 fn start_diag_sampler(shards: usize) {
-    // Retard échantillonné à 1 kHz : "wal_pend t_us shard:unwritten,unsynced ..." (écrit 10 fois par seconde).
+    // Lag sampled at 1 kHz: "wal_pend t_us shard:unwritten,unsynced ..." (written 10 times per second).
     std::thread::spawn(move || {
         let mut buf = String::new();
         let mut last = Instant::now();
@@ -3937,9 +3937,9 @@ fn print_diag_counters(shards: usize, t0: Instant) {
     eprintln!("{d}");
 }
 
-/// D1643 : compteurs locaux bornés du chemin WAL (aucune allocation par événement, aucun registre global dynamique).
-/// Côté shard : atomiques par shard ; côté writer : état local au thread, publié (écriture unique, tampon de pile) dans
-/// `SOLID_ENGINE_WAL_STATS_FILE.<shard>` toutes les 8 groupes et avant de s'endormir (au plus 7 groupes non publiés à l'arrêt).
+/// D1643: bounded local counters of the WAL path (no allocation per event, no dynamic global registry).
+/// Shard side: per-shard atomics; writer side: thread-local state, published (single write, stack buffer) to
+/// `SOLID_ENGINE_WAL_STATS_FILE.<shard>` every 8 groups and before going to sleep (at most 7 unpublished groups at shutdown).
 #[cfg(feature = "wal-perf-stats")]
 pub(crate) mod wps {
     use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
@@ -4019,7 +4019,7 @@ pub(crate) mod wps {
                 _ => 7,
             }
         }
-        /// Publie l'état : tampon de pile, un seul `write_at` (le fichier est réécrit, borné).
+        /// Publishes the state: stack buffer, a single `write_at` (the file is rewritten, bounded).
         pub fn dump(&self, shard: usize, f: &std::fs::File) {
             use std::io::Write;
             use std::os::unix::fs::FileExt;
@@ -4047,16 +4047,16 @@ pub(crate) struct WalWriter {
     tx: Option<std::sync::mpsc::SyncSender<WalMsg>>,
     error: Arc<std::sync::Mutex<Option<String>>>,
     handle: Option<std::thread::JoinHandle<()>>,
-    /// Vrai de l'envoi d'un snapshot jusqu'à la fin de son traitement par le writer (succès ou échec).
-    /// Un seul snapshot par shard est en vol : sans cela, des snapshots complets s'empilent
-    /// dans la file quand le disque est plus lent que la production, et la mémoire n'est pas bornée.
+    /// True from the sending of a snapshot until the end of its processing by the writer (success or failure).
+    /// Only one snapshot per shard is in flight: without this, full snapshots pile up
+    /// in the queue when the disk is slower than production, and memory is unbounded.
     snapshot_in_flight: Arc<std::sync::atomic::AtomicBool>,
-    /// Émetteur remis aux jobs de snapshot ; vidé à l'arrêt pour que la file puisse se déconnecter.
+    /// Sender handed to snapshot jobs; emptied at shutdown so that the queue can disconnect.
     done_slot: Arc<std::sync::Mutex<Option<std::sync::mpsc::SyncSender<WalMsg>>>>,
     orphans: Arc<Orphans>,
 }
 
-/// Capacité du canal du writer et taille maximale d'un groupe : constantes en production ; le harnais de borne (feature de validation) peut les réduire.
+/// Writer channel capacity and maximum group size: constants in production; the bound harness (validation feature) may reduce them.
 #[inline]
 fn wal_channel_cap() -> usize {
     #[cfg(feature = "snapshot-fault-injection")]
@@ -4089,7 +4089,7 @@ impl Drop for WalWriter {
 
 impl WalWriter {
     fn spawn(shard_id: usize, mut wal: Wal, sync_interval: Duration, mut ledger: Option<solid_engine_core::capacity::Ledger>) -> Self {
-        // File bornée : si le disque prend du retard, le shard est ralenti plutôt que la mémoire saturée.
+        // Bounded queue: if the disk lags, the shard is slowed down rather than memory saturated.
         let (tx, rx) = std::sync::mpsc::sync_channel::<WalMsg>(wal_channel_cap());
         let error = Arc::new(std::sync::Mutex::new(None::<String>));
         let slot = error.clone();
@@ -4102,7 +4102,7 @@ impl WalWriter {
         let explicit_sync = ledger.as_ref().is_some_and(|l| l.controller().explicit_sync_enabled());
         let done_slot = Arc::new(std::sync::Mutex::new((snapshot_worker_enabled() || explicit_sync).then(|| tx.clone())));
         if let (true, Some(l)) = (explicit_sync, ledger.as_ref()) {
-            // Émetteur non bloquant ; vidé à l'arrêt avec `done_slot` pour que la file puisse se déconnecter.
+            // Non-blocking sender; emptied at shutdown along with `done_slot` so that the queue can disconnect.
             let slot = done_slot.clone();
             l.controller().register_sync_sender(
                 shard_id as u16,
@@ -4112,7 +4112,7 @@ impl WalWriter {
         let done_slot_thread = done_slot.clone();
         {
             let l = std::sync::atomic::Ordering::Relaxed;
-            // Crée l'entrée de compteurs hors chemin critique et publie le nombre de shards pour les diagnostics.
+            // Creates the counters entry off the critical path and publishes the number of shards for diagnostics.
             WAL_SHARDS_SEEN.fetch_max(shard_id + 1, l);
             LAG_SENT[shard_id].store(wal.last_seq(), l);
             LAG_WRITTEN[shard_id].store(wal.last_seq(), l);
@@ -4126,7 +4126,7 @@ impl WalWriter {
               let run = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
                 let fail = |what: &str, e: std::io::Error| {
                     slot.lock().unwrap().get_or_insert(format!("{what}: {e}"));
-                    // Échec définitif publié aussitôt : le contrôleur n'attend pas l'activité suivante du shard.
+                    // Definitive failure published immediately: the controller does not wait for the shard's next activity.
                     if let Some((p, c)) = &terminal_pressure {
                         p.mark_terminal(c);
                     }
@@ -4135,11 +4135,11 @@ impl WalWriter {
                 let mut carry: Option<WalMsg> = None;
                 let worker = snapshot_worker_enabled();
                 let mut work_tx: Option<std::sync::mpsc::SyncSender<SnapWork>> = None;
-                // Snapshot en cours de publication, et le plus récent en attente (les plus anciens sont abandonnés).
+                // Snapshot being published, and the most recent one pending (the oldest ones are abandoned).
                 let mut inflight = false;
                 let mut snap_seq_inflight = 0u64;
                 let mut pending_snap: Option<(Vec<u8>, u64, Option<PressureTicket>)> = None;
-                // C1c : cycle de snapshot sous pression pris en charge par ce writer (identifiant du cycle).
+                // C1c: snapshot cycle under pressure handled by this writer (cycle identifier).
                 let mut pressure_ticket: Option<PressureTicket> = None;
                 macro_rules! pressure_done {
                     ($ok:expr) => {
@@ -4148,8 +4148,8 @@ impl WalWriter {
                         }
                     };
                 }
-                // Après la suppression des segments par le snapshot : preuve `sync_dir` explicite, puis fin du cycle.
-                // Aucun crédit n'est rendu ailleurs que par `ledger_step` (preuve postérieure à l'unlink).
+                // After the snapshot's segment deletion: explicit `sync_dir` proof, then end of the cycle.
+                // No credit is returned anywhere other than `ledger_step` (proof subsequent to the unlink).
                 macro_rules! pressure_complete {
                     () => {
                         if pressure_ticket.is_some() {
@@ -4171,7 +4171,7 @@ impl WalWriter {
                                     }
                                 }
                             }
-                            // Publie `snapshot_seq` à jour avant la fin du cycle (décision de S3 sur des valeurs fraîches).
+                            // Publishes the up-to-date `snapshot_seq` before the end of the cycle (S3 decision on fresh values).
                             ledger_step(&mut ledger, &mut wal);
                             pressure_done!(true);
                         }
@@ -4181,8 +4181,8 @@ impl WalWriter {
                     ($state:expr, $upto:expr, $ticket:expr) => {{
                         let state: Vec<u8> = $state;
                         let upto: u64 = $upto;
-                        // Le ticket du cycle accompagne ce snapshot : le writer est son détenteur jusqu'au transfert au worker.
-                        // Invariant : aucun ticket n'est encore détenu ; sinon sa destruction est anormale (terminal, jeton conservé jusqu'à `Drop`).
+                        // The cycle's ticket accompanies this snapshot: the writer is its holder until the transfer to the worker.
+                        // Invariant: no ticket is held yet; otherwise its destruction is abnormal (terminal, token kept until `Drop`).
                         let stale = pressure_ticket.take();
                         debug_assert!(stale.is_none(), "ticket de pression déjà détenu au début d'un snapshot");
                         drop(stale);
@@ -4217,7 +4217,7 @@ impl WalWriter {
                                                 .spawn(move || {
                                                     for w in wrx {
                                                         let t = Instant::now();
-                                                        // Une panique est convertie en `Err` : le writer reçoit toujours `SnapDone`.
+                                                        // A panic is converted into `Err`: the writer always receives `SnapDone`.
                                                         let mut panicked = false;
                                                         let r = match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
                                                             #[cfg(feature = "snapshot-fault-injection")]
@@ -4241,7 +4241,7 @@ impl WalWriter {
                                                             diag_event(shard_id, 3, t);
                                                         }
                                                         let _ = w.done.send(WalMsg::SnapDone(r, w.state, w.ticket));
-                                                        // Plus aucun job après une panique : tout envoi ultérieur échoue (chemin L2).
+                                                        // No more jobs after a panic: any later send fails (L2 path).
                                                         if panicked {
                                                             break;
                                                         }
@@ -4272,7 +4272,7 @@ impl WalWriter {
                                                 inflight = true
                                             }
                                             Err(e) => {
-                                                // Le job n'a pas été remis : aucun effet durable, le cycle est finalisé ici.
+                                                // The job was not delivered: no durable effect, the cycle is finalized here.
                                                 let SnapWork { state, ticket, .. } = e.0;
                                                 fail("WAL snapshot failed", std::io::Error::other("snapshot worker stopped"));
                                                 if let Some(t) = ticket {
@@ -4282,7 +4282,7 @@ impl WalWriter {
                                             }
                                         }
                                     }
-                                    // Seulement à l'arrêt (`done_slot` vidé) : le job est abandonné sans avoir démarré.
+                                    // Only at shutdown (`done_slot` emptied): the job is abandoned without having started.
                                     None => {
                                         pressure_done!(false);
                                         snapshot_release(shard_id, state, Some(&writer_flag))
@@ -4290,7 +4290,7 @@ impl WalWriter {
                                 }
                             }
                             Err(e) => {
-                                // `snapshot_begin` n'a créé aucun job : rien n'est actif pour ce cycle.
+                                // `snapshot_begin` created no job: nothing is active for this cycle.
                                 fail("WAL snapshot failed", e);
                                 pressure_done!(false);
                                 snapshot_release(shard_id, state, Some(&writer_flag));
@@ -4342,7 +4342,7 @@ impl WalWriter {
                             diag_add(shard_id, 7, 1);
                         }
                     }
-                    // Seuls Append et Commit passent par before_send : les autres messages ne doivent pas décrémenter.
+                    // Only Append and Commit go through before_send: other messages must not decrement.
                     if let (true, Ok(WalMsg::Append(r, _) | WalMsg::Commit(r, _, _))) = (carry_none && wal_trace::on(), &msg) {
                         wal_trace::received(r.len());
                     }
@@ -4384,7 +4384,7 @@ impl WalWriter {
                                         if wal_observer::on() {
                                             wal_observer::append_ok(shard_id as u16);
                                         }
-                                        // Coût physique de cet append établi : seule frontière de restitution des marges.
+                                        // Physical cost of this append established: the only margin-release boundary.
                                         ledger_step(&mut ledger, &mut wal);
                                         if let Some(c) = credit {
                                             let rotated = wal.rotations().append > rot0;
@@ -4429,10 +4429,10 @@ impl WalWriter {
                                 wps.qwait_max_ns = wps.qwait_max_ns.max(q);
                             }
                             let mut batch: Vec<Responsible> = vec![pending];
-                            // Crédits en attente du fsync : confirmés seulement si append et sync ont réussi.
+                            // Credits awaiting fsync: confirmed only if append and sync succeeded.
                             let mut staged: Vec<(solid_engine_core::capacity::Credit, bool, u64)> = Vec::new();
-                            // `immediate` : enregistrement venu d'un `Append` absorbé ; son crédit est confirmé dès l'écriture
-                            // (contrat Balanced des Append inchangé), non à la preuve durable du groupe.
+                            // `immediate`: record coming from an absorbed `Append`; its credit is confirmed as soon as it is written
+                            // (Balanced Append contract unchanged), not at the group's durable proof.
                             let mut write = |records: Vec<solid_engine_core::record::Record>,
                                              credit: Option<solid_engine_core::capacity::Credit>,
                                              immediate: bool| {
@@ -4473,10 +4473,10 @@ impl WalWriter {
                                     std::thread::sleep(Duration::from_millis(ms));
                                 }
                             }
-                            // Group commit : on absorbe tout ce qui est déjà en file avant le fsync.
-                            // Les `Append` successifs sont absorbés dans le groupe (écrits en FIFO, couverts par le même sync, sans
-                            // responsabilité) ; tout autre message (snapshot, DirSync, SnapDone) reste une barrière. La borne compte
-                            // tous les messages du groupe.
+                            // Group commit: everything already queued is absorbed before the fsync.
+                            // Successive `Append`s are absorbed into the group (written in FIFO order, covered by the same sync, without
+                            // responsibility); any other message (snapshot, DirSync, SnapDone) remains a barrier. The bound counts
+                            // all the messages of the group.
                             let mut absorbed = 0usize;
                             while batch.len() + absorbed < wal_batch_cap() {
                                 match rx.try_recv() {
@@ -4499,7 +4499,7 @@ impl WalWriter {
                                         write(r, c, false);
                                         batch.push(p);
                                     }
-                                    // Un `Append` vide avec crédit n'est pas absorbé : sa confirmation reste celle du chemin Append.
+                                    // An empty `Append` with credit is not absorbed: its confirmation remains that of the Append path.
                                     Ok(WalMsg::Append(r, c)) if !r.is_empty() || c.is_none() => {
                                         if wal_trace::on() {
                                             wal_trace::received(r.len());
@@ -4519,7 +4519,7 @@ impl WalWriter {
                                         absorbed += 1;
                                     }
                                     Ok(other) => {
-                                        // Le message reporté est compté ici ; la boucle ne le recompte pas (carry_none).
+                                        // The deferred message is counted here; the loop does not count it again (carry_none).
                                         if let (true, WalMsg::Append(r, _)) = (wal_trace::on(), &other) {
                                             wal_trace::received(r.len());
                                         }
@@ -4591,7 +4591,7 @@ impl WalWriter {
                                 .unwrap()
                                 .clone()
                                 .map(|e| io_failure("WAL failure", e));
-                            // Sans échec : coût confirmé. Sinon les crédits sont abandonnés, donc gelés (aucune restitution).
+                            // Without failure: cost confirmed. Otherwise the credits are abandoned, hence frozen (no release).
                             if failure.is_none() {
                                 for (c, rotated, active) in staged.drain(..) {
                                     let conf = c.confirm(rotated);
@@ -4601,10 +4601,10 @@ impl WalWriter {
                                 }
                             }
                             drop(staged);
-                            // Preuve durable acquise (sync réussi, aucune erreur) avant toute libération.
+                            // Durable proof acquired (successful sync, no error) before any release.
                             if failure.is_none() {
                                 batch.iter_mut().for_each(Responsible::mark_durable);
-                                // Ce sync a rendu durable tout ce qui est écrit : l'échéance périodique n'a plus d'objet.
+                                // This sync made everything written durable: the periodic deadline no longer has a purpose.
                                 due = None;
                                 #[cfg(feature = "snapshot-fault-injection")]
                                 if fault::WRITER_PANIC_AFTER_SYNC_OK.swap(false, Ordering::SeqCst) {
@@ -4657,11 +4657,11 @@ impl WalWriter {
                             if fault::FAIL_ON_SNAPSHOT_MSG.swap(false, std::sync::atomic::Ordering::SeqCst) {
                                 fail("WAL snapshot failed", std::io::Error::other("injected failure before snapshot"));
                             }
-                            // Frontière de l'état reçu : voir « INVARIANT DE CAPTURE » à l'encodage (writer = ordre du canal).
+                            // Frontier of the received state: see "CAPTURE INVARIANT" at encoding (writer = channel order).
                             let upto = wal.last_seq();
                             if slot.lock().unwrap().is_some() {
-                                // Writer déjà en échec : rien n'est démarré ; le ticket de CE message est annulé, quel que soit
-                                // le job en vol (qui possède son propre ticket).
+                                // Writer already failed: nothing is started; the ticket of THIS message is cancelled, whatever
+                                // the in-flight job (which owns its own ticket).
                                 if let Some(t) = ticket {
                                     t.cancel();
                                 }
@@ -4684,7 +4684,7 @@ impl WalWriter {
                                 panic!("injected writer panic on SnapDone");
                             }
                             inflight = false;
-                            // Le job est terminé : le ticket revient au writer, seul détenteur pour la suite du cycle.
+                            // The job is finished: the ticket goes back to the writer, sole holder for the rest of the cycle.
                             pressure_ticket = ticket;
                             let td = diag_on().then(Instant::now);
                             if result.is_ok() && wal_observer::on() {
@@ -4692,7 +4692,7 @@ impl WalWriter {
                             }
                             match result {
                                 Ok(()) if slot.lock().unwrap().is_none() => {
-                                    // Une preuve obtenue par ce `publish` (ou une rotation) peut couvrir les unlinks précédents.
+                                    // A proof obtained by this `publish` (or a rotation) may cover the previous unlinks.
                                     ledger_step(&mut ledger, &mut wal);
                                     if pressure_ticket.is_some() {
                                         if let Some(l) = ledger.as_mut() {
@@ -4742,7 +4742,7 @@ impl WalWriter {
                             }
                         }
                         Ok(WalMsg::DirSync(g)) => {
-                            // Abandon sans I/O si le writer est en échec : la garde retombe à Idle, aucun crédit rendu.
+                            // Abandonment without I/O if the writer has failed: the guard falls back to Idle, no credit returned.
                             if slot.lock().unwrap().is_some() {
                                 drop(g);
                             } else if !capacity_release_enabled() || !ledger.as_ref().is_some_and(|l| l.has_pending()) {
@@ -4760,7 +4760,7 @@ impl WalWriter {
                                         g.finish(false);
                                     }
                                     Err(_) => {
-                                        // Aucune preuve, aucune restitution ; abstention (pas de fail-stop) et back-off.
+                                        // No proof, no release; abstention (no fail-stop) and back-off.
                                         if let Some(l) = ledger.as_ref() {
                                             l.note_explicit_failed();
                                         }
@@ -4781,14 +4781,14 @@ impl WalWriter {
                                 fail("WAL snapshot failed", std::io::Error::other("injected failure before snapshot"));
                             }
                             if slot.lock().unwrap().is_some() {
-                                // Writer déjà en échec : aucun snapshot démarré, le cycle est finalisé ici.
+                                // Writer already failed: no snapshot started, the cycle is finalized here.
                                 pressure_done!(false);
                             }
                             if slot.lock().unwrap().is_none() {
                                 snap_cnt(2);
                                 let t0 = wal_trace::on().then(Instant::now);
                                 let td = diag_on().then(Instant::now);
-                                // `Wal::snapshot` n'effectue plus de copie complète de l'état.
+                                // `Wal::snapshot` no longer performs a full copy of the state.
                                 let copy = 0usize;
                                 {
                                     use std::sync::atomic::Ordering::Relaxed;
@@ -4833,7 +4833,7 @@ impl WalWriter {
                                     wal_trace::snapshot_io(t0.elapsed());
                                 }
                             }
-                            // Libéré sur tous les chemins ; une erreur d'écriture reste publiée par `fail`.
+                            // Released on all paths; a write error remains published by `fail`.
                             SNAP_LIVE_CAP.fetch_sub(state.capacity(), std::sync::atomic::Ordering::Relaxed);
                             drop(state);
                             SNAPSHOTS_IN_FLIGHT.fetch_sub(1, std::sync::atomic::Ordering::SeqCst);
@@ -4883,7 +4883,7 @@ impl WalWriter {
                     }
                 }
               }));
-              // Finaliseur (hors unwind, hors verrou) : toute responsabilité encore détenue est transférée ici.
+              // Finalizer (outside unwind, outside lock): any responsibility still held is transferred here.
               let died = run.is_err();
               if died {
                   slot_out.lock().unwrap_or_else(std::sync::PoisonError::into_inner).get_or_insert("WAL writer: thread died (panic)".to_string());
@@ -4897,8 +4897,8 @@ impl WalWriter {
                       owed.push(r.finish());
                   }
               }
-              // Fermeture de la file : un envoi concurrent aboutit soit ici (message détruit -> Orphans), soit en `SendError`.
-              // Un transfert plus tardif (shard) reste dans `Orphans` jusqu'à `WalWriter::finish`.
+              // Queue closing: a concurrent send ends up either here (message destroyed -> Orphans), or as `SendError`.
+              // A later transfer (shard) stays in `Orphans` until `WalWriter::finish`.
               drop(rx);
               owed.append(&mut orphans_thread.take_all());
               let unknown = io_failure("WAL writer", "died or stopped; outcome unknown (shard effect may exist, durability not proven)");
@@ -4923,12 +4923,12 @@ impl WalWriter {
         }
     }
 
-    /// EXPERIMENTAL (camp29) : borne le nombre de records envoyés mais pas encore écrits par shard
-    /// (SOLID_ENGINE_WAL_MAX_PENDING_RECORDS, 0 = illimité). Le writer ne dépend jamais du shard : pas d'interblocage.
-    /// Le seuil peut être dépassé d'une fournée au plus.
-    /// Attend que le retard du writer repasse sous les plafonds (records et/ou octets). Plafond souple :
-    /// la fournée qui suit est envoyée dès que le retard est sous le plafond, donc le retard peut dépasser
-    /// le plafond d'au plus une fournée. Une fournée plus grosse que le plafond passe quand le retard est nul.
+    /// EXPERIMENTAL (camp29): bounds the number of records sent but not yet written per shard
+    /// (SOLID_ENGINE_WAL_MAX_PENDING_RECORDS, 0 = unlimited). The writer never depends on the shard: no deadlock.
+    /// The threshold may be exceeded by at most one batch.
+    /// Waits until the writer's lag falls back under the caps (records and/or bytes). Soft cap:
+    /// the following batch is sent as soon as the lag is under the cap, so the lag may exceed
+    /// the cap by at most one batch. A batch larger than the cap goes through when the lag is zero.
     fn wait_for_capacity(&self) {
         static MAX: std::sync::OnceLock<(u64, u64)> = std::sync::OnceLock::new();
         let (max_rec, max_bytes) = *MAX.get_or_init(|| {
@@ -4954,7 +4954,7 @@ impl WalWriter {
         }
         let t0 = Instant::now();
         while over() {
-            // Un writer en échec n'écrit plus : on laisse passer pour que l'erreur soit publiée.
+            // A failed writer no longer writes: let it through so that the error is published.
             if self.take_error().is_some() || self.handle.as_ref().is_none_or(|h| h.is_finished()) {
                 break;
             }
@@ -4967,14 +4967,14 @@ impl WalWriter {
         self.error.lock().unwrap().clone()
     }
 
-    /// Arrêt propre : ferme la file, le thread synchronise puis se termine.
+    /// Clean shutdown: closes the queue, the thread syncs then terminates.
     fn finish(mut self) {
         self.tx = None;
         self.done_slot.lock().unwrap().take();
         if let Some(h) = self.handle.take() {
             let _ = h.join();
         }
-        // Le writer est joint et le shard n'émet plus : plus aucun producteur. Vidage final hors unwind, hors verrou.
+        // The writer is joined and the shard no longer emits: no producer left. Final drain outside unwind, outside lock.
         let late = self.orphans.take_all();
         if !late.is_empty() {
             let unknown = io_failure("WAL writer", "died or stopped; outcome unknown (shard effect may exist, durability not proven)");
@@ -4989,19 +4989,19 @@ impl WalWriter {
 }
 
 pub(crate) struct Durable {
-    /// WAL exploité directement par le shard (mode `strict`).
+    /// WAL operated directly by the shard (`strict` mode).
     wal: Option<Wal>,
-    /// WAL exploité par un thread dédié (mode `balanced`).
+    /// WAL operated by a dedicated thread (`balanced` mode).
     writer: Option<WalWriter>,
     mode: Durability,
     since_snapshot: u64,
     single_flight: bool,
 }
 
-/// Échec de démarrage après création des threads de shard : arrêt demandé puis jointure, pour que l'autorité du stockage
-/// (portée par chaque thread) ne soit libérée qu'une fois plus aucun thread susceptible d'écrire n'est actif.
-/// Qualification uniquement (feature `spawn-fault-injection`, absente des builds ordinaires) : fait échouer la création du thread du
-/// shard `id` pendant le démarrage. `usize::MAX` = aucune injection.
+/// Startup failure after creation of the shard threads: shutdown requested then join, so that the storage authority
+/// (held by each thread) is only released once no thread liable to write is active.
+/// Qualification only (feature `spawn-fault-injection`, absent from ordinary builds): makes the creation of the
+/// thread of shard `id` fail during startup. `usize::MAX` = no injection.
 #[cfg(feature = "spawn-fault-injection")]
 static SPAWN_FAIL_AT: AtomicUsize = AtomicUsize::new(usize::MAX);
 #[cfg(feature = "spawn-fault-injection")]
@@ -5033,7 +5033,7 @@ fn open_shard(
 ) -> std::result::Result<(Shard, Option<Durable>), String> {
     let storage = &cfg.storage;
     if storage.durability == Durability::Memory {
-        // AD-5 (Memory) : identité de démarrage tirée une seule fois par shard ; échec = shard fermé.
+        // AD-5 (Memory): startup identity drawn only once per shard; failure = shard closed.
         let (grant, base) = solid_engine_core::incarnation::IncarnationGrant::memory(id as u16)
             .map_err(|e| format!("shard {id}: tirage de l'identité de démarrage impossible : {e}"))?;
         let mut shard = Shard::new(id as u16, cfg.clone());
@@ -5053,8 +5053,8 @@ fn open_shard(
     let (mut shard, mut wal) = recovered.map_err(|e| format!("shard {id}: {e}"))?;
     let mut ledger = None;
     if let Some(c) = capacity {
-        // Octets déjà présents après recovery, comptés avant toute admission ; jamais tronqués. Le registre part des
-        // mêmes mesures : chaque segment initial est crédité de sa longueur (déjà dans `used`).
+        // Bytes already present after recovery, counted before any admission; never truncated. The registry starts from the
+        // same measurements: each initial segment is credited with its length (already in `used`).
         let facts = wal.segment_facts().map_err(|e| format!("shard {id}: {e}"))?;
         let present: u64 = facts.iter().map(|f| f.len).sum();
         c.add_initial(present);
@@ -5064,7 +5064,7 @@ fn open_shard(
         }
         wal.enable_segment_events();
         ledger = Some(l);
-        // Un donneur inactif après redémarrage doit annoncer son `reclaimable` : le writer ne publie sinon qu'à un lot.
+        // An inactive donor after restart must announce its `reclaimable`: the writer otherwise only publishes at a batch.
         ledger_step(&mut ledger, &mut wal);
         shard.set_capacity(Some(c));
     }
@@ -5106,14 +5106,14 @@ fn open_shard(
     ))
 }
 
-/// C1b-A : la restitution est expérimentale et désactivée par défaut (`SOLID_ENGINE_WAL_CAPACITY_RELEASE=1`, en plus de
-/// `SOLID_ENGINE_WAL_CAPACITY_BYTES`). Sans elle, le registre se tient à jour mais ne restitue jamais rien.
+/// C1b-A: release is experimental and disabled by default (`SOLID_ENGINE_WAL_CAPACITY_RELEASE=1`, in addition to
+/// `SOLID_ENGINE_WAL_CAPACITY_BYTES`). Without it, the registry is kept up to date but never releases anything.
 fn capacity_release_enabled() -> bool {
     std::env::var("SOLID_ENGINE_WAL_CAPACITY_RELEASE").is_ok_and(|v| v == "1")
 }
 
-/// Thread writer uniquement : applique au registre les événements de segment du WAL, puis restitue les crédits des
-/// segments dont l'unlink est couvert par une preuve de `sync_dir` postérieure. Jamais appelé après un échec.
+/// Writer thread only: applies the WAL's segment events to the registry, then releases the credits of the
+/// segments whose unlink is covered by a subsequent `sync_dir` proof. Never called after a failure.
 fn ledger_step(ledger: &mut Option<solid_engine_core::capacity::Ledger>, wal: &mut Wal) {
     use solid_engine_storage::SegEvent;
     let Some(l) = ledger.as_mut() else { return };
@@ -5144,10 +5144,10 @@ pub(crate) fn close_durable(d: Durable) {
     }
 }
 
-/// Récupération d'un shard possédé par un réacteur mort par panique, appelée par la frontière du réacteur APRÈS l'unwind, hors Drop
-/// et hors verrou. `pending` : callbacks détenus par le shard (effet incertain, jamais présumé non exécuté). `drain_recovery` : `Reply`
-/// détruites par l'unwind (lot de `apply`, éléments partiellement consommés). Puis arrêt du writer (`finish`) : aucune reprise
-/// métier, aucune sync ajoutée au WAL.
+/// Recovery of a shard owned by a reactor dead by panic, called by the reactor boundary AFTER the unwind, outside Drop
+/// and outside any lock. `pending`: callbacks held by the shard (uncertain effect, never presumed unexecuted). `drain_recovery`: `Reply`s
+/// destroyed by the unwind (`apply` batch, partially consumed elements). Then writer shutdown (`finish`): no business
+/// resumption, no sync added to the WAL.
 #[cfg(target_os = "linux")]
 pub(crate) fn recover_failed_reactor_shard(pending: Pending, durable: Option<Durable>) -> Option<WalWriter> {
     let unknown = io_failure("shard", "reactor panicked; outcome unknown (shard effect may exist, durability not proven)");
@@ -5158,8 +5158,8 @@ pub(crate) fn recover_failed_reactor_shard(pending: Pending, durable: Option<Dur
     durable.and_then(|d| d.writer)
 }
 
-/// Seconde étape : arrêt et jonction du writer, APRÈS `abandon_mailbox` (la jonction peut durer le temps d'un snapshot worker ;
-/// elle ne doit retarder ni le refus des commandes en file ni le retrait du donneur mort). Vide `Orphans`.
+/// Second step: writer shutdown and join, AFTER `abandon_mailbox` (the join may last as long as a snapshot worker;
+/// it must delay neither the refusal of queued commands nor the removal of the dead donor). Drains `Orphans`.
 #[cfg(target_os = "linux")]
 pub(crate) fn finish_failed_reactor_writer(writer: Option<WalWriter>) {
     if let Some(w) = writer {
@@ -5169,7 +5169,7 @@ pub(crate) fn finish_failed_reactor_writer(writer: Option<WalWriter>) {
     SHARD_RECOVERED.fetch_add(1, Ordering::SeqCst);
 }
 
-/// Arme / désarme le bac de récupération du thread appelant (réacteur). Désarmer vide d'abord le bac.
+/// Arms / disarms the recovery bin of the calling thread (reactor). Disarming empties the bin first.
 #[cfg(target_os = "linux")]
 pub(crate) fn arm_thread_recovery() {
     arm_recovery();
@@ -5184,11 +5184,11 @@ fn io_failure(what: &str, e: impl std::fmt::Display) -> EngineError {
     EngineError::new(ErrorCode::Internal, format!("{what}: {e}"))
 }
 
-/// Période de réveil du shard pendant l'attente d'un record neuf d'un plan R_2.
+/// Shard wakeup period while waiting for a fresh record of an R_2 plan.
 const PRESSURE_WAIT_POLL: Duration = Duration::from_millis(20);
 
-/// Écrit les enregistrements de la fournée, synchronise selon le mode, puis libère les réponses.
-/// Une erreur d'I/O place le shard en échec : plus aucun succès n'est confirmé.
+/// Writes the batch's records, syncs according to the mode, then releases the replies.
+/// An I/O error puts the shard in failure: no further success is confirmed.
 pub(crate) fn flush(
     shard: &mut Shard,
     durable: &mut Option<Durable>,
@@ -5207,9 +5207,9 @@ pub(crate) fn flush(
     if let Some(d) = durable.as_mut() {
         if failed.is_none() {
             let count = records.len() as u64;
-            // AD-4 : une réservation (Claim, ClaimBatch, ClaimDispatch) n'est exploitable qu'après la synchronisation
-            // qui couvre son enregistrement. Le lot d'un shard dont les records contiennent un Claim est donc commité
-            // (group commit du writer) ; les autres lots Balanced gardent l'Append sans attente.
+            // AD-4: a reservation (Claim, ClaimBatch, ClaimDispatch) is only usable after the synchronization
+            // that covers its record. The batch of a shard whose records contain a Claim is therefore committed
+            // (writer group commit); other Balanced batches keep the non-waiting Append.
             let claim_durable = d.mode == Durability::Balanced
                 && records.iter().any(|r| matches!(r, solid_engine_core::record::Record::Claim { .. }));
             if let Some(w) = &d.writer {
@@ -5238,7 +5238,7 @@ pub(crate) fn flush(
                         }
                         #[cfg(feature = "wal-perf-stats")]
                         let wps_s0 = Instant::now();
-                        // Les réponses partent avec les enregistrements : le writer les libère après le fsync.
+                        // Replies leave with the records: the writer releases them after the fsync.
                         let t0 = wal_trace::on().then(Instant::now);
                         if t0.is_some() {
                             wal_trace::before_send();
@@ -5255,9 +5255,9 @@ pub(crate) fn flush(
                                 std::thread::sleep(Duration::from_millis(1));
                             }
                         }
-                        // `SendError` rend le message : la responsabilité du lot revient au shard (jamais vue par le writer).
-                        // E : la garde est créée dans l'expression d'envoi, sans code intermédiaire ; avant, les callbacks restent dans `pending`.
-                        // `tx` n'est `None` que dans `WalWriter::finish(self)` (précondition D4 : inatteignable ici) ; sinon `pending` est conservé.
+                        // `SendError` returns the message: the batch's responsibility goes back to the shard (never seen by the writer).
+                        // E: the guard is created in the send expression, with no intermediate code; before that, the callbacks stay in `pending`.
+                        // `tx` is only `None` in `WalWriter::finish(self)` (precondition D4: unreachable here); otherwise `pending` is kept.
                         let orphans = w.orphans.clone();
                         let sent = match w.tx.as_ref().map(|tx| tx.send(WalMsg::Commit(records, Responsible::new(std::mem::take(pending), orphans), credit))) {
                             Some(Ok(())) => true,
@@ -5342,12 +5342,12 @@ pub(crate) fn flush(
             .ok()
             .and_then(|v| v.parse().ok())
             .unwrap_or(cfg.storage.snapshot_every_records);
-        // `since_snapshot` continue de croître tant qu'un snapshot est en vol : un seul nouveau snapshot
-        // suit sa fin, puis le compteur repart de zéro.
+        // `since_snapshot` keeps growing while a snapshot is in flight: a single new snapshot
+        // follows its end, then the counter restarts from zero.
         let busy = d.single_flight
             && d.writer.as_ref().is_some_and(|w| w.snapshot_in_flight.load(std::sync::atomic::Ordering::Acquire));
-        // C1c : un refus de capacité a demandé un snapshot ; exécuté ici même sans nouveau record, et seulement si aucun
-        // snapshot n'est en vol (le cycle suit alors exactement celui-ci).
+        // C1c: a capacity refusal requested a snapshot; executed here even without a new record, and only if no
+        // snapshot is in flight (the cycle then follows exactly this one).
         let pressure_due = failed.is_none()
             && shard.pressure().is_some_and(|(c, p)| p.wanted_valid(c) || p.s3_ready())
             && d.writer.as_ref().is_some_and(|w| !w.snapshot_in_flight.load(std::sync::atomic::Ordering::Acquire));
@@ -5367,13 +5367,13 @@ pub(crate) fn flush(
         } else {
             None
         };
-        // Le ticket naît avec le cycle : une panique du shard avant l'envoi le détruit (aucun effet disque démarré).
+        // The ticket is born with the cycle: a shard panic before the send destroys it (no disk effect started).
         let mut ticket = pressure_cycle.and_then(|id| shard.pressure().map(|(c, p)| PressureTicket::new(p, c, id)));
         #[cfg(feature = "snapshot-fault-injection")]
         if ticket.is_some() && fault::SHARD_PANIC_AFTER_BEGIN.swap(false, std::sync::atomic::Ordering::SeqCst) {
             panic!("injected shard panic after begin");
         }
-        // `begin` perdu (abandon concurrent de `Wanted`) : aucun snapshot sans ticket.
+        // `begin` lost (concurrent abandonment of `Wanted`): no snapshot without a ticket.
         let lost_claim = pressure_due && admitted && pressure_cycle.is_none();
         if lost_claim && gated {
             snapshot_gate_release();
@@ -5382,10 +5382,10 @@ pub(crate) fn flush(
             let t_snap = Instant::now();
             let enc = SNAP_ENCODING.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1;
             SNAP_ENCODING_MAX.fetch_max(enc, std::sync::atomic::Ordering::Relaxed);
-            // INVARIANT DE CAPTURE : `take_log` a vidé toutes les mutations dans `records`, déjà envoyés au writer
-            // (même canal, même thread) avant cet encodage. Le message `Snapshot` suit donc exactement ces records :
-            // à sa réception, `wal.last_seq()` est la frontière de l'état encodé. Ne jamais encoder hors de ce thread,
-            // ni envoyer le snapshot par un autre canal, ni encoder avec des records encore non émis.
+            // CAPTURE INVARIANT: `take_log` drained all mutations into `records`, already sent to the writer
+            // (same channel, same thread) before this encoding. The `Snapshot` message therefore follows exactly these records:
+            // on receipt, `wal.last_seq()` is the boundary of the encoded state. Never encode outside this thread,
+            // nor send the snapshot through another channel, nor encode with records not yet emitted.
             let state = shard.encode_snapshot();
             SNAP_ENCODING.fetch_sub(1, std::sync::atomic::Ordering::Relaxed);
             {
@@ -5401,8 +5401,8 @@ pub(crate) fn flush(
             }
             wal_trace::snapshot_encode(t_snap.elapsed());
             let result = if let Some(w) = &d.writer {
-                // Le shard n'attend pas l'I/O : une erreur du writer remonte par `take_error`.
-                // Diagnostic : encode puis abandonne, pour isoler le coût de l'I/O du snapshot.
+                // The shard does not wait on I/O: a writer error surfaces through `take_error`.
+                // Diagnostic: encode then discard, to isolate the cost of snapshot I/O.
                 let sent = if std::env::var_os("SOLID_ENGINE_SNAPSHOT_SKIP_IO").is_some() {
                     SNAP_LIVE_CAP.fetch_sub(state.capacity(), std::sync::atomic::Ordering::Relaxed);
                     drop(state);
@@ -5432,7 +5432,7 @@ pub(crate) fn flush(
                     _ => Err(std::io::Error::other("WAL writer stopped")),
                 }
             } else {
-                // Inatteignable avec un cycle de pression : `pressure_due` exige `d.writer.is_some()`.
+                // Unreachable with a pressure cycle: `pressure_due` requires `d.writer.is_some()`.
                 debug_assert!(ticket.is_none(), "ticket de pression sans writer");
                 d.wal.as_mut().unwrap().snapshot(&state)
             };
@@ -5440,7 +5440,7 @@ pub(crate) fn flush(
             match result {
                 Ok(()) => d.since_snapshot = 0,
                 Err(e) => {
-                    // Ticket encore détenu (writer sans canal) : sa destruction publie `terminal` avant la libération.
+                    // Ticket still held (writer without channel): its destruction publishes `terminal` before release.
                     drop(ticket.take());
                     if let (Some(id), Some((c, p))) = (pressure_cycle, shard.pressure()) {
                         p.finish(c, id, false);
@@ -5455,8 +5455,8 @@ pub(crate) fn flush(
             }
         }
     }
-    // failed(S) => terminal(S) : toute transition vers l'échec fail-stop du shard est publiée ici, en un seul point
-    // (`failed` n'est jamais remis à `None`). Un cycle `Wanted` est abandonné ; un `InFlight` n'est jamais touché.
+    // failed(S) => terminal(S): every transition to the shard's fail-stop failure is published here, at a single point
+    // (`failed` is never reset to `None`). A `Wanted` cycle is abandoned; an `InFlight` one is never touched.
     if failed.is_some() {
         if let Some(c) = shard.capacity_ctl() {
             c.mark_shard_terminal(shard.id());
@@ -5474,8 +5474,8 @@ pub(crate) fn flush(
     }
 }
 
-/// Réservation groupée sous budget d'octets, identique pour Legacy et Exact (le chemin Legacy passe par `ChannelRef::legacy`).
-/// Point de décision commun : entrée dans la porte, réservation, sortie, dans le même tour du shard (D441).
+/// Grouped reservation under a byte budget, identical for Legacy and Exact (the Legacy path goes through `ChannelRef::legacy`).
+/// Common decision point: gate entry, reservation, exit, all in the same shard turn (D441).
 fn gated_in_turn<T>(gate: &Option<Arc<CancelGate>>, f: impl FnOnce() -> Result<T>) -> Result<T> {
     match gate {
         Some(g) if !g.enter() => Err(claim_cancelled()),
@@ -5502,7 +5502,7 @@ fn claim_many_in(shard: &mut Shard, channel: solid_engine_core::channel_ref::Cha
                 });
                 match step {
                     Ok(ClaimStep::Claimed(job)) => {
-                        // Le contrôle a déjà établi cost <= left ; la soustraction vérifiée reste défensive.
+                        // The check already established cost <= left; the checked subtraction remains defensive.
                         let cost = claimed_job_cost(job.payload.len()).unwrap_or(usize::MAX);
                         left = left.saturating_sub(cost);
                         jobs.push(job)
@@ -5521,14 +5521,14 @@ fn claim_many_in(shard: &mut Shard, channel: solid_engine_core::channel_ref::Cha
                     }
                 }
             }
-            // Les jobs déjà réservés sont rendus même si la suite échoue.
+            // Jobs already reserved are returned even if the rest fails.
     match error {
         Some(e) if jobs.is_empty() => Err(e),
         _ => Ok(jobs),
     }
 }
 
-/// Applique une commande au shard ; renvoie vrai pour `Shutdown`.
+/// Applies a command to the shard; returns true for `Shutdown`.
 fn apply_cmd(
     shard: &mut Shard,
     pending: &mut Pending,
@@ -5551,7 +5551,7 @@ fn apply_cmd(
             gate,
             reply,
         } => {
-            // Point de décision : l'entrée dans la porte et la réservation partagent le tour du shard propriétaire.
+            // Decision point: gate entry and reservation share the owning shard's turn.
             let result = gated_in_turn(&gate, || shard.claim(channel_id, lease_ms, now));
             defer(pending, reply, result)
         }
@@ -5599,14 +5599,14 @@ fn apply_cmd(
                 match shard.claim_budgeted(channel_id, lease_ms, now, left, |m, p| body.push(m, p)) {
                     Ok(ClaimStep::Claimed(())) => got += 1,
                     Ok(ClaimStep::Empty) => break,
-                    // Budget de ronde épuisé (P4-c) : arrêt sans erreur, rien n'est réservé au-delà.
+                    // Round budget exhausted (P4-c): stop without error, nothing is reserved beyond it.
                     Ok(ClaimStep::OverBudget) if room < cap => {
                         if !body.is_empty() {
                             bodies.push(std::mem::take(&mut body));
                         }
                         break;
                     }
-                    // Le job suivant ne tient pas dans la trame courante : on la clôt et on réessaie sur une trame vide.
+                    // The next job does not fit in the current frame: close it and retry on an empty frame.
                     Ok(ClaimStep::OverBudget) if !body.is_empty() => {
                         spent += body.len();
                         bodies.push(std::mem::take(&mut body));
@@ -5660,7 +5660,7 @@ fn apply_cmd(
                 c.on_wake_applied(p, epoch);
             }
         }
-        // Jetons de l'intégration SPSC : sans effet sur le shard. `Barrier` est traité par la boucle du shard avant `apply_cmd`.
+        // SPSC integration tokens: no effect on the shard. `Barrier` is handled by the shard loop before `apply_cmd`.
         Cmd::LaneWake | Cmd::Barrier { .. } => {}
         #[cfg(feature = "snapshot-fault-injection")]
         Cmd::TestStall(gate) => gate.hold(),
@@ -5669,10 +5669,10 @@ fn apply_cmd(
     false
 }
 
-/// Shard en échec : chaque commande reçoit immédiatement l'erreur, sans toucher à l'état. Rend `true` pour `Shutdown`.
+/// Failed shard: each command immediately receives the error, without touching state. Returns `true` for `Shutdown`.
 fn refuse_cmd(cmd: Cmd, e: &EngineError) -> bool {
-    // Refus avant toute mutation (shard en échec collant, file refusée) : preuve de non-exécution, quelle que soit
-    // l'erreur d'origine du shard (qui, elle, qualifie la commande ayant déclenché l'échec).
+    // Refusal before any mutation (sticky failed shard, refused queue): proof of non-execution, whatever
+    // the shard's original error (which, in turn, qualifies the command that triggered the failure).
     fn no<T>(tx: Reply<T>, e: &EngineError) {
         let _ = tx.send(Err(e.clone().into_not_executed()));
     }
@@ -5705,8 +5705,8 @@ fn refuse_cmd(cmd: Cmd, e: &EngineError) -> bool {
     false
 }
 
-/// Épingle le thread du shard sur un cœur si SOLID_PIN_THREADS=1 (désactivé par défaut : les conteneurs
-/// restreignent souvent l'affinité). Un refus du système n'est qu'un avertissement.
+/// Pins the shard thread to a core if SOLID_PIN_THREADS=1 (disabled by default: containers
+/// often restrict affinity). An OS refusal is only a warning.
 fn pin_shard_thread(id: usize) {
     static CORES: std::sync::OnceLock<Option<Vec<core_affinity::CoreId>>> = std::sync::OnceLock::new();
     let cores = CORES.get_or_init(|| {
@@ -5728,7 +5728,7 @@ fn pin_shard_thread(id: usize) {
     }
 }
 
-/// Shards ayant paniqué (confinés) : oracle de fermeture des admissions.
+/// Shards that panicked (contained): oracle for closing admissions.
 pub static SHARD_PANICS: AtomicU64 = AtomicU64::new(0);
 pub static SHARD_RECOVERED: AtomicU64 = AtomicU64::new(0);
 
@@ -5745,7 +5745,7 @@ fn shard_thread(
     authority: Option<Arc<solid_engine_core::incarnation::DirAuthority>>,
 ) {
     pin_shard_thread(id);
-    // `authority` reste détenue jusqu'à la fin du thread : le verrou du stockage survit aux shards.
+    // `authority` stays held until the thread ends: the storage lock outlives the shards.
     let (mut shard, mut durable) = match open_shard(id, &cfg, capacity, validator, authority.as_deref()) {
         Ok(v) => {
             let _ = ready.send(Ok(()));
@@ -5759,22 +5759,22 @@ fn shard_thread(
     shard.set_logging(durable.is_some());
     arm_recovery();
     let mut rx = Some(rx);
-    // `shard` et `durable` (donc le writer et `Orphans`) appartiennent à ce cadre, hors de la frontière de panique : ils survivent
-    // à un unwind de `shard_loop`. Le catch ne prouve pas la cohérence de l'état métier : le shard défaillant ne reprend jamais.
+    // `shard` and `durable` (hence the writer and `Orphans`) belong to this frame, outside the panic boundary: they survive
+    // an unwind of `shard_loop`. The catch does not prove business-state consistency: the failed shard never resumes.
     let mut pending = Pending::new();
     let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| shard_loop(id, &cfg, rx.as_ref().expect("rx"), &mut lanes, &notifier, &mut shard, &mut durable, &mut pending, &busy)));
-    // Propriétaire sorti (arrêt ou panique) : l'estampille ne doit pas survivre, sinon un shard mort passerait pour « occupé »
-    // et masquerait l'erreur terminale `shard_gone` aux balayages.
+    // Owner gone (shutdown or panic): the stamp must not survive, otherwise a dead shard would look "busy"
+    // and hide the terminal `shard_gone` error from sweeps.
     busy.store(0, Ordering::Relaxed);
     let panicked = outcome.is_err();
-    // Lanes SPSC : scellées puis refusées par valeur (non-exécution prouvée) avant le vidage de la mailbox, arrêt normal ou panique.
+    // SPSC lanes: sealed then refused by value (non-execution proven) before draining the mailbox, on normal shutdown or panic.
     if let Some(l) = lanes.as_mut() {
         let e = if panicked { shard_unavailable() } else { shutting_down().into_not_executed() };
         l.close_and_refuse(&e);
     }
     if let Err(payload) = outcome {
-        // Commandes déjà en file : refusées, chacune isolée. Puis fermeture des admissions (plus de consommateur : `shard_gone`).
-        // Résiduel : une commande enfilée entre ce vidage et `drop(rx)` est détruite sans réponse (mailbox mpsc sans scellé).
+        // Commands already queued: refused, each isolated. Then admissions are closed (no consumer left: `shard_gone`).
+        // Residual: a command enqueued between this drain and `drop(rx)` is destroyed without a reply (unsealed mpsc mailbox).
         let refused = shard_unavailable();
         while let Ok(cmd) = rx.as_ref().expect("rx").try_recv() {
             let r = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| refuse_cmd(cmd, &refused)));
@@ -5785,18 +5785,18 @@ fn shard_thread(
         #[cfg(feature = "snapshot-fault-injection")]
         fault::drain_hook(id, 0);
         drop(rx.take());
-        // Callbacks détenus par le shard (`pending`) : effet métier incertain, jamais présumé non exécuté.
+        // Callbacks held by the shard (`pending`): business effect uncertain, never presumed not executed.
         let unknown = io_failure("shard", "panicked; outcome unknown (shard effect may exist, durability not proven)");
         for p in std::mem::take(&mut pending) {
             call_isolated(p, Some(&unknown));
         }
-        // Transferts de `Reply` (lot en cours détruit par l'unwind, tampon détruit par `drop(rx)`) : Unknown, hors unwind.
+        // `Reply` transfers (in-flight batch destroyed by the unwind, buffer destroyed by `drop(rx)`): Unknown, outside unwind.
         drain_recovery(&unknown);
         SHARD_PANICS.fetch_add(1, Ordering::SeqCst);
         eprintln!("shard {id}: panic, shard confiné (aucune reprise métier), responsabilités du writer récupérées");
         let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(move || drop(payload)));
     }
-    // Hors unwind, hors verrou, hors Drop : le writer est arrêté et joint, puis `Orphans` est vidé (`WalWriter::finish`).
+    // Outside unwind, lock and Drop: the writer is stopped and joined, then `Orphans` is drained (`WalWriter::finish`).
     if let Some(d) = durable.take() {
         if panicked {
             if let Some(w) = d.writer {
@@ -5813,7 +5813,7 @@ fn shard_thread(
     if !panicked {
         fault::drain_hook(id, 1);
     }
-    // Arrêt normal : le tampon du canal est détruit par `drop(rx)` ; les `Reply` ainsi détruites sont récupérées (Unknown).
+    // Normal shutdown: the channel buffer is destroyed by `drop(rx)`; the `Reply`s destroyed this way are recovered (Unknown).
     drop(rx.take());
     disarm_recovery(&io_failure("shard", "stopped; outcome unknown (command accepted before shard end, effect not proven)"));
 }
@@ -5830,7 +5830,7 @@ fn shard_loop(id: usize, cfg: &Config, rx: &Receiver<Cmd>, lanes: &mut Option<sp
         spsc_hooks::consumer_gate(id);
         let now = now_ms();
         busy.store(mono_ms(), Ordering::Relaxed);
-        // Après un fail-stop, plus aucune transition métier (expirations incluses) : elle ne pourrait pas être journalisée.
+        // After a fail-stop, no more business transitions (expirations included): they could not be journaled.
         if failed.is_none() {
             shard.tick(now);
         }
@@ -5855,12 +5855,12 @@ fn shard_loop(id: usize, cfg: &Config, rx: &Receiver<Cmd>, lanes: &mut Option<sp
         }
 
         busy.store(0, Ordering::Relaxed);
-        // Les échéances ne sont plus traitées en échec : s'y réveiller tournerait à vide.
+        // Deadlines are no longer processed when failed: waking up for them would spin idly.
         let wait = shard
             .next_deadline()
             .filter(|_| failed.is_none())
             .map(|t| Duration::from_millis(t.saturating_sub(now)));
-        // R_2 : en attente d'un record neuf, réveil borné pour observer la séquence publiée par le writer (aucun thread ajouté).
+        // R_2: waiting for a new record, bounded wake-up to observe the sequence published by the writer (no thread added).
         let wait = if failed.is_none() && shard.pressure().is_some_and(|(_, p)| p.waiting()) {
             Some(wait.map_or(PRESSURE_WAIT_POLL, |w| w.min(PRESSURE_WAIT_POLL)))
         } else {
@@ -5871,7 +5871,7 @@ fn shard_loop(id: usize, cfg: &Config, rx: &Receiver<Cmd>, lanes: &mut Option<sp
         } else {
             wait
         };
-        // Courte attente active avant de dormir : évite un réveil (appel système) par commande.
+        // Short busy-wait before sleeping: avoids a wake-up (system call) per command.
         let t_wait = shard_phase::on().then(Instant::now);
         let budget = gate.budget(shard_spin_us());
         let spin_until = Instant::now() + Duration::from_micros(budget);
@@ -5895,7 +5895,7 @@ fn shard_loop(id: usize, cfg: &Config, rx: &Receiver<Cmd>, lanes: &mut Option<sp
         let first = match (spun, wait) {
             (Some(c), _) => Some(c),
             (None, wait) => {
-                // SPSC : annonce du sommeil puis revérification des lanes ; travail trouvé = pas de blocage.
+                // SPSC: announce sleep then recheck the lanes; work found = no blocking.
                 let lane_work = lanes.as_ref().is_some_and(|l| {
                     l.gate.prepare_sleep();
                     let w = l.has_work();
@@ -5928,8 +5928,8 @@ fn shard_loop(id: usize, cfg: &Config, rx: &Receiver<Cmd>, lanes: &mut Option<sp
             }
         };
 
-        // Après toute lecture de la mailbox, `pending` est rendu par le consommateur seul ; l'instantané des lanes est pris
-        // AVANT la suite de la lecture de la mailbox (MPSC -> SPSC), puis la mailbox est lue au moins une fois.
+        // After any mailbox read, `pending` is handed back by the consumer alone; the lanes snapshot is taken
+        // BEFORE the rest of the mailbox read (MPSC -> SPSC), then the mailbox is read at least once.
         let first = if let Some(l) = lanes.as_mut() {
             l.gate.after_mailbox_read_of(matches!(first, Some(Cmd::LaneWake)));
             #[cfg(not(feature = "mut_spsc_late_snapshot"))]
@@ -5985,7 +5985,7 @@ fn shard_loop(id: usize, cfg: &Config, rx: &Receiver<Cmd>, lanes: &mut Option<sp
         }
         if let Some(l) = lanes.as_mut() {
             l.gate.after_mailbox_read_of(false);
-            // MUTANT (contrôle négatif) : instantané pris APRÈS la lecture de la mailbox (ordre MPSC -> SPSC rompu).
+            // MUTANT (negative control): snapshot taken AFTER the mailbox read (MPSC -> SPSC order broken).
             #[cfg(all(feature = "spsc-test-hooks", feature = "mut_spsc_late_snapshot"))]
             spsc_hooks::point();
             #[cfg(feature = "mut_spsc_late_snapshot")]
@@ -6030,11 +6030,11 @@ mod wal_depth_tests {
     use super::wal_trace::{before_send, received, report, DEPTH};
     use std::sync::atomic::Ordering;
 
-    // Les compteurs sont globaux : un seul test les manipule.
+    // The counters are global: a single test manipulates them.
     #[test]
     fn depth_returns_to_zero_once_the_queue_is_drained() {
         assert_eq!(DEPTH.load(Ordering::Relaxed), 0);
-        // 5 envois (Append/Commit), dont 3 absorbés par le group commit, 1 reporté, 1 reçu normalement.
+        // 5 sends (Append/Commit), of which 3 absorbed by group commit, 1 deferred, 1 received normally.
         for _ in 0..5 {
             before_send();
         }
@@ -6043,7 +6043,7 @@ mod wal_depth_tests {
         }
         assert_eq!(DEPTH.load(Ordering::Relaxed), 0);
         assert!(report().contains("wal_depth_unpaired=0"));
-        // Un décrément sans envoi est signalé et ne fait pas passer le compteur sous zéro.
+        // A decrement without a send is flagged and does not take the counter below zero.
         received(1);
         assert_eq!(DEPTH.load(Ordering::Relaxed), 0);
         assert!(report().contains("wal_depth_unpaired=1"));
@@ -6081,7 +6081,7 @@ mod mailbox_close_tests {
     use super::*;
     use std::sync::mpsc::channel;
 
-    /// Primitive isolée : `open` est à usage unique ; une mailbox fermée (avant ou après ouverture) ne se rouvre jamais.
+    /// Isolated primitive: `open` is single-use; a closed mailbox (before or after opening) never reopens.
     #[test]
     fn unopened_mailbox_refuses_opens_once_and_never_reopens_after_close() {
         let refused = |m: &Mailbox| match m.push(Cmd::Get(1, Reply::new(|_| {}))) {
@@ -6105,7 +6105,7 @@ mod mailbox_close_tests {
                 let _ = r.send(Err(shutting_down()));
             }
         }
-        // Fermée avant toute ouverture (moteur jamais démarré) : définitive aussi.
+        // Closed before any opening (engine never started): final as well.
         let n = Mailbox::new_unopened(4);
         n.seal();
         n.open();
@@ -6163,7 +6163,7 @@ mod mailbox_close_tests {
         }
     }
 
-    /// Chaque `push` accepté est retrouvé exactement une fois (appliqué ou drainé) ; aucun n'est accepté après la fermeture.
+    /// Each accepted `push` is found exactly once (applied or drained); none is accepted after closing.
     #[test]
     fn concurrent_push_and_close_lose_and_duplicate_nothing() {
         for round in 0..1000u32 {
@@ -6240,7 +6240,7 @@ mod mailbox_close_tests {
         let (tx, rx) = channel();
         mb.push(stats_cmd(tx.clone(), 1)).ok().unwrap();
         mb.push(Cmd::Stats(None, Reply::new(|_| panic!("callback en panic")))).ok().unwrap();
-        // Réentrant : le callback repousse dans la mailbox fermée, sans deadlock.
+        // Reentrant: the callback pushes again into the closed mailbox, without deadlock.
         let (mb2, tx2) = (mb.clone(), tx.clone());
         mb.push(Cmd::Stats(None, Reply::new(move |_| {
             assert!(is_disconnected(mb2.push(stats_cmd(tx2, 99))));
@@ -6250,7 +6250,7 @@ mod mailbox_close_tests {
         .unwrap();
         mb.push(stats_cmd(tx, 3)).ok().unwrap();
         let before = mailbox_close_counters();
-        // Watchdog : un callback exécuté sous verrou et réentrant bloquerait ici.
+        // Watchdog: a reentrant callback run under lock would block here.
         let (done_tx, done_rx) = channel();
         let (e2, mb2) = (e.clone(), mb.clone());
         std::thread::spawn(move || {
@@ -6291,7 +6291,7 @@ mod mailbox_close_tests {
     }
 }
 
-/// Latences des `ClaimDispatch` (SOLID_ENGINE_DISPATCH_TRACE) : attente en file, exécution, total.
+/// `ClaimDispatch` latencies (SOLID_ENGINE_DISPATCH_TRACE): queue wait, execution, total.
 pub mod claim_trace {
     use super::*;
     const BUCKETS: usize = 200;
@@ -6363,7 +6363,7 @@ pub mod claim_trace {
     }
 }
 
-/// Diagnostic du WAL (SOLID_ENGINE_DISPATCH_TRACE) : profondeur de file, attente d'envoi du shard, écriture, fsync.
+/// WAL diagnostics (SOLID_ENGINE_DISPATCH_TRACE): queue depth, shard send wait, write, fsync.
 pub mod wal_trace {
     use super::claim_trace::Hist;
     pub use super::claim_trace::on;
@@ -6442,7 +6442,7 @@ pub mod wal_trace {
     }
 }
 
-/// Temps du thread shard par phase (SOLID_ENGINE_DISPATCH_TRACE), mesuré par lot de commandes.
+/// Shard thread time per phase (SOLID_ENGINE_DISPATCH_TRACE), measured per command batch.
 pub mod shard_phase {
     use super::*;
     pub use super::claim_trace::on;
@@ -6485,9 +6485,9 @@ pub mod shard_phase {
     }
 }
 
-// C2-C8 : propagation d'`Overloaded` / `Internal` dans les balayages de claim (caractérisation, aucune modification du moteur).
-// Mode direct sans réacteur : les boîtes aux lettres ne sont vidées que par `serve`, ce qui rend « mailbox pleine » (capacité 1) déterministe.
-// `SOLID_ENGINE_REACTOR_DIRECT` est positionné par chaque test avant `Engine::start` (lu à chaque démarrage).
+// C2-C8: propagation of `Overloaded` / `Internal` in claim sweeps (characterization, no engine change).
+// Direct mode without a reactor: mailboxes are only drained by `serve`, which makes "mailbox full" (capacity 1) deterministic.
+// `SOLID_ENGINE_REACTOR_DIRECT` is set by each test before `Engine::start` (read at every startup).
 #[cfg(test)]
 mod c8_routing_tests {
     use super::*;
@@ -6498,7 +6498,7 @@ mod c8_routing_tests {
     struct H {
         e: Arc<Engine>,
         served: Vec<Option<(Shard, Arc<Mailbox>)>>,
-        /// Erreur rendue par S0 quand le test le déclare en échec.
+        /// Error returned by S0 when the test declares it failed.
         code0: ErrorCode,
     }
 
@@ -6508,7 +6508,7 @@ mod c8_routing_tests {
         cfg.engine.shards = n;
         cfg.engine.mailbox_capacity = 1;
         let e = Engine::start(cfg).unwrap();
-        // Harnais sans reactor : toutes les mailboxes sont ouvertes, y compris celles des shards non servis (elles se remplissent).
+        // Harness without a reactor: all mailboxes are open, including those of unserved shards (they fill up).
         for s in &e.shards {
             if let ShardTx::Mailbox(m) = s {
                 m.open();
@@ -6531,7 +6531,7 @@ mod c8_routing_tests {
     }
 
     impl H {
-        /// Vide la boîte de `i` ; renvoie le nombre de commandes appliquées. `failed` simule un fail-stop.
+        /// Drains the mailbox of `i`; returns the number of commands applied. `failed` simulates a fail-stop.
         fn serve(&mut self, i: usize, failed: Option<EngineError>) -> usize {
             let (shard, mb) = self.served[i].as_mut().unwrap();
             let mut pending: Pending = Vec::new();
@@ -6542,7 +6542,7 @@ mod c8_routing_tests {
             }
             n
         }
-        /// Occupe la boîte du shard `i` (jamais vidée si `i` n'est pas servi).
+        /// Occupies the mailbox of shard `i` (never drained if `i` is not served).
         fn fill(&self, i: usize) {
             self.e.try_claim_async_from(1, 1000, i, |_| {});
         }
@@ -6563,7 +6563,7 @@ mod c8_routing_tests {
         rx.try_recv().ok()
     }
 
-    /// Exécute un balayage synchrone dans un thread ; le thread de test sert les shards pris en charge.
+    /// Runs a synchronous sweep in a thread; the test thread serves the supported shards.
     fn sync<T: Send + 'static>(h: &mut H, failed0: bool, f: impl FnOnce(Arc<Engine>) -> T + Send + 'static) -> T {
         let e = h.e.clone();
         let t = std::thread::spawn(move || f(e));
@@ -6600,7 +6600,7 @@ mod c8_routing_tests {
             tx.send((held + n <= 5, r.map(|v| v.into_iter().map(|j| j.job_id).collect()))).unwrap()
         });
         let (bounded, res) = wait(h, &rx, failed0).expect("callback jamais appelé");
-        // D552 : précondition de la garde R3 du réacteur (`unproven <= rwant - consumed`), observée sur chaque scénario de la matrice.
+        // D552: precondition of the reactor's R3 guard (`unproven <= rwant - consumed`), observed on every scenario of the matrix.
         assert!(bounded, "jobs rendus + crédits non prouvés > crédits engagés");
         res
     }
@@ -6612,7 +6612,7 @@ mod c8_routing_tests {
         }
     }
 
-    // Les deux ordres de départ : l'issue ne doit pas dépendre du shard par lequel commence le balayage.
+    // Both starting orders: the outcome must not depend on which shard the sweep starts with.
     #[test]
     fn c8_1_local_overload_does_not_hide_healthy_shard() {
         for start in [0, 1] {
@@ -6721,7 +6721,7 @@ mod c8_routing_tests {
 
     #[test]
     fn c8_8_mixed_internal_and_overloaded_is_internal() {
-        // S0 en fail-stop (servie), S1 pleine (non servie), aucun job : Internal prime, quel que soit l'ordre.
+        // S0 fail-stopped (served), S1 full (not served), no job: Internal takes precedence, whatever the order.
         for start in [0, 1] {
             let mut h = start_h(2, &[0], &[]);
             h.fill(1);
@@ -6735,7 +6735,7 @@ mod c8_routing_tests {
 
     #[test]
     fn c8_10_shutting_down_is_not_masked_by_overload() {
-        // S0 rend ShuttingDown (servie), S1 pleine (non servie), aucun job : ShuttingDown prime, quel que soit l'ordre.
+        // S0 returns ShuttingDown (served), S1 full (not served), no job: ShuttingDown takes precedence, whatever the order.
         for start in [0, 1] {
             let mut h = start_h(2, &[0], &[]);
             h.code0 = ErrorCode::ShuttingDown;
@@ -6803,7 +6803,7 @@ mod c23_tests {
     use super::*;
     use std::sync::atomic::AtomicUsize;
 
-    /// Les compteurs statiques sont partagés : les tests qui les lisent sont sérialisés.
+    /// The static counters are shared: the tests that read them are serialized.
     static COUNTERS: Mutex<()> = Mutex::new(());
 
     fn cb(log: &Arc<Mutex<Vec<(usize, bool)>>>, i: usize) -> Box<dyn FnOnce(Option<&EngineError>) + Send> {
@@ -6811,7 +6811,7 @@ mod c23_tests {
         Box::new(move |f| log.lock().unwrap().push((i, f.is_some())))
     }
 
-    /// W-C-WD-1 (mécanisme) : après fermeture du récepteur, `SendError` rend le lot ; il est récupéré, non perdu, non orphelin.
+    /// W-C-WD-1 (mechanism): after the receiver is closed, `SendError` returns the batch; it is recovered, neither lost nor orphaned.
     #[test]
     fn send_error_returns_responsibility() {
         let orphans = Arc::new(Orphans::default());
@@ -6824,7 +6824,7 @@ mod c23_tests {
         assert!(!durable && items.len() == 2 && (orphans.len() == 0) && log.lock().unwrap().is_empty());
     }
 
-    /// Une garde détruite (unwind simulé) n'appelle aucun callback : le lot passe à `Orphans`, état durable conservé.
+    /// A destroyed guard (simulated unwind) calls no callback: the batch goes to `Orphans`, durable state preserved.
     #[test]
     fn dropped_guard_transfers_without_calling() {
         let orphans = Arc::new(Orphans::default());
@@ -6839,8 +6839,8 @@ mod c23_tests {
         assert!(o[0].1 && !o[1].1);
     }
 
-    /// Transfert tardif : après un vidage, une garde détruite ne rappelle rien (pas de callback depuis Drop) ; son lot reste
-    /// dans `Orphans`, état durable conservé, jusqu'au vidage final par un propriétaire (hors Drop).
+    /// Late transfer: after a drain, a destroyed guard calls nothing back (no callback from Drop); its batch stays
+    /// in `Orphans`, durable state preserved, until the final drain by an owner (outside Drop).
     #[test]
     fn late_transfer_is_kept_for_the_owner_and_never_called_from_drop() {
         let _g = COUNTERS.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
@@ -6858,7 +6858,7 @@ mod c23_tests {
         assert_eq!(orphans.len(), 0);
     }
 
-    /// Course transfert / fermeture : chaque callback est appelé exactement une fois, quelle que soit l'entrelacement.
+    /// Transfer / close race: each callback is called exactly once, whatever the interleaving.
     #[test]
     fn transfer_close_race_finalizes_every_callback_exactly_once() {
         let _g = COUNTERS.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
@@ -6904,7 +6904,7 @@ mod c23_tests {
         }
     }
 
-    /// W-C-WD-8 : un callback paniquant n'empêche pas les suivants ; chacun est appelé une fois ; Known/Unknown respectés.
+    /// W-C-WD-8: a panicking callback does not prevent the following ones; each is called once; Known/Unknown respected.
     #[test]
     fn panicking_callback_is_isolated() {
         let _g = COUNTERS.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
@@ -6922,7 +6922,7 @@ mod c23_tests {
         assert_eq!(log.lock().unwrap().last(), Some(&(5, false)));
     }
 
-    /// Mort pendant la finalisation : la charge utile de la panique d'un callback a un Drop paniquant ; la finalisation du lot continue.
+    /// Death during finalization: a callback's panic payload has a panicking Drop; batch finalization continues.
     #[test]
     fn panicking_payload_drop_does_not_abandon_the_batch() {
         let _g = COUNTERS.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
@@ -6940,7 +6940,7 @@ mod c23_tests {
         assert_eq!(*log.lock().unwrap(), vec![(1, false), (3, false), (4, false)]);
     }
 
-    /// W-C-WD-9 : callback réentrant (crée et détruit une garde, tente le verrou d'Orphans) : pas de verrou tenu, pas d'interblocage.
+    /// W-C-WD-9: reentrant callback (creates and destroys a guard, tries the Orphans lock): no lock held, no deadlock.
     #[test]
     fn reentrant_callback_runs_without_lock() {
         let orphans = Arc::new(Orphans::default());
@@ -6961,9 +6961,9 @@ mod c23_tests {
         assert_eq!(ok.load(Ordering::SeqCst), 1);
     }
 
-    /// M-ND-1 : un transfert STRICTEMENT postérieur au vidage du finaliseur du writer (writer déjà mort) n'est récupéré que
-    /// par le vidage final de `WalWriter::finish`. La précondition est injectée à la main (hors des chemins de production,
-    /// où elle est structurellement inatteignable) ; le callback doit être appelé une fois, hors Drop, hors unwind.
+    /// M-ND-1: a transfer STRICTLY after the writer finalizer's drain (writer already dead) is only recovered
+    /// by the final drain of `WalWriter::finish`. The precondition is injected by hand (outside production paths,
+    /// where it is structurally unreachable); the callback must be called once, outside Drop, outside unwind.
     #[cfg(feature = "snapshot-fault-injection")]
     #[test]
     fn m_nd_1_late_transfer_after_writer_death_is_finalized_by_finish() {
@@ -6994,7 +6994,7 @@ mod c23_tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
-    // ---- C-2.3 option B : garde sur `Reply` (porteur spécialisé WD-02/WD-03) ----
+    // ---- C-2.3 option B: guard on `Reply` (specialized carrier WD-02/WD-03) ----
 
     type Seen = Arc<Mutex<Vec<(u32, std::result::Result<u32, String>)>>>;
 
@@ -7007,7 +7007,7 @@ mod c23_tests {
         io_failure("shard", "outcome unknown")
     }
 
-    /// Un `Reply` armé détruit n'appelle rien (Drop) : il est transféré, puis finalisé une fois, Unknown, hors Drop.
+    /// A destroyed armed `Reply` calls nothing (Drop): it is transferred, then finalized once, Unknown, outside Drop.
     #[test]
     fn reply_drop_transfers_then_recovery_finalizes_once() {
         let _g = COUNTERS.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
@@ -7024,12 +7024,12 @@ mod c23_tests {
         assert_eq!(REPLY_TRANSFERRED.load(Ordering::SeqCst) - t0, 2);
         assert_eq!(REPLY_RECOVERED.load(Ordering::SeqCst) - r0, 2);
         assert_eq!(CALLBACK_FROM_DROP.load(Ordering::SeqCst) - d0, 0);
-        // Rien de plus à vider : pas de seconde finalisation.
+        // Nothing more to drain: no second finalization.
         drain_recovery(&unknown());
         assert_eq!(seen.lock().unwrap().len(), 2);
     }
 
-    /// Réponse déjà autorisée / Known déjà publié : `send` désarme ; la destruction ne transfère rien ; Unknown n'écrase rien.
+    /// Reply already authorized / Known already published: `send` disarms; destruction transfers nothing; Unknown overwrites nothing.
     #[test]
     fn known_published_is_preserved_and_never_overwritten() {
         let _g = COUNTERS.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
@@ -7043,7 +7043,7 @@ mod c23_tests {
         assert_eq!(*seen.lock().unwrap(), vec![(7, Ok(42))]);
     }
 
-    /// Hors thread propriétaire (bac non armé) : aucun callback, aucun transfert ; la perte est comptée, jamais silencieuse.
+    /// Off the owner thread (unarmed bin): no callback, no transfer; the loss is counted, never silent.
     #[test]
     fn reply_dropped_on_unarmed_thread_is_counted_not_called() {
         let _g = COUNTERS.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
@@ -7056,8 +7056,8 @@ mod c23_tests {
         assert_eq!(REPLY_DROPPED_UNOWNED.load(Ordering::SeqCst) - u0, 1);
     }
 
-    /// Finalisation partielle + callback paniquant + callback réentrant (il détruit un autre `Reply` armé pendant le vidage) :
-    /// chaque responsabilité est finalisée exactement une fois ; la panique est isolée.
+    /// Partial finalization + panicking callback + reentrant callback (it destroys another armed `Reply` during the drain):
+    /// each responsibility is finalized exactly once; the panic is isolated.
     #[test]
     fn recovery_survives_panicking_and_reentrant_callbacks() {
         let _g = COUNTERS.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
@@ -7068,7 +7068,7 @@ mod c23_tests {
         let (s2, late) = (seen.clone(), reply(&seen, 30));
         drop(Reply::<u32>::new(move |r| {
             s2.lock().unwrap().push((20, r.map_err(|e| e.message)));
-            drop(late); // transfert réentrant pendant le vidage
+            drop(late); // reentrant transfer during the drain
         }));
         drop(reply(&seen, 10));
         disarm_recovery(&unknown());
@@ -7079,8 +7079,8 @@ mod c23_tests {
         assert_eq!((CALLBACK_FROM_DROP.load(Ordering::SeqCst) - d0, CALLBACK_WHILE_PANICKING.load(Ordering::SeqCst) - w0), (0, 0));
     }
 
-    /// Unwind simulé : les `Reply` détenues par un cadre qui panique sont transférées sans callback pendant l'unwind, puis finalisées
-    /// hors unwind (modèle du lot de `apply` / du lot courant du shard).
+    /// Simulated unwind: the `Reply`s held by a panicking frame are transferred without callback during the unwind, then finalized
+    /// outside unwind (model of the `apply` batch / the shard's current batch).
     #[test]
     fn replies_held_across_unwind_are_recovered_after_it() {
         let _g = COUNTERS.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
@@ -7098,8 +7098,8 @@ mod c23_tests {
         assert_eq!(CALLBACK_WHILE_PANICKING.load(Ordering::SeqCst) - w0, 0);
     }
 
-    /// Forge une collision effective d'identifiant automatique (même ms, même compteur, même pid) : renvoie le compteur
-    /// à rejouer et les identifiants déjà insérés explicitement. `None` si la ms a changé (précondition non atteinte).
+    /// Forges an effective automatic-id collision (same ms, same counter, same pid): returns the counter
+    /// to replay and the ids already explicitly inserted. `None` if the ms changed (precondition not reached).
     fn forge_collisions(e: &Engine, how_many: usize) -> Option<(u64, Vec<u128>, u64)> {
         let n0 = e.id_counter.load(Ordering::Relaxed);
         let t0 = now_ms();
@@ -7124,7 +7124,7 @@ mod c23_tests {
         Engine::start(cfg).unwrap()
     }
 
-    /// C2.1 final : une collision effective d'identifiant automatique n'est plus un doublon : l'identifiant est régénéré.
+    /// C2.1 final: an effective automatic-id collision is no longer a duplicate: the id is regenerated.
     #[test]
     fn c21_classic_auto_id_collision_is_regenerated() {
         let e = engine1();
@@ -7135,7 +7135,7 @@ mod c23_tests {
                 panic!("collision automatique rendue comme doublon ou id réutilisé : {out:?}");
             }
             println!("C21F generate_id classique collision regeneree duplicate={} nouvel_id_distinct={}", out.duplicate, out.job_id != ids[0]);
-            // doublon explicite légitime : inchangé
+            // legitimate explicit duplicate: unchanged
             assert!(e.push(req(ids[0])).unwrap().duplicate);
             assert!(!e.push(req(out.job_id)).map(|o| !o.duplicate).unwrap(), "re-push explicite d'un id existant = doublon");
             return;
@@ -7143,7 +7143,7 @@ mod c23_tests {
         panic!("précondition non atteinte (ms)");
     }
 
-    /// Épuisement : 16 candidats consécutifs en collision => refus explicite, aucune insertion.
+    /// Exhaustion: 16 consecutive colliding candidates => explicit refusal, no insertion.
     #[test]
     fn c21_classic_auto_id_exhaustion_is_refused() {
         let e = engine1();
@@ -7152,7 +7152,7 @@ mod c23_tests {
             let before = e.stats(None).unwrap();
             let r = e.push(req(0));
             if now_ms() != t {
-                continue; // un candidat a pu changer de ms : essai non concluant
+                continue; // a candidate may have changed ms: inconclusive attempt
             }
             let err = r.expect_err("16 collisions consécutives : refus");
             assert_eq!((err.code, err.message.as_str()), (ErrorCode::Internal, "auto_id_collisions"));
@@ -7163,7 +7163,7 @@ mod c23_tests {
         panic!("précondition non atteinte (ms)");
     }
 
-    /// PushBatch : seuls les éléments en collision sont réémis ; les autres sont inchangés et insérés une seule fois.
+    /// PushBatch: only colliding elements are re-issued; the others are unchanged and inserted exactly once.
     #[test]
     fn c21_classic_push_batch_regenerates_only_collisions() {
         let e = engine1();
@@ -7187,7 +7187,7 @@ mod c23_tests {
         panic!("précondition non atteinte (ms)");
     }
 
-    /// Un résultat non-collision n'est jamais réémis : moteur arrêté => une seule erreur, immédiate.
+    /// A non-collision result is never re-issued: engine stopped => a single, immediate error.
     #[test]
     fn c21_auto_id_error_is_not_retried() {
         let e = engine1();
@@ -7199,7 +7199,7 @@ mod c23_tests {
         println!("C21F generate_id erreur non reemise code={:?}", r.unwrap_err().code);
     }
 
-    /// Concurrence : identifiants automatiques concurrents sur plusieurs shards, jamais de doublon, tous distincts.
+    /// Concurrency: concurrent automatic ids across several shards, never a duplicate, all distinct.
     #[test]
     fn c21_concurrent_auto_ids_are_distinct() {
         let mut cfg = Config::default();
@@ -7225,8 +7225,8 @@ mod c23_tests {
 #[cfg(test)]
 mod cmd_size_tests {
     use super::*;
-    /// D193 : mesuré 112 octets / align 16 avant (c6bb34f) et après c3-c ; les variantes Exact ne doivent pas élargir toutes les commandes
-    /// (la file de la mailbox est un `Vec<Cmd>`).
+    /// D193: measured 112 bytes / align 16 before (c6bb34f) and after c3-c; Exact variants must not widen all commands
+    /// (the mailbox queue is a `Vec<Cmd>`).
     #[test]
     fn cmd_size_does_not_grow_with_exact_variants() {
         assert_eq!(std::mem::size_of::<Cmd>(), 112);
@@ -7234,7 +7234,7 @@ mod cmd_size_tests {
     }
 }
 
-/// C2.5-c1b (D416) : projection publique d'une réponse perdue après admission.
+/// C2.5-c1b (D416): public projection of a reply lost after admission.
 #[cfg(test)]
 mod c25c_lost_response_tests {
     use super::*;
@@ -7245,8 +7245,8 @@ mod c25c_lost_response_tests {
         Engine::start(cfg).unwrap()
     }
 
-    /// Commande admise dont le callback est détruit sans envoi (thread non propriétaire) : `rx.recv()` échoue après admission.
-    /// L'effet n'est pas établi : `Internal` indéterminé, jamais `ShuttingDown` ni `NotExecuted`.
+    /// Admitted command whose callback is destroyed without a send (non-owner thread): `rx.recv()` fails after admission.
+    /// The effect is not established: indeterminate `Internal`, never `ShuttingDown` nor `NotExecuted`.
     #[test]
     fn response_lost_after_admission_is_internal_indeterminate() {
         let e = engine1();
@@ -7260,7 +7260,7 @@ mod c25c_lost_response_tests {
         e.shutdown();
     }
 
-    /// Contrôle : une non-admission prouvée ne devient jamais `Internal`.
+    /// Control: a proven non-admission never becomes `Internal`.
     #[test]
     fn engine_shutdown_before_transfer_is_not_internal() {
         let e = engine1();
@@ -7269,10 +7269,10 @@ mod c25c_lost_response_tests {
         assert_ne!(err.code, ErrorCode::Internal);
     }
 
-    /// D416 : perte de réponse après admission d'une commande à effet. L'appelant reçoit `Internal` indéterminé alors que l'effet
-    /// EXISTE (oracle indépendant : `get`) : le classement « indéterminé » est donc nécessaire, « non exécuté » serait faux.
-    /// Contrôle de non-admission : moteur arrêté avant le transfert -> `ShuttingDown` non exécuté ET effet absent après redémarrage
-    /// sur le même répertoire (durabilité strict). Les compteurs de callbacks ne servent pas d'oracle.
+    /// D416: reply loss after admission of an effectful command. The caller receives indeterminate `Internal` while the effect
+    /// EXISTS (independent oracle: `get`): the "indeterminate" classification is therefore necessary, "not executed" would be wrong.
+    /// Non-admission control: engine stopped before the transfer -> `ShuttingDown` not executed AND effect absent after restart
+    /// on the same directory (strict durability). Callback counters do not serve as an oracle.
     #[test]
     #[ignore = "environnement du processus (SOLID_ENGINE_REACTOR_DIRECT) : exécuter seul via scripts/run_isolated_lib_tests.sh (G3-b2-R1, D1244)"]
     fn d416_lost_response_after_admission_effect_exists_and_non_admission_effect_absent() {
@@ -7307,7 +7307,7 @@ mod c25c_lost_response_tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
-    // ---- C3 : annulation arbitrée par le shard, attentes bornées ----
+    // ---- C3: cancellation arbitrated by the shard, bounded waits ----
 
     static C3_SERIAL: Mutex<()> = Mutex::new(());
 
@@ -7319,10 +7319,10 @@ mod c25c_lost_response_tests {
         e.get(id).unwrap().attempts
     }
 
-    /// Annulation acceptée avant réservation : aucune réservation, job intact (observé indépendamment par `get`).
-    /// C4 / D469-D470 : extinction avec responsabilités en cours. 4 producteurs soumettent des lots asynchrones pendant que le
-    /// moteur s'éteint. Oracle indépendant : chaque callback est appelé exactement une fois ; une réponse `Ok` implique que le job
-    /// existe ; une erreur non exécutée n'a laissé aucun job ; une erreur indéterminée est tolérée (job présent ou non).
+    /// Cancellation accepted before reservation: no reservation, job intact (independently observed by `get`).
+    /// C4 / D469-D470: shutdown with responsibilities in flight. 4 producers submit asynchronous batches while the
+    /// engine shuts down. Independent oracle: each callback is called exactly once; an `Ok` reply implies the job
+    /// exists; a not-executed error left no job; an indeterminate error is tolerated (job present or not).
     #[test]
     fn c4_shutdown_with_inflight_batches_calls_every_callback_exactly_once() {
         let e = engine1();
@@ -7397,7 +7397,7 @@ mod c25c_lost_response_tests {
         let g = CancelGate::new();
         let engaged = gated_in_turn(&Some(g.clone()), || {
             g.cancel();
-            // La réservation matérielle suit ici la publication : elle a gagné l'arbitrage à l'entrée.
+            // The material reservation follows publication here: it won the arbitration at entry.
             assert!(g.is_cancelled() && !g.is_drained());
             Ok(7u8)
         });
@@ -7430,7 +7430,7 @@ mod c25c_lost_response_tests {
         e.shutdown();
     }
 
-    /// Réservation avant annulation : la réservation réalisée est préservée ; l'annulation ne la révoque pas (D441).
+    /// Reservation before cancellation: the completed reservation is preserved; cancellation does not revoke it (D441).
     #[test]
     fn c3_reservation_before_cancel_is_preserved() {
         let e = engine1();
@@ -7443,8 +7443,8 @@ mod c25c_lost_response_tests {
         e.shutdown();
     }
 
-    /// Course concurrente : issue exclusive (Ok réservé XOR Err non exécutée, jamais les deux) et, si l'annulation a
-    /// retourné avant le début de la tentative, la tentative échoue toujours.
+    /// Concurrent race: exclusive outcome (reserved Ok XOR not-executed Err, never both) and, if cancellation
+    /// returned before the attempt started, the attempt always fails.
     #[test]
     fn c3_cancel_race_is_exclusive() {
         let e = engine1();
@@ -7516,9 +7516,9 @@ mod c25c_lost_response_tests {
         (1..=64u128).map(|id| attempts(e, id)).sum()
     }
 
-    /// D482 : même porte sur deux shards. S0 : engagement avant publication -> réservation préservée. S1 : commande TRANSFÉRÉE
-    /// (try_send accepté, donc admission causalement antérieure à l'annulation) mais exécutée après publication -> entrée refusée, aucune
-    /// réservation. Oracle indépendant : somme des tentatives (`get`) = 1 ; pas de révocation rétroactive de S0.
+    /// D482: same gate on two shards. S0: commitment before publication -> reservation preserved. S1: command TRANSFERRED
+    /// (try_send accepted, hence admission causally prior to cancellation) but executed after publication -> entry refused, no
+    /// reservation. Independent oracle: sum of attempts (`get`) = 1; no retroactive revocation of S0.
     #[test]
     #[cfg(feature = "snapshot-fault-injection")]
     #[ignore = "environnement du processus (SOLID_ENGINE_REACTOR_DIRECT) : exécuter seul via scripts/run_isolated_lib_tests.sh"]
@@ -7544,9 +7544,9 @@ mod c25c_lost_response_tests {
         e.shutdown();
     }
 
-    /// D483 : l'annulation est un `fetch_or` indépendant des files : publiable quand la file d'un shard est saturée (`Overloaded`).
-    /// Les obligations déjà transférées dans la file saturée sont refusées à l'exécution ; la commande refusée à l'admission reste
-    /// non exécutée ; aucune capacité d'attente n'est consommée. Hypothèse de progression : le shard finit par se débloquer.
+    /// D483: cancellation is a queue-independent `fetch_or`: publishable when a shard's queue is saturated (`Overloaded`).
+    /// Obligations already transferred into the saturated queue are refused at execution; the command refused at admission stays
+    /// not executed; no wait capacity is consumed. Progress assumption: the shard eventually unblocks.
     #[test]
     #[cfg(feature = "snapshot-fault-injection")]
     fn c3_cancel_publishable_while_shard_queue_saturated() {
@@ -7593,9 +7593,9 @@ mod c25c_lost_response_tests {
         (Cmd::ClaimDispatch { channel_id: 1, lease_ms: 60_000, max: 4, budget: usize::MAX, sent: Instant::now(), gate: Some(g.clone()), reply }, rx)
     }
 
-    /// HG-1 (C2.5-d) : le dispatcher Hyperlane classique est arbitré par la porte de son abonnement. Ordre 1 : engagement avant publication
-    /// sur S0 -> réservation préservée. Ordre 2 : obligation transférée sur S1 avant la publication, exécutée après -> aucune réservation.
-    /// Oracle indépendant : somme des tentatives (`get`).
+    /// HG-1 (C2.5-d): the classic Hyperlane dispatcher is arbitrated by its subscription's gate. Order 1: commitment before publication
+    /// on S0 -> reservation preserved. Order 2: obligation transferred on S1 before publication, executed after -> no reservation.
+    /// Independent oracle: sum of attempts (`get`).
     #[test]
     #[cfg(feature = "snapshot-fault-injection")]
     #[ignore = "environnement du processus (SOLID_ENGINE_REACTOR_DIRECT) : exécuter seul via scripts/run_isolated_lib_tests.sh"]
@@ -7620,9 +7620,9 @@ mod c25c_lost_response_tests {
         e.shutdown();
     }
 
-    /// HG-3 (C2.5-d) : réservation distante des abonnements du réacteur. Obligation transférée (try_send accepté) avant la fermeture de la
-    /// connexion, exécutée après la publication : refusée, aucune réservation (oracle : tentatives par `get`). Sans porte, elle
-    /// réserverait pour une connexion déjà fermée.
+    /// HG-3 (C2.5-d): remote reservation of reactor subscriptions. Obligation transferred (try_send accepted) before the connection
+    /// closes, executed after publication: refused, no reservation (oracle: attempts via `get`). Without the gate, it
+    /// would reserve for an already closed connection.
     #[test]
     #[cfg(feature = "snapshot-fault-injection")]
     #[ignore = "environnement du processus (SOLID_ENGINE_REACTOR_DIRECT) : exécuter seul via scripts/run_isolated_lib_tests.sh"]
@@ -7646,8 +7646,8 @@ mod c25c_lost_response_tests {
         e.shutdown();
     }
 
-    /// HG-1 : un job poussé APRÈS la publication de l'arrêt n'est jamais réservé par la boucle d'attente du dispatcher.
-    /// Sans la porte, la boucle (jusqu'à `wait_ms`) réserverait ce job après fermeture.
+    /// HG-1: a job pushed AFTER the shutdown publication is never reserved by the dispatcher's wait loop.
+    /// Without the gate, the loop (up to `wait_ms`) would reserve this job after closing.
     #[test]
     #[ignore = "environnement du processus (SOLID_ENGINE_REACTOR_DIRECT) : exécuter seul via scripts/run_isolated_lib_tests.sh"]
     fn hg1_dispatch_stream_never_reserves_after_stop() {
@@ -7666,7 +7666,7 @@ mod c25c_lost_response_tests {
         e.shutdown();
     }
 
-    /// F-1 sans réseau : une attente bloquée est libérée par l'annulation, puis un job poussé ensuite n'est jamais réservé.
+    /// F-1 without network: a blocked wait is released by cancellation, then a job pushed afterwards is never reserved.
     #[test]
     fn c3_blocked_wait_released_and_no_ghost_reservation() {
         let _g = C3_SERIAL.lock().unwrap_or_else(|p| p.into_inner());
@@ -7688,7 +7688,7 @@ mod c25c_lost_response_tests {
         e.shutdown();
     }
 
-    /// Saturation des attentes : refus `Overloaded` non exécuté, sans thread créé ; la capacité est restituée.
+    /// Wait saturation: `Overloaded` refusal not executed, no thread created; capacity is returned.
     #[test]
     fn c3_spawn_wait_releases_capacity_once_and_calls_done_once() {
         let e = Engine::start(Config::default()).unwrap();
@@ -7707,7 +7707,7 @@ mod c25c_lost_response_tests {
         }
         assert_eq!(wait_threads_in_use(), base, "capacité restituée");
         assert_eq!(calls.load(Ordering::SeqCst), 1);
-        // Saturation : refus typé non exécuté, `done` appelé une fois, aucune capacité consommée ni restituée.
+        // Saturation: typed not-executed refusal, `done` called once, no capacity consumed or returned.
         let held: Vec<_> = (0..MAX_WAIT_THREADS - base).map(|_| WaitSlot::acquire().unwrap()).collect();
         let refused = Arc::new(AtomicUsize::new(0));
         let r2 = refused.clone();
@@ -7721,7 +7721,7 @@ mod c25c_lost_response_tests {
         e.shutdown();
     }
 
-    /// D484 : échec de création du thread d'attente (injecté) : `done` appelé une fois avec un refus non exécuté, capacité restituée une fois.
+    /// D484: wait-thread creation failure (injected): `done` called once with a not-executed refusal, capacity returned once.
     #[test]
     fn c3_spawn_wait_failure_returns_capacity_and_calls_done_once() {
         let e = Engine::start(Config::default()).unwrap();
@@ -7739,7 +7739,7 @@ mod c25c_lost_response_tests {
         e.shutdown();
     }
 
-    /// Remet les plafonds nominaux à la sortie, même sur échec.
+    /// Restores the nominal ceilings on exit, even on failure.
     #[cfg(feature = "snapshot-fault-injection")]
     struct LimitsReset;
     #[cfg(feature = "snapshot-fault-injection")]
@@ -7753,8 +7753,8 @@ mod c25c_lost_response_tests {
         }
     }
 
-    /// D990 : oracle local direct (`temp_threads`, indépendant de `refus_local`) : frontières exactes, aucune double attribution,
-    /// retour à l'état antérieur après un refus local puis un refus global.
+    /// D990: direct local oracle (`temp_threads`, independent of `refus_local`): exact boundaries, no double allocation,
+    /// return to the prior state after a local refusal then a global refusal.
     #[cfg(feature = "snapshot-fault-injection")]
     #[test]
     #[ignore = "modifie des plafonds globaux : exécuter seul avec --ignored --test-threads=1"]
@@ -7776,7 +7776,7 @@ mod c25c_lost_response_tests {
         assert_eq!((gate.temp_threads(), wait_threads_in_use()), (3, base + 3), "restitution exacte, locale et globale");
         held.push(TempSlot::acquire(&gate).expect("reprise après restitution"));
         assert_eq!(gate.temp_threads(), 4);
-        // Refus global : la capacité locale prise en premier est restituée.
+        // Global refusal: the local capacity taken first is returned.
         let other = CancelGate::new();
         fault::WAIT_LIMIT_OVERRIDE.store(base + 4, Ordering::SeqCst);
         assert!(matches!(TempSlot::acquire(&other), Err(m) if m == "too many blocked waits"));
@@ -7785,8 +7785,8 @@ mod c25c_lost_response_tests {
         assert_eq!((gate.temp_threads(), wait_threads_in_use()), (0, base));
     }
 
-    /// D991 / D992 : l'acquisition précède la tentative de `spawn` ; un refus n'en tente aucune ; un échec de `spawn` restitue exactement
-    /// une fois les capacités locale et globale et n'exécute pas le travail.
+    /// D991 / D992: acquisition precedes the `spawn` attempt; a refusal attempts none; a `spawn` failure returns exactly
+    /// once the local and global capacities and does not run the work.
     #[cfg(feature = "snapshot-fault-injection")]
     #[test]
     #[ignore = "modifie des plafonds globaux : exécuter seul avec --ignored --test-threads=1"]
@@ -7811,7 +7811,7 @@ mod c25c_lost_response_tests {
         let t1 = SPAWN_TRACE.with(|t| (t.0.get(), t.1.get()));
         assert_eq!(refused.load(Ordering::SeqCst), 1);
         assert_eq!((t1.0 - t0.0, t1.1 - t0.1), (1, 0), "refus : aucune tentative de spawn ; tentative admise : capacité déjà détenue");
-        // Échec de création : les deux capacités sont restituées une fois, le travail n'est pas exécuté.
+        // Creation failure: both capacities are returned once, the work is not executed.
         drop(release);
         let t = Instant::now();
         while (gate.temp_threads() != 0 || wait_threads_in_use() != base) && t.elapsed() < Duration::from_secs(5) {
@@ -7843,15 +7843,15 @@ mod c25c_lost_response_tests {
         }
     }
 
-    /// D1013 : les threads sont retenus après la fin du travail, avant leur terminaison (retenue dans la fermeture, ou dans les
-    /// destructeurs de variables locales au thread, donc après `is_finished`). Les capacités restent engagées jusqu'au `join` :
-    /// aucune admission hors plafond, threads OS vivants dans la borne, reprise après terminaison observée, restitution exacte.
+    /// D1013: threads are held after the work ends, before their termination (held in the closure, or in the
+    /// destructors of thread-local variables, hence after `is_finished`). Capacities stay committed until `join`:
+    /// no admission beyond the ceiling, live OS threads within the bound, resumption after observed termination, exact return.
     #[cfg(feature = "snapshot-fault-injection")]
     fn termination_case(tls: bool) {
         let _g = C3_SERIAL.lock().unwrap_or_else(|p| p.into_inner());
         let _r = LimitsReset;
         let e = engine1();
-        // Le collecteur (thread permanent, comptabilisé à part) est créé avant la mesure.
+        // The collector (permanent thread, counted separately) is created before the measurement.
         let warm = CancelGate::new();
         e.spawn_wait(&warm, |_| Ok(0u8), |_| {});
         let base = wait_threads_in_use();
@@ -7891,7 +7891,7 @@ mod c25c_lost_response_tests {
         assert!(rc.lock().unwrap().as_deref().is_some_and(|m| m.contains("too many blocked waits")), "saturation globale");
         assert_eq!(SPAWN_TRACE.with(|t| t.0.get()), t0, "aucune création hors plafond");
         std::thread::sleep(Duration::from_millis(150));
-        // Le travail et `done` sont terminés, les threads vivent encore : toutes les capacités restent engagées, sans réattribution.
+        // The work and `done` are finished, the threads are still alive: all capacities stay committed, without reallocation.
         assert_eq!((a.temp_threads(), b.temp_threads(), c.temp_threads(), wait_threads_in_use()), (3, 1, 0, base + 4));
         assert_eq!(fault::TEMP_RELEASED.load(Ordering::SeqCst), rel0, "aucune restitution avant terminaison");
         let os_delta = os_threads().zip(os0).map(|(x, y)| x as i64 - y as i64);
@@ -7921,10 +7921,10 @@ mod c25c_lost_response_tests {
         termination_case(true);
     }
 
-    /// D1026 (R-TJ-1) : un thread retenu dans ses destructeurs TLS (fermeture finie, `is_finished` vrai, `join` bloquant) est
-    /// collecté en premier ; deux autres threads sont effectivement terminés. Observé et documenté : sa capacité reste engagée (sûreté),
-    /// les restitutions des autres sont retardées derrière le `join` bloqué (limite de progression, non exigée), les chemins
-    /// indépendants (admission sans saturation, opérations du moteur) progressent ; reprise complète après libération.
+    /// D1026 (R-TJ-1): a thread held in its TLS destructors (closure finished, `is_finished` true, blocking `join`) is
+    /// collected first; two other threads are actually finished. Observed and documented: its capacity stays committed (safety),
+    /// the others' returns are delayed behind the blocked `join` (progress limit, not required), independent paths
+    /// (admission without saturation, engine operations) make progress; full recovery after release.
     #[cfg(feature = "snapshot-fault-injection")]
     #[test]
     #[ignore = "modifie des plafonds globaux : exécuter seul avec --ignored --test-threads=1"]
@@ -7961,10 +7961,10 @@ mod c25c_lost_response_tests {
         println!("COLLECTEUR-BLOQUÉ retenu(A)={la} terminés_non_restitués(B)={lb} global_engagé={g} threads_os_delta={os_delta:?} joins={}", fault::TEMP_JOINED.load(Ordering::SeqCst) - join0);
         assert_eq!(la, 1, "la capacité du thread retenu n'est jamais restituée avant sa terminaison");
         assert!(os_delta.is_none_or(|d| d <= 1), "seul le thread retenu est vivant");
-        // Chemins indépendants : admission d'une nouvelle attente (plafond non saturé) et opération du moteur.
+        // Independent paths: admission of a new wait (ceiling not saturated) and an engine operation.
         go(&c);
         wait_until("nouvelle attente servie pendant le blocage", 5, || delivered.load(Ordering::SeqCst) == 4);
-        // Le mode direct n'autorise pas cet appel depuis un thread de test (famille des échecs directs historiques) : couvert par TB1/TB2.
+        // Direct mode does not allow this call from a test thread (family of historical direct failures): covered by TB1/TB2.
         assert!(std::env::var_os("SOLID_ENGINE_REACTOR_DIRECT").is_some() || e.stats(None).is_ok(), "opération sans thread servie");
         assert_eq!(wait_threads_in_use() - base, g + 1);
         TLS_ONE.store(3, Ordering::SeqCst);
@@ -7975,9 +7975,9 @@ mod c25c_lost_response_tests {
         e.shutdown();
     }
 
-    /// D1029 (R-TJ-2) : à lancer SEUL (le collecteur reste mort pour le processus). (1) transfert impossible (injection) puis
-    /// (2) panique réelle du collecteur avec deux porteurs vivants : dette bornée et comptée, capacités jamais restituées ni
-    /// réattribuées, aucune nouvelle création, opérations indépendantes servies, arrêt du moteur sans interblocage.
+    /// D1029 (R-TJ-2): to be run ALONE (the collector stays dead for the process). (1) transfer impossible (injection) then
+    /// (2) real collector panic with two live carriers: bounded and counted debt, capacities never returned nor
+    /// reallocated, no new creation, independent operations served, engine shutdown without deadlock.
     #[cfg(feature = "snapshot-fault-injection")]
     #[test]
     #[ignore = "tue le collecteur du processus : exécuter seul (tjfinal_)"]
@@ -8002,20 +8002,20 @@ mod c25c_lost_response_tests {
             });
         };
         let (acq0, rel0, join0) = (fault::TEMP_ACQUIRED.load(Ordering::SeqCst), fault::TEMP_RELEASED.load(Ordering::SeqCst), fault::TEMP_JOINED.load(Ordering::SeqCst));
-        // (1) Transfert impossible : thread créé et retenu vivant, porteur oublié et compté.
+        // (1) Transfer impossible: thread created and kept alive, carrier forgotten and counted.
         TAIL_HOLD.store(true, Ordering::SeqCst);
         FAIL_TRANSFER.with(|f| f.set(true));
         go(&g);
         FAIL_TRANSFER.with(|f| f.set(false));
         wait_until("réponse sans collecteur", 5, || delivered.load(Ordering::SeqCst) == 1);
         assert_eq!((temp_termination_debt(), g.temp_threads(), wait_threads_in_use() - base), (1, 1, 1));
-        // (2) Deux porteurs vivants chez le collecteur, puis panique réelle du collecteur.
+        // (2) Two live carriers at the collector, then a real collector panic.
         go(&g);
         go(&g);
         wait_until("porteurs transférés", 5, || delivered.load(Ordering::SeqCst) == 3);
         std::thread::sleep(Duration::from_millis(150));
         fault::REAPER_PANIC.store(true, Ordering::SeqCst);
-        go(&g); // réveille le collecteur (indice de fin ou soumission)
+        go(&g); // wakes the collector (end hint or submission)
         wait_until("dette après panique", 5, || temp_termination_debt() >= 3);
         wait_until("quatrième réponse", 5, || delivered.load(Ordering::SeqCst) == 4);
         TAIL_HOLD.store(false, Ordering::SeqCst);
@@ -8023,12 +8023,12 @@ mod c25c_lost_response_tests {
         let debt = temp_termination_debt();
         println!("DETTE-TERMINAISON dette={debt} global_engagé={} local={} acq={} rest={} joins={} collecteur_mort={}", wait_threads_in_use() - base, g.temp_threads(), fault::TEMP_ACQUIRED.load(Ordering::SeqCst) - acq0, fault::TEMP_RELEASED.load(Ordering::SeqCst) - rel0, fault::TEMP_JOINED.load(Ordering::SeqCst) - join0, REAPER_DEAD.load(Ordering::SeqCst));
         assert!(REAPER_DEAD.load(Ordering::SeqCst));
-        // Même après la terminaison des threads : jamais restitué ni réattribué, compté exactement.
+        // Even after the threads terminate: never returned nor reallocated, counted exactly.
         assert_eq!((g.temp_threads(), wait_threads_in_use() - base), (debt, debt), "capacités conservées = dette");
         assert_eq!(fault::TEMP_RELEASED.load(Ordering::SeqCst), rel0, "aucune restitution");
-        // Plus aucune admission ni création : refus explicite, non exécuté ; la dette ne croît plus.
+        // No more admission or creation: explicit refusal, not executed; the debt no longer grows.
         let t0 = SPAWN_TRACE.with(|t| t.0.get());
-        // Plafonds élargis : seul le contrôle de vivacité du collecteur peut refuser (témoin discriminant).
+        // Ceilings widened: only the collector liveness check can refuse (discriminating witness).
         fault::CONN_WAIT_LIMIT_OVERRIDE.store(64, Ordering::SeqCst);
         fault::WAIT_LIMIT_OVERRIDE.store(base + 64, Ordering::SeqCst);
         let refused = Arc::new(Mutex::new(None::<String>));
@@ -8036,16 +8036,16 @@ mod c25c_lost_response_tests {
         e.spawn_wait(&CancelGate::new(), |_| Ok(1u8), move |r| *r2.lock().unwrap() = Some(r.err().map(|x| x.to_string()).unwrap_or_default()));
         assert!(refused.lock().unwrap().as_deref().is_some_and(|m| m.contains("thread collector")), "refus par collecteur mort, synchrone");
         assert_eq!((SPAWN_TRACE.with(|t| t.0.get()), temp_termination_debt()), (t0, debt));
-        // Le mode direct n'autorise pas cet appel depuis un thread de test (famille des échecs directs historiques) : couvert par TB1/TB2.
+        // Direct mode does not allow this call from a test thread (family of historical direct failures): covered by TB1/TB2.
         assert!(std::env::var_os("SOLID_ENGINE_REACTOR_DIRECT").is_some() || e.stats(None).is_ok(), "opération sans thread servie");
         e.shutdown();
         assert_eq!(wait_threads_in_use() - base, debt, "l'arrêt du moteur ne restitue pas la dette");
-        // Nettoyage de test uniquement : la dette est un état définitif du processus, ramené ici pour ne pas fausser les autres témoins.
+        // Test cleanup only: the debt is a permanent process state, reset here so as not to skew the other witnesses.
         WAIT_THREADS.fetch_sub(debt, Ordering::SeqCst);
     }
 
-    /// D1014 : panique du thread (capacité restituée après `join`, réponse indéterminée), puis disparition de la connexion et arrêt
-    /// du moteur pendant que des threads sont encore vivants : capacités conservées, aucun interblocage, restitution exacte.
+    /// D1014: thread panic (capacity returned after `join`, indeterminate reply), then connection disappearance and engine
+    /// shutdown while threads are still alive: capacities kept, no deadlock, exact return.
     #[cfg(feature = "snapshot-fault-injection")]
     #[test]
     #[ignore = "modifie des plafonds globaux : exécuter seul avec --ignored --test-threads=1"]
@@ -8070,7 +8070,7 @@ mod c25c_lost_response_tests {
         assert_eq!(*got.lock().unwrap(), Some(ErrorCode::Internal));
         wait_until("restitution après panique", 5, || wait_threads_in_use() == base && gate.temp_threads() == 0);
         assert_eq!(fault::TEMP_JOINED.load(Ordering::SeqCst) - join0, 1);
-        // Disparition de la connexion et arrêt du moteur, threads retenus.
+        // Connection disappearance and engine shutdown, threads held.
         TAIL_HOLD.store(true, Ordering::SeqCst);
         let weak = Arc::downgrade(&gate);
         for _ in 0..3 {
@@ -8087,7 +8087,7 @@ mod c25c_lost_response_tests {
         assert_eq!((fault::TEMP_ACQUIRED.load(Ordering::SeqCst) - acq0, fault::TEMP_RELEASED.load(Ordering::SeqCst) - rel0), (4, 4));
     }
 
-    /// Nombre de threads OS du processus (Linux seulement).
+    /// Number of OS threads of the process (Linux only).
     #[cfg(feature = "snapshot-fault-injection")]
     fn os_threads() -> Option<usize> {
         std::fs::read_dir("/proc/self/task").ok().map(|d| d.count())

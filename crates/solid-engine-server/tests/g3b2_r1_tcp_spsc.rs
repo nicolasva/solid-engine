@@ -1,5 +1,5 @@
-//! G3-b2-R1 / D1302 (D1382–D1386) : qualification TCP réelle de l'intégration SPSC. Linux uniquement (réacteurs epoll ; hors Linux
-//! `SOLID_ENGINE_SPSC=1` est ignoré). À exécuter avec `--test-threads=1` (environnement et journaux globaux au processus) :
+//! G3-b2-R1 / D1302 (D1382–D1386): real TCP qualification of the SPSC integration. Linux only (epoll reactors; outside Linux
+//! `SOLID_ENGINE_SPSC=1` is ignored). Run with `--test-threads=1` (environment and logs are process-global):
 //! `G3B2_TCP_MODE=on|off cargo test -p solid-engine-server --features spsc-test-hooks --test g3b2_r1_tcp_spsc -- --test-threads=1 --nocapture`
 #![cfg(target_os = "linux")]
 mod g3b2_tcp_common;
@@ -14,7 +14,7 @@ fn rsv(j: &ClaimedJob) -> Reservation {
     Reservation { job_id: j.job_id, reservation_id: j.reservation_id, fencing_token: j.fencing_token }
 }
 
-/// D1383 : chacune des cinq commandes éligibles, individuellement, via TCP.
+/// D1383: each of the five eligible commands, individually, via TCP.
 #[test]
 fn d1383_five_eligible_commands_take_the_expected_path() {
     let _g = serial();
@@ -51,7 +51,7 @@ fn d1383_five_eligible_commands_take_the_expected_path() {
     assert_eq!(r, Response::Ack);
     println!("D1383 {}", assert_path("AckJob", K_ACK, id, t0, t1, on));
 
-    // Résultat métier final et ancienne réservation refusée.
+    // Final business result and old reservation refused.
     let (r, ..) = c.call(7, &Request::GetJob { job_id: id });
     let Response::Job(v) = r else { panic!("{r:?}") };
     assert_eq!((v.state, v.attempts), (JobState::Completed, 2));
@@ -61,12 +61,12 @@ fn d1383_five_eligible_commands_take_the_expected_path() {
     let d = spsc_stats::snapshot();
     let lanes = d[0] - before[0];
     println!("D1383 mode={} commandes_SPSC={lanes} commandes_MPSC={}", if on { "ON" } else { "OFF" }, d[1] - before[1]);
-    // 5 commandes isolées + Claim n°2 + Ack périmé (refusé par le shard) = 7 commandes éligibles.
+    // 5 isolated commands + Claim no. 2 + stale Ack (refused by the shard) = 7 eligible commands.
     assert_eq!(lanes, if on { 7 } else { 0 }, "le trafic éligible passe par SPSC si et seulement si SPSC est activé");
     server.shutdown();
 }
 
-/// D1384 : les commandes non éligibles restent MPSC (aucune publication dans une lane).
+/// D1384: non-eligible commands stay MPSC (no publication into a lane).
 #[test]
 fn d1384_non_eligible_commands_stay_mpsc() {
     let _g = serial();
@@ -98,11 +98,11 @@ fn d1384_non_eligible_commands_stay_mpsc() {
     assert_eq!(js.len(), 3, "6001 + 6101 + 6102 réservés par ClaimBatch (MPSC)");
     let resv: Vec<Reservation> = js.iter().map(rsv).collect();
     assert!(matches!(run(&mut c, Request::AckBatch(resv), h::K_ACK_BATCH, 0, true), Response::AckBatch(_)));
-    // Commandes de contrôle : traitées sans publication dans une lane.
+    // Control commands: processed without publication into a lane.
     assert_eq!(run(&mut c, Request::Ping, 0, 0, false), Response::Pong);
     assert!(matches!(run(&mut c, Request::GetCapabilities, 0, 0, false), Response::Capabilities(_)));
 
-    // Continuation d'un Claim en attente : seul le premier Claim est éligible ; la suite ne publie plus dans la lane.
+    // Continuation of a pending Claim: only the first Claim is eligible; the continuation no longer publishes into the lane.
     let mut waiter = Conn::new(&server);
     let t0 = waiter.send(900, &Request::ClaimNextJob { channel_id: 7, lease_ms: 60_000, wait_ms: 3000 });
     std::thread::sleep(Duration::from_millis(300));
@@ -121,9 +121,9 @@ fn d1384_non_eligible_commands_stay_mpsc() {
     assert_eq!(lane, if on { 1 } else { 0 }, "seul le premier Claim est publié dans la lane");
     assert_eq!(app_lane, if on { 1 } else { 0 }, "aucune continuation appliquée depuis la lane");
 
-    // D1461 : phases distinguées. Identité de la requête = file 7 exclusive à ce waiter + fenêtre [t0, t1] exacte (rid 900).
-    // Phase 1 (premier Claim, vide) : publication, consommation, application sur le chemin éligible.
-    // Phase 2 (continuation après attente) : publication mailbox, application mailbox, autorisation de la réponse.
+    // D1461: distinguished phases. Request identity = queue 7 exclusive to this waiter + exact window [t0, t1] (rid 900).
+    // Phase 1 (first Claim, empty): publication, consumption, application on the eligible path.
+    // Phase 2 (continuation after waiting): mailbox publication, mailbox application, response authorization.
     let mut evs = evs;
     evs.sort_by_key(|e| e.seq);
     for e in &evs {
@@ -162,7 +162,7 @@ fn app_seq(kind: u8, id: u128, t0: u64, t1: u64) -> u64 {
     a[0].seq
 }
 
-/// D1385 : dépendances causales W-ORD, requêtes pipelinées (émises sans attendre la réponse précédente) d'une même connexion.
+/// D1385: W-ORD causal dependencies, pipelined requests (sent without waiting for the previous response) on the same connection.
 #[test]
 fn d1385_word_pipelined_dependencies() {
     let _g = serial();
@@ -175,7 +175,7 @@ fn d1385_word_pipelined_dependencies() {
         let ch = 100 + i as u16;
         let t0 = h::tick();
         let base = 10_000 + (i as u128) * 10;
-        // SPSC -> MPSC : Push puis Get, Push puis Cancel, Push puis ClaimBatch.
+        // SPSC -> MPSC: Push then Get, Push then Cancel, Push then ClaimBatch.
         let r = pipelined(&mut c, vec![(1, Request::PushJob(pr(base, ch, b""))), (2, Request::GetJob { job_id: base })]);
         v_get += !matches!(r[1].1, Response::Job(_)) as u32;
         let r = pipelined(&mut c, vec![(3, Request::PushJob(pr(base + 1, ch, b""))), (4, Request::CancelJob { job_id: base + 1 })]);
@@ -186,14 +186,14 @@ fn d1385_word_pipelined_dependencies() {
             _ => v_batch += 1,
         }
         let t1 = h::tick();
-        // Ordre réel d'application sur le shard (journal), indépendant des réponses.
+        // Actual order of application on the shard (journal), independent of the responses.
         let (ap, ag) = (app_seq(K_PUSH, base, t0, t1), app_seq(K_GET, base, t0, t1));
         let (ap1, ac1) = (app_seq(K_PUSH, base + 1, t0, t1), app_seq(K_CANCEL, base + 1, t0, t1));
         v_order += (ap > ag) as u32 + (ap1 > ac1) as u32;
 
-        // MPSC -> SPSC PIPELINÉ : Cancel (requête rare, exécutée sur un thread temporaire hors du réacteur) puis Push.
-        // Aucune garantie d'ordre d'exécution n'existe à ce niveau, SPSC activé ou non (mesure de base). On exige seulement
-        // la cohérence entre l'ordre d'application observé et les résultats rendus (aucune perte, aucune réponse contradictoire).
+        // PIPELINED MPSC -> SPSC: Cancel (rare request, executed on a temporary thread outside the reactor) then Push.
+        // No execution-order guarantee exists at this level, SPSC enabled or not (baseline measurement). We only require
+        // consistency between the observed application order and the returned results (no loss, no contradictory response).
         let (ta, id3) = (h::tick(), base + 3);
         let r = pipelined(&mut c, vec![(7, Request::CancelJob { job_id: id3 }), (8, Request::PushJob(pr(id3, ch, b""))), (9, Request::GetJob { job_id: id3 })]);
         let tb = h::tick();
@@ -204,7 +204,7 @@ fn d1385_word_pipelined_dependencies() {
         let cancel_nf = matches!(r[0].1, Response::Error(ref e) if e.code == ErrorCode::NotFound);
         incoherent += (!(matches!(r[1].1, Response::Push(_)) && ((push_first && cancel_ok) || (!push_first && cancel_nf)))) as u32;
 
-        // MPSC -> SPSC émis APRÈS la réponse du Cancel : l'ordre est alors imposé par la causalité client.
+        // MPSC -> SPSC sent AFTER the Cancel response: the order is then imposed by client causality.
         let id4 = base + 4;
         let (r, ..) = c.call(10, &Request::CancelJob { job_id: id4 });
         v_rev += (!matches!(r, Response::Error(ref e) if e.code == ErrorCode::NotFound)) as u32;
@@ -218,12 +218,12 @@ fn d1385_word_pipelined_dependencies() {
     server.shutdown();
 }
 
-/// D1408 / R-G3B2-REACTOR-ORDER-1 : témoin DISTINCT de caractérisation (négatif) de l'inversion Cancel puis Push pipelinés sur une
-/// même connexion. Antérieure à SPSC (reproduite avec SPSC OFF) ; non qualifiée de régression, non qualifiée de conforme.
-/// Quatre ordres sont mesurés séparément : émission/réception TCP (ordre d'envoi du client, flux TCP unique), soumission
-/// (publication vers le shard), application (journal du shard), réponses (ordre d'arrivée chez le client).
-/// Le témoin échoue si la réponse contredit l'ordre d'application observé ; il exige que l'anomalie se manifeste
-/// (négatif) tant que le reactor n'est pas corrigé après arbitrage : un correctif devra le mettre à jour explicitement.
+/// D1408 / R-G3B2-REACTOR-ORDER-1: DISTINCT (negative) characterization witness of the pipelined Cancel-then-Push inversion on the
+/// same connection. Predates SPSC (reproduced with SPSC OFF); not qualified as a regression, not qualified as conformant.
+/// Four orders are measured separately: TCP send/receive (client send order, single TCP stream), submission
+/// (publication to the shard), application (shard journal), responses (arrival order at the client).
+/// The witness fails if the response contradicts the observed application order; it requires the anomaly to manifest
+/// (negative) as long as the reactor is not fixed after arbitration: a fix will have to update it explicitly.
 #[test]
 fn d1408_r_g3b2_reactor_order_1_characterization() {
     let _g = serial();
@@ -265,7 +265,7 @@ fn d1408_r_g3b2_reactor_order_1_characterization() {
     server.shutdown();
 }
 
-/// D1385 : dépendances émises APRÈS réception de la réponse (Claim -> Ack / Nack / Extend), D2 interne au shard.
+/// D1385: dependencies sent AFTER receiving the response (Claim -> Ack / Nack / Extend), D2 internal to the shard.
 #[test]
 fn d1385_word_response_gated_claim_then_ack_nack_extend() {
     let _g = serial();
@@ -297,7 +297,7 @@ fn d1385_word_response_gated_claim_then_ack_nack_extend() {
     server.shutdown();
 }
 
-/// D1385/D1386 : indépendance — aucun ordre global n'est exigé entre deux connexions ; chaque connexion garde son ordre propre.
+/// D1385/D1386: independence — no global order is required between two connections; each connection keeps its own order.
 #[test]
 fn d1385_independent_producers_each_keep_their_own_order() {
     let _g = serial();
@@ -341,10 +341,10 @@ fn first(kind: u8, id: u128, st: u8, after: u64) -> u64 {
     h::events().into_iter().find(|e| e.kind == kind && e.id == id && e.stage == st && e.seq > after).map_or(u64::MAX, |e| e.seq)
 }
 
-/// D1387 / D1392 : fenêtre déterministe (shard suspendu entre l'instantané des lanes et la lecture de la mailbox), atteinte par TCP réel.
-/// W1 (D2, MPSC -> SPSC, cible `mut_spsc_late_snapshot`) : Cancel(X) publié (mailbox) PUIS Push(X) publié (lane), même connexion.
-/// W2 (D2, SPSC -> MPSC, cible `mut_spsc_no_barrier`) : Push(Y) publié (lane) PUIS Get(Y) publié (mailbox), même connexion.
-/// L'ordre des publications est établi par le journal d'événements (et non par les réponses, impossibles pendant la suspension).
+/// D1387 / D1392: deterministic window (shard suspended between the lane snapshot and the mailbox read), reached via real TCP.
+/// W1 (D2, MPSC -> SPSC, target `mut_spsc_late_snapshot`): Cancel(X) published (mailbox) THEN Push(X) published (lane), same connection.
+/// W2 (D2, SPSC -> MPSC, target `mut_spsc_no_barrier`): Push(Y) published (lane) THEN Get(Y) published (mailbox), same connection.
+/// The publication order is established by the event journal (not by the responses, impossible during the suspension).
 #[test]
 fn d1387_d1392_tcp_window_d2_witness() {
     let _g = serial();
@@ -395,7 +395,7 @@ fn d1387_d1392_tcp_window_d2_witness() {
     server.shutdown();
 }
 
-/// Événements de (genre, identité) strictement entre `t0` et `t1`.
+/// Events of (kind, identity) strictly between `t0` and `t1`.
 fn window(kind: u8, id: u128, t0: u64, t1: u64) -> Vec<Event> {
     h::events().into_iter().filter(|e| e.kind == kind && e.id == id && e.seq > t0 && e.seq < t1).collect()
 }
@@ -404,8 +404,8 @@ fn stage(evs: &[Event], st: u8) -> Vec<Event> {
     evs.iter().copied().filter(|e| e.stage == st).collect()
 }
 
-/// Chemin attendu d'une commande éligible isolée : publication -> (consommation) -> application -> autorisation -> réception client.
-/// Retourne une description (journalisée) ou panique avec le détail du témoin.
+/// Expected path of an isolated eligible command: publication -> (consumption) -> application -> authorization -> client receipt.
+/// Returns a (logged) description or panics with the witness detail.
 fn assert_path(name: &str, kind: u8, id: u128, t0: u64, t1: u64, eligible_on: bool) -> String {
     let evs = window(kind, id, t0, t1);
     let lane = stage(&evs, STAGE_PUB_LANE);

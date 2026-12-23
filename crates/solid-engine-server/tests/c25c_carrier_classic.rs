@@ -1,5 +1,5 @@
-//! C2.5-c4 / D495 : porteur de sortie du chemin classique. Lecteur = `Cursor` (EOF après les requêtes), écrivain = doublure qui
-//! enregistre les octets réellement acceptés (oracle indépendant des compteurs). Processus dédié : compteurs d'abandon exacts.
+//! C2.5-c4 / D495: output carrier of the classic path. Reader = `Cursor` (EOF after the requests), writer = stub that
+//! records the bytes actually accepted (oracle independent of the counters). Dedicated process: exact abandon counters.
 //! `cargo test --release -p solid-engine-server --features snapshot-fault-injection --test c25c_carrier_classic -- --test-threads=1`
 #![cfg(feature = "snapshot-fault-injection")]
 use solid_engine_core::config::Config;
@@ -44,7 +44,7 @@ fn abandoned() -> (u64, u64, u64) {
     (OUT_ABANDONED_QUEUED.load(Ordering::SeqCst), OUT_ABANDONED_ZERO.load(Ordering::SeqCst), OUT_ABANDONED_PARTIAL.load(Ordering::SeqCst))
 }
 
-/// Envoie `n` PushJob puis EOF ; rend (octets acceptés, abandons (queued, zero, partial), jobs présents).
+/// Sends `n` PushJob then EOF; returns (bytes accepted, abandons (queued, zero, partial), jobs present).
 fn run(budget: Option<usize>, n: u128) -> (usize, (u64, u64, u64), usize) {
     let engine = Engine::start({
         let mut c = Config::default();
@@ -63,7 +63,7 @@ fn run(budget: Option<usize>, n: u128) -> (usize, (u64, u64, u64), usize) {
     let e = engine.clone();
     std::thread::spawn(move || serve_connection_for_witness(e, std::io::Cursor::new(req), sink)).join().unwrap();
     let t = Instant::now();
-    // Effet métier observé indépendamment, par le moteur.
+    // Business effect observed independently, by the engine.
     while (1..=n).filter(|id| engine.get(*id).is_ok()).count() < n as usize && t.elapsed() < Duration::from_secs(5) {
         std::thread::sleep(Duration::from_millis(2));
     }
@@ -77,7 +77,7 @@ fn run(budget: Option<usize>, n: u128) -> (usize, (u64, u64, u64), usize) {
     (accepted.load(Ordering::SeqCst), (after.0 - before.0, after.1 - before.1, after.2 - before.2), jobs)
 }
 
-/// Clôture nominale : tout est accepté, aucune disposition d'abandon.
+/// Nominal close: everything is accepted, no abandon disposition.
 #[test]
 fn c4_full_write_closes_every_carrier_without_abandon() {
     let (bytes, ab, jobs) = run(None, 3);
@@ -86,7 +86,7 @@ fn c4_full_write_closes_every_carrier_without_abandon() {
     assert_eq!(jobs, 3);
 }
 
-/// Abandon avant écriture : la socket refuse tout. Les 3 réponses sont abandonnées (une seule fois chacune), les 3 jobs existent.
+/// Abandon before writing: the socket refuses everything. The 3 responses are abandoned (once each), the 3 jobs exist.
 #[test]
 fn c4_abandon_before_write_is_recorded_once_and_effects_remain() {
     let (bytes, (q, z, p), jobs) = run(Some(0), 3);
@@ -96,7 +96,7 @@ fn c4_abandon_before_write_is_recorded_once_and_effects_remain() {
     assert_eq!(jobs, 3, "l'abandon n'annule pas l'opération");
 }
 
-/// Abandon après écriture partielle : 5 octets acceptés (moins qu'un en-tête), puis erreur.
+/// Abandon after a partial write: 5 bytes accepted (less than a header), then error.
 #[test]
 fn c4_abandon_after_partial_write_is_recorded_once_and_effects_remain() {
     let (bytes, (q, z, p), jobs) = run(Some(5), 3);
@@ -108,10 +108,10 @@ fn c4_abandon_after_partial_write_is_recorded_once_and_effects_remain() {
 }
 
 
-/// D521 : échec de transfert (le writer a terminé : canal fermé). 200 requêtes, aucune réponse écrite. Le lecteur cesse de lire dès
-/// que le writer est clos : seules les commandes déjà admises répondent. Conservation : chaque commande admise (= effet métier
-/// présent) a exactement une disposition (zero + queued + partial = jobs), sans perte ni double compte. La répartition queued/zero
-/// n'est pas déterministe (0 à 191 queued observés) : le chemin « canal fermé » est qualifié de façon déterministe en unitaire.
+/// D521: transfer failure (the writer has finished: channel closed). 200 requests, no response written. The reader stops reading as soon
+/// as the writer is closed: only the already admitted commands respond. Conservation: each admitted command (= business effect
+/// present) has exactly one disposition (zero + queued + partial = jobs), with no loss or double counting. The queued/zero split
+/// is not deterministic (0 to 191 queued observed): the "channel closed" path is qualified deterministically in a unit test.
 #[test]
 fn c4_transfer_failure_closed_channel_has_exactly_one_disposition_each() {
     let (bytes, (q, z, p), jobs) = run(Some(0), 200);

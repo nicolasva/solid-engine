@@ -1,8 +1,8 @@
-//! Réacteur TCP expérimental (Linux, `SOLID_ENGINE_REACTORS=N`) : N threads multiplexent toutes les
-//! connexions avec epoll, à la place d'un thread lecteur et d'un thread écrivain par connexion.
-//! Même protocole, mêmes shards, même sémantique ; les callbacks des shards déposent leurs réponses
-//! dans une file par réacteur, réveillé par un eventfd seulement quand la file était vide.
-//! Limites du prototype : pas de délai d'inactivité, requêtes rares traitées dans un thread dédié.
+//! Experimental TCP reactor (Linux, `SOLID_ENGINE_REACTORS=N`): N threads multiplex all
+//! connections with epoll, instead of one reader thread and one writer thread per connection.
+//! Same protocol, same shards, same semantics; the shard callbacks deposit their responses
+//! in a per-reactor queue, woken by an eventfd only when the queue was empty.
+//! Prototype limits: no idle timeout, rare requests handled in a dedicated thread.
 
 use crate::engine::Engine;
 use solid_engine_core::*;
@@ -38,7 +38,7 @@ struct EpollEvent {
 }
 
 thread_local! {
-    /// SOLID_ENGINE_MEM_STATS : diagnostic mémoire périodique (activé, dernier affichage).
+    /// SOLID_ENGINE_MEM_STATS: periodic memory diagnostic (enabled, last display).
     static MEM_STATS: std::cell::Cell<(bool, std::time::Instant)> = std::cell::Cell::new((std::env::var("SOLID_ENGINE_MEM_STATS").is_ok(), std::time::Instant::now()));
 }
 
@@ -57,10 +57,10 @@ pub fn reactor_count() -> usize {
 
 struct Shared {
     efd: i32,
-    /// (connexion, trame, charge d'octets réservée libérée à l'arrivée ; trame absente = libération seule) (P4-c).
+    /// (connection, frame, reserved byte load released on arrival; absent frame = release only) (P4-c).
     responses: Mutex<Vec<(u64, Option<Frame>, usize)>>,
     new_conns: Mutex<Vec<(u64, Stream, bool)>>,
-    /// Posé (sous le verrou de `new_conns`) à la sortie définitive du réacteur : plus aucune connexion n'y est adoptée (P3-c, R-P3-6).
+    /// Set (under the `new_conns` lock) when the reactor definitively exits: no connection is adopted there anymore (P3-c, R-P3-6).
     dead: AtomicBool,
 }
 
@@ -85,10 +85,10 @@ impl Shared {
     }
 }
 
-/// Profil optionnel (SOLID_ENGINE_REACTOR_STATS=fichier) : CPU thread par segment exclusif et compteurs.
-/// ns : 0 epoll_wait, 1 read, 2 décodage, 3 soumission aux shards, 4 récupération et encodage des réponses,
-/// 5 write, 6 epoll_ctl. n : 0 réveils, 1 événements, 2 reads, 3 octets lus, 4 trames, 5 lots de réponses,
-/// 6 réponses, 7 writes, 8 octets écrits, 9 epoll_ctl.
+/// Optional profile (SOLID_ENGINE_REACTOR_STATS=file): per-thread CPU by exclusive segment and counters.
+/// ns: 0 epoll_wait, 1 read, 2 decoding, 3 submission to shards, 4 response retrieval and encoding,
+/// 5 write, 6 epoll_ctl. n: 0 wakeups, 1 events, 2 reads, 3 bytes read, 4 frames, 5 response batches,
+/// 6 responses, 7 writes, 8 bytes written, 9 epoll_ctl.
 struct Prof {
     on: bool,
     path: String,
@@ -128,15 +128,15 @@ impl Prof {
     }
 }
 
-/// Addition de crédits sans repli silencieux : capacité maximale représentable `u64::MAX`, saturante (comme le chemin portable).
-/// Le compteur est une borne de stockage ; U ne dépasse jamais les crédits engagés (`min(unproven, rwant − consumed)`).
+/// Credit addition without silent fallback: maximum representable capacity `u64::MAX`, saturating (like the portable path).
+/// The counter is a storage bound; U never exceeds the committed credits (`min(unproven, rwant − consumed)`).
 fn add_saturating(a: &AtomicU64, n: u64) {
     let _ = a.fetch_update(Ordering::AcqRel, Ordering::Acquire, |v| Some(v.saturating_add(n)));
 }
 
-/// Règlement des crédits d'une réservation distante terminée (ledger B = A + E + C + U + T) : `rwant` crédits engagés, `consumed`
-/// jobs livrés, `unproven` bornés par `rwant − consumed` (garde défensive : précondition établie par `claim_many_step`).
-/// Seule la non-consommation démontrée est restituée à A ; U est conservé, jamais réattribué (D420, D421).
+/// Settlement of the credits of a completed remote reservation (ledger B = A + E + C + U + T): `rwant` committed credits, `consumed`
+/// delivered jobs, `unproven` bounded by `rwant − consumed` (defensive guard: precondition established by `claim_many_step`).
+/// Only demonstrated non-consumption is returned to A; U is kept, never reassigned (D420, D421).
 fn settle_credits(st: &SubState, rwant: u64, consumed: u64, unproven: usize) {
     let unproven = (unproven as u64).min(rwant.saturating_sub(consumed));
     add_saturating(&st.credits, rwant - consumed - unproven);
@@ -154,33 +154,33 @@ struct Conn {
     closing: bool,
     last_push_shard: Option<usize>,
     claims: u32,
-    /// Porte d'annulation des attentes de réservation, annulée dans `close` (C3).
+    /// Cancellation gate for reservation waits, cancelled in `close` (C3).
     gate: Arc<crate::engine::CancelGate>,
     authed: bool,
-    /// Liaison Exact de la connexion (R12-1) : état local, jamais partagé.
+    /// Exact binding of the connection (R12-1): local state, never shared.
     bound: bool,
     sub: Option<Sub>,
-    /// P4-c : requêtes à grosse réponse admises, (request_id, octets réservés) ; borné par `MAX_IN_FLIGHT`.
+    /// P4-c: admitted large-response requests, (request_id, reserved bytes); bounded by `MAX_IN_FLIGHT`.
     resv: Vec<(u64, usize)>,
-    /// Octets engagés pas encore dans `out` (réservations de requêtes + trames Dispatch en transit) ; local au réacteur.
+    /// Committed bytes not yet in `out` (request reservations + in-transit Dispatch frames); local to the reactor.
     out_reserved: usize,
-    /// Octets que demande la requête à grosse réponse qui attend de la place (0 = aucune) : sa trame reste dans `inbuf`, lecture coupée.
+    /// Bytes requested by the large-response request waiting for room (0 = none): its frame stays in `inbuf`, reading paused.
     parked: usize,
 }
 
 impl Conn {
-    /// P4-c2 : longueur physique de `out`. Le tampon n'est vidé (`clear`) qu'une fois entièrement écrit ; compter seulement
-    /// `out.len() - out_pos` laissait la `Vec` croître sans borne sous un lecteur lent mais continu.
+    /// P4-c2: physical length of `out`. The buffer is only emptied (`clear`) once fully written; counting only
+    /// `out.len() - out_pos` let the `Vec` grow without bound under a slow but continuous reader.
     fn live(&self) -> usize {
         self.out.len()
     }
 
-    /// Place de sortie restante (octets vivants + engagés déjà déduits).
+    /// Remaining output room (live + committed bytes already deducted).
     fn out_room(&self) -> usize {
         crate::net::out_bytes_limit().saturating_sub(self.live().saturating_add(self.out_reserved))
     }
 
-    /// Met une réponse en sortie ; la réservation de sa requête est libérée (la trame est alors comptée dans `out`).
+    /// Puts a response in the output; its request's reservation is released (the frame is then counted in `out`).
     fn put_resp(&mut self, f: &Frame) {
         if !self.resv.is_empty() && f.msg_type & 0x7f != msg::DISPATCH {
             if let Some(i) = self.resv.iter().position(|(rid, _)| *rid == f.request_id) {
@@ -192,7 +192,7 @@ impl Conn {
     }
 }
 
-/// Abonnement Hyperlane d'une connexion : le réacteur pousse des jobs dans la limite des crédits.
+/// Hyperlane subscription of a connection: the reactor pushes jobs within the limit of the credits.
 struct Sub {
     channel_id: u16,
     lease_ms: u32,
@@ -200,10 +200,10 @@ struct Sub {
     st: Arc<SubState>,
 }
 
-/// État partagé avec les callbacks des autres shards (réservations distantes).
+/// State shared with the callbacks of other shards (remote reservations).
 struct SubState {
     credits: AtomicU64,
-    /// Crédits engagés dont l'effet de réservation n'est pas prouvé : jamais restitués, jamais réattribués (C2.5-c2, U).
+    /// Committed credits whose reservation effect is not proven: never returned, never reassigned (C2.5-c2, U).
     unproven: AtomicU64,
     remote_busy: AtomicBool,
     remote_empty: AtomicBool,
@@ -212,7 +212,7 @@ struct SubState {
 }
 
 const DISPATCH_MAX: u64 = 256;
-/// En-tête, CRC et compteur d'une trame `Dispatch`.
+/// Header, CRC and counter of a `Dispatch` frame.
 const DISPATCH_FRAME_BYTES: usize = HEADER_LEN + CRC_LEN + 4;
 const DISPATCH_MAX_BYTES: usize = 256 * 1024;
 const REMOTE_RETRY_MS: u64 = 50;
@@ -229,11 +229,11 @@ struct Reactor {
     auth: Option<Arc<Vec<u8>>>,
     prof: Prof,
     drain_us: u64,
-    /// Prototype Zero-Dispatch (SOLID_ENGINE_REACTOR_DIRECT=1, Memory) : le réacteur possède son propre shard.
+    /// Zero-Dispatch prototype (SOLID_ENGINE_REACTOR_DIRECT=1, Memory): the reactor owns its own shard.
     direct: Option<std::cell::RefCell<Direct>>,
-    /// Mode direct avec plusieurs shards : les commandes d'un autre shard passent par sa boîte aux lettres.
+    /// Direct mode with several shards: commands for another shard go through its mailbox.
     multi: bool,
-    /// Connexions abonnées (tourniquet pour l'équité) et drapeau de réveil par le notifier du moteur.
+    /// Subscribed connections (round-robin for fairness) and wake flag through the engine's notifier.
     subs: std::cell::RefCell<Vec<u64>>,
     sub_rr: usize,
     hungry: Arc<AtomicBool>,
@@ -241,7 +241,7 @@ struct Reactor {
     _drop_spy: DropSpy,
 }
 
-/// Validation R1-A : observe la mailbox pendant la destruction du reactor (après `SealOnDrop`).
+/// R1-A validation: observes the mailbox during the reactor's destruction (after `SealOnDrop`).
 #[cfg(feature = "snapshot-fault-injection")]
 struct DropSpy(usize);
 
@@ -254,7 +254,7 @@ impl Drop for DropSpy {
     }
 }
 
-/// Transport d'une connexion : TCP ou socket Unix (même traitement des commandes).
+/// Transport of a connection: TCP or Unix socket (same command handling).
 pub enum Stream {
     Tcp(TcpStream),
     Unix(UnixStream),
@@ -308,7 +308,7 @@ pub struct Handle {
     next_id: Arc<AtomicU64>,
 }
 
-/// Démarre `n` réacteurs ; renvoie leurs poignées (pour répartir les connexions) et leurs threads.
+/// Starts `n` reactors; returns their handles (to distribute connections) and their threads.
 pub fn start(
     engine: &Arc<Engine>,
     live: &Arc<AtomicUsize>,
@@ -358,7 +358,7 @@ pub fn start(
                 })
                 .unwrap(),
         );
-        // Le moteur n'est « opérationnel » qu'au retour : mailbox ouverte par le reactor armé (démarrage atomique pour l'appelant).
+        // The engine is only "operational" on return: mailbox opened by the armed reactor (atomic startup for the caller).
         ready_rx.recv().expect("reactor terminated before opening its mailbox");
         handles.push(Handle { shared, next_id: Arc::new(AtomicU64::new(0)) });
     }
@@ -366,8 +366,8 @@ pub fn start(
 }
 
 impl Handle {
-    /// `needs_auth` : la connexion doit s'authentifier (AUTH) avant toute autre commande.
-    /// Rend le flux si le réacteur est définitivement éteint (le verrou ferme la course avec `ReactorGone`).
+    /// `needs_auth`: the connection must authenticate (AUTH) before any other command.
+    /// Returns the stream if the reactor is definitively shut down (the lock closes the race with `ReactorGone`).
     pub fn add(&self, stream: impl Into<Stream>, needs_auth: bool) -> std::result::Result<(), Stream> {
         let stream: Stream = stream.into();
         let id = self.next_id.fetch_add(1, Ordering::Relaxed) + 1;
@@ -382,8 +382,8 @@ impl Handle {
     }
 }
 
-/// Répartit une connexion sur le premier réacteur vivant à partir de `*next` ; `false` si tous sont éteints
-/// (le flux est alors fermé et l'appelant restitue la capacité de connexion).
+/// Distributes a connection to the first live reactor starting from `*next`; `false` if all are shut down
+/// (the stream is then closed and the caller returns the connection capacity).
 pub fn place(handles: &[Handle], next: &mut usize, stream: impl Into<Stream>, needs_auth: bool) -> bool {
     let mut stream = stream.into();
     for k in 0..handles.len() {
@@ -398,8 +398,8 @@ pub fn place(handles: &[Handle], next: &mut usize, stream: impl Into<Stream>, ne
     false
 }
 
-/// Sortie définitive du réacteur (normale ou par unwind) : les connexions en attente d'adoption sont fermées et leur capacité
-/// restituée une fois ; plus aucune n'est acceptée ensuite.
+/// Definitive reactor exit (normal or by unwind): connections awaiting adoption are closed and their capacity
+/// returned once; none is accepted afterwards.
 struct ReactorGone {
     shared: Arc<Shared>,
     live: Arc<AtomicUsize>,
@@ -417,9 +417,9 @@ impl Drop for ReactorGone {
 }
 
 impl Drop for Reactor {
-    /// Les connexions encore possédées à la destruction sont fermées avec le réacteur : capacité restituée une fois chacune.
-    /// Leur porte d'annulation est annulée (panique comprise) : aucune attente survivante ne peut engager une nouvelle réservation
-    /// pour un destinataire disparu ; une réservation déjà engagée est préservée (P4-c2 / D964).
+    /// Connections still owned at destruction are closed with the reactor: capacity returned once each.
+    /// Their cancellation gate is cancelled (panic included): no surviving wait can commit a new reservation
+    /// for a vanished recipient; an already committed reservation is preserved (P4-c2 / D964).
     fn drop(&mut self) {
         for c in self.conns.values() {
             c.gate.cancel();
@@ -428,8 +428,8 @@ impl Drop for Reactor {
     }
 }
 
-/// Scelle la mailbox quand le réacteur se termine, y compris par unwind. Ne fait que sceller : aucun callback,
-/// aucune allocation, aucune destruction de commande ; les commandes restent récupérables par `close_and_drain`.
+/// Seals the mailbox when the reactor terminates, including by unwind. Only seals: no callback,
+/// no allocation, no command destruction; commands remain recoverable by `close_and_drain`.
 struct SealOnDrop(Option<Arc<crate::engine::Mailbox>>);
 
 impl Drop for SealOnDrop {
@@ -445,12 +445,12 @@ thread_local! {
     static REACTOR_INDEX: std::cell::Cell<usize> = const { std::cell::Cell::new(usize::MAX) };
 }
 
-/// Frontière de panic du réacteur : quelle que soit la sortie, la mailbox est fermée et ses commandes sont finalisées
-/// hors du unwind initial.
+/// Reactor panic boundary: whatever the exit, the mailbox is closed and its commands are finalized
+/// outside the initial unwind.
 fn run_guarded(mut r: Reactor, index: usize, ready: std::sync::mpsc::Sender<()>) {
     #[cfg(feature = "snapshot-fault-injection")]
     REACTOR_INDEX.with(|c| c.set(index));
-    // SPSC expérimental (désactivé par défaut) : ce thread devient le producteur exclusif de ses lanes.
+    // Experimental SPSC (disabled by default): this thread becomes the exclusive producer of its lanes.
     r.engine.install_lane_producers(index);
     let _gone = ReactorGone { shared: r.shared.clone(), live: r.live.clone() };
     let Some(mailbox) = r.direct.as_ref().map(|d| d.borrow().mailbox.clone()) else {
@@ -459,9 +459,9 @@ fn run_guarded(mut r: Reactor, index: usize, ready: std::sync::mpsc::Sender<()>)
     };
     let engine = r.engine.clone();
     crate::engine::arm_thread_recovery();
-    // `run` emprunte `r` : `Direct` (donc `pending`) survit à l'unwind et reste récupérable ici, hors unwind.
-    // Ouverture des admissions et signal `ready` DANS le périmètre protégé : une panique entre `open` et `run` suit le même
-    // chemin de récupération que toute panique du reactor (mailbox scellée puis vidée, writer joint).
+    // `run` borrows `r`: `Direct` (hence `pending`) survives the unwind and remains recoverable here, outside the unwind.
+    // Opening of admissions and `ready` signal INSIDE the protected perimeter: a panic between `open` and `run` follows the same
+    // recovery path as any reactor panic (mailbox sealed then drained, writer joined).
     let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
         #[cfg(feature = "snapshot-fault-injection")]
         crate::engine::fault::reactor_start_hook(false);
@@ -477,20 +477,20 @@ fn run_guarded(mut r: Reactor, index: usize, ready: std::sync::mpsc::Sender<()>)
     }
     let mut writer = None;
     if panicked {
-        // Fermeture des admissions d'abord (la mailbox est déjà scellée par `SealOnDrop`, idempotent).
+        // Closing admissions first (the mailbox is already sealed by `SealOnDrop`, idempotent).
         mailbox.seal();
         if let Some(d) = r.direct.take() {
             let Direct { pending, durable, .. } = d.into_inner();
             writer = crate::engine::recover_failed_reactor_shard(pending, durable);
         }
     }
-    // Même ordre que la référence : le reactor est détruit (connexions, hook de destruction) avant la clôture de la mailbox,
-    // thread encore armé : toute `Reply` détruite ici est récupérée par le désarmement qui suit.
+    // Same order as the reference: the reactor is destroyed (connections, destruction hook) before the mailbox is closed,
+    // thread still armed: any `Reply` destroyed here is recovered by the disarming that follows.
     drop(r);
     crate::engine::disarm_thread_recovery("reactor stopped; outcome unknown (command accepted before reactor end, effect not proven)");
     engine.abandon_mailbox(index, &mailbox, panicked);
-    // Jonction du writer en dernier : les responsabilités confiées au writer (`Orphans`) sont finalisées hors unwind, sans
-    // retarder le refus des commandes en file ni le retrait du donneur.
+    // Joining the writer last: the responsibilities entrusted to the writer (`Orphans`) are finalized outside the unwind, without
+    // delaying the refusal of queued commands or the withdrawal of the donor.
     if panicked {
         crate::engine::finish_failed_reactor_writer(writer);
     }
@@ -498,7 +498,7 @@ fn run_guarded(mut r: Reactor, index: usize, ready: std::sync::mpsc::Sender<()>)
 
 impl Reactor {
     fn run(&mut self) {
-        // Premier local : détruit avant `self` (Direct, WAL, connexions) en cas de unwind.
+        // First local: destroyed before `self` (Direct, WAL, connections) on unwind.
         let mut seal = SealOnDrop(self.direct.as_ref().map(|d| d.borrow().mailbox.clone()));
         let mut events = vec![EpollEvent { events: 0, data: 0 }; 256];
         let mut touched: Vec<u64> = Vec::new();
@@ -528,7 +528,7 @@ impl Reactor {
                 if id == WAKE_ID {
                     woken = true;
                     if self.direct.is_some() {
-                        // Lu avant de vider la boîte aux lettres : un envoi postérieur réécrit l'eventfd.
+                        // Read before draining the mailbox: a later send rewrites the eventfd.
                         let mut buf = [0u8; 8];
                         unsafe { read(self.shared.efd, buf.as_mut_ptr().cast(), 8) };
                     }
@@ -541,7 +541,7 @@ impl Reactor {
                 if flags & EPOLLIN != 0 {
                     self.on_readable(id);
                 } else if flags & EPOLLRDHUP != 0 {
-                    // Fin du pair observée alors que la lecture est suspendue (fenêtre de requêtes pleine) : traitée comme l'EOF.
+                    // Peer end observed while reading is suspended (request window full): handled as EOF.
                     self.peer_closed(id);
                 }
                 self.service(id);
@@ -576,7 +576,7 @@ impl Reactor {
                             touched.push(cid);
                         }
                     } else if frame.is_some() {
-                        // Connexion déjà close : réponse abandonnée, enregistrée (l'opération métier n'est pas défaite).
+                        // Connection already closed: response abandoned, recorded (the business operation is not undone).
                         crate::net::out_abandon(&crate::net::OUT_ABANDONED_QUEUED, 1);
                     }
                 }
@@ -591,7 +591,7 @@ impl Reactor {
             }
         }
         if self.direct.is_some() {
-            // Arrêt normal : plus aucune commande acceptée ; celles déjà en file sont appliquées par le dernier tour.
+            // Normal shutdown: no more commands accepted; those already queued are applied by the last round.
             if let Some(m) = seal.0.take() {
                 m.seal();
             }
@@ -644,7 +644,7 @@ impl Reactor {
         {
             panic!("C-2.3 injected reactor panic after apply (shard {index}, pending non-empty)");
         }
-        // Après un fail-stop, plus de transition métier (expirations incluses) : elle ne pourrait pas être journalisée.
+        // After a fail-stop, no more business transitions (expirations included): it could not be journaled.
         if failed.is_none() {
             shard.tick(now);
         }
@@ -800,7 +800,7 @@ impl Reactor {
         if let Some(c) = self.conns.remove(&id) {
             c.gate.cancel();
             if c.out_pos < c.out.len() {
-                // Octets déjà acceptés par la socket (`out_pos`) distinguent l'abandon partiel de l'abandon avant écriture.
+                // Bytes already accepted by the socket (`out_pos`) distinguish partial abandonment from abandonment before writing.
                 let kind = if c.out_pos > 0 { &crate::net::OUT_ABANDONED_PARTIAL } else { &crate::net::OUT_ABANDONED_ZERO };
                 crate::net::out_abandon(kind, 1);
             }
@@ -819,10 +819,10 @@ impl Reactor {
         let Some(c) = self.conns.get_mut(&id) else { return };
         c.closing = true;
         c.pos = c.inbuf.len();
-        // Fermeture observée : demande d'annulation interne immédiate, sans attendre `inflight == 0` (C3, D440).
+        // Closure observed: immediate internal cancellation request, without waiting for `inflight == 0` (C3, D440).
         c.gate.cancel();
-        // Waiters du shard local : retirés dans le tour du propriétaire, avant `serve_waiters` ; aucune réservation
-        // n'est jamais faite pour eux après ce point. Les obligations transférées à d'autres shards ne sont pas révoquées ici.
+        // Local shard waiters: removed in the owner's round, before `serve_waiters`; no reservation
+        // is ever made for them after this point. Obligations transferred to other shards are not revoked here.
         if let Some(d) = &self.direct {
             let retired = retire_waiters(&mut d.borrow_mut().waiters, id);
             c.inflight = c.inflight.saturating_sub(retired);
@@ -853,7 +853,7 @@ impl Reactor {
         self.process_input(id);
     }
 
-    /// Décode les trames complètes tant que la fenêtre de requêtes en vol n'est pas pleine.
+    /// Decodes complete frames as long as the in-flight request window is not full.
     fn process_input(&mut self, id: u64) {
         let Some(mut c) = self.conns.remove(&id) else { return };
         c.parked = 0;
@@ -882,8 +882,8 @@ impl Reactor {
             };
             self.prof.add(2, t);
             self.prof.cnt(4, 1);
-            // P4-c : une requête à grosse réponse n'est admise que si sa capacité de sortie est réservable ; sinon elle reste
-            // dans `inbuf` (non consommée) et la lecture est coupée jusqu'à ce que l'écriture libère de la place.
+            // P4-c: a large-response request is only admitted if its output capacity is reservable; otherwise it stays
+            // in `inbuf` (not consumed) and reading is paused until writing frees room.
             if matches!(frame.msg_type, msg::CLAIM_NEXT_JOB | msg::CLAIM_BATCH | msg::CLAIM_NEXT_JOB_EXACT | msg::CLAIM_BATCH_EXACT) {
                 if let Ok(req) = Request::decode(frame.msg_type, &frame.body) {
                     let need = crate::net::claim_reserve(self.engine.config(), &req);
@@ -951,7 +951,7 @@ impl Reactor {
             return;
         }
         if let Ok(Request::GetCapabilities) = &decoded {
-            // Lecture pure, répondue sans passer par un shard ; ce chemin n'a pas de Subscribe/Dispatch.
+            // Pure read, answered without going through a shard; this path has no Subscribe/Dispatch.
             let resp = crate::net::capabilities_response(engine.config(), self.max_body, false, engine.instance(), engine.channel_registry().is_some());
             c.put_resp(&resp.to_frame(ty, rid));
             return;
@@ -997,7 +997,7 @@ impl Reactor {
             }
         }
         let t = self.prof.now();
-        // Les trames Exact ne sont pas servies par la lecture directe du shard : elles passent par `net::handle` (validation de publication, routage).
+        // Exact frames are not served by the shard's direct read: they go through `net::handle` (publication validation, routing).
         if let (Some(d), Ok(req), false) = (&self.direct, &decoded, self.multi || matches!(&decoded, Ok(r) if is_exact_request(r))) {
             let mut d = d.borrow_mut();
             let Direct { shard, pending, next_id, failed, waiters, .. } = &mut *d;
@@ -1105,7 +1105,7 @@ impl Reactor {
                 Request::Subscribe { .. } | Request::Credit { .. } => {
                     Response::Error(EngineError::new(ErrorCode::BadRequest, "subscriptions are not supported by the epoll reactor"))
                 }
-                // Inatteignable (écarté par la garde ci-dessus) ; refus explicite plutôt que traitement implicite.
+                // Unreachable (ruled out by the guard above); explicit refusal rather than implicit handling.
                 Request::ResolveChannel { .. }
                 | Request::CreateChannel { .. }
                 | Request::PushJobExact { .. }
@@ -1150,7 +1150,7 @@ impl Reactor {
                         Err(e) => Some(to_response(Err::<Response, _>(e))),
                     });
                 if !served {
-                    // Collision d'identifiant automatique : sans effet, l'identifiant est régénéré (chemin asynchrone).
+                    // Automatic identifier collision: no effect, the identifier is regenerated (asynchronous path).
                     let mut p = slot.take().unwrap();
                     if collided {
                         p.job_id = 0;
@@ -1183,15 +1183,15 @@ impl Reactor {
                 |lease_deadline| Response::ExtendLease { lease_deadline }
             ),
             Ok(Request::ClaimNextJob { channel_id, lease_ms, wait_ms }) => {
-                // D2 : les étapes suivantes du balayage partent d'autres threads (MPSC) ; publications antérieures couvertes d'abord.
+                // D2: the following sweep steps start from other threads (MPSC); earlier publications are covered first.
                 if let Err(e) = engine.lane_fence() {
                     c.put_resp(&to_response(Err(e)).to_frame(ty, rid));
                     self.prof.add(3, t);
                     return;
                 }
                 c.claims = c.claims.wrapping_add(1);
-                // Un job local est servi sans changer de thread ; un tour sur 8 balaie d'abord les autres shards.
-                // Shard local en échec : le balayage des autres shards passe par le chemin asynchrone.
+                // A local job is served without changing thread; one round in 8 sweeps the other shards first.
+                // Local shard failed: the sweep of the other shards goes through the asynchronous path.
                 if self.direct.as_ref().is_some_and(|d| d.borrow().failed.is_none())
                     && c.claims % 8 != 0
                     && self.run_local(c, id, ty, rid, |sh, now| match sh.claim(channel_id, lease_ms, now) {
@@ -1219,7 +1219,7 @@ impl Reactor {
                     None => engine.try_claim_async(channel_id, lease_ms, done),
                 }
             }
-            // D458 : attentes de réservation hors réacteur, sous la porte d'annulation de la connexion et la capacité bornée.
+            // D458: reservation waits outside the reactor, under the connection's cancellation gate and the bounded capacity.
             Ok(Request::ClaimBatch { channel_id, lease_ms, max, wait_ms }) if wait_ms > 0 && max > 0 => {
                 let max = max.min(crate::net::MAX_BATCH) as usize;
                 self.gated_wait(c, id, ty, rid, move |e, g| e.claim_batch_wait_gated(channel_id, lease_ms, max, wait_ms, Some(g)).map(Response::ClaimBatch));
@@ -1234,13 +1234,13 @@ impl Reactor {
             Ok(Request::WaitForJob { channel_id, timeout_ms }) if timeout_ms > 0 => {
                 self.gated_wait(c, id, ty, rid, move |e, g| e.wait_for_job_gated(channel_id, timeout_ms, Some(g)).map(|a| Response::Wait { available: a }));
             }
-            // Requêtes pures, sans accès au moteur : servies sur place, sans thread ni capacité.
+            // Pure requests, without engine access: served in place, without thread or capacity.
             Ok(req @ (Request::Ping | Request::Auth(_) | Request::Subscribe { .. } | Request::SubscribeExact { .. } | Request::Credit { .. })) => {
                 c.put_resp(&to_response(crate::net::handle(engine, req)).to_frame(ty, rid));
             }
             Ok(req) => {
-                // Requêtes rares et potentiellement bloquantes : hors du réacteur, sous le quota local et le plafond global
-                // (acquis avant le `spawn`) ; refus `Overloaded` non exécuté sans capacité.
+                // Rare and potentially blocking requests: outside the reactor, under the local quota and the global ceiling
+                // (acquired before the `spawn`); `Overloaded` refusal, not executed, without capacity.
                 self.gated_wait(c, id, ty, rid, move |e, _| crate::net::handle(e, req));
             }
         }
@@ -1248,7 +1248,7 @@ impl Reactor {
     }
 
     fn gated_wait(&self, c: &mut Conn, id: u64, ty: u8, rid: u64, work: impl FnOnce(&Engine, Arc<crate::engine::CancelGate>) -> Result<Response> + Send + 'static) {
-        // D2 : le thread temporaire ne peut pas écrire dans les lanes ; les publications antérieures sont couvertes avant le `spawn`.
+        // D2: the temporary thread cannot write to the lanes; earlier publications are covered before the `spawn`.
         if let Err(e) = self.engine.lane_fence() {
             self.shared.respond(id, to_response(Err(e)).to_frame(ty, rid));
             return;
@@ -1258,8 +1258,8 @@ impl Reactor {
         e.spawn_wait(&gate.clone(), move |e| work(e, gate), move |r| shared.respond(id, to_response(r).to_frame(ty, rid)));
     }
 
-    /// ACK groupés en mode multi-shards : ceux du shard local sont appliqués sur place, les autres partent
-    /// en une commande par shard ; une seule réponse, une fois chaque partie durable.
+    /// Grouped ACKs in multi-shard mode: those of the local shard are applied in place, the others go out
+    /// as one command per shard; a single response, once each part is durable.
     fn ack_batch(&self, c: &mut Conn, id: u64, ty: u8, rid: u64, rs: Vec<Reservation>) {
         if let Some(e) = crate::net::ack_batch_too_large(rs.len()) {
             c.put_resp(&Response::Error(e).to_frame(ty, rid));
@@ -1347,8 +1347,8 @@ impl Reactor {
         self.direct.is_some() && self.engine.reservation_shard(r).is_ok_and(|s| s == self.index())
     }
 
-    /// Exécute `f` sur le shard local ; la réponse part au flush (après le fsync en strict).
-    /// Renvoie faux, sans rien envoyer, si `f` renvoie `None`.
+    /// Runs `f` on the local shard; the response goes out at flush (after fsync in strict).
+    /// Returns false, without sending anything, if `f` returns `None`.
     fn run_local(
         &self,
         c: &mut Conn,
@@ -1377,7 +1377,7 @@ impl Reactor {
         true
     }
 
-    /// Écrit ce qui est prêt, ferme si nécessaire et ajuste l'intérêt epoll.
+    /// Writes what is ready, closes if necessary and adjusts the epoll interest.
     fn service(&mut self, id: u64) {
         let Some(c) = self.conns.get_mut(&id) else { return };
         let mut dead = false;
@@ -1412,7 +1412,7 @@ impl Reactor {
             return;
         }
         let mut want = 0;
-        // P4-c : plus de lecture tant que la sortie (vivante + engagée) a atteint son budget, ou qu'une requête attend de la place.
+        // P4-c: no more reading while the output (live + committed) has reached its budget, or while a request waits for room.
         let full = c.parked > 0 || c.live() + c.out_reserved >= crate::net::out_bytes_limit();
         let resume = c.parked > 0 && c.parked <= c.out_room();
         if !c.closing && c.inflight < MAX_IN_FLIGHT && !full {
@@ -1441,8 +1441,8 @@ impl Reactor {
 
 const AUTO_COUNTER_MASK: u128 = (1 << 60) - 1;
 
-/// Générateur d'identifiants automatiques du réacteur direct : pré-incrément du compteur 60 bits, jamais de wrap
-/// (None une fois le compteur épuisé : le Push est alors refusé).
+/// Automatic identifier generator of the direct reactor: pre-increment of the 60-bit counter, never wraps
+/// (None once the counter is exhausted: the Push is then refused).
 fn auto_ids(next_id: &mut u128) -> impl FnMut() -> Option<u128> + '_ {
     move || {
         if *next_id & AUTO_COUNTER_MASK == AUTO_COUNTER_MASK {
@@ -1464,7 +1464,7 @@ struct Direct {
     waiters: Vec<Waiter>,
 }
 
-/// Requête bloquante en attente d'un job : réservation (`lease_ms` > 0 ) ou simple attente de disponibilité.
+/// Blocking request waiting for a job: reservation (`lease_ms` > 0 ) or simple wait for availability.
 struct Waiter {
     conn: u64,
     ty: u8,
@@ -1474,8 +1474,8 @@ struct Waiter {
     deadline: u64,
 }
 
-/// Retire les waiters d'une connexion ; rend leur nombre, qui est exactement l'`inflight` qu'ils portaient (restitué une fois :
-/// un second appel rend 0). Retrait local seulement : ce n'est pas une révocation des obligations transférées à d'autres shards.
+/// Removes the waiters of a connection; returns their number, which is exactly the `inflight` they carried (returned once:
+/// a second call returns 0). Local removal only: this is not a revocation of obligations transferred to other shards.
 fn retire_waiters(waiters: &mut Vec<Waiter>, conn: u64) -> usize {
     let before = waiters.len();
     waiters.retain(|w| w.conn != conn);
@@ -1489,7 +1489,7 @@ fn direct_shard(engine: &Arc<Engine>, reactors: usize, index: usize, shared: &Sh
     assert!(reactors == engine.shard_count(), "REACTOR_DIRECT : un réacteur par shard");
     let (shard, durable, mailbox) = engine.take_direct(index).expect("shard direct indisponible");
     mailbox.set_wake_fd(shared.efd);
-    // AD-5/AS-1 : (index+1) sur 28 bits, incarnation du shard sur 40 bits (32 utilisés), compteur local sur 60 bits.
+    // AD-5/AS-1: (index+1) on 28 bits, shard incarnation on 40 bits (32 used), local counter on 60 bits.
     let next_id = ((index as u128 + 1) << 100) | ((shard.incarnation() as u128) << 60);
     Some(std::cell::RefCell::new(Direct {
         shard,
@@ -1504,12 +1504,12 @@ fn direct_shard(engine: &Arc<Engine>, reactors: usize, index: usize, shared: &Sh
 }
 
 thread_local! {
-    /// Adresse du `Shared` du réacteur pendant son `flush` : ses réponses sont relevées juste après, sans réveil.
+    /// Address of the reactor's `Shared` during its `flush`: its responses are picked up right after, without wakeup.
     static IN_REACTOR_FLUSH: Cell<usize> = const { Cell::new(0) };
 }
 
-/// Envoie une trame `Dispatch` déjà encodée ; elle part après la durabilité.
-/// Renvoie les octets engagés pour cette trame : le réacteur les ajoute à `Conn.out_reserved` et la réponse les libère à son arrivée.
+/// Sends an already-encoded `Dispatch` frame; it goes out after durability.
+/// Returns the bytes committed for this frame: the reactor adds them to `Conn.out_reserved` and the response releases them on arrival.
 fn queue_frame(body: solid_engine_protocol::DispatchBody, conn: u64, rid: u64, pending: &mut crate::engine::Pending, shared: &Arc<Shared>) -> usize {
     let frame = body.into_frame(rid);
     let cost = crate::net::frame_cost(&frame);
@@ -1524,8 +1524,8 @@ fn queue_frame(body: solid_engine_protocol::DispatchBody, conn: u64, rid: u64, p
     cost
 }
 
-/// Fusion : à chaque tour, chaque abonné reçoit des jobs du shard local (un seul passage par lot) ; si le
-/// shard local est à sec et que d'autres shards existent, une réservation asynchrone groupée les sollicite.
+/// Merge: at each round, each subscriber receives jobs from the local shard (a single pass per batch); if the
+/// local shard is dry and other shards exist, a grouped asynchronous reservation solicits them.
 fn dispatch_subs(
     conns: &mut HashMap<u64, Conn>,
     subs: &mut [u64],
@@ -1558,7 +1558,7 @@ fn dispatch_subs(
             c.closing = true;
             continue;
         }
-        // P4-c : la capacité de sortie conditionne l'engagement de réservations métier (le crédit n'est qu'une autorisation logique).
+        // P4-c: output capacity conditions the commitment of business reservations (credit is only a logical authorization).
         let per_job = solid_engine_core::claimed_job_cost(engine.config().limits.max_payload_bytes).unwrap_or(usize::MAX).saturating_add(DISPATCH_FRAME_BYTES);
         if c.out_room() < per_job.saturating_add(DISPATCH_FRAME_BYTES * 2) {
             continue;
@@ -1570,12 +1570,12 @@ fn dispatch_subs(
         while (got as usize) < want {
             match shard.claim_budgeted(channel_id, lease_ms, now, cap.saturating_sub(body.len()), |m, p| body.push(m, p)) {
                 Ok(ClaimStep::Claimed(())) => got += 1,
-                // Le job suivant ne tient pas dans la trame courante : clôture puis nouvel essai sur trame vide.
+                // The next job does not fit in the current frame: close it then retry on an empty frame.
                 Ok(ClaimStep::OverBudget) if !body.is_empty() => {
                     c.out_reserved += queue_frame(std::mem::take(&mut body), id, rid, pending, shared);
                     continue;
                 }
-                // Tête de file trop volumineuse : rien n'est réservé ; le refus est compté (diagnostic).
+                // Queue head too large: nothing is reserved; the refusal is counted (diagnostic).
                 Ok(ClaimStep::OverBudget) => {
                     crate::engine::note_claim_refusal();
                     break;
@@ -1601,7 +1601,7 @@ fn dispatch_subs(
         if !retry {
             continue;
         }
-        // Les réservations distantes sont bornées par la place restante : charge = rwant × taille maximale d'un job.
+        // Remote reservations are bounded by the remaining room: load = rwant × maximum size of a job.
         let rwant = left.min(DISPATCH_MAX).min((c.out_room() / per_job.max(1)) as u64);
         if rwant == 0 {
             continue;
@@ -1610,7 +1610,7 @@ fn dispatch_subs(
         c.out_reserved += rres;
         st.remote_busy.store(true, Ordering::Release);
         st.remote_gen.store(gen, Ordering::Release);
-        // Armé avant la requête : un job prêt pendant la réservation réveille ce réacteur.
+        // Armed before the request: a job ready during the reservation wakes this reactor.
         hungry.store(true, Ordering::Release);
         st.credits.fetch_sub(rwant, Ordering::AcqRel);
         let (shared, st) = (shared.clone(), st.clone());
@@ -1619,8 +1619,8 @@ fn dispatch_subs(
                 Ok(jobs) => (jobs, None),
                 Err(e) => (Vec::new(), Some(e)),
             };
-            // Ledger B = A + E + C + U : seule la non-consommation démontrée est restituée. Les crédits dont l'effet n'est pas
-            // prouvé (U) restent engagés pour la durée de l'abonnement et ne sont jamais réattribués (D420, D421).
+            // Ledger B = A + E + C + U: only demonstrated non-consumption is returned. Credits whose effect is not
+            // proven (U) stay committed for the duration of the subscription and are never reassigned (D420, D421).
             let consumed = jobs.len() as u64;
             settle_credits(&st, rwant, consumed, unproven);
             st.remote_empty.store(jobs.is_empty(), Ordering::Release);
@@ -1629,7 +1629,7 @@ fn dispatch_subs(
             if let Some(e) = error {
                 shared.respond(id, Response::Error(e).to_frame(msg::DISPATCH, rid));
             }
-            // Les charges des trames somment `rres` : les premières libèrent leur coût, la dernière le reliquat (ou libération seule).
+            // The frame loads sum to `rres`: the first ones release their cost, the last one the remainder (or release only).
             let mut chunk = Vec::new();
             let mut bytes = 0usize;
             let mut left_charge = rres;
@@ -1654,7 +1654,7 @@ fn dispatch_subs(
     }
 }
 
-/// `SOLID_ENGINE_REACTOR_PIN=1` : épingle le réacteur `index` sur le cœur `index` (modulo les cœurs disponibles).
+/// `SOLID_ENGINE_REACTOR_PIN=1`: pins reactor `index` to core `index` (modulo the available cores).
 fn pin_to_core(index: usize) {
     if std::env::var_os("SOLID_ENGINE_REACTOR_PIN").is_none() {
         return;
@@ -1669,12 +1669,12 @@ fn pin_to_core(index: usize) {
     unsafe { sched_setaffinity(0, std::mem::size_of_val(&mask), mask.as_ptr()) };
 }
 
-/// Trames Exact : traitées par `net::handle` (jamais par la lecture directe du shard).
+/// Exact frames: handled by `net::handle` (never by the shard's direct read).
 fn is_exact_request(r: &Request) -> bool {
     crate::net::requires_binding(r)
 }
 
-/// Requêtes qui modifient l'état du shard : refusées sans effet quand il est en échec.
+/// Requests that modify the shard state: refused without effect when it has failed.
 fn is_mutation(r: &Request) -> bool {
     matches!(
         r,
@@ -1701,7 +1701,7 @@ mod tests {
     use solid_engine_core::config::Config;
     use solid_engine_core::shard::Shard;
 
-    // Toute requête qui peut atteindre `Shard::{push,claim,ack,nack,extend_lease,cancel}` doit être refusée après un fail-stop.
+    // Any request that can reach `Shard::{push,claim,ack,nack,extend_lease,cancel}` must be refused after a fail-stop.
     #[test]
     fn is_mutation_covers_every_shard_mutating_request() {
         let res = Reservation { job_id: 1, reservation_id: 1, fencing_token: 1 };
@@ -1725,7 +1725,7 @@ mod tests {
         }
     }
 
-    /// C8 / B : un abonné Hyperlane dont la réservation distante rend `Overloaded` garde son abonnement et reprend.
+    /// C8 / B: a Hyperlane subscriber whose remote reservation returns `Overloaded` keeps its subscription and resumes.
     struct SubRig {
         e: Arc<Engine>,
         s0: Shard,
@@ -1791,7 +1791,7 @@ mod tests {
             }
         }
 
-        /// Fait servir S1 : les commandes distantes reçues sont exécutées et leurs réponses libérées.
+        /// Makes S1 serve: the received remote commands are executed and their responses released.
         fn serve_s1(&mut self) {
             let mut pending: crate::engine::Pending = Vec::new();
             self.mb1.apply(&mut self.s1, &mut pending, &None, now_ms());
@@ -1800,8 +1800,8 @@ mod tests {
             }
         }
 
-        /// Fait servir S1, puis échoue la libération de ses réponses (flush en échec) : les réservations existent, la réponse
-        /// rendue à l'appelant est `Internal` à effet indéterminé.
+        /// Makes S1 serve, then fails the release of its responses (failed flush): the reservations exist, the response
+        /// returned to the caller is `Internal` with indeterminate effect.
         fn serve_s1_unknown(&mut self) {
             let mut pending: crate::engine::Pending = Vec::new();
             self.mb1.apply(&mut self.s1, &mut pending, &None, now_ms());
@@ -1818,7 +1818,7 @@ mod tests {
             }
         }
 
-        /// Trames DISPATCH relevées : (erreurs, ids de jobs livrés).
+        /// DISPATCH frames picked up: (errors, delivered job ids).
         fn drain(&self) -> (Vec<ErrorCode>, Vec<u128>) {
             let (mut errors, mut ids) = (Vec::new(), Vec::new());
             for (_, f, _) in self.shared.responses.lock().unwrap().drain(..) {
@@ -1832,7 +1832,7 @@ mod tests {
             (errors, ids)
         }
 
-        /// Sature S1 (une commande en attente dans sa boîte), puis provoque `Overloaded` dans la réservation distante.
+        /// Saturates S1 (one pending command in its mailbox), then triggers `Overloaded` in the remote reservation.
         fn overload(&mut self) {
             self.e.claim_many_async(1, 1000, 1, 0, |_, _| {});
             self.dispatch();
@@ -1867,8 +1867,8 @@ mod tests {
         assert_eq!(r.drain(), (vec![], vec![]), "aucun doublon");
     }
 
-    /// C2.5-c2 (D420, D423) : réservation distante à effet indéterminé. `dispatch_subs` réel : les crédits engagés ne sont pas
-    /// restitués (ancienne formule : 10 restitués alors que 3 réservations existent). Ledger B = A + E + C + U.
+    /// C2.5-c2 (D420, D423): remote reservation with indeterminate effect. Real `dispatch_subs`: the committed credits are not
+    /// returned (old formula: 10 returned while 3 reservations exist). Ledger B = A + E + C + U.
     #[test]
     fn indeterminate_remote_claim_keeps_credits_engaged_c2() {
         let mut r = SubRig::new(10);
@@ -1887,8 +1887,8 @@ mod tests {
         assert!(!r.st.remote_busy.load(Ordering::SeqCst));
     }
 
-    /// D438 : l'abonnement est fermé alors qu'une réservation distante est en vol ; sa complétion tardive, indéterminée,
-    /// n'affecte ni ne crédite un nouvel abonnement. Les 3 réservations survivent à la destruction du compteur local.
+    /// D438: the subscription is closed while a remote reservation is in flight; its late, indeterminate completion
+    /// neither affects nor credits a new subscription. The 3 reservations survive the destruction of the local counter.
     #[test]
     fn late_indeterminate_completion_after_subscription_close_is_isolated_c2() {
         let mut r = SubRig::new(10);
@@ -1914,8 +1914,8 @@ mod tests {
         assert_eq!(reserved, 3, "les réservations restent portées par le shard (état Claimed, lease)");
     }
 
-    /// D486 / D571 : ancien abonnement fermé, complétion tardive indéterminée, NOUVEL abonnement indépendant, puis destruction finale de
-    /// l'ancien état. Preuve de destruction par `Weak` (aucune génération numérique : l'`Arc` suffit) ; responsabilités survivantes lues sur S1.
+    /// D486 / D571: old subscription closed, late indeterminate completion, NEW independent subscription, then final destruction of
+    /// the old state. Destruction proof by `Weak` (no numeric generation: the `Arc` suffices); surviving responsibilities read on S1.
     #[test]
     fn old_subscription_final_destruction_does_not_contaminate_new_one_d486() {
         let mut r = SubRig::new(10);
@@ -1989,11 +1989,11 @@ mod tests {
         }
     }
 
-    /// D550/D551 : contrat. `u64::MAX` borne chacun des compteurs de STOCKAGE (A, U) séparément, pas la capacité totale B, qui n'existe
-    /// que comme grandeur de preuve (u128). T = crédits acceptés puis définitivement retirés par saturation à la restitution ; les crédits
-    /// refusés à l'octroi (A saturé) ne sont jamais acceptés donc hors de B. Oracle en u128, T prédit par la formule max(0, avant + x − MAX)
-    /// calculée AVANT l'opération (jamais déduit de l'état final) ; identité B = A + E + C + U + T vérifiée à chaque pas.
-    /// Les crédits non prouvés > `rwant − consumed` (hors précondition) exercent la garde R3 sans voie de production artificielle.
+    /// D550/D551: contract. `u64::MAX` bounds each of the STORAGE counters (A, U) separately, not the total capacity B, which exists
+    /// only as a proof quantity (u128). T = credits accepted then definitively removed by saturation at release; credits
+    /// refused at grant (A saturated) are never accepted hence outside B. Oracle in u128, T predicted by the formula max(0, before + x − MAX)
+    /// computed BEFORE the operation (never deduced from the final state); identity B = A + E + C + U + T checked at every step.
+    /// Unproven credits > `rwant − consumed` (outside the precondition) exercise the R3 guard with no artificial production path.
     #[test]
     fn credit_ledger_identity_with_saturation_truncation_u128_model_c25d() {
         let max = u64::MAX as u128;
@@ -2053,8 +2053,8 @@ mod tests {
         assert!(trunc_events > 0 && refused_events > 0 && guard_events > 0, "les trois frontières doivent être activées");
     }
 
-    /// D552 : témoin ciblé de la garde R3 sur la fonction de règlement : un `unproven` hors précondition est borné à `rwant − consumed`,
-    /// sans sous-débordement de la restitution ni dépassement de U au-delà des crédits engagés.
+    /// D552: targeted witness of the R3 guard on the settlement function: an out-of-precondition `unproven` is bounded to `rwant − consumed`,
+    /// without release underflow nor U exceeding the committed credits.
     #[test]
     fn settle_credits_clamps_excessive_unproven_without_underflow_c25d() {
         let st = fresh_state(0);
@@ -2065,8 +2065,8 @@ mod tests {
         assert_eq!((st.credits.load(Ordering::SeqCst), st.unproven.load(Ordering::SeqCst)), (5, 2));
     }
 
-    /// D566 : saturation de U. Une dette indéterminée ne se convertit jamais en crédit disponible : même quand U sature, les crédits
-    /// engagés restent retirés de A (sous-livraison sûre) ; U est une variable de preuve, écrite seulement (aucune décision ne la lit).
+    /// D566: saturation of U. An indeterminate debt never converts into available credit: even when U saturates, the committed
+    /// credits stay removed from A (safe under-delivery); U is a proof variable, only written (no decision reads it).
     #[test]
     fn saturated_unproven_never_becomes_available_credit_d566() {
         let st = fresh_state(0);
@@ -2087,10 +2087,10 @@ mod tests {
         assert_eq!(a.load(Ordering::SeqCst), u64::MAX);
     }
 
-    /// C2.5-c / D485 : crédits proches de `u64::MAX` : engagement (256), ajout concurrent (1000), restitution. Le compteur est une
-    /// borne de stockage saturante : « pas de wrap » n'est PAS « conservation exacte ». Les crédits tronqués (T) ne correspondent à
-    /// aucune transition autorisée du client : T = (B0 + demandés − consommés) − MAX, calculé hors du moteur ; la sous-livraison est
-    /// sûre (jamais de sur-réservation : 3 réservations réelles, 3 jobs livrés). Contrat : compteur effectivement illimité (≥ 2^64 − 1).
+    /// C2.5-c / D485: credits close to `u64::MAX`: commitment (256), concurrent addition (1000), release. The counter is a
+    /// saturating storage bound: "no wrap" is NOT "exact conservation". The truncated credits (T) correspond to no
+    /// authorized client transition: T = (B0 + requested − consumed) − MAX, computed outside the engine; under-delivery is
+    /// safe (never over-reservation: 3 real reservations, 3 jobs delivered). Contract: effectively unbounded counter (≥ 2^64 − 1).
     #[test]
     fn credits_near_max_saturate_without_wrap_and_truncation_is_exactly_accounted_c2() {
         let b0 = u64::MAX - 3;
@@ -2098,7 +2098,7 @@ mod tests {
         r.push_s1(3);
         r.dispatch();
         let engaged_a = r.st.credits.load(Ordering::SeqCst);
-        // P4-c : l'engagement distant est borné par la place de sortie (limite / coût maximal d'un job), au plus DISPATCH_MAX.
+        // P4-c: the remote commitment is bounded by the output room (limit / maximum cost of a job), at most DISPATCH_MAX.
         let per_job = solid_engine_core::claimed_job_cost(r.e.config().limits.max_payload_bytes).unwrap() + DISPATCH_FRAME_BYTES;
         let engaged = (DISPATCH_MAX as usize).min(crate::net::out_bytes_limit() / per_job) as u64;
         assert!(engaged > 3 && engaged <= DISPATCH_MAX);
@@ -2119,9 +2119,9 @@ mod tests {
         assert_eq!(r.st.unproven.load(Ordering::SeqCst), 0);
     }
 
-    /// P4-c2 / D881 : vérification INDÉPENDANTE de l'engagement de `credits_near_max_…` : calculé à partir de littéraux du contrat
-    /// (sortie 32 Mio = 33 554 432 ; payload max 1 Mio = 1 048 576 ; 48 octets de job ; trame Dispatch = 20 + 4 + 4 octets),
-    /// et non des constantes du code. 33 554 432 / (1 048 576 + 48 + 28) = 31,99 -> 31 jobs engagés (< DISPATCH_MAX = 256).
+    /// P4-c2 / D881: INDEPENDENT verification of the commitment of `credits_near_max_…`: computed from contract literals
+    /// (output 32 MiB = 33 554 432; max payload 1 MiB = 1 048 576; 48 job bytes; Dispatch frame = 20 + 4 + 4 bytes),
+    /// not from the code's constants. 33 554 432 / (1 048 576 + 48 + 28) = 31.99 -> 31 jobs committed (< DISPATCH_MAX = 256).
     #[test]
     fn credits_near_max_engagement_matches_independent_literal_formula_p4c2() {
         if std::env::var("SOLID_ENGINE_OUT_BYTES").is_ok() {
@@ -2137,8 +2137,8 @@ mod tests {
         assert_eq!(engaged, 31, "littéral : 33 554 432 / 1 048 652 = 31 (arrondi par défaut)");
     }
 
-    /// Variante à effet indéterminé : U est une BORNE des crédits non prouvés (réservations réelles ≤ U ≤ engagés), pas un décompte exact ;
-    /// elle reste vraie quand A est saturé, et les crédits engagés ne sont pas restitués (D420).
+    /// Indeterminate-effect variant: U is a BOUND on the unproven credits (real reservations ≤ U ≤ committed), not an exact count;
+    /// it stays true when A is saturated, and the committed credits are not returned (D420).
     #[test]
     fn credits_near_max_with_indeterminate_claim_keeps_unproven_bound_c2() {
         let mut r = SubRig::new(u64::MAX - 3);
@@ -2154,7 +2154,7 @@ mod tests {
         assert!(reserved <= u && u <= 256, "réservations réelles ({reserved}) <= U ({u}) <= engagés (256), indépendamment de la saturation de A");
     }
 
-    /// Contrôle : non-exécution prouvée (S1 saturée) : restitution intégrale, U = 0 (comportement inchangé).
+    /// Control: proven non-execution (S1 saturated): full release, U = 0 (behavior unchanged).
     #[test]
     fn proven_not_executed_remote_claim_still_refunds_c2() {
         let mut r = SubRig::new(10);

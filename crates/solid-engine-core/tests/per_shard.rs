@@ -6,7 +6,7 @@ const MAGIC: u64 = 0x5EED_CAFE_F00D_0001;
 const THREADS: usize = 32;
 
 static LIVE: AtomicUsize = AtomicUsize::new(0);
-// Les tests partagent LIVE : on les sérialise.
+// The tests share LIVE: they are serialized.
 static SERIAL: Mutex<()> = Mutex::new(());
 
 struct Cell {
@@ -17,7 +17,7 @@ struct Cell {
 impl Default for Cell {
     fn default() -> Self {
         LIVE.fetch_add(1, SeqCst);
-        std::thread::yield_now(); // élargit la fenêtre de course
+        std::thread::yield_now(); // widens the race window
         Cell { magic: MAGIC, n: AtomicU64::new(0) }
     }
 }
@@ -52,7 +52,7 @@ fn same_slot_race_publishes_one_instance() {
     });
     assert!(addrs.iter().all(|a| *a == addrs[0]), "plusieurs instances publiées");
     assert_eq!(table.get(7).n.load(SeqCst), THREADS as u64 * 1000);
-    // Les allocations perdantes ont été libérées : une seule instance vit encore.
+    // The losing allocations were released: only one instance is still alive.
     assert_eq!(LIVE.load(SeqCst) - live0, 1);
     assert!(table.peek(8).is_none());
     drop(table);

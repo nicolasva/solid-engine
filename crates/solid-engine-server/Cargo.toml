@@ -28,27 +28,27 @@ default = ["split-done"]
 dense-done = ["solid-engine-core/dense-done"]
 slot64 = ["solid-engine-core/slot64"]
 split-done = ["solid-engine-core/split-done"]
-# Désactivées par défaut (validation et campagnes de mesure uniquement) ; elles activent la feature du même nom du stockage.
+# Disabled by default (validation and measurement campaigns only); they enable the storage feature of the same name.
 levelc-fault = ["solid-engine-storage/levelc-fault"]
 snapshot-fault-injection = ["solid-engine-storage/snapshot-fault-injection", "solid-engine-core/test-hooks"]
-# G3-c (D1579) : injection de pannes WAL des témoins ; distincte de snapshot-fault-injection. Propage `solid-engine-storage/wal-fault-injection`.
+# G3-c (D1579): WAL fault injection for the witnesses; distinct from snapshot-fault-injection. Propagates `solid-engine-storage/wal-fault-injection`.
 wal-fault-injection = ["solid-engine-storage/wal-fault-injection"]
-# G3-c (D1582) : API d'état de test du core (force_next_birth, force_idle_for_test, set_explicit_sync).
+# G3-c (D1582): core test-state API (force_next_birth, force_idle_for_test, set_explicit_sync).
 test-state-hooks = ["solid-engine-core/test-state-hooks"]
 wal-diagnostics = ["solid-engine-storage/wal-diagnostics"]
-# D1643 : compteurs locaux bornés du chemin WAL (diagnostic de performance, jamais dans la release ordinaire).
+# D1643: bounded local counters of the WAL path (performance diagnostics, never in the ordinary release).
 wal-perf-stats = []
 diag-publish = ["solid-engine-storage/diag-publish"]
-# Compteurs de qualification SPSC (G3-b2, D1193) : absents des builds ordinaires.
+# SPSC qualification counters (G3-b2, D1193): absent from ordinary builds.
 spsc-stats = []
-# P4-c : diagnostic de l'attente de capacité de sortie (compteurs locaux par connexion, écrits dans SOLID_ENGINE_P4C_STATS_FILE) ; absent des builds ordinaires.
+# P4-c: diagnostics of output-capacity waiting (local per-connection counters, written to SOLID_ENGINE_P4C_STATS_FILE); absent from ordinary builds.
 p4c-wait-stats = []
-# Mutant de contrôle négatif : réintroduit l'ancienne condition de notification (seuil OUT_SLACK seul). Jamais activé hors des contrôles négatifs.
+# Negative-control mutant: reintroduces the old notification condition (OUT_SLACK threshold alone). Never enabled outside negative controls.
 mut_p4c_old_notify = ["p4c-wait-stats"]
-# G3-b2-R1 (D1355) : injection déterministe d'un échec de création de thread au démarrage ; absente des builds ordinaires.
+# G3-b2-R1 (D1355): deterministic injection of a thread-creation failure at startup; absent from ordinary builds.
 spawn-fault-injection = []
 spsc-test-hooks = ["spsc-stats"]
-# Mutants de qualification SPSC (D1192) : jamais activés hors des contrôles négatifs.
+# SPSC qualification mutants (D1192): never enabled outside negative controls.
 mut_spsc_no_barrier = ["spsc-stats"]
 mut_spsc_late_snapshot = ["spsc-stats"]
 mut_spsc_producer_returns_pending = ["spsc-stats", "solid-engine-spsc/mut_producer_returns_pending"]
@@ -166,7 +166,7 @@ required-features = ["spsc-test-hooks"]
 name = "g3b2_r1_tcp_spsc_safety"
 required-features = ["spsc-test-hooks", "wal-fault-injection"]
 
-# G3-c (D1585) : tests de faute WAL/snapshot construits seulement avec les features de faute correspondantes.
+# G3-c (D1585): WAL/snapshot fault tests built only with the corresponding fault features.
 [[test]]
 name = "c22_ad4"
 required-features = ["wal-fault-injection"]

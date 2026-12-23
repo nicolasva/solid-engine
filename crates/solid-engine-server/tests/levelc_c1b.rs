@@ -1,9 +1,9 @@
-//! Niveau C — C-1b : témoins WAL, Claim, I/O et isolation sur le vrai moteur (copie de travail, aucune correction).
-//! Feature `levelc-fault` requise. Tests séquentiels (HOLD_SYNC et le tableau de règles sont globaux au processus).
-//! Oracles indépendants du moteur : réponses TCP reçues par le client, octets du WAL relus et analysés ici
-//! (analyseur propre, sans le code du moteur), journal d'appels/retours de write et de sync du hook.
-//! Dépendance commune mécanisme/oracle : le journal du hook est écrit par le moteur compilé avec la feature ;
-//! il est donc recoupé avec les octets du WAL et les réponses client.
+//! Level C — C-1b: WAL, Claim, I/O and isolation witnesses on the real engine (working copy, no fix).
+//! Feature `levelc-fault` required. Sequential tests (HOLD_SYNC and the rules table are process-global).
+//! Engine-independent oracles: TCP responses received by the client, WAL bytes re-read and analyzed here
+//! (own analyzer, without the engine code), hook write and sync call/return journal.
+//! Common mechanism/oracle dependency: the hook journal is written by the engine compiled with the feature;
+//! it is therefore cross-checked against the WAL bytes and the client responses.
 use solid_engine_core::config::{Config, Durability};
 use solid_engine_core::*;
 use solid_engine_protocol::{read_frame, write_frame, Request, Response};
@@ -35,7 +35,7 @@ fn start(mode: Durability, shards: usize, d: &Path) -> Res<(Server, TcpStream)> 
     Ok((server, s))
 }
 
-/// Arrêt avec garde : un shard mort ne doit pas bloquer la suite.
+/// Guarded shutdown: a dead shard must not block what follows.
 fn stop(server: Server) -> bool {
     let (tx, rx) = std::sync::mpsc::channel();
     std::thread::spawn(move || {
@@ -79,7 +79,7 @@ fn rt(s: &mut TcpStream, rid: u64, req: &Request, wait: Duration) -> Option<Resp
 
 const T: Duration = Duration::from_secs(3);
 
-// ---------- analyseur WAL indépendant ----------
+// ---------- independent WAL analyzer ----------
 #[derive(Clone, Debug)]
 struct Rec {
     off: usize,
@@ -91,7 +91,7 @@ struct Rec {
 }
 struct Scan {
     recs: Vec<Rec>,
-    tail: usize, // octets après le dernier enregistrement complet
+    tail: usize, // bytes after the last complete record
 }
 const MAGIC: usize = 8;
 fn scan(b: &[u8]) -> Scan {
@@ -190,39 +190,39 @@ fn wal_case(mode: Durability, name: &str, target: &str, mutate: impl Fn(&mut Vec
 #[test]
 fn w_c_wal() {
     for mode in [Durability::Strict, Durability::Balanced] {
-        // W-C-WAL-1 : CRC invalide du dernier enregistrement.
+        // W-C-WAL-1: invalid CRC on the last record.
         wal_case(mode, "w1_crc_fin", "refus", |b, _| {
             let l = b.len();
             b[l - 1] ^= 1;
         });
-        // W-C-WAL-2 : CRC invalide au milieu.
+        // W-C-WAL-2: invalid CRC in the middle.
         wal_case(mode, "w2_crc_milieu", "refus", |b, sc| {
             let r = &sc.recs[4];
             b[r.off + r.len - 1] ^= 1;
         });
-        // W-C-WAL-3a : champ de longueur du dernier enregistrement gonflé (apparence d'enregistrement incomplet).
+        // W-C-WAL-3a: length field of the last record inflated (looks like an incomplete record).
         wal_case(mode, "w3a_len_dernier_plus", "refus", |b, sc| {
             let r = sc.recs.last().unwrap();
             let l = u32::from_le_bytes(b[r.off..r.off + 4].try_into().unwrap()) + 5;
             b[r.off..r.off + 4].copy_from_slice(&l.to_le_bytes());
         });
-        // W-C-WAL-3b : longueur d'un enregistrement central gonflée.
+        // W-C-WAL-3b: length of a middle record inflated.
         wal_case(mode, "w3b_len_milieu_plus", "refus", |b, sc| {
             let r = &sc.recs[4];
             let l = u32::from_le_bytes(b[r.off..r.off + 4].try_into().unwrap()) + 5;
             b[r.off..r.off + 4].copy_from_slice(&l.to_le_bytes());
         });
-        // W-C-WAL-3c : longueur énorme (> max_payload) sur le dernier enregistrement.
+        // W-C-WAL-3c: huge length (> max_payload) on the last record.
         wal_case(mode, "w3c_len_dernier_enorme", "refus", |b, sc| {
             let r = sc.recs.last().unwrap();
             b[r.off..r.off + 4].copy_from_slice(&0x7FFF_FFF0u32.to_le_bytes());
         });
-        // W-C-WAL-4a : queue réellement incomplète (10 octets retirés dans le dernier enregistrement).
+        // W-C-WAL-4a: genuinely incomplete tail (10 bytes removed from the last record).
         wal_case(mode, "w4a_queue_incomplete_10", "indetermine_refus", |b, _| {
             let l = b.len();
             b.truncate(l - 10);
         });
-        // W-C-WAL-4b : moins de 4 octets du dernier enregistrement subsistent.
+        // W-C-WAL-4b: fewer than 4 bytes of the last record remain.
         wal_case(mode, "w4b_queue_incomplete_3", "indetermine_refus", |b, sc| {
             let r = sc.recs.last().unwrap();
             b.truncate(r.off + 3);
@@ -251,7 +251,7 @@ fn claim_case(mode: Durability, kind: CK) {
         for j in &jobs {
             assert!(matches!(rt(&mut s, *j as u64, &push_req(*j, b""), T), Some(Response::Push(_))));
         }
-        std::thread::sleep(Duration::from_millis(150)); // le sync périodique de Balanced couvre les pushes
+        std::thread::sleep(Duration::from_millis(150)); // Balanced's periodic sync covers the pushes
     }
     levelc::record_only();
     HOLD_SYNC.store(1, SeqCst);
@@ -359,21 +359,21 @@ fn io_case(name: &str, mode: Durability, op: Op, nth: u32, kind: Kind, phase: Ph
 #[test]
 fn w_c_io() {
     use Durability::*;
-    // W-C-IO-1 : ENOSPC ciblé sur le 3e append (avant effet), puis après effet complet.
+    // W-C-IO-1: ENOSPC targeted at the 3rd append (before effect), then after full effect.
     io_case("io1a_enospc_append3_avant", Strict, Op::Append, 3, Kind::Enospc, Phase::Before, 6, 0);
     io_case("io1b_enospc_append3_complet", Strict, Op::Append, 3, Kind::Enospc, Phase::AfterFull, 6, 0);
-    // W-C-IO-2 : EIO ciblé.
+    // W-C-IO-2: targeted EIO.
     io_case("io2a_eio_append3_avant", Strict, Op::Append, 3, Kind::Eio, Phase::Before, 6, 0);
     io_case("io2b_eio_append3_complet", Strict, Op::Append, 3, Kind::Eio, Phase::AfterFull, 6, 0);
     io_case("io2c_eio_append3_balanced", Balanced, Op::Append, 3, Kind::Eio, Phase::Before, 12, 2);
-    // W-C-IO-3 : écriture partielle (moitié approximative d'un enregistrement Push de 87 octets).
+    // W-C-IO-3: partial write (approximately half of an 87-byte Push record).
     io_case("io3a_partiel_append3_40o", Strict, Op::Append, 3, Kind::Eio, Phase::Partial(40), 6, 0);
     io_case("io3b_partiel_append3_86o", Strict, Op::Append, 3, Kind::Enospc, Phase::Partial(86), 6, 0);
-    // W-C-IO-4 : échec de synchronisation (avant l'appel, puis après sync réussie mais retour en échec).
+    // W-C-IO-4: sync failure (before the call, then after a successful sync but with a failing return).
     io_case("io4a_sync3_avant_strict", Strict, Op::Sync, 3, Kind::Eio, Phase::Before, 6, 0);
     io_case("io4b_sync3_complet_strict", Strict, Op::Sync, 3, Kind::Eio, Phase::AfterFull, 6, 0);
     io_case("io4c_sync2_avant_balanced", Balanced, Op::Sync, 2, Kind::Eio, Phase::Before, 40, 2);
-    // Mort du writer (panique injectée dans le thread writer).
+    // Writer death (panic injected into the writer thread).
     io_case("io5_panique_append3", Strict, Op::Append, 3, Kind::Panic, Phase::Before, 6, 0);
 }
 
@@ -427,7 +427,7 @@ fn short(r: &Option<Response>) -> String {
     }
 }
 
-// ---------- Témoins CP-3 de saturation (contrôleur de capacité Push, octets WAL comptés ; aucune correspondance physique) ----------
+// ---------- CP-3 saturation witnesses (Push capacity controller, WAL bytes counted; no physical correspondence) ----------
 fn cap_admitted(cap: u64, pushes: u128) -> (u128, Vec<String>) {
     let d = dir("cap");
     unsafe { std::env::set_var("SOLID_ENGINE_WAL_CAPACITY_BYTES", cap.to_string()) };
@@ -453,7 +453,7 @@ fn cap_admitted(cap: u64, pushes: u128) -> (u128, Vec<String>) {
 
 #[test]
 fn w_c_cap() {
-    // Capacité 0 ; recherche de la plus petite capacité admettant un Push ; demande = capacité + 1 ; deux producteurs sur la dernière unité.
+    // Capacity 0; search for the smallest capacity admitting a Push; demand = capacity + 1; two producers on the last unit.
     let (z, ez) = cap_admitted(0, 3);
     println!("RESULT cap CAP-0 capacite=0 admis={z}/3 erreurs={:?}", ez.iter().take(2).collect::<Vec<_>>());
     let mut cmin = None;
@@ -471,7 +471,7 @@ fn w_c_cap() {
     let at = cap_admitted(cmin, 3).0;
     let plus = cap_admitted(cmin + 87, 3).0;
     println!("RESULT cap CAP-BORNE plus_petite_capacite_admettant_1_push={cmin} admis_a_cmin-1={below}/1 admis_a_cmin={at}/3 admis_a_cmin+87={plus}/3 (cout_push_annonce=87 pour payload 16)");
-    // Dernière unité : deux clients concurrents sur capacité = cmin, 15 tours.
+    // Last unit: two concurrent clients on capacity = cmin, 15 rounds.
     let mut over = 0;
     let mut hist = vec![0u32; 3];
     for round in 0..15u128 {

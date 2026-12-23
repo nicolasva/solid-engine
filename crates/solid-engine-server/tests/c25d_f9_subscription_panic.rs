@@ -1,8 +1,8 @@
-//! C2.5-d / F-9 : panique d'un reactor direct pendant qu'un abonnement Hyperlane est actif (Linux, reactor direct, 2 shards).
-//! Oracle indépendant des compteurs du moteur : états des jobs lus via `GetJob` et jobs effectivement reçus par les clients.
-//! Activation = la connexion d'abonnement est détruite par la panique (EOF observé par le client). Manifestation = des jobs étaient
-//! réservés/en vol pour cet abonnement. Propriété vérifiée (shards sains) : chaque job est livré au moins une fois (à l'ancien abonnement
-//! ou, après expiration du lease, au nouveau) ; aucun n'est perdu ni bloqué Claimed. Shard mort : fail-stop, hors propriété.
+//! C2.5-d / F-9: panic of a direct reactor while a Hyperlane subscription is active (Linux, direct reactor, 2 shards).
+//! Oracle independent of the engine counters: job states read via `GetJob` and jobs actually received by clients.
+//! Activation = the subscription connection is destroyed by the panic (EOF observed by the client). Manifestation = jobs were
+//! reserved/in flight for this subscription. Property checked (healthy shards): every job is delivered at least once (to the old subscription
+//! or, after lease expiry, to the new one); none is lost or stuck Claimed. Dead shard: fail-stop, outside the property.
 //! `cargo test --release -p solid-engine-server --features levelc-fault,snapshot-fault-injection --test c25d_f9_subscription_panic -- --nocapture`
 #![cfg(target_os = "linux")]
 use solid_engine_core::config::{Config, Durability};
@@ -36,7 +36,7 @@ fn subscribe(addr: &str, credits: u32) -> TcpStream {
     try_subscribe(addr, credits, Duration::from_secs(5)).expect("abonnement initial")
 }
 
-/// Reconnexion client : tente plusieurs connexions ; retourne (abonnement, tentatives sans réponse).
+/// Client reconnection: tries several connections; returns (subscription, attempts without response).
 fn resubscribe(addr: &str, credits: u32) -> (Option<TcpStream>, usize) {
     for k in 0..12 {
         if let Some(s) = try_subscribe(addr, credits, Duration::from_millis(500)) {
@@ -46,7 +46,7 @@ fn resubscribe(addr: &str, credits: u32) -> (Option<TcpStream>, usize) {
     (None, 12)
 }
 
-/// Lit jusqu'à `until`. Retourne (ids reçus, EOF/erreur fatale observé).
+/// Reads until `until`. Returns (ids received, EOF/fatal error observed).
 fn drain(s: &mut TcpStream, until: Duration, got: &mut HashSet<u128>) -> bool {
     let t = Instant::now();
     while t.elapsed() < until {
@@ -92,7 +92,7 @@ fn run(dead: usize, round: usize) -> (bool, usize, usize) {
     for i in 0..n {
         let shard = (i % 2) as usize;
         let r = Request::PushJob(PushRequest { job_id: base + i, channel_id: 1, priority: 0, max_attempts: 0, delay_ms: 0, partition_key: key_for(shard), payload: vec![7; 16] });
-        // Seules les poussées acquittées engagent une responsabilité ; une erreur (connexion du reactor mort) est un refus.
+        // Only acknowledged pushes carry responsibility; an error (dead reactor's connection) is a refusal.
         match c.call(&r) {
             Ok(Response::Push(_)) => {
                 push_ok += 1;
@@ -122,11 +122,11 @@ fn run(dead: usize, round: usize) -> (bool, usize, usize) {
     std::thread::sleep(Duration::from_millis(100));
     let mut old = HashSet::new();
     let mut eof = drain(&mut sub, Duration::from_millis(400), &mut old);
-    // Abonnement survivant (reactor sain) : il continue de servir ; on lui laisse le temps d'une reprise après backoff.
+    // Surviving subscription (healthy reactor): it keeps serving; we leave it time for a resumption after backoff.
     if !eof {
         eof = drain(&mut sub, Duration::from_secs(3), &mut old);
     }
-    // Après l'expiration des leases, un nouvel abonnement indépendant doit recevoir tout ce qui n'a pas été livré.
+    // After the leases expire, a new independent subscription must receive everything that was not delivered.
     std::thread::sleep(Duration::from_millis(u64::from(LEASE_MS) + 300));
     let (fresh_sub, silent) = resubscribe(&addr, 4096);
     let mut fresh = HashSet::new();

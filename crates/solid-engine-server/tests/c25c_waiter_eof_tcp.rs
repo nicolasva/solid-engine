@@ -1,8 +1,8 @@
-//! C2.5-c4 / D481 : attente déconnectée avec barrière CAUSALE de déconnexion. Le client fait `shutdown(Write)` (EOF côté serveur) puis lit
-//! jusqu'à l'EOF du serveur : le serveur ferme la connexion après avoir traité l'EOF (annulation de la porte, retrait des waiters,
-//! `inflight` restitué). Le `PushJob` n'est émis qu'APRÈS cet EOF : une réservation ultérieure serait fantôme sans ambiguïté d'ordre.
-//! Chemin choisi par l'environnement (classique ; SOLID_ENGINE_REACTORS=1 ; + SOLID_ENGINE_REACTOR_DIRECT=1 avec 2 shards).
-//! Oracle de l'effet : `GetJob` (état Claimed = réservation). La fenêtre de 300 ms ne sert qu'à détecter une réservation tardive.
+//! C2.5-c4 / D481: disconnected wait with a CAUSAL disconnection barrier. The client does `shutdown(Write)` (EOF on the server side) then reads
+//! until the server's EOF: the server closes the connection after handling the EOF (gate cancellation, waiters removed,
+//! `inflight` refunded). The `PushJob` is issued only AFTER this EOF: a later reservation would be a phantom with no ordering ambiguity.
+//! Path chosen by the environment (classic; SOLID_ENGINE_REACTORS=1; + SOLID_ENGINE_REACTOR_DIRECT=1 with 2 shards).
+//! Effect oracle: `GetJob` (Claimed state = reservation). The 300 ms window only serves to detect a late reservation.
 //! `cargo test --release -p solid-engine-server --test c25c_waiter_eof_tcp -- --nocapture --test-threads=1`
 use solid_engine_core::config::Config;
 use solid_engine_core::*;
@@ -50,7 +50,7 @@ fn run(batch: bool) {
     gone.shutdown(std::net::Shutdown::Write).unwrap();
     gone.set_read_timeout(Some(Duration::from_secs(10))).unwrap();
     let t0 = Instant::now();
-    // Réponses éventuelles tolérées ; l'EOF serveur est la barrière.
+    // Possible responses tolerated; the server EOF is the barrier.
     let mut eof = false;
     while t0.elapsed() < Duration::from_secs(10) {
         if read_frame(&mut gone, 1 << 20).is_err() {

@@ -1,9 +1,9 @@
-//! C2.1 / AD-5 : fichier `shard-N/INCARNATION` (incarnation monotone durable d'un shard).
+//! C2.1 / AD-5: `shard-N/INCARNATION` file (durable monotonic incarnation of a shard).
 //!
-//! Format v1, 24 octets, little-endian :
-//! `magic "SEINC001"(8) | version u32 = 1 (4) | shard u16 (2) | réservé u16 = 0 (2) | incarnation u32 >= 1 (4) | crc32 des 20 premiers octets (4)`.
-//! Publication : `INCARNATION.tmp` écrit, `sync_all`, `rename`, `sync_dir`. Seul un retour `Ok` de `establish` prouve
-//! l'incarnation durable ; toute erreur ferme le shard. Aucun fichier corrompu ou ambigu n'est jamais réinitialisé ou supprimé.
+//! Format v1, 24 bytes, little-endian:
+//! `magic "SEINC001"(8) | version u32 = 1 (4) | shard u16 (2) | reserved u16 = 0 (2) | incarnation u32 >= 1 (4) | crc32 of the first 20 bytes (4)`.
+//! Publication: `INCARNATION.tmp` written, `sync_all`, `rename`, `sync_dir`. Only an `Ok` return from `establish` proves
+//! the incarnation is durable; any error closes the shard. No corrupted or ambiguous file is ever reset or deleted.
 
 use super::{DirAuthority, IncarnationGrant};
 use crate::shard::Shard;
@@ -17,7 +17,7 @@ const MAGIC: &[u8; 8] = b"SEINC001";
 const VERSION: u32 = 1;
 pub const LEN: usize = 24;
 
-/// Échec d'établissement : le shard reste fermé, aucune autorité n'est émise.
+/// Establishment failure: the shard stays closed, no authority is issued.
 #[derive(Debug)]
 pub enum EstablishError {
     Io(io::Error),
@@ -33,8 +33,8 @@ fn sync_dir(dir: &Path) -> io::Result<()> {
     File::open(dir)?.sync_all()
 }
 
-/// Variable d'environnement d'attestation de migration : le répertoire du shard n'a jamais été exploité par un binaire
-/// connaissant INCARNATION. Sans elle, un état non vide dépourvu de fichier est refusé.
+/// Migration attestation environment variable: the shard directory has never been used by a binary
+/// aware of INCARNATION. Without it, a non-empty state lacking the file is refused.
 pub const MIGRATE_ENV: &str = "SOLID_ENGINE_INCARNATION_MIGRATE";
 
 pub fn encode(shard: u16, inc: u32) -> [u8; LEN] {
@@ -77,8 +77,8 @@ pub fn decode(shard: u16, data: &[u8]) -> Result<u32, String> {
     Ok(inc)
 }
 
-/// Preuves de récupération, calculées ici (jamais fournies par l'appelant) : `max_fence_inc` depuis l'état réel du shard,
-/// `had_state` depuis le contenu du répertoire (snapshot ou segment WAL au-delà de l'en-tête). Un appelant ne peut donc pas les minorer.
+/// Recovery proofs, computed here (never supplied by the caller): `max_fence_inc` from the actual state of the shard,
+/// `had_state` from the directory contents (snapshot or WAL segment beyond the header). A caller therefore cannot understate them.
 struct Evidence {
     had_state: bool,
     max_fence_inc: u32,
@@ -105,7 +105,7 @@ fn dir_has_state(dir: &Path) -> io::Result<bool> {
 pub enum Origin {
     FirstInit,
     Reopen,
-    /// Plus produite depuis G3 (D1345) : la migration attestée d'un état historique sans INCARNATION est refusée.
+    /// No longer produced since G3 (D1345): attested migration of a historical state without INCARNATION is refused.
     Migration,
 }
 
@@ -124,7 +124,7 @@ fn fault(point: &str) -> io::Result<()> {
                     std::process::exit(137);
                 }
                 if a == "sleep" {
-                    // Fenêtre d'observation externe (oracle d'ordre) : ne modifie aucun état.
+                    // External observation window (ordering oracle): modifies no state.
                     std::thread::sleep(std::time::Duration::from_millis(2500));
                     return Ok(());
                 }
@@ -140,9 +140,9 @@ fn fault(_: &str) -> io::Result<()> {
     Ok(())
 }
 
-/// Répertoire canonique d'un shard : la racine verrouillée elle-même ou l'un de ses enfants directs. La comparaison porte sur des
-/// chemins canoniques (liens symboliques, `..` et chemins relatifs résolus) et non sur du texte ; un remplacement externe du
-/// répertoire pendant l'opération reste hors du modèle de menace.
+/// Canonical directory of a shard: the locked root itself or one of its direct children. The comparison is on
+/// canonical paths (symbolic links, `..` and relative paths resolved) and not on text; an external replacement of the
+/// directory during the operation remains outside the threat model.
 fn checked_dir(auth: &DirAuthority, dir: &Path, shard: u16) -> Result<std::path::PathBuf, EstablishError> {
     let canon = dir.canonicalize()?;
     if canon != auth.root() && canon.parent() != Some(auth.root()) {
@@ -151,22 +151,22 @@ fn checked_dir(auth: &DirAuthority, dir: &Path, shard: u16) -> Result<std::path:
     Ok(canon)
 }
 
-/// Lie `shard` au contexte de récupération (autorité et répertoire canonique), une seule fois, AVANT le rejeu : `establish`
-/// refuse un shard non lié, ou lié à un autre répertoire ou à une autre autorité. Liaison explicite : un intégrateur peut lier un
-/// `Shard` qu'il a fabriqué lui-même ; ce qui est exclu, c'est la confusion accidentelle entre contextes et la présentation d'un grant
-/// émis pour un autre objet `Shard`.
+/// Binds `shard` to the recovery context (authority and canonical directory), exactly once, BEFORE replay: `establish`
+/// refuses a shard that is unbound, or bound to another directory or another authority. Explicit binding: an integrator can bind a
+/// `Shard` they built themselves; what is excluded is accidental confusion between contexts and presenting a grant
+/// issued for another `Shard` object.
 pub fn bind_recovery(auth: &DirAuthority, dir: &Path, shard: &mut Shard) -> Result<(), EstablishError> {
     let canon = checked_dir(auth, dir, shard.id())?;
     shard.bind_recovery_context(auth.id(), canon)
 }
 
-/// Lit, valide, calcule et publie durablement l'incarnation suivante du shard. Retourne l'autorité `IncarnationGrant` et l'origine.
-/// L'autorité n'est construite qu'ici, après `sync_dir` : son constructeur est privé au module `incarnation` (aucune API publique ne
-/// permet de fabriquer une preuve durable).
-/// À appeler après la lecture de l'état récupérable et AVANT toute écriture de récupération.
+/// Reads, validates, computes and durably publishes the shard's next incarnation. Returns the `IncarnationGrant` authority and the origin.
+/// The authority is only constructed here, after `sync_dir`: its constructor is private to the `incarnation` module (no public API
+/// allows fabricating a durable proof).
+/// To be called after reading the recoverable state and BEFORE any recovery write.
 ///
-/// G3-b2-R1 : `auth` prouve l'exclusivité du stockage ; `dir` doit se trouver sous sa racine verrouillée ; les preuves sont
-/// observées ici (état du shard et contenu du répertoire), jamais fournies par l'appelant.
+/// G3-b2-R1: `auth` proves exclusive access to the storage; `dir` must lie under its locked root; the proofs are
+/// observed here (shard state and directory contents), never supplied by the caller.
 pub fn establish(auth: &DirAuthority, dir: &Path, shard_state: &Shard) -> Result<(IncarnationGrant, Origin), EstablishError> {
     let shard = shard_state.id();
     let canon = checked_dir(auth, dir, shard)?;
@@ -193,9 +193,9 @@ pub fn establish(auth: &DirAuthority, dir: &Path, shard_state: &Shard) -> Result
             if !ev.had_state {
                 (0, Origin::FirstInit)
             } else {
-                // G3 (D1345/D1346) : un état historique sans INCARNATION n'a pas de preuve exploitable de la plus grande incarnation
-                // déjà utilisée (jetons purgés, compactés ou absents du Shard présenté). L'attestation opérateur ne la remplace pas :
-                // refus AVANT toute écriture. `MIGRATE_ENV` n'a aucun effet sur INCARNATION.
+                // G3 (D1345/D1346): a historical state without INCARNATION has no usable proof of the largest incarnation
+                // already used (tokens purged, compacted or absent from the presented Shard). The operator attestation does not replace it:
+                // refusal BEFORE any write. `MIGRATE_ENV` has no effect on INCARNATION.
                 return fail(format!(
                     "{FILE} du shard {shard} absent sur un état non vide : provenance et continuité de l'incarnation non démontrables, shard fermé ({MIGRATE_ENV} n'autorise pas cette migration ; procédure hors ligne à définir)"
                 ));
@@ -214,7 +214,7 @@ pub fn establish(auth: &DirAuthority, dir: &Path, shard_state: &Shard) -> Result
         return fail(format!("shard {shard}: incarnation maximale atteinte ({base}) : renouvellement refusé, shard fermé"));
     };
     if let Some(parent) = canon.parent().filter(|p| !p.as_os_str().is_empty()) {
-        sync_dir(parent)?; // l'entrée `shard-N` elle-même
+        sync_dir(parent)?; // the `shard-N` entry itself
     }
     let bytes = encode(shard, next);
     {

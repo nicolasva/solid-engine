@@ -1,9 +1,9 @@
-//! C-2.3 audit correctif — témoins moteur réel (hooks de validation uniquement, feature `snapshot-fault-injection`).
+//! C-2.3 corrective audit — real-engine witnesses (validation hooks only, feature `snapshot-fault-injection`).
 //! `cargo test -p solid-engine-server --features levelc-fault,snapshot-fault-injection --test levelc_c23d -- --test-threads=1 --nocapture`
-//! WD-02 : une commande admise par `try_send` entre le dernier vidage de la file du shard et `drop(rx)` est détruite sans réponse.
-//! Ces témoins CARACTÉRISENT le comportement actuel (violation manifestée = PASS-DET) ; ils échoueront une fois la violation corrigée.
-//! Vocabulaire : admission = l'appel `push_async` revient sans refus synchrone ; acceptation = `try_send` Ok (déduite : le récepteur est
-//! encore ouvert, le hook est posé avant `drop(rx)`) ; exécution métier = jamais (le shard ne lit plus) ; réponse = appel du callback.
+//! WD-02: a command admitted by `try_send` between the last drain of the shard queue and `drop(rx)` is destroyed without a response.
+//! These witnesses CHARACTERIZE the current behavior (manifested violation = PASS-DET); they will fail once the violation is fixed.
+//! Vocabulary: admission = the `push_async` call returns without synchronous refusal; acceptance = `try_send` Ok (deduced: the receiver is
+//! still open, the hook is set before `drop(rx)`); business execution = never (the shard no longer reads); response = callback invocation.
 use solid_engine_core::config::{Config, Durability};
 use solid_engine_core::*;
 use solid_engine_server::engine::fault;
@@ -36,7 +36,7 @@ fn start(tag: &str, shards: usize, mailbox: Option<usize>) -> (Arc<Engine>, Path
     (Engine::start_with_capacity(cfg, Some(1 << 30)).unwrap(), root)
 }
 
-/// Identifiants dont le routage (`push_shard`, clé de partition vide) désigne `shard`.
+/// Identifiers whose routing (`push_shard`, empty partition key) designates `shard`.
 fn ids_for(shard: usize, n_shards: usize, count: usize, from: u128) -> Vec<u128> {
     (from..).filter(|id| shard_for(1, &id.to_le_bytes(), n_shards) == shard).take(count).collect()
 }
@@ -44,7 +44,7 @@ fn ids_for(shard: usize, n_shards: usize, count: usize, from: u128) -> Vec<u128>
 fn submit(e: &Engine, log: &Log, id: u128) -> bool {
     let l = log.clone();
     e.push_async(req(id), move |r| l.lock().unwrap().push((id, r.map(|_| ()).map_err(|e| e.message))));
-    // Admis = aucun callback déjà appelé (refus synchrone sinon).
+    // Admitted = no callback already invoked (synchronous refusal otherwise).
     !log.lock().unwrap().iter().any(|(j, _)| *j == id)
 }
 
@@ -73,7 +73,7 @@ fn stop(e: Arc<Engine>) -> bool {
     rx.recv_timeout(Duration::from_secs(20)).is_ok()
 }
 
-/// Pose le hook : au premier passage (shard, étape) il rend la main au test (`reach`) puis attend `go`.
+/// Sets the hook: on the first pass (shard, step) it hands control back to the test (`reach`) then waits for `go`.
 fn install_window(shard: usize, stage: u8) -> (Arc<Barrier>, Arc<Barrier>) {
     let (reach, go) = (Arc::new(Barrier::new(2)), Arc::new(Barrier::new(2)));
     let (r2, g2, fired) = (reach.clone(), go.clone(), Arc::new(AtomicBool::new(false)));
@@ -99,7 +99,7 @@ struct Window {
     clean: bool,
 }
 
-/// Panique du shard 0 (writer vivant), fenêtre entre le dernier `try_recv` et `drop(rx)`, `n` émetteurs pendant la fenêtre.
+/// Panic of shard 0 (writer alive), window between the last `try_recv` and `drop(rx)`, `n` senders during the window.
 fn panic_window(tag: &str, n: usize, sync_callers: bool) -> Window {
     let (e, root) = start(tag, 2, None);
     let log: Log = Default::default();
@@ -112,7 +112,7 @@ fn panic_window(tag: &str, n: usize, sync_callers: bool) -> Window {
     fault::SHARD_PANIC_AFTER_FLUSH.store(true, SeqCst);
     let trigger = ids_for(0, 2, 1, 1000)[0];
     submit(&e, &log, trigger);
-    reach.wait(); // le shard 0 a fini son dernier vidage ; `rx` est encore ouvert
+    reach.wait(); // shard 0 finished its last drain; `rx` is still open
     let ids = ids_for(0, 2, n, 2000);
     let mut sync_results = Vec::new();
     let mut admitted = 0;
@@ -149,13 +149,13 @@ fn panic_window(tag: &str, n: usize, sync_callers: bool) -> Window {
     settle(1500);
     let answered_in_window = if sync_callers { sync_results.len() } else { ids.iter().filter(|i| !responses(&log, **i).is_empty()).count() };
     let lost = ids.len() - answered_in_window;
-    // Contrôle négatif : une commande émise après `drop(rx)` est refusée exactement une fois.
+    // Negative control: a command sent after `drop(rx)` is refused exactly once.
     let control = ids_for(0, 2, 1, 5000)[0];
     submit(&e, &log, control);
     settle(100);
     let c = responses(&log, control);
     let control_ok_once = c.len() == 1 && c[0].is_err();
-    // Isolation : le shard sain répond encore.
+    // Isolation: the healthy shard still responds.
     let healthy = ids_for(1, 2, 1, 6000)[0];
     submit(&e, &log, healthy);
     wait_for(&log, &[healthy]);
@@ -171,7 +171,7 @@ fn panic_window(tag: &str, n: usize, sync_callers: bool) -> Window {
     Window { admitted, answered_in_window, lost, control_ok_once, healthy_ok, clean }
 }
 
-/// Étape 0 (arrêt après panique), un émetteur, `call_async` : réponse perdue (PASS-DET : violation manifestée).
+/// Step 0 (shutdown after panic), one sender, `call_async`: response lost (PASS-DET: violation manifested).
 #[test]
 fn wd02_panic_window_async_single() {
     let _g = SERIAL.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
@@ -180,7 +180,7 @@ fn wd02_panic_window_async_single() {
     assert!(w.control_ok_once && w.healthy_ok && w.clean);
 }
 
-/// Plusieurs émetteurs (8 threads) pendant la fenêtre : toutes les réponses admises sont perdues.
+/// Several senders (8 threads) during the window: all admitted responses are lost.
 #[test]
 fn wd02_panic_window_async_multi() {
     let _g = SERIAL.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
@@ -189,7 +189,7 @@ fn wd02_panic_window_async_multi() {
     assert!(w.control_ok_once && w.healthy_ok && w.clean);
 }
 
-/// `Engine::call` synchrone : l'appelant reçoit une erreur (finalisation par échec), pas de blocage.
+/// Synchronous `Engine::call`: the caller receives an error (finalization by failure), no blocking.
 #[test]
 fn wd02_panic_window_sync_callers_are_unblocked_by_error() {
     let _g = SERIAL.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
@@ -198,7 +198,7 @@ fn wd02_panic_window_sync_callers_are_unblocked_by_error() {
     assert!(w.control_ok_once && w.healthy_ok && w.clean);
 }
 
-/// Étape 1 : arrêt normal. La fenêtre existe aussi hors panique : une commande admise pendant l'arrêt est détruite sans réponse.
+/// Step 1: normal shutdown. The window also exists without panic: a command admitted during shutdown is destroyed without a response.
 #[test]
 fn wd02_normal_shutdown_window() {
     let _g = SERIAL.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
@@ -230,8 +230,8 @@ fn wd02_normal_shutdown_window() {
     assert!(admitted == 3 && lost == 3, "perte attendue (violation) non manifestée à l'arrêt normal");
 }
 
-/// Fermeture concurrente sans barrière (non déterministe) : quatre émetteurs inondent le shard 0 pendant la panique ; on compte
-/// les requêtes admises restées sans réponse. Aucune assertion sur la valeur (la fenêtre est de quelques instructions).
+/// Concurrent closing without barrier (non-deterministic): four senders flood shard 0 during the panic; we count
+/// admitted requests left without a response. No assertion on the value (the window is a few instructions).
 #[test]
 fn wd02_concurrent_flood_characterization() {
     let _g = SERIAL.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
@@ -275,8 +275,8 @@ fn wd02_concurrent_flood_characterization() {
     let _ = std::fs::remove_dir_all(&root);
 }
 
-/// M-NC-1 : à l'instant où `Engine::shutdown()` rend la main, chaque requête soumise a reçu sa réponse (writer retenu 600 ms,
-/// panique du shard après envoi). Sans `finish` du writer après panique (MNc), le lot est libéré APRÈS le retour : détection.
+/// M-NC-1: by the time `Engine::shutdown()` returns, every submitted request has received its response (writer held 600 ms,
+/// shard panic after send). Without writer `finish` after panic (MNc), the batch is released AFTER the return: detection.
 #[test]
 fn m_nc_1_all_callbacks_answered_when_shutdown_returns() {
     let _g = SERIAL.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
@@ -309,19 +309,19 @@ fn m_nc_1_all_callbacks_answered_when_shutdown_returns() {
     assert_eq!(at_return, ids.len(), "M-NC-1 : réponses manquantes au retour de shutdown");
 }
 
-/// Harnais de borne à capacité RÉDUITE (canal du writer 8, groupe 4, mailbox 64) : ne qualifie PAS la capacité réelle (65 536 / 1 024).
-/// Trois remplissages successifs derrière un writer retenu ; les responsabilités retenues restent sous la borne et reviennent à zéro.
+/// Bound harness at REDUCED capacity (writer channel 8, group 4, mailbox 64): does NOT qualify the real capacity (65,536 / 1,024).
+/// Three successive fills behind a held writer; retained responsibilities stay under the bound and return to zero.
 #[test]
 fn bound_reduced_capacity_harness() {
     let _g = SERIAL.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
     fault::WAL_CHANNEL_CAP_OVERRIDE.store(8, SeqCst);
     fault::WAL_BATCH_CAP_OVERRIDE.store(4, SeqCst);
-    let (mailbox, lot) = (64usize, 256usize); // lot = MAX_BATCH du writer
+    let (mailbox, lot) = (64usize, 256usize); // lot = writer's MAX_BATCH
     let (e, root) = start("bound", 1, Some(mailbox));
     let bound = (8 + 4 + 1) * lot + mailbox + lot;
     let mut peaks = Vec::new();
     let (sub, ans) = (Arc::new(AtomicU64::new(0)), Arc::new(AtomicU64::new(0)));
-    // Conservation PAR IDENTITÉ : une case par requête (ronde, rang), incrémentée à la réponse ; attendu exactement 1 par requête soumise.
+    // Conservation BY IDENTITY: one cell per request (round, rank), incremented on response; exactly 1 expected per submitted request.
     const SLOT: usize = 4_000_000;
     let seen: Arc<Vec<std::sync::atomic::AtomicU8>> = Arc::new((0..3 * SLOT).map(|_| Default::default()).collect());
     let mut submitted_idx: Vec<(usize, usize)> = Vec::new();

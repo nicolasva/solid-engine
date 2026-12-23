@@ -1,7 +1,7 @@
-//! Le nombre de shards ne doit pas être limité par les compteurs WAL statiques : 16, 17 et 32 shards dans les
-//! trois modes (démarrage, push, réservation, ACK, lecture, arrêt propre, redémarrage avec récupération).
-//! Avec `--features wal-diagnostics` (et éventuellement `SOLID_ENGINE_WAL_LAG=1`), les mêmes tests couvrent les
-//! compteurs de diagnostic.
+//! The number of shards must not be limited by the static WAL counters: 16, 17 and 32 shards in the
+//! three modes (startup, push, reservation, ACK, read, clean shutdown, restart with recovery).
+//! With `--features wal-diagnostics` (and optionally `SOLID_ENGINE_WAL_LAG=1`), the same tests cover the
+//! diagnostic counters.
 use solid_engine_core::config::{Config, Durability};
 use solid_engine_core::*;
 use solid_engine_protocol::client::Client;
@@ -21,7 +21,7 @@ fn config(mode: Durability, shards: usize, dir: &std::path::Path) -> Config {
     cfg
 }
 
-/// `count` identifiants (à partir de `*next`) que le routage envoie au shard `shard`.
+/// `count` identifiers (starting from `*next`) that routing sends to shard `shard`.
 fn ids_for(shard: usize, shards: usize, count: usize, next: &mut u128) -> Vec<u128> {
     let mut v = Vec::new();
     while v.len() < count {
@@ -58,7 +58,7 @@ fn state(c: &mut Client<std::net::TcpStream>, id: u128) -> JobState {
 fn run(mode: Durability, shards: usize) {
     let dir = std::env::temp_dir().join(format!("solid-engine-sc-{}-{:?}-{shards}", std::process::id(), mode));
     let _ = std::fs::remove_dir_all(&dir);
-    // Premier, dernier et, quand ils existent, shards 16 et 31.
+    // First, last and, when they exist, shards 16 and 31.
     let targets: BTreeSet<usize> = [0, 16, 31, shards - 1].into_iter().filter(|s| *s < shards).collect();
     let mut next = 1u128;
     let mut done = Vec::new();
@@ -97,7 +97,7 @@ fn run(mode: Durability, shards: usize) {
     for &id in &done {
         assert_eq!(state(&mut c, id), JobState::Completed, "job {id}");
     }
-    // Jobs laissés disponibles : ils doivent survivre à l'arrêt et au redémarrage.
+    // Jobs left available: they must survive shutdown and restart.
     for &s in &targets {
         for id in ids_for(s, shards, 2, &mut next) {
             push(&mut c, id);

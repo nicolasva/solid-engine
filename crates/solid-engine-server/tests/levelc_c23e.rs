@@ -1,8 +1,8 @@
-//! C-2.3 option B — témoins WD-02 rejoués sur la correction (garde `Reply`, bac de récupération du thread de shard).
+//! C-2.3 option B — WD-02 witnesses replayed on the fix (`Reply` guard, recovery bin of the shard thread).
 //! `cargo test -p solid-engine-server --features levelc-fault,snapshot-fault-injection --test levelc_c23e -- --test-threads=1 --nocapture`
-//! Oracles indépendants : décompte PAR IDENTITÉ (chaque `job_id` soumis a exactement une réponse), contenu de la réponse
-//! (Unknown = `ErrorCode::Internal`, message « outcome unknown » ; jamais « command not executed » pour une commande admise),
-//! compteurs d'oracle du moteur (callback depuis Drop / pendant unwind, perte de `Orphans`, `Reply` sans propriétaire).
+//! Independent oracles: count PER IDENTITY (each submitted `job_id` has exactly one response), response content
+//! (Unknown = `ErrorCode::Internal`, message "outcome unknown"; never "command not executed" for an admitted command),
+//! engine oracle counters (callback from Drop / during unwind, loss of `Orphans`, `Reply` without owner).
 use solid_engine_core::config::{Config, Durability};
 use solid_engine_core::*;
 use solid_engine_server::engine::{
@@ -133,7 +133,7 @@ struct Window {
     after: Oracles,
 }
 
-/// Panique du shard 0, fenêtre entre le dernier `try_recv` et `drop(rx)`, `n` émetteurs pendant la fenêtre.
+/// Panic of shard 0, window between the last `try_recv` and `drop(rx)`, `n` senders during the window.
 fn panic_window(tag: &str, n: usize, sync_callers: bool) -> Window {
     let (e, root) = start(tag, 2);
     let log: Log = Default::default();
@@ -235,21 +235,21 @@ fn wdb_panic_window_async_multi8() {
     assert_window(&panic_window("a8", 8, false), 8);
 }
 
-/// Plusieurs transferts tardifs (32 émetteurs) : tous récupérés exactement une fois.
+/// Several late transfers (32 senders): all recovered exactly once.
 #[test]
 fn wdb_panic_window_late_transfers_32() {
     let _g = SERIAL.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
     assert_window(&panic_window("a32", 32, false), 32);
 }
 
-/// Appels synchrones : l'appelant reçoit la finalisation Unknown par le propriétaire (plus une simple déconnexion de canal).
+/// Synchronous calls: the caller receives the Unknown finalization from the owner (no longer a mere channel disconnection).
 #[test]
 fn wdb_panic_window_sync_callers_get_finalization() {
     let _g = SERIAL.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
     assert_window(&panic_window("s4", 4, true), 4);
 }
 
-/// Arrêt normal : une commande admise pendant l'arrêt (après le dernier vidage, avant `drop(rx)`) est finalisée Unknown.
+/// Normal shutdown: a command admitted during shutdown (after the last drain, before `drop(rx)`) is finalized Unknown.
 #[test]
 fn wdb_normal_shutdown_window() {
     let _g = SERIAL.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
@@ -281,7 +281,7 @@ fn wdb_normal_shutdown_window() {
     assert_eq!((after.from_drop, after.while_panicking, after.orphans_lost, after.unowned, after.transfer_failed), (before.from_drop, before.while_panicking, before.orphans_lost, before.unowned, before.transfer_failed));
 }
 
-/// Refus après fermeture et commande sans admission : refus synchrone exactement une fois, aucune réponse Unknown parasite.
+/// Refusal after close and command without admission: synchronous refusal exactly once, no spurious Unknown response.
 #[test]
 fn wdb_refusal_after_close_is_exactly_once() {
     let _g = SERIAL.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
@@ -289,9 +289,9 @@ fn wdb_refusal_after_close_is_exactly_once() {
     assert!(w.control_ok_once);
 }
 
-/// Saturation déterministe à capacité réduite (mailbox 64), shard retenu dans la fenêtre de panique : la file est pleine, la 65e
-/// commande est refusée exactement une fois (Overloaded, non-admission), les 64 admises sont toutes récupérées exactement une fois
-/// (Unknown). Ceci ne qualifie PAS la capacité réelle (4 096).
+/// Deterministic saturation at reduced capacity (mailbox 64), shard held in the panic window: the queue is full, the 65th
+/// command is refused exactly once (Overloaded, non-admission), the 64 admitted ones are all recovered exactly once
+/// (Unknown). This does NOT qualify the real capacity (4,096).
 #[test]
 fn wdb_reduced_capacity_saturation() {
     let _g = SERIAL.lock().unwrap_or_else(std::sync::PoisonError::into_inner);

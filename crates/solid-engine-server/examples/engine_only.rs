@@ -1,5 +1,5 @@
-//! Micro-benchmark sans réseau : push -> claim -> ack directement sur le moteur (mode memory),
-//! avec le même pipeline glissant que le banc TCP. Usage : engine_only [connexions] [fenêtre] [jobs]
+//! Network-free micro-benchmark: push -> claim -> ack directly on the engine (memory mode),
+//! with the same sliding pipeline as the TCP bench. Usage: engine_only [connections] [window] [jobs]
 use solid_engine_core::config::Config;
 use solid_engine_core::*;
 use solid_engine_server::Engine;
@@ -116,7 +116,7 @@ fn main() {
             println!("  {k}: {:.3}", if k.ends_with("_ns") { d / 1000.0 } else { d });
         }
     }
-    // Observation de la mémoire après la charge : argument 4 = durée de repos en secondes.
+    // Memory observation after the load: argument 4 = rest duration in seconds.
     let rss = || {
         let out = std::process::Command::new("ps").args(["-o", "rss=", "-p", &std::process::id().to_string()]).output().unwrap();
         String::from_utf8_lossy(&out.stdout).trim().parse::<u64>().unwrap_or(0) / 1024

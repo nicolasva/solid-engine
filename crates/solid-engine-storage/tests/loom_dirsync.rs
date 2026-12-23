@@ -1,6 +1,6 @@
-//! C1b-A : modèle `loom` du protocole de preuve `DirSyncClock` (publication après unlink, capture avant sync_dir).
-//! Exécution : `RUSTFLAGS="--cfg loom" cargo test --release -p solid-engine-storage --test loom_dirsync`.
-//! Valide uniquement les propriétés de synchronisation du modèle, pas la durabilité du système de fichiers.
+//! C1b-A: `loom` model of the `DirSyncClock` proof protocol (publish after unlink, capture before sync_dir).
+//! Run: `RUSTFLAGS="--cfg loom" cargo test --release -p solid-engine-storage --test loom_dirsync`.
+//! Validates only the model's synchronization properties, not filesystem durability.
 #![cfg(loom)]
 
 use loom::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -8,7 +8,7 @@ use loom::sync::Arc;
 use loom::thread;
 use solid_engine_storage::dirsync::DirSyncClock;
 
-/// Effet de l'unlink (visible du système de fichiers) : écrit en Relaxed, la seule ordonnance vient de l'horloge.
+/// Effect of the unlink (visible to the filesystem): written Relaxed, the only ordering comes from the clock.
 struct Fs(AtomicBool);
 
 #[test]
@@ -17,15 +17,15 @@ fn published_before_capture_is_covered_after_successful_sync() {
         let (clk, fs) = (Arc::new(DirSyncClock::new()), Arc::new(Fs(AtomicBool::new(false))));
         let (c2, f2) = (clk.clone(), fs.clone());
         let writer = thread::spawn(move || {
-            f2.0.store(true, Ordering::Relaxed); // unlink_1 terminé
+            f2.0.store(true, Ordering::Relaxed); // unlink_1 done
             c2.publish(1); // publish_1, APRÈS l'unlink
         });
         let captured = clk.capture(); // read_s
-        let unlink_visible_at_sync_start = fs.0.load(Ordering::Relaxed); // début de sync_dir
+        let unlink_visible_at_sync_start = fs.0.load(Ordering::Relaxed); // start of sync_dir
         clk.confirm_synced(captured);
         writer.join().unwrap();
         if clk.synced() >= 1 {
-            // Un stamp couvert implique que l'unlink précédait le début de sync_dir.
+            // A covered stamp implies the unlink preceded the start of sync_dir.
             assert!(unlink_visible_at_sync_start);
         }
         assert!(clk.synced() <= clk.published());
@@ -41,7 +41,7 @@ fn published_after_capture_is_never_covered() {
         let captured = clk.capture();
         clk.confirm_synced(captured);
         writer.join().unwrap();
-        // Si la capture n'a pas vu la publication, aucune couverture ; sinon elle est complète.
+        // If the capture did not see the publication, no coverage; otherwise it is complete.
         assert_eq!(clk.synced(), captured);
         assert!(captured == 0 || captured == 1);
     });
@@ -54,7 +54,7 @@ fn inverted_syncs_never_regress_synced() {
         let seen = Arc::new(AtomicU64::new(0));
         clk.publish(1);
         let (c1, c2) = (clk.clone(), clk.clone());
-        // A capture 1 puis publie tard ; B capture 2 et termine avant.
+        // A captures 1 then publishes late; B captures 2 and finishes first.
         let a = thread::spawn(move || {
             let s = c1.capture();
             c1.confirm_synced(s);
@@ -69,14 +69,14 @@ fn inverted_syncs_never_regress_synced() {
         let before = c3.synced();
         a.join().unwrap();
         b.join().unwrap();
-        // `synced` ne régresse jamais et vaut au moins ce que B a publié.
+        // `synced` never regresses and is at least what B published.
         assert!(clk.synced() >= before && clk.synced() >= seen.load(Ordering::Relaxed));
         assert_eq!(clk.synced(), 2);
     });
 }
 
-/// Contrôle négatif : stamp publié AVANT l'unlink. Le modèle doit révéler l'ordonnancement dangereux
-/// (stamp couvert alors que l'unlink n'était pas encore effectif au début de sync_dir).
+/// Negative control: stamp published BEFORE the unlink. The model must reveal the dangerous ordering
+/// (stamp covered while the unlink was not yet effective at the start of sync_dir).
 #[test]
 fn negative_control_publish_before_unlink_is_detected() {
     let r = std::panic::catch_unwind(|| {
@@ -84,7 +84,7 @@ fn negative_control_publish_before_unlink_is_detected() {
             let (clk, fs) = (Arc::new(DirSyncClock::new()), Arc::new(Fs(AtomicBool::new(false))));
             let (c2, f2) = (clk.clone(), fs.clone());
             let writer = thread::spawn(move || {
-                c2.publish(1); // FAUX : publié avant l'unlink
+                c2.publish(1); // WRONG: published before the unlink
                 f2.0.store(true, Ordering::Relaxed);
             });
             let captured = clk.capture();

@@ -1,4 +1,4 @@
-//! C2.4-c1 : témoins ciblés du registre CHANNELS et du marqueur META (D68). Les fautes injectées ne qualifient pas le stockage physique.
+//! C2.4-c1: targeted witnesses of the CHANNELS registry and the META marker (D68). Injected faults do not qualify physical storage.
 
 use super::*;
 use crate::testfault::arm;
@@ -56,7 +56,7 @@ fn legacy_use_writes_nothing() {
     assert_eq!(meta_text(&d), meta::legacy_content(SHARDS));
     assert!(!d.path().join(FILE).exists());
     drop(reg);
-    // un lookup ou une résolution invalide n'écrit rien non plus
+    // an invalid lookup or resolution does not write anything either
     let reg = open(&d).unwrap();
     assert!(reg.lookup("x").is_none());
     assert!(reg.resolve_or_create("").is_err());
@@ -73,7 +73,7 @@ fn historical_homonyms_get_distinct_identities_and_survive_restart() {
         let b = reg.resolve_or_create("q270").unwrap();
         assert_eq!((id_of(a), id_of(b)), (1, 2));
         assert_ne!(a.channel(), b.channel());
-        // distinct d'un Legacy de valeur numérique comparable
+        // distinct from a Legacy of comparable numeric value
         assert_ne!(a.channel(), ChannelRef::legacy(1));
         assert_eq!(reg.resolve_or_create("q222").unwrap(), Resolved::Existing(a.channel()));
         assert_eq!(meta_text(&d), meta::exact_content(SHARDS));
@@ -126,12 +126,12 @@ fn invalid_names_are_refused_before_any_write() {
     assert!(!d.path().join(FILE).exists());
     assert_eq!(meta_text(&d), meta::legacy_content(SHARDS));
     assert_eq!(id_of(reg.resolve_or_create(&"a".repeat(255)).unwrap()), 1);
-    // NFC et NFD : deux identités distinctes
+    // NFC and NFD: two distinct identities
     assert_eq!(id_of(reg.resolve_or_create("é").unwrap()), 2);
     assert_eq!(id_of(reg.resolve_or_create("e\u{301}").unwrap()), 3);
     assert_eq!(id_of(reg.resolve_or_create("Q").unwrap()), 4);
     assert_eq!(id_of(reg.resolve_or_create("q").unwrap()), 5);
-    // un nom publié se résout sans revalidation ni écriture
+    // a published name resolves without revalidation or writing
     let before = chan_bytes(&d);
     assert!(matches!(reg.resolve_or_create("é").unwrap(), Resolved::Existing(_)));
     assert_eq!(chan_bytes(&d), before);
@@ -150,7 +150,7 @@ fn quota_is_checked_before_assignment_and_never_shrinks_existing_identities() {
         assert_eq!(chan_bytes(&d), before);
         assert!(matches!(reg.resolve_or_create("a").unwrap(), Resolved::Existing(_)));
     }
-    let reg = open_q(&d, 2).unwrap(); // quota abaissé : rien n'est supprimé
+    let reg = open_q(&d, 2).unwrap(); // quota lowered: nothing is deleted
     assert_eq!(reg.len(), 3);
     assert!(reg.resolve_or_create("e").is_err());
     assert_eq!(ChannelRegistry::in_memory(u32::MAX).quota(), EXACT_MAX);
@@ -181,7 +181,7 @@ fn memory_mode_needs_no_disk_and_ids_are_not_stable_across_instances() {
 fn lookup_does_not_wait_for_a_creation_in_progress() {
     let reg = Arc::new(ChannelRegistry::in_memory(10));
     reg.resolve_or_create("known").unwrap();
-    let guard = reg.writer.lock().unwrap(); // simule une création bloquée dans un fsync
+    let guard = reg.writer.lock().unwrap(); // simulates a creation blocked in an fsync
     let r = reg.clone();
     let h = std::thread::spawn(move || (r.lookup("known"), r.resolve_or_create("known").unwrap()));
     let (l, res) = h.join().unwrap();
@@ -189,11 +189,11 @@ fn lookup_does_not_wait_for_a_creation_in_progress() {
     drop(guard);
 }
 
-/// Toutes les fautes aux frontières de persistance : fermeture, jamais de recyclage, récupération conservatrice.
+/// All faults at the persistence boundaries: closure, never recycling, conservative recovery.
 #[test]
 fn faults_at_every_persistence_boundary() {
     let points: [(&str, bool); 11] = [
-        // (point, l'identité 1 est-elle durable après la panne ?)
+        // (point, is identity 1 durable after the failure?)
         ("meta_write", false),
         ("meta_sync", false),
         ("meta_rename", false),
@@ -215,17 +215,17 @@ fn faults_at_every_persistence_boundary() {
             arm(None);
             assert!(err.is_err(), "{point}");
             assert!(reg.lookup("victim").is_none(), "{point}: jamais publiée avant la preuve de persistance");
-            // fermée : aucune réutilisation d'une attribution incertaine dans ce processus
+            // closed: no reuse of an uncertain assignment in this process
             assert!(matches!(reg.resolve_or_create("other"), Err(ChannelError::Closed(_))), "{point}");
             assert!(matches!(reg.resolve_or_create("victim"), Err(ChannelError::Closed(_))), "{point}");
         }
-        // redémarrage : état déterminé par ce qui est durable seulement
+        // restart: state determined by what is durable only
         let meta_marked = meta_text(&d) == meta::exact_content(SHARDS);
         let have_file = d.path().join(FILE).exists();
         let reg = match open(&d) {
             Ok(r) => r,
             Err(e) => {
-                // Marqueur persisté sans CHANNELS : refus fail-closed définitif, jamais de mapping inventé ni d'attestation.
+                // Marker persisted without CHANNELS: definitive fail-closed refusal, never an invented mapping or attestation.
                 assert!(meta_marked && !have_file && !durable, "{point}: refus inattendu {e}");
                 assert!(e.to_string().contains("absent"), "{point}");
                 assert!(open(&d).is_err(), "{point}: refus stable");
@@ -301,7 +301,7 @@ fn missing_duplicate_and_reordered_records_are_refused() {
 
 #[test]
 fn missing_or_orphan_registry_is_refused_not_reconstructed() {
-    // marqueur sans fichier
+    // marker without file
     let d = Dir::new();
     {
         let reg = open(&d).unwrap();
@@ -310,7 +310,7 @@ fn missing_or_orphan_registry_is_refused_not_reconstructed() {
     fs::remove_file(d.path().join(FILE)).unwrap();
     let e = open(&d).err().expect("refus").to_string();
     assert!(e.contains("absent"), "{e}");
-    // fichier sans marqueur
+    // file without marker
     let d2 = Dir::new();
     {
         let reg = open(&d2).unwrap();
@@ -318,7 +318,7 @@ fn missing_or_orphan_registry_is_refused_not_reconstructed() {
     }
     fs::write(d2.path().join("META"), meta::legacy_content(SHARDS)).unwrap();
     assert!(open(&d2).err().expect("refus").to_string().contains("ambigu"));
-    // fichier corrompu : conservé tel quel
+    // corrupted file: kept as is
     let d3 = Dir::new();
     {
         let reg = open(&d3).unwrap();
@@ -342,7 +342,7 @@ fn meta_marker_is_strict_idempotent_and_never_removed() {
     assert_eq!(meta_text(&d), "format=1\nshards=2\nrequires=channels-exact-1\n");
     assert!(!d.path().join(meta::TMP).exists());
     drop(lock);
-    // le moteur accepte son marqueur et refuse tout autre contenu (incomplet, inconnu, mauvais nombre de shards)
+    // the engine accepts its marker and refuses any other content (incomplete, unknown, wrong shard count)
     assert!(lock_data_dir(d.path(), SHARDS).is_ok());
     for bad in ["format=1\nshards=2\nrequires=channels-exact-2\n", "format=1\nshards=2\nrequires=\n", "format=1\nshards=2\nrequires=channels-exact-1", "format=2\nshards=2\n", "format=1\nshards=3\nrequires=channels-exact-1\n"] {
         fs::write(d.path().join("META"), bad).unwrap();
@@ -360,7 +360,7 @@ fn residual_meta_tmp_is_never_a_proof() {
     assert_eq!(meta_text(&d), meta::exact_content(SHARDS));
 }
 
-// ---- D85 : témoin logiciel du contrat « sync de l'enregistrement avant publication » (indépendant de l'état métier) ----
+// ---- D85: software witness of the contract "sync of the record before publication" (independent of business state) ----
 
 #[test]
 fn d85_record_sync_runs_once_and_before_publication() {
@@ -373,7 +373,7 @@ fn d85_record_sync_runs_once_and_before_publication() {
     assert_eq!(crate::testfault::sync_calls(), 1, "exactement une sync pour l'attribution");
     assert_eq!(*seen.lock().unwrap(), vec![None], "rien de publié au moment de la sync");
     assert_eq!(reg.lookup("alpha"), Some(r.channel()));
-    // un nom déjà attribué ne synchronise rien
+    // an already assigned name syncs nothing
     reg.resolve_or_create("alpha").unwrap();
     assert_eq!(crate::testfault::sync_calls(), 1);
     crate::testfault::set_sync_hook(None);
@@ -423,13 +423,13 @@ fn exact(n: u32) -> ChannelRef {
     ChannelRef::exact(n).unwrap()
 }
 
-/// D189/D190 : `is_published(id)` est vrai exactement pour le préfixe 1..=P des identités dont le mapping est publié, y compris après une
-/// erreur de persistance (aucun trou franchi, aucune identité future rendue utilisable, redémarrage compris).
+/// D189/D190: `is_published(id)` is true exactly for the prefix 1..=P of identities whose mapping is published, including after a
+/// persistence error (no gap crossed, no future identity made usable, restart included).
 #[test]
 fn published_counter_is_a_contiguous_prefix_after_persistence_errors() {
     for point in ["rec_write", "rec_partial", "sync_fail", "after_sync"] {
         let d = Dir::new();
-        // sync_fail : enregistrement écrit mais non confirmé ; il peut reparaître au redémarrage (jamais réattribué à un autre nom).
+        // sync_fail: record written but not confirmed; it may reappear at restart (never reassigned to another name).
         let durable_after = point == "after_sync" || point == "sync_fail";
         {
             let reg = open(&d).unwrap();
@@ -456,7 +456,7 @@ fn published_counter_is_a_contiguous_prefix_after_persistence_errors() {
     }
 }
 
-/// Pendant une synchronisation bloquée, l'identité en cours n'est ni publiée ni utilisable ; elle l'est dès la confirmation.
+/// During a blocked sync, the identity in progress is neither published nor usable; it becomes so upon confirmation.
 #[test]
 fn published_counter_does_not_move_during_blocked_sync() {
     let d = Dir::new();
@@ -482,7 +482,7 @@ fn published_counter_does_not_move_during_blocked_sync() {
     assert!(reg.is_published(exact(2)));
 }
 
-/// Sous créations concurrentes, tout observateur voit `is_published(id)` ⇒ mapping lisible (nom présent), et P finit égal au nombre créé.
+/// Under concurrent creations, every observer sees `is_published(id)` ⇒ readable mapping (name present), and P ends equal to the number created.
 #[test]
 fn published_implies_mapping_readable_under_concurrent_creation() {
     let d = Dir::new();

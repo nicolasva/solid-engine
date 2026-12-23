@@ -1,7 +1,7 @@
-//! C2.1 : incarnation d'un shard (AD-5), arithmétique vérifiée du fencing token et amorçage Memory.
+//! C2.1: shard incarnation (AD-5), checked fencing token arithmetic and Memory bootstrap.
 //!
-//! `fencing_token = incarnation << 32 | compteur32`. Une incarnation vaut au moins 1 : 0 est réservé aux tokens
-//! historiques (valeurs < 2^32). Aucune fonction ici ne fait d'E/S durable ; seul `memory_epoch` lit l'aléa du système.
+//! `fencing_token = incarnation << 32 | counter32`. An incarnation is at least 1: 0 is reserved for historical
+//! tokens (values < 2^32). No function here does durable I/O; only `memory_epoch` reads system randomness.
 
 use std::fs::{self, File, OpenOptions};
 use std::io::Read;
@@ -10,16 +10,16 @@ use std::sync::atomic::{AtomicU64, Ordering};
 
 pub mod file;
 
-/// Borne haute du compteur de réservation (48 bits bas de `reservation_id`).
+/// Upper bound of the reservation counter (low 48 bits of `reservation_id`).
 pub const RESERVATION_MASK: u64 = (1 << 48) - 1;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum FenceError {
-    /// Le compteur 32 bits de l'incarnation courante est épuisé (ou le token précédent dépasse l'incarnation).
+    /// The 32-bit counter of the current incarnation is exhausted (or the previous token exceeds the incarnation).
     EpochExhausted,
 }
 
-/// Règle d'allocation AD-5 : `next = max(previous + 1, inc << 32)`, refus si `next >> 32 != inc`. Aucun wrap.
+/// AD-5 allocation rule: `next = max(previous + 1, inc << 32)`, refused if `next >> 32 != inc`. No wrap.
 #[inline]
 pub fn next_fence(previous: u64, inc: u32) -> Result<u64, FenceError> {
     let next = previous.checked_add(1).ok_or(FenceError::EpochExhausted)?;
@@ -31,52 +31,52 @@ pub fn next_fence(previous: u64, inc: u32) -> Result<u64, FenceError> {
     }
 }
 
-/// Plus grande incarnation contenue dans un token.
+/// Largest incarnation contained in a token.
 #[inline]
 pub fn token_incarnation(token: u64) -> u32 {
     (token >> 32) as u32
 }
 
-/// Identité de démarrage Memory : incarnation uniforme dans [1, 2^32 − 1] et base du compteur de réservation uniforme
-/// dans [1, 2^47 − 1]. Un seul tirage système par shard et par démarrage (jamais par job). Une erreur de lecture est
-/// retournée : l'appelant doit refuser d'ouvrir le shard.
+/// Memory startup identity: incarnation uniform in [1, 2^32 − 1] and reservation counter base uniform
+/// in [1, 2^47 − 1]. A single system draw per shard and per startup (never per job). A read error is
+/// returned: the caller must refuse to open the shard.
 pub fn memory_epoch() -> std::io::Result<(u32, u64)> {
     let mut b = [0u8; 16];
     std::fs::File::open("/dev/urandom")?.read_exact(&mut b)?;
     Ok(epoch_from_random(u64::from_le_bytes(b[..8].try_into().unwrap()), u64::from_le_bytes(b[8..].try_into().unwrap())))
 }
 
-/// Projection déterministe de deux mots aléatoires (testable) ; le biais du modulo est < 2^-31.
+/// Deterministic projection of two random words (testable); the modulo bias is < 2^-31.
 pub fn epoch_from_random(r_inc: u64, r_res: u64) -> (u32, u64) {
     let inc = (r_inc % (u32::MAX as u64)) as u32 + 1;
     let base = r_res % ((1u64 << 47) - 1) + 1;
     (inc, base)
 }
 
-/// Refus d'établissement d'incarnation (G3-a2, D1124/D1125).
+/// Refusal to establish an incarnation (G3-a2, D1124/D1125).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum GrantError {
     Zero,
     ShardMismatch,
     AlreadyEstablished,
     AdmissionsOpen,
-    /// Autorité non durable (Memory) présentée à un shard configuré Balanced ou Strict.
+    /// Non-durable authority (Memory) presented to a shard configured Balanced or Strict.
     NotDurable,
-    /// L'incarnation du grant n'est pas strictement supérieure aux tokens déjà présents dans l'état du shard (G3-b2-R1, provenance).
+    /// The grant's incarnation is not strictly greater than the tokens already present in the shard state (G3-b2-R1, provenance).
     NotAboveState,
-    /// Le grant a été émis pour un autre objet `Shard` que celui qui le présente (même numéro de shard, autre contexte de stockage).
+    /// The grant was issued for a different `Shard` object than the one presenting it (same shard number, other storage context).
     ForeignShardInstance,
-    /// Le grant provient d'une autre autorité de stockage que celle à laquelle ce shard a été lié pour sa récupération.
+    /// The grant comes from a different storage authority than the one this shard was bound to for its recovery.
     ForeignAuthority,
 }
 
-/// Identifiants d'autorité : compteur de processus incrémenté à `acquire` (démarrage, hors chemin métier ; ce n'est ni un registre ni un verrou).
+/// Authority identifiers: process counter incremented at `acquire` (startup, off the business path; neither a registry nor a lock).
 static NEXT_AUTHORITY: AtomicU64 = AtomicU64::new(1);
 
-/// Capacité d'exclusivité sur un répertoire de données (G3-b2-R1) : détient le verrou `LOCK` tant qu'elle vit.
-/// Seule `acquire` la construit ; elle ne se clone pas. `file::establish` l'exige : établir une incarnation durable suppose
-/// donc d'avoir réellement obtenu l'exclusivité du stockage concerné, et seulement sous la racine verrouillée.
-/// Ce n'est pas une barrière contre un acteur disposant déjà d'un accès en écriture au système de fichiers.
+/// Exclusivity capability over a data directory (G3-b2-R1): holds the `LOCK` lock for as long as it lives.
+/// Only `acquire` constructs it; it is not cloned. `file::establish` requires it: establishing a durable incarnation therefore
+/// presupposes having actually obtained exclusivity over the storage concerned, and only under the locked root.
+/// This is not a barrier against an actor that already has write access to the filesystem.
 #[derive(Debug)]
 pub struct DirAuthority {
     id: u64,
@@ -97,24 +97,24 @@ impl DirAuthority {
         &self.root
     }
 
-    /// Identité de cette autorité, unique dans le processus (jamais 0).
+    /// Identity of this authority, unique within the process (never 0).
     pub fn id(&self) -> u64 {
         self.id
     }
 }
 
-/// Droit unique d'établir l'incarnation d'un shard. Ni `Clone` ni `Copy` : consommé par `Shard::establish_incarnation`.
-/// Lié à un shard et à une incarnation >= 1. Constructeurs :
-/// - `memory` : tirage système, aucune persistance (refusé par un shard configuré durable) ;
-/// - `file::establish` : seul chemin durable ; le constructeur de la preuve durable est PRIVÉ (champs privés au module
-///   `incarnation`, visibles seulement par son sous-module `file`, qui exécute lui-même write/sync/rename/sync_dir).
-///   Aucune API publique ne prend une incarnation fournie par l'appelant dans un build ordinaire (G3-b2, D1173).
+/// Sole right to establish a shard's incarnation. Neither `Clone` nor `Copy`: consumed by `Shard::establish_incarnation`.
+/// Bound to a shard and to an incarnation >= 1. Constructors:
+/// - `memory`: system draw, no persistence (refused by a shard configured as durable);
+/// - `file::establish`: the only durable path; the constructor of the durable proof is PRIVATE (fields private to the module
+///   `incarnation`, visible only to its submodule `file`, which itself performs write/sync/rename/sync_dir).
+///   No public API takes a caller-supplied incarnation in an ordinary build (G3-b2, D1173).
 #[derive(Debug)]
 pub struct IncarnationGrant {
     shard: u16,
     inc: u32,
     durable: bool,
-    /// Autorité de stockage et objet `Shard` observés par `file::establish` (0 : Memory ou grant de test, non lié).
+    /// Storage authority and `Shard` object observed by `file::establish` (0: Memory or test grant, not bound).
     authority: u64,
     instance: u64,
 }
@@ -137,19 +137,19 @@ impl IncarnationGrant {
         self.durable
     }
 
-    /// Memory (AD-5) : tirage unique ; renvoie aussi la base du compteur de réservation. Une erreur système est retournée.
+    /// Memory (AD-5): single draw; also returns the reservation counter base. A system error is returned.
     pub fn memory(shard: u16) -> std::io::Result<(Self, u64)> {
         let (inc, base) = memory_epoch()?;
         Ok((Self { shard, inc, durable: false, authority: 0, instance: 0 }, base))
     }
 
-    /// Support de test uniquement (feature `test-support`, absente des builds ordinaires).
+    /// Test support only (feature `test-support`, absent from ordinary builds).
     #[cfg(any(test, feature = "test-support"))]
     pub fn for_test(shard: u16, inc: u32) -> Self {
         Self { shard, inc, durable: false, authority: 0, instance: 0 }
     }
 
-    /// Support de test uniquement : autorité « durable » sans preuve (absente des builds ordinaires).
+    /// Test support only: "durable" authority without proof (absent from ordinary builds).
     #[cfg(any(test, feature = "test-support"))]
     pub fn for_test_durable(shard: u16, inc: u32) -> Result<Self, GrantError> {
         if inc == 0 {

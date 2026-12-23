@@ -1,6 +1,6 @@
-//! WI-5 (D1152) : relation preuve durable → émission du jeton → établissement → admission, avec injection d'échec de synchronisation.
-//! Balanced et Strict. Les points d'injection sont ceux du protocole d'établissement (write, sync_file, rename, sync_dir, after_sync_dir).
-//! La variable d'environnement d'injection est globale au processus : un seul test, séquentiel, dans ce binaire.
+//! WI-5 (D1152): durable proof → token emission → establishment → admission relation, with sync failure injection.
+//! Balanced and Strict. The injection points are those of the establishment protocol (write, sync_file, rename, sync_dir, after_sync_dir).
+//! The injection environment variable is process-global: a single, sequential test in this binary.
 #![cfg(feature = "snapshot-fault-injection")]
 use solid_engine_core::config::{Config, Durability};
 use solid_engine_core::*;
@@ -29,7 +29,7 @@ fn wi5_no_exploitable_authority_without_durable_proof() {
             std::fs::create_dir_all(&dir).unwrap();
             let auth = solid_engine_core::incarnation::DirAuthority::acquire(&root).unwrap();
 
-            // 1. échec injecté : aucune autorité émise, aucun shard (donc aucune admission) retourné.
+            // 1. injected failure: no authority emitted, no shard (hence no admission) returned.
             std::env::set_var("SOLID_ENGINE_TEST_INC_FAULT", format!("{point}:err"));
             let r = recover_shard_durable(&auth, &dir, 0, cfg(dur));
             std::env::remove_var("SOLID_ENGINE_TEST_INC_FAULT");
@@ -39,7 +39,7 @@ fn wi5_no_exploitable_authority_without_durable_proof() {
             }
             drop(r);
 
-            // 2. sans injection : preuve → jeton (+1) → établissement → admission avec jetons portant l'incarnation.
+            // 2. without injection: proof → token (+1) → establishment → admission with tokens carrying the incarnation.
             let (mut shard, _wal) = recover_shard_durable(&auth, &dir, 0, cfg(dur)).expect("réouverture sans faute");
             let inc = shard.incarnation();
             assert!(inc >= 1);

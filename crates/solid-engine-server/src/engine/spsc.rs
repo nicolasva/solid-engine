@@ -1,20 +1,20 @@
-//! Intégration expérimentale des lanes SPSC (G3-b2, D1169–D1196). Désactivée par défaut : activée uniquement au démarrage
-//! (`SOLID_ENGINE_SPSC=1`, Linux, réacteurs non directs) ou par `Engine::start_experimental_spsc`.
+//! Experimental integration of SPSC lanes (G3-b2, D1169–D1196). Disabled by default: enabled only at startup
+//! (`SOLID_ENGINE_SPSC=1`, Linux, non-direct reactors) or by `Engine::start_experimental_spsc`.
 //!
-//! Modèle : une lane par couple (réacteur producteur, shard Channel). Le thread du réacteur est l'unique producteur de ses
-//! lanes ; le thread du shard est l'unique consommateur. Cinq commandes éligibles (Push, Ack, Nack, Extend, Claim) :
-//! toute autre commande reste MPSC.
+//! Model: one lane per (producer reactor, Channel shard) pair. The reactor thread is the sole producer of its
+//! lanes; the shard thread is the sole consumer. Five eligible commands (Push, Ack, Nack, Extend, Claim):
+//! every other command stays MPSC.
 //!
-//! Ordre inter-sources (D2, frontière locale à la lane, aucun séquenceur ni verrou global) :
-//! - SPSC → MPSC : avant une commande MPSC du même réacteur vers le même shard (ou avant une requête multi-shard),
-//!   le producteur dépose dans la mailbox un `Barrier{lane, epoch, frontier = publications}` s'il existe des publications
-//!   non couvertes. Le shard applique (`apply_cmd`, synchrone) les commandes de la lane jusqu'à la frontière avant la
-//!   commande suivante : la frontière atteste l'APPLICATION, pas la seule consommation de slot.
-//! - MPSC → SPSC : à chaque tour, le shard extrait un instantané borné des lanes AVANT de lire la mailbox et ne l'applique
-//!   qu'après avoir épuisé la mailbox (ou consommé au moins sa capacité, ce qui couvre tout ce qui était présent à
-//!   l'instantané). Une commande MPSC envoyée avant la publication d'une commande SPSC du même producteur est donc appliquée
-//!   avant elle.
-//! Aucune relation d'ordre n'est inventée entre producteurs indépendants.
+//! Inter-source ordering (D2, lane-local boundary, no sequencer or global lock):
+//! - SPSC → MPSC: before an MPSC command from the same reactor to the same shard (or before a multi-shard request),
+//!   the producer deposits in the mailbox a `Barrier{lane, epoch, frontier = publications}` if there are uncovered
+//!   publications. The shard applies (`apply_cmd`, synchronous) the lane's commands up to the frontier before the
+//!   next command: the frontier attests APPLICATION, not mere slot consumption.
+//! - MPSC → SPSC: on each turn, the shard extracts a bounded snapshot of the lanes BEFORE reading the mailbox and only applies it
+//!   after exhausting the mailbox (or consuming at least its capacity, which covers everything present at
+//!   the snapshot). An MPSC command sent before the publication of an SPSC command from the same producer is therefore applied
+//!   before it.
+//! No ordering relation is invented between independent producers.
 
 use super::{refuse_cmd, Cmd, EngineError};
 use solid_engine_spsc::{Consumer, Producer, PushError, WakeGate};
@@ -24,12 +24,12 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::mpsc::{SyncSender, TrySendError};
 use std::sync::Arc;
 
-/// Commandes extraites par lane et par tour (borne locale ; aucun drainage global).
+/// Commands extracted per lane and per turn (local bound; no global draining).
 pub(super) const B_LANE: usize = 64;
 
 static NEXT_EPOCH: AtomicU64 = AtomicU64::new(1);
 
-/// Compteurs de qualification (D1193) : présents seulement avec la feature `spsc-stats`.
+/// Qualification counters (D1193): present only with the `spsc-stats` feature.
 #[cfg(feature = "spsc-stats")]
 pub mod stats {
     use std::sync::atomic::{AtomicU64, Ordering};
@@ -40,7 +40,7 @@ pub mod stats {
     pub static BARRIERS: AtomicU64 = AtomicU64::new(0);
     pub static CAUSAL_DRAINED: AtomicU64 = AtomicU64::new(0);
     pub static SNAPSHOT_APPLIED: AtomicU64 = AtomicU64::new(0);
-    /// (spsc, mpsc, full, wakes, barriers, drainages causaux, appliquées via instantané)
+    /// (spsc, mpsc, full, wakes, barriers, causal drains, applied via snapshot)
     pub fn snapshot() -> [u64; 7] {
         [&SPSC_CMDS, &MPSC_CMDS, &FULL, &WAKES, &BARRIERS, &CAUSAL_DRAINED, &SNAPSHOT_APPLIED].map(|a| a.load(Ordering::Relaxed))
     }
@@ -58,12 +58,12 @@ macro_rules! stat {
     };
 }
 
-/// Options d'activation (explicites, fixées au démarrage).
+/// Activation options (explicit, fixed at startup).
 #[derive(Clone, Copy, Debug)]
 pub struct SpscOpts {
-    /// Nombre de producteurs (réacteurs).
+    /// Number of producers (reactors).
     pub producers: usize,
-    /// 256, 512 ou 1024.
+    /// 256, 512 or 1024.
     pub slots: usize,
 }
 
@@ -71,7 +71,7 @@ pub(super) fn eligible(cmd: &Cmd) -> bool {
     matches!(cmd, Cmd::Push(..) | Cmd::Ack(..) | Cmd::Nack(..) | Cmd::Extend(..) | Cmd::Claim { .. })
 }
 
-// ---------------------------------------------------------------- côté producteur
+// ---------------------------------------------------------------- producer side
 
 pub(super) struct LaneProd {
     p: Producer<Cmd>,
@@ -79,12 +79,12 @@ pub(super) struct LaneProd {
     tx: SyncSender<Cmd>,
     lane: u32,
     epoch: u64,
-    /// Publications couvertes par un `Barrier` déjà déposé.
+    /// Publications covered by a `Barrier` already deposited.
     barriered: u64,
 }
 
 impl LaneProd {
-    /// Dépose un `Barrier` si des publications ne sont pas couvertes. Échec (mailbox pleine/fermée) : rien n'est publié de plus.
+    /// Deposits a `Barrier` if publications are not covered. Failure (mailbox full/closed): nothing more is published.
     fn fence(&mut self) -> Result<(), TrySendError<()>> {
         if cfg!(feature = "mut_spsc_no_barrier") {
             return Ok(());
@@ -105,7 +105,7 @@ impl LaneProd {
     }
 }
 
-/// Lanes d'un réacteur, indexées par shard (`None` : shard sans lane).
+/// Lanes of a reactor, indexed by shard (`None`: shard without a lane).
 pub(super) struct ProducerSide {
     pub(super) by_shard: Vec<Option<LaneProd>>,
 }
@@ -122,8 +122,8 @@ pub(super) fn uninstall() {
     PROD.with(|c| *c.borrow_mut() = None);
 }
 
-/// Envoi vers la mailbox du shard `shard` (`tx`), via la lane du thread courant si elle existe et si la commande est éligible.
-/// Aucun repli automatique : une lane pleine ou fermée refuse (commande rendue par valeur, non admise).
+/// Send to the mailbox of shard `shard` (`tx`), via the current thread's lane if it exists and the command is eligible.
+/// No automatic fallback: a full or closed lane refuses (command returned by value, not admitted).
 pub(super) fn send(shard: usize, tx: &SyncSender<Cmd>, cmd: Cmd) -> Result<(), TrySendError<Cmd>> {
     PROD.with(|c| {
         let mut b = c.borrow_mut();
@@ -182,9 +182,9 @@ pub(super) fn send(shard: usize, tx: &SyncSender<Cmd>, cmd: Cmd) -> Result<(), T
     })
 }
 
-/// Couvre toutes les publications du thread courant par un `Barrier` par shard concerné : requêtes multi-shard,
-/// continuations et threads temporaires (`gated_wait`), qui ne peuvent pas écrire dans une lane. Sans lane : sans effet.
-/// Échec : non-admission de la requête appelante (rien d'autre n'est envoyé).
+/// Covers all of the current thread's publications with one `Barrier` per relevant shard: multi-shard requests,
+/// continuations and temporary threads (`gated_wait`), which cannot write into a lane. Without a lane: no effect.
+/// Failure: non-admission of the calling request (nothing else is sent).
 pub(super) fn fence_all() -> Result<(), TrySendError<()>> {
     PROD.with(|c| {
         let mut b = c.borrow_mut();
@@ -196,15 +196,15 @@ pub(super) fn fence_all() -> Result<(), TrySendError<()>> {
     })
 }
 
-// ---------------------------------------------------------------- côté consommateur
+// ---------------------------------------------------------------- consumer side
 
 pub(super) struct LaneCons {
     c: Consumer<Cmd>,
     lane: u32,
     epoch: u64,
-    /// Instantané : extrait de la lane, pas encore appliqué (FIFO de la lane).
+    /// Snapshot: extracted from the lane, not yet applied (lane FIFO).
     buf: VecDeque<Cmd>,
-    /// Commandes de la lane déjà appliquées (position causale ; distincte de la consommation physique `popped`).
+    /// Lane commands already applied (causal position; distinct from physical consumption `popped`).
     applied: u64,
 }
 
@@ -224,7 +224,7 @@ impl LaneSet {
         self.lanes.iter().any(|l| !l.buf.is_empty())
     }
 
-    /// Instantané borné des lanes, à prendre AVANT de lire la mailbox. Sans effet tant qu'un instantané reste à appliquer.
+    /// Bounded snapshot of the lanes, to be taken BEFORE reading the mailbox. No effect while a snapshot remains to be applied.
     pub(super) fn snapshot(&mut self) {
         if self.has_buffered() {
             return;
@@ -251,12 +251,12 @@ impl LaneSet {
         self.consumed_since_snapshot += n;
     }
 
-    /// L'instantané peut être appliqué : mailbox épuisée, ou assez lue pour avoir couvert tout ce qui précédait l'instantané.
+    /// The snapshot can be applied: mailbox exhausted, or read enough to have covered everything that preceded the snapshot.
     pub(super) fn release_due(&self, mailbox_exhausted: bool) -> bool {
         self.has_buffered() && (mailbox_exhausted || self.consumed_since_snapshot >= self.hold_limit)
     }
 
-    /// Applique l'instantané, lane par lane, dans l'ordre FIFO. Rend vrai si une commande a demandé l'arrêt.
+    /// Applies the snapshot, lane by lane, in FIFO order. Returns true if a command requested shutdown.
     pub(super) fn apply_buffered(&mut self, mut apply: impl FnMut(Cmd) -> bool) -> bool {
         let mut stop = false;
         for l in &mut self.lanes {
@@ -269,13 +269,13 @@ impl LaneSet {
         stop
     }
 
-    /// D2 : applique les commandes de la lane jusqu'à la frontière avant toute commande mailbox suivante.
-    /// Époque différente (lane recréée) : la frontière n'est pas comparable, drainage conservateur borné d'une capacité.
+    /// D2: applies the lane's commands up to the frontier before any following mailbox command.
+    /// Different epoch (lane recreated): the frontier is not comparable, conservative draining bounded by one capacity.
     pub(super) fn barrier(&mut self, lane: u32, epoch: u64, frontier: u64, mut apply: impl FnMut(Cmd) -> bool) -> bool {
         let Some(l) = self.lanes.iter_mut().find(|l| l.lane == lane) else { return false };
         let mut stop = false;
         if l.epoch == epoch {
-            // La frontière atteste l'APPLICATION : l'instantané (consommé physiquement, non appliqué) ne l'est que jusqu'à elle.
+            // The frontier attests APPLICATION: the snapshot (physically consumed, not applied) counts only up to it.
             while l.applied < frontier {
                 let Some(cmd) = l.buf.pop_front() else { break };
                 l.applied += 1;
@@ -309,8 +309,8 @@ impl LaneSet {
         stop
     }
 
-    /// Extinction : scelle chaque lane puis refuse, par valeur et dans l'ordre, tout ce qui n'a pas été appliqué
-    /// (instantané inclus). Non-exécution prouvée : rien de ces commandes n'a touché le shard.
+    /// Shutdown: seals each lane then refuses, by value and in order, everything that was not applied
+    /// (snapshot included). Proven non-execution: none of these commands touched the shard.
     pub(super) fn close_and_refuse(&mut self, e: &EngineError) {
         for l in &mut self.lanes {
             let guard = |cmd: Cmd| {
@@ -327,7 +327,7 @@ impl LaneSet {
     }
 }
 
-/// Crée les lanes (réacteur × shard) : un `LaneSet` par shard et un `ProducerSide` par réacteur. `txs[s]` : mailbox du shard `s`.
+/// Creates the lanes (reactor × shard): one `LaneSet` per shard and one `ProducerSide` per reactor. `txs[s]`: mailbox of shard `s`.
 pub(super) fn build(opts: SpscOpts, txs: &[SyncSender<Cmd>], mailbox_capacity: usize) -> Result<(Vec<LaneSet>, Vec<ProducerSide>), String> {
     if opts.producers == 0 || txs.is_empty() {
         return Err("SPSC: aucun producteur ou aucun shard".into());

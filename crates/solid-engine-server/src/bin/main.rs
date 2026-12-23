@@ -41,7 +41,7 @@ fn main() {
             }
         });
     }
-    // Pas de gestion de signaux en v1 (mémoire seule) : le processus tourne jusqu'à SIGTERM.
+    // No signal handling in v1 (memory only): the process runs until SIGTERM.
     loop {
         std::thread::park();
     }

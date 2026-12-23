@@ -1,5 +1,5 @@
-//! Plafonds expérimentaux de capacité (D1159) : 256 slots/lane par défaut, 256 lanes max, 32 Mio max pour les structures SPSC.
-//! Calcul en `checked_mul` / `checked_add` ; refus avant ouverture des admissions. Plafonds provisoires et révisables.
+//! Experimental capacity ceilings (D1159): 256 slots/lane by default, 256 lanes max, 32 MiB max for the SPSC structures.
+//! Computed with `checked_mul` / `checked_add`; refusal before admissions open. Provisional, revisable ceilings.
 
 pub const DEFAULT_SLOTS: usize = 256;
 pub const MAX_LANES: usize = 256;
@@ -13,7 +13,7 @@ pub enum CapacityError {
     TooManyBytes { bytes: usize, max: usize },
 }
 
-/// Taille cumulée (en-têtes + slots) de `reactors × shards` lanes de `T`. Hors payloads et allocations indirectes.
+/// Cumulative size (headers + slots) of `reactors × shards` lanes of `T`. Excludes payloads and indirect allocations.
 pub fn plan<T>(reactors: usize, shards: usize, slots_per_lane: usize) -> Result<usize, CapacityError> {
     if !matches!(slots_per_lane, 256 | 512 | 1024) {
         return Err(CapacityError::SlotsNotAllowed(slots_per_lane));

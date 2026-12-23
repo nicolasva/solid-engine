@@ -1,5 +1,5 @@
-//! V3-C1-C1 (worker de snapshot expérimental activé) : `snapshot_begin` en échec (L1) et envoi au worker en échec (L2)
-//! finalisent le cycle `InFlight` alors qu'aucun job n'a démarré (aucun fichier snapshot publié).
+//! V3-C1-C1 (experimental snapshot worker enabled): failed `snapshot_begin` (L1) and failed send to the worker (L2)
+//! finalize the `InFlight` cycle although no job started (no snapshot file published).
 //! `cargo test --release -p solid-engine-server --features snapshot-fault-injection --test c2_t20c1c_v3c1_worker -- --nocapture --test-threads=1`
 mod v3c1_common;
 use solid_engine_server::engine::fault;
@@ -19,9 +19,9 @@ fn scenario(tag: &str, hook: &AtomicBool) {
     scenario_ex(tag, hook, false)
 }
 
-/// `published` : le fichier snapshot a été publié avant la panique (résultat perdu, cycle tout de même en échec).
+/// `published`: the snapshot file was published before the panic (result lost, cycle still a failure).
 fn scenario_ex(tag: &str, hook: &AtomicBool, published: bool) {
-    // Lu une seule fois par le moteur : défini avant la première création de moteur du processus.
+    // Read only once by the engine: set before the first engine creation in the process.
     std::env::set_var("SOLID_ENGINE_SNAPSHOT_WORKER", "1");
     let (e, root, cap, big) = rig(tag);
     let d0 = diag(&e);
@@ -69,7 +69,7 @@ fn l4_worker_mode_writer_already_failed_finalizes_the_cycle() {
     scenario("l4w", &fault::FAIL_ON_SNAPSHOT_MSG);
 }
 
-// L7 : panique du snapshot worker. `catch_unwind` la convertit en `SnapDone(Err)` ; le writer finalise (échec) et le shard devient terminal.
+// L7: snapshot worker panic. `catch_unwind` converts it to `SnapDone(Err)`; the writer finalizes (failure) and the shard becomes terminal.
 #[test]
 fn l7_worker_panic_in_publish_finalizes_the_cycle() {
     scenario("l7a", &fault::WORKER_PANIC_IN_PUBLISH);
@@ -80,9 +80,9 @@ fn l7_worker_panic_after_publish_finalizes_the_cycle() {
     scenario_ex("l7b", &fault::WORKER_PANIC_AFTER_PUBLISH, true);
 }
 
-/// L5 (worker) : le writer meurt juste après avoir remis le job au worker. Le ticket est déplacé dans le job : le writer
-/// ne peut plus le finaliser. Tant que le worker publie (I/O figée à la frontière 2), le jeton reste pris ; il n'est
-/// libéré qu'une fois `publish` terminé (le `SnapDone` n'a plus de destinataire : `Drop` du ticket dans le worker).
+/// L5 (worker): the writer dies right after handing the job to the worker. The ticket is moved into the job: the writer
+/// can no longer finalize it. As long as the worker publishes (I/O frozen at boundary 2), the token stays taken; it is
+/// released only once `publish` finishes (`SnapDone` no longer has a recipient: `Drop` of the ticket in the worker).
 #[test]
 fn l5_writer_panic_while_worker_publishes_keeps_the_token_until_the_worker_is_done() {
     use solid_engine_storage::{SNAPSHOT_HELD, SNAPSHOT_HOLD_AT};
@@ -99,7 +99,7 @@ fn l5_writer_panic_while_worker_publishes_keeps_the_token_until_the_worker_is_do
         SNAPSHOT_HELD.load(SeqCst)
     });
     wait("panique du writer", 5, || !fault::WRITER_PANIC_AFTER_WORKER_SEND.load(SeqCst));
-    // Worker bloqué : le jeton doit rester pris, aucune finalisation, aucun timeout.
+    // Worker blocked: the token must stay taken, no finalization, no timeout.
     for _ in 0..100 {
         std::thread::sleep(std::time::Duration::from_millis(10));
         let d = diag(&e);
@@ -121,14 +121,14 @@ fn l5_writer_panic_while_worker_publishes_keeps_the_token_until_the_worker_is_do
     env_off();
 }
 
-/// SnapDone reçu par le writer qui meurt avant d'en prendre le ticket : la destruction du message finalise le cycle.
+/// SnapDone received by the writer which dies before taking its ticket: destroying the message finalizes the cycle.
 #[test]
 fn l5_snapdone_received_but_not_consumed_finalizes_the_cycle() {
     scenario_ex("l5sd", &fault::WRITER_PANIC_ON_SNAPDONE, true);
 }
 
-/// SnapDone en file (worker terminé) pendant que le writer, retardé, meurt sans jamais le consommer : la destruction du
-/// `Receiver` détruit le message et son ticket. Le snapshot est publié sur disque, mais ni `snapshot_finish` ni unlink.
+/// SnapDone queued (worker finished) while the delayed writer dies without ever consuming it: destroying the
+/// `Receiver` destroys the message and its ticket. The snapshot is published on disk, but neither `snapshot_finish` nor unlink.
 #[test]
 fn l5_snapdone_queued_when_the_writer_dies_finalizes_the_cycle() {
     fault::WRITER_PANIC_AFTER_WORKER_SEND_DELAY_MS.store(1000, SeqCst);
@@ -136,7 +136,7 @@ fn l5_snapdone_queued_when_the_writer_dies_finalizes_the_cycle() {
     fault::WRITER_PANIC_AFTER_WORKER_SEND_DELAY_MS.store(0, SeqCst);
 }
 
-/// Moteur neuf : B (shard 1) reçoit 30 jobs (plus gros `reclaimable`), puis `settle`. Renvoie (moteur, répertoire, capacité, `big`).
+/// Fresh engine: B (shard 1) receives 30 jobs (largest `reclaimable`), then `settle`. Returns (engine, directory, capacity, `big`).
 fn rig(tag: &str) -> (Arc<Engine>, std::path::PathBuf, u64, usize) {
     rig_mode(tag, false)
 }

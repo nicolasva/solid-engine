@@ -1,7 +1,7 @@
-//! E9-H3 C1 S4-B5 : récupération multishard (4 shards, strict) avec WAL volumineux, skip S4-B OFF/ON.
-//! Campagne (ignorée par défaut) : SOLID_ENGINE_SNAPSHOT_WORKER=0|1 (lu une fois par processus),
-//! S4B5_PUSHERS, S4B5_REPS, S4B5_SNAP (cadence), S4B5_MIN_OLD (segments anciens minimum par shard).
-//! Le skip est piloté par SOLID_ENGINE_TEST_WAL_SKIP (banc uniquement), relu à chaque récupération.
+//! E9-H3 C1 S4-B5: multishard recovery (4 shards, strict) with a large WAL, skip S4-B OFF/ON.
+//! Campaign (ignored by default): SOLID_ENGINE_SNAPSHOT_WORKER=0|1 (read once per process),
+//! S4B5_PUSHERS, S4B5_REPS, S4B5_SNAP (cadence), S4B5_MIN_OLD (minimum old segments per shard).
+//! The skip is driven by SOLID_ENGINE_TEST_WAL_SKIP (bench only), re-read on each recovery.
 use solid_engine_core::config::{Config, Durability};
 use solid_engine_core::*;
 use solid_engine_protocol::client::Client;
@@ -60,7 +60,7 @@ fn shard_dir(root: &Path, s: usize) -> PathBuf {
     root.join("data").join(format!("shard-{s}"))
 }
 
-/// Segments entièrement antérieurs au snapshot le plus récent (borne = premier du successeur - 1).
+/// Segments entirely older than the most recent snapshot (bound = first of the successor - 1).
 fn old_segments(sd: &Path) -> Vec<PathBuf> {
     let sel = list(sd, "snap-", ".snap").last().map_or(0, |s| s.0);
     let w = list(sd, "wal-", ".log");
@@ -73,7 +73,7 @@ fn flip(path: &Path, off: usize) {
     std::fs::write(path, d).unwrap();
 }
 
-// Payload du premier record : magie (8) + en-tête (32) + 5.
+// Payload of the first record: magic (8) + header (32) + 5.
 fn corrupt_old(sd: &Path, n: usize) {
     for p in old_segments(sd).iter().take(n) {
         flip(p, 8 + 32 + 5);
@@ -113,7 +113,7 @@ fn s4b5_multishard_recovery_skip_off_vs_on() {
     std::fs::create_dir_all(&root).unwrap();
     let (pushers, min_old, reps) = (envn("S4B5_PUSHERS", 16), envn("S4B5_MIN_OLD", 16) as usize, envn("S4B5_REPS", 3));
 
-    // Construction : pushs concurrents jusqu'à >= 2 snapshots et >= min_old segments anciens sur chaque shard.
+    // Setup: concurrent pushes until >= 2 snapshots and >= min_old old segments on each shard.
     let server = Server::start(config(&root)).unwrap();
     let addr = server.tcp_addr().unwrap();
     let mut next: u128 = 1;
@@ -150,7 +150,7 @@ fn s4b5_multishard_recovery_skip_off_vs_on() {
             break;
         }
     }
-    // Queue de WAL après le dernier snapshot.
+    // WAL tail after the last snapshot.
     let tail_from = next;
     {
         let mut c = Client::connect_tcp(addr).unwrap();

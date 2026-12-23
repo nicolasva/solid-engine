@@ -1,9 +1,9 @@
-//! E9-H3-C1-S3 : cohérence de capture. Pour chaque snapshot observé pendant une charge concurrente
-//! (push / claim / ack depuis plusieurs clients), l'état « snapshot S + WAL après S » doit être identique
-//! à l'état « WAL complet depuis 0 ». Un snapshot dont l'état ne correspond pas à sa séquence (état en avance
-//! ou en retard) produirait une divergence (double application ou record manquant).
-//! Le WAL n'est jamais tronqué ici (rotation par seuil très haut) ; les snapshots, supprimés au fil des
-//! générations, sont archivés par lien dur (échantillonnage à 1 ms : seuls ceux observés sont vérifiés).
+//! E9-H3-C1-S3: capture consistency. For each snapshot observed during a concurrent load
+//! (push / claim / ack from several clients), the "snapshot S + WAL after S" state must be identical
+//! to the "full WAL from 0" state. A snapshot whose state does not match its sequence (state ahead
+//! or behind) would produce a divergence (double application or missing record).
+//! The WAL is never truncated here (very high threshold rotation); snapshots, deleted over the
+//! generations, are archived by hard link (1 ms sampling: only those observed are verified).
 //! Pilotage : SOLID_ENGINE_SNAPSHOT_WORKER (0/1), SE_TEST_STRICT (0/1), S3_CLIENTS, S3_OPS.
 use solid_engine_core::config::{Config, Durability};
 use solid_engine_core::*;
@@ -87,7 +87,7 @@ fn snapshot_state_matches_wal_prefix_under_concurrent_load() {
                         if let Response::ClaimBatch(jobs) =
                             c.call(&Request::ClaimBatch { channel_id: 1, lease_ms: 60_000, max: 2, wait_ms: 0 }).unwrap()
                         {
-                            // Un job acquitté, l'autre laissé réservé : états variés dans les snapshots.
+                            // One job acknowledged, the other left reserved: varied states in the snapshots.
                             let rs: Vec<Reservation> = jobs
                                 .iter()
                                 .take(1)
@@ -143,8 +143,8 @@ fn snapshot_state_matches_wal_prefix_under_concurrent_load() {
         }
         let _ = std::fs::remove_dir_all(&d);
     }
-    // Témoin négatif : corps du snapshot précédent sous l'en-tête d'une séquence plus récente (CRC recalculé)
-    // doit être détecté par la comparaison, sinon le test ne prouve rien.
+    // Negative witness: previous snapshot body under the header of a more recent sequence (CRC recomputed)
+    // must be detected by the comparison, otherwise the test proves nothing.
     let (older, newer) = (snaps[snaps.len() / 2 - 1], snaps[snaps.len() / 2]);
     let body = std::fs::read(arch.join(format!("snap-{older:020}.snap"))).unwrap();
     let mut forged = body[..body.len() - 4].to_vec();

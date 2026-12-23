@@ -1,6 +1,6 @@
-//! C2.2 F4 : mesure ciblée de durée suffisante, compilable à l'identique sur C2.1 et C2.2.
-//! Rondes push -> ClaimBatch (chronométré, p50/p99 par appel) -> AckBatch (hors chronomètre), jusqu'à AB_SECS de temps de claim cumulé.
-//! Le volume disque est borné par AB_MAXR rondes. Variables : AB_MODE, AB_SHARDS(4), AB_CLIENTS(8), AB_SECS(4), AB_MAXR(40).
+//! C2.2 F4: targeted measurement of sufficient duration, compilable identically on C2.1 and C2.2.
+//! Rounds push -> ClaimBatch (timed, p50/p99 per call) -> AckBatch (untimed), up to AB_SECS of cumulative claim time.
+//! Disk volume is bounded by AB_MAXR rounds. Variables: AB_MODE, AB_SHARDS(4), AB_CLIENTS(8), AB_SECS(4), AB_MAXR(40).
 use solid_engine_core::config::{Config, Durability};
 use solid_engine_core::*;
 use solid_engine_protocol::client::Client;
@@ -85,7 +85,7 @@ fn scenario(name: &str, addr: std::net::SocketAddr, clients: usize, round_jobs: 
             bytes += b;
             held_all.push(h);
         }
-        // ACK hors chronomètre : libère l'état et borne la mémoire.
+        // untimed ACK: frees state and bounds memory.
         let mut hs = vec![];
         for (i, h) in held_all.into_iter().enumerate() {
             hs.push(std::thread::spawn(move || {

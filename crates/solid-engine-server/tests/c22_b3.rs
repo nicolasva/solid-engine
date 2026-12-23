@@ -1,4 +1,4 @@
-//! C2.2 B3 : un refus permanent de représentabilité en Dispatch ne doit pas produire de boucle active non bornée.
+//! C2.2 B3 : a permanent representability refusal in Dispatch must not produce an unbounded busy loop.
 use solid_engine_core::config::{Config, Durability};
 use solid_engine_core::*;
 use solid_engine_protocol::client::Client as Cli;
@@ -35,31 +35,31 @@ fn conn(s: &Server) -> Client {
 fn b3_dispatch_refusal_is_bounded() {
     let d = std::env::temp_dir().join(format!("c22b3-{}-{}", std::process::id(), now_ms()));
     std::fs::create_dir_all(&d).unwrap();
-    // Graine : sous config large.
+    // Seed: under a wide config.
     let s = Server::start(cfg(&d, 4096, 8 << 20)).unwrap();
     let mut c = conn(&s);
     let mut id = 1u128;
     let p = |req: Request, c: &mut Client| assert!(matches!(c.call(&req).unwrap(), Response::Push(_)));
-    // Canal 1, shard 0 : tête trop volumineuse suivie de 4 petits jobs.
+    // Channel 1, shard 0: oversized head followed by 4 small jobs.
     p(push(id, 1, 0, 3000), &mut c);
     for _ in 0..4 {
         id += 1;
         p(push(id, 1, 0, 10), &mut c);
     }
-    // Canal 2, shard 1 : 5 jobs normaux (autre file, autre shard).
+    // Channel 2, shard 1: 5 normal jobs (other queue, other shard).
     for _ in 0..5 {
         id += 1;
         p(push(id, 2, 1, 10), &mut c);
     }
-    // Canal 4, shard 2 : 3 petits, un gros, un petit (trame partielle puis refus).
+    // Channel 4, shard 2: 3 small, one large, one small (partial frame then refusal).
     for len in [10, 10, 10, 3000, 10] {
         id += 1;
         p(push(id, 4, 2, len), &mut c);
     }
     s.shutdown();
 
-    // Depuis WD6, un état récupéré dont un job dépasse `max_payload_bytes` est refusé à l'ouverture :
-    // le refus de représentabilité en Dispatch ne peut plus se produire à l'exécution.
+    // Since WD6, a recovered state in which a job exceeds `max_payload_bytes` is rejected at open:
+    // the representability refusal in Dispatch can no longer occur at runtime.
     let e = Server::start(cfg(&d, 100, 200)).err().expect("ouverture refusée (WD6)");
     assert!(e.to_string().contains("recovered state incompatible with the current configuration"), "{e}");
 }

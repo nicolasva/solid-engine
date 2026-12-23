@@ -1,6 +1,6 @@
-//! AN-C-WAL-02 : erreurs de rotation injectées (retournées, sans abort) dans un serveur à 2 shards.
-//! Une seule création de segment (la 3e du processus : 2 initiales + 1re rotation) échoue, selon la frontière et l'errno.
-//! Observations : ACK après l'erreur, réouverture automatique, isolation du 2e shard, récupération après SIGKILL.
+//! AN-C-WAL-02 : injected rotation errors (returned, no abort) in a 2-shard server.
+//! A single segment creation (the 3rd of the process: 2 initial + 1st rotation) fails, depending on the boundary and the errno.
+//! Observations: ACK after the error, automatic reopening, isolation of the 2nd shard, recovery after SIGKILL.
 use solid_engine_core::config::{Config, Durability};
 use solid_engine_core::*;
 use solid_engine_protocol::client::Client;
@@ -150,7 +150,7 @@ fn one(mode_s: &str, mode: Durability, n: u8, errno: u32) -> String {
         }
     }
     let first_fail = log.iter().position(|(_, _, ok)| !ok);
-    // Routage inféré de la chronologie (blocs de 256 ids alternés) : classe = (id >> 8) & 1.
+    // Routing inferred from the timeline (alternating blocks of 256 ids): class = (id >> 8) & 1.
     let class = |id: u128| ((id >> 8) & 1) as u8;
     let (mut reopen, mut healthy_after) = (0usize, 0usize);
     if let Some(p) = first_fail {

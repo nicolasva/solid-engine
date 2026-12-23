@@ -1,6 +1,6 @@
-//! WI-P15 (D1296, D1312, D1313) : migration opérateur depuis un shard artificiellement minoré (R-G3B2-PROV-MIG-1).
-//! Stockage historique réel (réservations et jetons d'incarnations 1 et 2), fichier INCARNATION retiré, SOLID_ENGINE_INCARNATION_MIGRATE=1,
-//! composition publique : `Shard::new` vide + `bind_recovery` + `establish`. La variable d'environnement est globale au processus : un seul test.
+//! WI-P15 (D1296, D1312, D1313): operator migration from an artificially understated shard (R-G3B2-PROV-MIG-1).
+//! Real historical storage (reservations and tokens of incarnations 1 and 2), INCARNATION file removed, SOLID_ENGINE_INCARNATION_MIGRATE=1,
+//! public composition: empty `Shard::new` + `bind_recovery` + `establish`. The environment variable is process-global: a single test.
 use solid_engine_core::config::{Config, Durability};
 use solid_engine_core::incarnation::file::{bind_recovery, establish, Origin};
 use solid_engine_core::incarnation::{token_incarnation, DirAuthority};
@@ -30,7 +30,7 @@ fn persist(s: &mut Shard, w: &mut Wal) {
     w.sync().unwrap();
 }
 
-/// Image du répertoire : (nom, taille, octets) triés, pour établir l'absence de mutation.
+/// Directory image: sorted (name, size, bytes), to establish the absence of mutation.
 fn image(dir: &Path) -> Vec<(String, Vec<u8>)> {
     let mut v: Vec<_> = std::fs::read_dir(dir)
         .unwrap()
@@ -63,7 +63,7 @@ fn wi_p15_artificially_minored_state_with_operator_migration() {
         let now = solid_engine_core::now_ms();
         std::env::remove_var(solid_engine_core::incarnation::file::MIGRATE_ENV);
 
-        // 1. Historique réel : deux établissements légitimes successifs, une réservation par incarnation.
+        // 1. Real history: two successive legitimate establishments, one reservation per incarnation.
         let (mut s, mut w) = recover_shard_durable(&auth, &dir, 0, cfg(dur)).unwrap();
         assert_eq!(s.incarnation(), 1);
         s.set_logging(true);
@@ -84,7 +84,7 @@ fn wi_p15_artificially_minored_state_with_operator_migration() {
         let hist_max = 2u32;
         assert_eq!(inc_file(&dir), Some(2));
 
-        // 2. Témoin sans attaque : fichier retiré, aucune migration attestée -> refus sûr, répertoire inchangé.
+        // 2. Attack-free witness: file removed, no attested migration -> safe refusal, directory unchanged.
         std::fs::remove_file(dir.join("INCARNATION")).unwrap();
         let before = image(&dir);
         let refused = recover_shard_durable(&auth, &dir, 0, cfg(dur));
@@ -92,7 +92,7 @@ fn wi_p15_artificially_minored_state_with_operator_migration() {
         assert_eq!(image(&dir), before, "{dur:?} : le refus ne modifie rien");
         println!("WI-P15 {dur:?} CONTROLE refus sans attaque : {}", refused.err().unwrap());
 
-        // 3. Scénario WI-P15 : shard vide fabriqué, lié par l'intégrateur, migration attestée.
+        // 3. WI-P15 scenario: fabricated empty shard, bound by the integrator, attested migration.
         std::env::set_var(solid_engine_core::incarnation::file::MIGRATE_ENV, "1");
         let mut fake = Shard::new(0, cfg(dur));
         bind_recovery(&auth, &dir, &mut fake).unwrap();
@@ -110,7 +110,7 @@ fn wi_p15_artificially_minored_state_with_operator_migration() {
             _ => "autre",
         };
         println!("WI-P15 {dur:?} CLASSE={class} ; INCARNATION écrite={written:?} ; jetons historiques max={hist_max}");
-        // D1380 : une incarnation persistée inférieure ou égale aux jetons historiques, ou une modification persistante suivie d'un refus, est interdite.
+        // D1380: a persisted incarnation less than or equal to the historical tokens, or a persistent modification followed by a refusal, is forbidden.
         assert!(
             written.map_or(true, |w| w > hist_max) && !(est.is_err() && written.is_some()),
             "{dur:?} D1380 : incarnation incorrecte persistée (classe {class}, écrite={written:?}, historique max={hist_max})"
@@ -118,14 +118,14 @@ fn wi_p15_artificially_minored_state_with_operator_migration() {
         let grant_inc = est.as_ref().ok().map(|(g, _)| g.incarnation());
         println!("WI-P15 {dur:?} grant émis={grant_inc:?} (n'ouvre que le shard fabriqué)");
 
-        // G3 (D1345, option D) : refus avant écriture attendu ; la suite (récupération) reste indisponible par la précondition « fichier retiré ».
+        // G3 (D1345, option D): refusal before write expected; the rest (recovery) remains unavailable due to the "file removed" precondition.
         if est.is_err() && written.is_none() {
             assert_eq!(wal_before, wal_after);
             println!("WI-P15 {dur:?} G3 : refus avant écriture, INCARNATION non recréé ; {:?}", est.err().unwrap());
             let _ = std::fs::remove_dir_all(&root);
             continue;
         }
-        // 4. Récupération légitime ultérieure.
+        // 4. Later legitimate recovery.
         let rec = recover_shard_durable(&auth, &dir, 0, cfg(dur));
         let (mut s, mut w) = match rec {
             Ok(x) => x,
@@ -140,7 +140,7 @@ fn wi_p15_artificially_minored_state_with_operator_migration() {
         assert_eq!(inc_file(&dir), Some(inc));
         s.set_logging(true);
 
-        // 5. Anciens identifiants : aucune acceptation, aucune mutation métier.
+        // 5. Old identifiers: no acceptance, no business mutation.
         let states_before: Vec<_> = (1..=3u128).map(|id| view(&mut s, id, now)).collect();
         for (label, r) in [("incarnation 1", rsv(&a)), ("incarnation 2", rsv(&b))] {
             assert!(s.ack(r, now).is_err(), "{dur:?} CLASSE=6 : ancien Ack accepté ({label})");
@@ -151,7 +151,7 @@ fn wi_p15_artificially_minored_state_with_operator_migration() {
         assert_eq!(states_before, states_after, "{dur:?} CLASSE=7 : mutation métier injustifiée");
         assert!(s.take_log().is_empty(), "{dur:?} CLASSE=7 : une tentative périmée a écrit dans le journal");
 
-        // 6. Nouvelles réservations : incarnation courante, jamais celle d'un ancien jeton.
+        // 6. New reservations: current incarnation, never that of an old token.
         let c = s.claim(1, 600_000, now).unwrap().expect("job disponible");
         assert_eq!(token_incarnation(c.fencing_token), inc);
         assert!(c.fencing_token > a.fencing_token && c.fencing_token > b.fencing_token, "{dur:?} CLASSE=5 : jeton non strictement supérieur");

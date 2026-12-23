@@ -1,5 +1,5 @@
-//! C2.1 corrections finales : ENGINE_GEN (matrice, interruptions de publication, migration multishard), `recover_shard`
-//! non opérationnel. Faits imprimés `C21F <témoin> <clé>=<valeur>`. Feature `snapshot-fault-injection`.
+//! C2.1 final fixes: ENGINE_GEN (matrix, publication interruptions, multishard migration), non-operational
+//! `recover_shard`. Facts printed as `C21F <witness> <key>=<value>`. Feature `snapshot-fault-injection`.
 
 use solid_engine_core::config::{Config, Durability};
 use solid_engine_core::*;
@@ -61,7 +61,7 @@ fn pr(id: u128) -> PushRequest {
     PushRequest { job_id: id, channel_id: 1, priority: 0, max_attempts: 5, delay_ms: 0, partition_key: vec![], payload: vec![1] }
 }
 
-/// Initialise un répertoire (démarrage + 1 push explicite par shard + arrêt propre).
+/// Initializes a directory (startup + 1 explicit push per shard + clean shutdown).
 fn make(d: &Path, shards: usize) {
     let s = start(d, shards).unwrap();
     let mut c = Client::connect_tcp(s.tcp_addr().unwrap()).unwrap();
@@ -93,7 +93,7 @@ fn c21f_engine_gen_matrix() {
     std::env::remove_var(MIGRATE);
     std::env::remove_var("SOLID_ENGINE_TEST_GEN_FAULT");
 
-    // (1) première init puis réouverture normale
+    // (1) first init then normal reopen
     let d = dir("m1");
     make(&d, 1);
     assert!(gen_valid(&d, 1) && read_inc(&d, 0) == Some(1), "première init : ENGINE_GEN valide, INCARNATION=1");
@@ -101,7 +101,7 @@ fn c21f_engine_gen_matrix() {
     assert_eq!(read_inc(&d, 0), Some(2), "réouverture normale");
     assert!(gen_valid(&d, 1));
 
-    // (2) ENGINE_GEN présent, INCARNATION absent : refus, même avec MIGRATE=1, rien recréé
+    // (2) ENGINE_GEN present, INCARNATION absent: refusal, even with MIGRATE=1, nothing recreated
     std::fs::remove_file(inc_path(&d, 0)).unwrap();
     refused(start(&d, 1), "m2.sans_env");
     std::env::set_var(MIGRATE, "1");
@@ -110,7 +110,7 @@ fn c21f_engine_gen_matrix() {
     assert!(!inc_path(&d, 0).exists(), "aucune réinitialisation silencieuse");
     assert!(gen_valid(&d, 1), "ENGINE_GEN conservé");
 
-    // (3) ENGINE_GEN corrompu : refus (même avec MIGRATE=1), octets conservés
+    // (3) ENGINE_GEN corrupted: refusal (even with MIGRATE=1), bytes preserved
     let d = dir("m3");
     make(&d, 1);
     let mut b = std::fs::read(gen_path(&d)).unwrap();
@@ -123,7 +123,7 @@ fn c21f_engine_gen_matrix() {
     assert_eq!(std::fs::read(gen_path(&d)).unwrap(), b, "octets conservés");
     assert_eq!(read_inc(&d, 0), Some(1));
 
-    // (4) ENGINE_GEN absent, tous les INCARNATION présents : refus par défaut, finalisation avec MIGRATE=1 sans baisse
+    // (4) ENGINE_GEN absent, all INCARNATION present: refusal by default, finalization with MIGRATE=1 without decrease
     let d = dir("m4");
     make(&d, 3);
     std::fs::remove_file(gen_path(&d)).unwrap();
@@ -138,7 +138,7 @@ fn c21f_engine_gen_matrix() {
     assert!(gen_valid(&d, 3));
     assert!(before.iter().zip(&after).all(|(b, a)| a > b), "incarnations jamais diminuées ni réinitialisées");
 
-    // (5) migration partielle multishard : ENGINE_GEN absent, un INCARNATION manquant
+    // (5) partial multishard migration: ENGINE_GEN absent, one INCARNATION missing
     let d = dir("m5");
     make(&d, 3);
     std::fs::remove_file(gen_path(&d)).unwrap();
@@ -149,8 +149,8 @@ fn c21f_engine_gen_matrix() {
     std::env::set_var(MIGRATE, "1");
     let r = start(&d, 3);
     std::env::remove_var(MIGRATE);
-    // le shard 1 a un état non vide sans token visible, éventuellement des tokens d'incarnation 1 : refus ou migration
-    // G3 (D1345/D1367) : MIGRATE=1 ne contourne plus le refus INCARNATION d'un shard historique : refus attendu, rien recréé.
+    // shard 1 has a non-empty state with no visible token, possibly incarnation-1 tokens: refusal or migration
+    // G3 (D1345/D1367): MIGRATE=1 no longer bypasses the INCARNATION refusal of a historical shard: refusal expected, nothing recreated.
     match r {
         Ok(s) => {
             s.shutdown();
@@ -165,7 +165,7 @@ fn c21f_engine_gen_matrix() {
         }
     }
 
-    // (6) ENGINE_GEN absent + un INCARNATION corrompu : refus même avec MIGRATE=1
+    // (6) ENGINE_GEN absent + one corrupted INCARNATION: refusal even with MIGRATE=1
     let d = dir("m6");
     make(&d, 3);
     std::fs::remove_file(gen_path(&d)).unwrap();
@@ -178,7 +178,7 @@ fn c21f_engine_gen_matrix() {
     assert_eq!(std::fs::read(inc_path(&d, 2)).unwrap(), b);
     assert!(!gen_path(&d).exists());
 
-    // (7) migration historique : aucun marqueur, état non vide
+    // (7) historical migration: no marker, non-empty state
     let d = dir("m7");
     make(&d, 1);
     std::fs::remove_file(gen_path(&d)).unwrap();
@@ -191,7 +191,7 @@ fn c21f_engine_gen_matrix() {
     if let Ok(s) = r {
         s.shutdown();
         assert!(gen_valid(&d, 1) && read_inc(&d, 0).is_some(), "ENGINE_GEN publié avec la migration");
-        // réutilisation du réglage : sans effet destructeur
+        // reusing the setting: no destructive effect
         std::env::set_var(MIGRATE, "1");
         std::fs::remove_file(inc_path(&d, 0)).unwrap();
         refused(start(&d, 1), "m7.reutilisation");
@@ -199,7 +199,7 @@ fn c21f_engine_gen_matrix() {
     }
 }
 
-/// Échec de synchronisation de publication (in-process) : pas de serveur, pas d'admission.
+/// Publication sync failure (in-process): no server, no admission.
 #[test]
 fn c21f_engine_gen_sync_failure_closes_before_admission() {
     std::env::remove_var(MIGRATE);
@@ -211,7 +211,7 @@ fn c21f_engine_gen_sync_failure_closes_before_admission() {
         let e = refused(r, &format!("sf.{point}"));
         assert!(e.contains("injected ENGINE_GEN fault"), "{e}");
         out(&format!("sf.{point}"), "(gen_file, inc)", (gen_path(&d).exists(), read_inc(&d, 0)));
-        // reprise : sans MIGRATE, INCARNATION valide + ENGINE_GEN absent => refus ; si le rename a eu lieu, ENGINE_GEN valide => ouverture
+        // resume: without MIGRATE, valid INCARNATION + ENGINE_GEN absent => refusal; if the rename took place, valid ENGINE_GEN => open
         let r2 = start(&d, 1);
         match (point, r2) {
             ("write" | "sync_file" | "rename", Ok(s)) => {
@@ -245,7 +245,7 @@ fn free_port() -> u16 {
     std::net::TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap().port()
 }
 
-/// Attend la sortie du processus ; faux si l'écoute est active (le processus est alors tué).
+/// Waits for the process to exit; false if it is listening (the process is then killed).
 fn exits_without_listening(mut ch: std::process::Child, port: u16) -> bool {
     let t = Instant::now();
     while t.elapsed() < Duration::from_secs(15) {
@@ -264,8 +264,8 @@ fn exits_without_listening(mut ch: std::process::Child, port: u16) -> bool {
     false
 }
 
-/// Crash pendant la publication d'ENGINE_GEN lors de la première initialisation : jamais d'écoute avant la fin,
-/// puis comportement conservateur et explicite.
+/// Crash during the publication of ENGINE_GEN at first initialization: never listening before the end,
+/// then conservative and explicit behavior.
 #[test]
 fn c21f_engine_gen_crash_during_first_init() {
     std::env::remove_var(MIGRATE);
@@ -278,7 +278,7 @@ fn c21f_engine_gen_crash_during_first_init() {
         let incs: Vec<_> = (0..2).map(|s| read_inc(&d, s)).collect();
         out(&format!("cr.{point}"), "(INCARNATION, ENGINE_GEN_valide)", (&incs, gen_valid(&d, 2)));
         assert!(incs.iter().all(|i| *i == Some(1)), "INCARNATION publiés avant ENGINE_GEN");
-        // reprise sans réglage
+        // resume without setting
         let plain = start(&d, 2);
         let reopened = plain.is_ok();
         out(&format!("cr.{point}"), "reprise_sans_MIGRATE", if reopened { "ouvert".into() } else { plain.as_ref().err().cloned().unwrap_or_default().chars().take(90).collect::<String>() });
@@ -289,7 +289,7 @@ fn c21f_engine_gen_crash_during_first_init() {
         } else {
             assert!(matches!(point, "write" | "sync_file" | "rename"), "{point}");
             assert!(!gen_valid(&d, 2));
-            // reprise manuelle explicite : succès, aucune incarnation diminuée
+            // explicit manual resume: success, no incarnation decreased
             let before: Vec<_> = (0..2).map(|s| read_inc(&d, s).unwrap()).collect();
             std::env::set_var(MIGRATE, "1");
             let r = start(&d, 2);
@@ -302,7 +302,7 @@ fn c21f_engine_gen_crash_during_first_init() {
     }
 }
 
-/// Crash pendant l'établissement des INCARNATION (première init multishard) : état partiel traité de façon conservatrice.
+/// Crash during the establishment of INCARNATIONs (first multishard init): partial state handled conservatively.
 #[test]
 fn c21f_crash_during_incarnation_publication_multishard() {
     std::env::remove_var(MIGRATE);
@@ -334,13 +334,13 @@ fn c21f_crash_during_incarnation_publication_multishard() {
     }
 }
 
-/// `recover_shard` public : état reconstruit non opérationnel (témoin incarnation 0 rejoué) ; transition explicite légitime.
+/// Public `recover_shard`: rebuilt state non-operational (incarnation-0 witness replayed); legitimate explicit transition.
 #[test]
 fn c21f_recover_shard_is_not_operational_until_incarnation_set() {
     let d = dir("rs");
     let (mut shard, mut wal) = solid_engine_storage::recover_shard(&d, 0, Arc::new(Config::default())).unwrap();
     assert_eq!(shard.incarnation(), 0);
-    // reconstruction pure et push autorisés
+    // pure reconstruction and pushes allowed
     shard.push(pr(7), now_ms()).unwrap();
     let log_before = shard.take_log();
     wal.append(&log_before).unwrap();
@@ -356,15 +356,15 @@ fn c21f_recover_shard_is_not_operational_until_incarnation_set() {
     out("rs", "claims_apres_refus", stats.claims);
     assert_eq!(stats.claims, 0);
     assert!(!d.join("INCARNATION").exists());
-    // transition explicite : réservation courante légitime
+    // explicit transition: legitimate current reservation
     shard.set_incarnation(1);
     let t = shard.claim(1, 60_000, now_ms()).unwrap().expect("claim après admission");
     assert_eq!(t.fencing_token >> 32, 1);
     shard.ack(Reservation { job_id: t.job_id, reservation_id: t.reservation_id, fencing_token: t.fencing_token }, now_ms()).unwrap();
 }
 
-/// generate_id multishard via TCP (chemin direct local ou distant selon le mode) : identifiants automatiques
-/// concurrents, jamais de doublon, tous distincts, PushBatch compris.
+/// multishard generate_id via TCP (local or remote direct path depending on the mode): concurrent
+/// automatic identifiers, never a duplicate, all distinct, PushBatch included.
 #[test]
 fn c21f_auto_ids_multishard_tcp() {
     let d = dir("automs");

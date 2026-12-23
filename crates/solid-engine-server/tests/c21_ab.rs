@@ -1,4 +1,4 @@
-//! C2.1 A/B : même source compilée dans deux arbres (LVC et c21). Sortie : `AB <phase> <clé>=<valeur>`.
+//! C2.1 A/B: same source compiled in two trees (LVC and c21). Output: `AB <phase> <key>=<value>`.
 //! Variables : AB_MODE=memory|balanced|strict, AB_SHARDS (4), AB_CLIENTS (8), AB_JOBS (100000).
 
 use solid_engine_core::config::{Config, Durability};
@@ -155,7 +155,7 @@ fn c21_ab() {
     println!("AB rss_end_kb={}", rss_kb());
     s.shutdown();
 
-    // Coût de redémarrage (mesuré séparément ; inclut INCARNATION côté c21) : petit état, médiane de 7 réouvertures.
+    // Restart cost (measured separately; includes INCARNATION on the c21 side): small state, median of 7 reopenings.
     if mode != Durability::Memory {
         let d2 = d.join("restart");
         std::fs::create_dir_all(&d2).unwrap();

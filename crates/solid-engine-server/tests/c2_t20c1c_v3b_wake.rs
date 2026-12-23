@@ -1,8 +1,8 @@
-//! C1c-V3-B2 : M5 — A refuse, B est inactif, B reçoit un `PressureWake`, snapshote, puis A progresse.
-//! Modes : canal (un thread par shard) et Mailbox (réacteur direct, Linux). Infrastructure de test (feature
-//! `snapshot-fault-injection`) : suppression du réveil, blocage d'un shard, suppression de l'eventfd de la Mailbox.
+//! C1c-V3-B2: M5 — A refuses, B is idle, B receives a `PressureWake`, snapshots, then A progresses.
+//! Modes: channel (one thread per shard) and Mailbox (direct reactor, Linux). Test infrastructure (feature
+//! `snapshot-fault-injection`): wake suppression, shard blocking, suppression of the Mailbox eventfd.
 //! `cargo test --release -p solid-engine-server --features snapshot-fault-injection --test c2_t20c1c_v3b_wake -- --nocapture --test-threads=1`
-//! Variables d'environnement globales : `--test-threads=1`.
+//! Global environment variables: `--test-threads=1`.
 use solid_engine_core::capacity::{push_cost, Diag};
 use solid_engine_core::config::{Config, Durability};
 use solid_engine_core::*;
@@ -63,7 +63,7 @@ impl Drop for Rig {
 }
 
 impl Rig {
-    /// B (shard 1) est rempli (30 jobs) puis laissé inactif ; la capacité globale ne laisse que ~10 Push de marge.
+    /// B (shard 1) is filled (30 jobs) then left idle; the global capacity leaves only ~10 Pushes of margin.
     fn boot(tag: &str, mode: Mode, mailbox_capacity: usize) -> Rig {
         for (k, v) in SET {
             std::env::set_var(k, v);
@@ -113,13 +113,13 @@ impl Rig {
         }
     }
 
-    /// Taille d'un Push de A dont le déficit est de 200 o, couvert par le seul `reclaimable` de B.
+    /// Size of a Push from A whose deficit is 200 B, covered by B's `reclaimable` alone.
     fn big(&self) -> usize {
         let d = self.diag();
         (d.limit - d.used + 200 - push_cost(0)) as usize
     }
 
-    /// Réessaie un gros Push de A jusqu'à son admission ; renvoie le délai écoulé.
+    /// Retries a large Push from A until it is admitted; returns the elapsed delay.
     fn admit_a(&self, big: usize, id0: u128, wait: Duration) -> Option<Duration> {
         let t = Instant::now();
         let mut id = id0;
@@ -167,7 +167,7 @@ fn nominal(mode: Mode) {
     assert_eq!(r.jobs(), 31, "30 jobs de B + l'unique Push de A : aucun job synthétique");
 }
 
-/// Contrôle négatif : le réveil n'est pas posté ; B dort avec `Wanted` et A n'est jamais admis.
+/// Negative control: the wake is not posted; B sleeps with `Wanted` and A is never admitted.
 fn negative(mode: Mode) {
     let r = Rig::boot(&format!("neg-{mode:?}"), mode, 64);
     r.e.capacity_controller().unwrap().set_wake_suppressed(true);
@@ -178,7 +178,7 @@ fn negative(mode: Mode) {
     let d = r.diag();
     println!("M5 {mode:?} : {} ; admis {t:?}", line("négatif", &d));
     assert!(t.is_none(), "sans réveil, le snapshot de B ne part pas");
-    // Fenêtre de 4 s, T1 = 200 ms, T2 = 2 s : au plus 3 cycles (0, 2, 4 s), chacun émis une fois puis renvoyé une fois.
+    // 4 s window, T1 = 200 ms, T2 = 2 s: at most 3 cycles (0, 2, 4 s), each emitted once then resent once.
     assert!((1..=3).contains(&d.pressure_foreign_requests), "cycles bornés : {}", d.pressure_foreign_requests);
     assert!(d.pressure_wake_resent <= d.pressure_foreign_requests, "au plus un renvoi par cycle");
     assert_eq!(d.pressure_wake_suppressed, d.pressure_foreign_requests + d.pressure_wake_resent, "émissions = cycles + renvois");
@@ -189,8 +189,8 @@ fn negative(mode: Mode) {
     assert_eq!(d.released_bytes, d0.released_bytes);
 }
 
-/// Vrai `Full` : B est bloqué, sa file (capacité 1) contient déjà une commande ; le réveil est refusé par la file elle-même.
-/// B doit malgré tout observer `Wanted` au tour de boucle et `flush` suivants, une fois débloqué.
+/// Real `Full`: B is blocked, its queue (capacity 1) already holds a command; the wake is refused by the queue itself.
+/// B must nevertheless observe `Wanted` on the next loop iteration and `flush`, once unblocked.
 fn real_full(mode: Mode) {
     let r = Rig::boot(&format!("full-{mode:?}"), mode, 1);
     let gate = r.e.stall_shard(1);
@@ -217,7 +217,7 @@ fn real_full(mode: Mode) {
     safe(&d);
 }
 
-/// 100 refus pendant que le premier cycle reste `Wanted` (B bloqué) : un seul cycle, une seule émission.
+/// 100 refusals while the first cycle stays `Wanted` (B blocked): a single cycle, a single emission.
 fn burst(mode: Mode) {
     let r = Rig::boot(&format!("burst-{mode:?}"), mode, 64);
     let gate = r.e.stall_shard(1);
@@ -285,8 +285,8 @@ fn m5_mailbox_burst_100_refusals_one_cycle() {
     burst(Mode::Mailbox);
 }
 
-/// Mailbox : le réveil passe par l'eventfd. Sans eventfd (commande déposée, réacteur non notifié) le shard B ne réagit qu'au
-/// sondage du réacteur (≤ 100 ms) ; avec, la réaction est immédiate. Distribution mesurée, pas un contrôle binaire.
+/// Mailbox: the wake goes through the eventfd. Without the eventfd (command deposited, reactor not notified) shard B only reacts to the
+/// reactor's polling (≤ 100 ms); with it, the reaction is immediate. Measured distribution, not a binary check.
 #[cfg(target_os = "linux")]
 #[test]
 fn m5_mailbox_wake_fd_is_what_wakes_the_reactor() {

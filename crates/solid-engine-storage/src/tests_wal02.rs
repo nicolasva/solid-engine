@@ -1,6 +1,6 @@
-//! AN-C-WAL-02 : publication des segments WAL (création exclusive du temporaire, `hard_link` sans écrasement).
-//! `W2_REPS=<n>` répète chaque scénario n fois (défaut 1). Les scénarios « abort » relancent ce binaire de test
-//! (`current_exe`) avec une frontière de crash : un arrêt par SIGABRT prouve que la frontière a été atteinte.
+//! AN-C-WAL-02: publication of WAL segments (exclusive creation of the temporary file, `hard_link` without overwrite).
+//! `W2_REPS=<n>` repeats each scenario n times (default 1). The "abort" scenarios relaunch this test binary
+//! (`current_exe`) with a crash boundary: a SIGABRT shutdown proves the boundary was reached.
 use super::*;
 use solid_engine_core::*;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -37,7 +37,7 @@ fn req(id: u128) -> PushRequest {
     PushRequest { job_id: id, channel_id: 1, priority: 0, max_attempts: 0, delay_ms: 0, partition_key: vec![], payload: id.to_le_bytes().to_vec() }
 }
 
-/// Trois jobs durables dans le premier segment ; renvoie la première séquence du segment suivant.
+/// Three durable jobs in the first segment; returns the first sequence of the next segment.
 fn seed(dir: &Path) -> u64 {
     let (mut shard, mut wal) = recover_shard(dir, 0, cfg()).unwrap();
     for id in 1..=3u128 {
@@ -81,7 +81,7 @@ fn state(dir: &Path, first: u64) -> St {
     }
 }
 
-/// État disque attendu après une interruption (erreur injectée ou abort) à la frontière `n`.
+/// Expected disk state after an interruption (injected error or abort) at boundary `n`.
 #[cfg(feature = "snapshot-fault-injection")]
 fn check_state(dir: &Path, first: u64, n: u8, ctx: &str) {
     let s = state(dir, first);
@@ -103,7 +103,7 @@ fn check_state(dir: &Path, first: u64, n: u8, ctx: &str) {
     }
 }
 
-/// La récupération réussit, conserve les 3 jobs durables et les fichiers temporaires, accepte une écriture, rejoue exact.
+/// Recovery succeeds, keeps the 3 durable jobs and the temporary files, accepts a write, replays exactly.
 fn assert_recovers(dir: &Path, first: u64, ctx: &str) {
     let before = state(dir, first);
     assert_eq!(ready_after_recovery(dir), 3, "{ctx}: jobs durables");
@@ -201,7 +201,7 @@ fn wal02_unproven_temps_are_kept_and_creation_refused() {
 
 #[test]
 fn wal02_temp_with_definitive_segment_or_second_link_or_symlink_is_kept() {
-    // (a) segment définitif existant + temporaire préfixe : ambiguïté
+    // (a) existing final segment + prefix temporary file: ambiguity
     let t = Tmp::new("amb");
     let first = seed(&t.0);
     fs::write(t.0.join(segment_init_name(first)), b"SEW").unwrap();
@@ -209,7 +209,7 @@ fn wal02_temp_with_definitive_segment_or_second_link_or_symlink_is_kept() {
     assert!(create_segment(&t.0, first, None).is_err());
     assert_eq!(fs::read(t.0.join(segment_init_name(first))).unwrap(), b"SEW");
     assert_eq!(fs::read(t.0.join(segment_name(first))).unwrap(), SEGMENT_MAGIC);
-    // (b) alias physique étranger (nlink = 2) sans segment définitif
+    // (b) foreign physical alias (nlink = 2) without a final segment
     let t = Tmp::new("alias");
     let first = seed(&t.0);
     let tmp = t.0.join(segment_init_name(first));
@@ -242,7 +242,7 @@ fn wal02_twin_of_published_segment_is_conserved_by_recovery() {
     assert_recovers(&t.0, first, "jumeau");
     assert!(tmp.exists(), "jumeau conservé (nettoyage non démontrable en récupération)");
     assert_eq!(ident_of(&fs::metadata(&fin).unwrap()), before);
-    // les crédits ne comptent que le nom définitif
+    // credits count only the final name
     let (_s, wal) = recover_shard(&t.0, 0, cfg()).unwrap();
     assert_eq!(wal.segment_facts().unwrap().len(), 2);
 }

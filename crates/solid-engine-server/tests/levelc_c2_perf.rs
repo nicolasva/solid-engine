@@ -1,9 +1,9 @@
-//! Étude de performance C-2 (AD-4 maintenu) — mesures seulement, aucune optimisation. Exécution explicite :
+//! C-2 performance study (AD-4 maintained) — measurements only, no optimization. Explicit run:
 //! `cargo test --release -p solid-engine-server --features levelc-fault --test levelc_c2_perf -- --ignored --nocapture --test-threads=1`
-//! Variables : C2P_MODE (balanced|strict), C2P_REPS, C2P_SECS, C2P_JOBS, C2P_ONLY (sous-chaîne du nom de configuration), C2P_TAG.
-//! Cycle mesuré : Claim (ClaimNext ou ClaimBatch N) puis AckBatch des jobs reçus. Clients synchrones (profondeur 1) ou
-//! pipelinés (profondeur D : D requêtes Claim en vol par connexion, puis leurs Ack). Durée bornée par configuration.
-//! Syncs : événements `SyncRet { performed: true, ok: true }` du hook levelc (instrumentation identique d'une version à l'autre).
+//! Variables: C2P_MODE (balanced|strict), C2P_REPS, C2P_SECS, C2P_JOBS, C2P_ONLY (substring of the configuration name), C2P_TAG.
+//! Measured cycle: Claim (ClaimNext or ClaimBatch N) then AckBatch of the received jobs. Synchronous clients (depth 1) or
+//! pipelined (depth D: D Claim requests in flight per connection, then their Acks). Duration bounded per configuration.
+//! Syncs: `SyncRet { performed: true, ok: true }` events of the levelc hook (instrumentation identical across versions).
 use solid_engine_core::config::{Config, Durability};
 use solid_engine_core::*;
 use solid_engine_protocol::{read_frame, write_frame, Request, Response};
@@ -68,7 +68,7 @@ fn run_one(mode: Durability, c: &Cfg, jobs: usize, secs: u64, tag: &str) -> Stri
     let server = Server::start(cfg).unwrap();
     let addr = server.tcp_addr().unwrap();
     let mut s = TcpStream::connect(addr).unwrap();
-    // Préremplissage pipeliné (hors mesure).
+    // Pipelined prefill (outside measurement).
     let mut sent = 0usize;
     while sent < jobs {
         let n = (jobs - sent).min(2000);
@@ -127,7 +127,7 @@ fn run_one(mode: Durability, c: &Cfg, jobs: usize, secs: u64, tag: &str) -> Stri
             })
         })
         .collect();
-    // Fin de mesure : durée écoulée ou épuisement des jobs (tous les clients terminés) ; le débit se rapporte au temps réel.
+    // End of measurement: elapsed time or job exhaustion (all clients finished); throughput is relative to real time.
     while !hs.iter().all(|h| h.is_finished()) && t0.elapsed() < Duration::from_secs(secs) {
         std::thread::sleep(Duration::from_millis(5));
     }

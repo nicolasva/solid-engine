@@ -1,5 +1,5 @@
-//! C2-T20-C1P : `Wal::rotations()` (getter additif) : les compteurs correspondent aux segments réellement créés,
-//! par origine (append / snapshot_finish), et ne bougent pas sur une erreur d'append.
+//! C2-T20-C1P: `Wal::rotations()` (additive getter): the counters match the segments actually created,
+//! by origin (append / snapshot_finish), and do not move on an append error.
 //! `cargo test --release -p solid-engine-server --test c2_t20c1p_wal_rotations -- --nocapture --test-threads=1`
 use solid_engine_core::config::Config;
 use solid_engine_core::*;
@@ -44,7 +44,7 @@ fn rotations_match_created_segments_by_origin() {
     assert_eq!(wal.rotations().append, created_total);
     assert_eq!(wal.rotations().snapshot, 0);
 
-    // Une erreur d'append (injectée avant toute écriture) ne modifie pas les compteurs.
+    // An append error (injected before any write) does not change the counters.
     sh.push(PushRequest { job_id: 100, channel_id: 1, priority: 0, max_attempts: 0, delay_ms: 0, partition_key: vec![], payload: vec![1; 32] }, 1_000_000).unwrap();
     let recs = sh.take_log();
     let before = (wal.rotations(), wal_names(&dir));
@@ -54,9 +54,9 @@ fn rotations_match_created_segments_by_origin() {
     assert_eq!((wal.rotations(), wal_names(&dir)), before);
     wal.append(&recs).unwrap();
 
-    // snapshot_finish : compté dans `snapshot`, jamais dans `append`.
+    // snapshot_finish: counted in `snapshot`, never in `append`.
     wal.sync().unwrap();
-    wal.set_rotation(0, 0); // historique : rotation à chaque snapshot finalisé
+    wal.set_rotation(0, 0); // historical: rotation on every finalized snapshot
     let state = sh.encode_snapshot();
     let job = wal.snapshot_begin(wal.last_seq()).unwrap().unwrap();
     let seq = job.seq;

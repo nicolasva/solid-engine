@@ -1,9 +1,9 @@
-//! Niveau C — C-2.2 : durabilité des Claims en Balanced (AD-4). Feature `levelc-fault` requise ; tests séquentiels.
-//! Oracles : réponses TCP reçues par le client, octets du WAL relus par un analyseur propre à ce fichier, journal
-//! d'appels/retours de write et de sync du hook (dépendant du moteur compilé : recoupé avec WAL et réponses client).
-//! Correspondance réservation ↔ sync : identité (job, reservation_id, fencing) lue dans le record Claim du WAL, séquence de
-//! ce record, puis SyncRet réussi et réellement exécuté avec `upto >= séquence`, journalisé APRÈS la libération du sync
-//! retenu et AVANT la réception de la réponse par le client. Aucun compteur global seul.
+//! Level C — C-2.2: durability of Claims in Balanced (AD-4). `levelc-fault` feature required; sequential tests.
+//! Oracles: TCP responses received by the client, WAL bytes re-read by an analyzer specific to this file, log
+//! of the hook's write and sync calls/returns (depends on the compiled engine: cross-checked with WAL and client responses).
+//! Reservation ↔ sync matching: identity (job, reservation_id, fencing) read from the WAL's Claim record, sequence of
+//! that record, then a successful, actually executed SyncRet with `upto >= sequence`, logged AFTER the release of the held
+//! sync and BEFORE the client receives the response. No global counter alone.
 use solid_engine_core::config::{Config, Durability};
 use solid_engine_core::*;
 use solid_engine_protocol::{read_frame, write_frame, Request, Response};
@@ -74,7 +74,7 @@ struct ClaimRec {
     reservation: u64,
     fencing: u64,
 }
-/// Analyseur indépendant : records Claim (type 2) du WAL concaténé.
+/// Independent analyzer: Claim records (type 2) of the concatenated WAL.
 fn claim_records(b: &[u8]) -> Vec<ClaimRec> {
     let (mut o, mut out) = (8usize.min(b.len()), vec![]);
     while b.len() - o >= 4 {
@@ -110,8 +110,8 @@ fn evid(name: &str, bytes: &[u8]) {
     }
 }
 
-/// Oracle de couverture : un sync réussi, réellement exécuté, d'étendue `>= seq`, journalisé strictement entre la
-/// libération du sync retenu et la réception de la réponse.
+/// Coverage oracle: a successful, actually executed sync, with extent `>= seq`, logged strictly between the
+/// release of the held sync and the receipt of the response.
 fn covers(evs: &[levelc::Event], seq: u64, release_tick: u64, receipt_tick: u64) -> bool {
     evs.iter().any(|e| e.tick > release_tick && e.tick < receipt_tick && matches!(e.ev, Ev::SyncRet { upto, performed: true, ok: true } if upto >= seq))
 }
@@ -131,7 +131,7 @@ fn claimed(resp: &Response) -> Vec<ClaimedJob> {
     }
 }
 
-/// W-C22-HELD : sync retenu → aucune réservation reçue ; libération → réponse, identités et couverture exactes.
+/// W-C22-HELD: held sync → no reservation received; release → response, exact identities and coverage.
 fn held_case(mode: Durability, kind: CK) {
     let name = format!("held_{kind:?}_{mode:?}");
     let d = dir(&name);
@@ -153,7 +153,7 @@ fn held_case(mode: Durability, kind: CK) {
         CK::Batch => send(&mut s, 50, &Request::ClaimBatch { channel_id: 1, lease_ms: 60_000, max: 4, wait_ms: 0 }),
         CK::Dispatch => send(&mut s, 60, &push_req(1)),
     }
-    // Avant libération : seules les réponses Push (Balanced, historique) sont admises ; aucune réservation.
+    // Before release: only Push responses (Balanced, historical) are allowed; no reservation.
     let mut early = vec![];
     let end = Instant::now() + Duration::from_millis(900);
     while Instant::now() < end {
@@ -206,13 +206,13 @@ fn c22_held() {
             held_case(mode, k);
         }
     }
-    // Memory : comportement inchangé (aucun WAL, réponse immédiate).
+    // Memory: unchanged behavior (no WAL, immediate response).
     for k in [CK::Next, CK::Batch] {
         held_case(Durability::Memory, k);
     }
 }
 
-/// Push Balanced : garantie historique conservée, la réponse n'attend pas le sync.
+/// Balanced Push: historical guarantee kept, the response does not wait for the sync.
 #[test]
 fn c22_push_balanced_not_delayed() {
     let d = dir("push");
@@ -230,7 +230,7 @@ fn c22_push_balanced_not_delayed() {
     let _ = std::fs::remove_dir_all(&d);
 }
 
-/// Group commit : N claims concurrents sur un shard, un sync retenu puis libéré couvre tout avec peu de syncs.
+/// Group commit: N concurrent claims on a shard, a held then released sync covers everything with few syncs.
 #[test]
 fn c22_group_commit() {
     let (n, mode) = (16u128, Durability::Balanced);
@@ -279,7 +279,7 @@ fn c22_group_commit() {
     let _ = std::fs::remove_dir_all(&d);
 }
 
-/// Fautes pendant le Claim Balanced : jamais de réservation reçue.
+/// Faults during a Balanced Claim: never a reservation received.
 #[test]
 fn c22_faults() {
     let cases = [
@@ -316,18 +316,18 @@ fn c22_faults() {
     }
 }
 
-/// Contrôles négatifs : l'oracle de couverture rejette une autorisation anticipée (journaux synthétiques).
+/// Negative controls: the coverage oracle rejects an early authorization (synthetic logs).
 #[test]
 fn c22_oracle_negative_controls() {
     let ev = |tick, e| levelc::Event { tick, shard: 0, ev: e };
     let sync_ok = |upto| Ev::SyncRet { upto, performed: true, ok: true };
-    // Sync après la réception de la réponse : autorisation anticipée.
+    // Sync after the response was received: early authorization.
     assert!(!covers(&[ev(12, sync_ok(5))], 5, 10, 11));
-    // Sync antérieur à la libération (ancien sync, pas celui qui couvre).
+    // Sync prior to the release (old sync, not the covering one).
     assert!(!covers(&[ev(9, sync_ok(5))], 5, 10, 20));
-    // Couverture insuffisante (upto < séquence du claim).
+    // Insufficient coverage (upto < claim sequence).
     assert!(!covers(&[ev(15, sync_ok(4))], 5, 10, 20));
-    // Sync échoué ou non exécuté.
+    // Failed or unexecuted sync.
     assert!(!covers(&[ev(15, Ev::SyncRet { upto: 9, performed: true, ok: false })], 5, 10, 20));
     assert!(!covers(&[ev(15, Ev::SyncRet { upto: 9, performed: false, ok: true })], 5, 10, 20));
     // Cas conforme.
@@ -335,8 +335,8 @@ fn c22_oracle_negative_controls() {
     println!("RESULT c22_oracle_negative_controls 5 rejets, 1 acceptation conforme=true");
 }
 
-/// Mesure C-2.2 (exécutée explicitement : `-- --ignored c22_perf`). Mêmes paramètres avant/après la correction.
-/// Cycle Claim+Ack, Balanced, 1 shard, `C22_CLIENTS` clients, `C22_JOBS` jobs préchargés.
+/// C-2.2 measurement (run explicitly: `-- --ignored c22_perf`). Same parameters before/after the fix.
+/// Claim+Ack cycle, Balanced, 1 shard, `C22_CLIENTS` clients, `C22_JOBS` preloaded jobs.
 #[test]
 #[ignore]
 fn c22_perf() {
@@ -392,8 +392,8 @@ fn c22_perf() {
     let _ = std::fs::remove_dir_all(&d);
 }
 
-/// C-2.3 : caractérisation seule (aucun correctif). Panique injectée dans le writer au n-ième append.
-/// Observe, pour chaque requête, réponse / silence après 12 s (≫ 1,5 s de C-1b), et les admissions ultérieures.
+/// C-2.3: characterization only (no fix). Panic injected in the writer at the n-th append.
+/// Observes, for each request, response / silence after 12 s (≫ 1.5 s of C-1b), and subsequent admissions.
 #[test]
 #[ignore]
 fn c23_writer_death() {

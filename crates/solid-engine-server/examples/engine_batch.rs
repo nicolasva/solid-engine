@@ -1,5 +1,5 @@
-//! Coût du moteur sans réseau, en lots : push_many -> try_claim_many / claim_dispatch -> ack_many (mode memory).
-//! Usage : engine_batch [shards] [lot] [jobs]
+//! Engine cost without network, in batches: push_many -> try_claim_many / claim_dispatch -> ack_many (mode memory).
+//! Usage: engine_batch [shards] [batch] [jobs]
 use solid_engine_core::config::Config;
 use solid_engine_core::*;
 use solid_engine_server::Engine;

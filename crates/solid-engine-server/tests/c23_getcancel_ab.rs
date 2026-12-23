@@ -1,5 +1,5 @@
-//! C2.3 D9 : coût de GetJob et Cancel (appels moteur en processus, 1 appelant, mode memory) pour 1, 2, 4, 8 shards.
-//! Même source pour e5f5ad5 (first_found séquentiel) et le HEAD C2.3 (recherche exhaustive parallèle).
+//! C2.3 D9: cost of GetJob and Cancel (in-process engine calls, 1 caller, memory mode) for 1, 2, 4, 8 shards.
+//! Same source for e5f5ad5 (sequential first_found) and the C2.3 HEAD (parallel exhaustive search).
 use solid_engine_core::config::{Config, Durability};
 use solid_engine_core::*;
 use solid_engine_server::Server;

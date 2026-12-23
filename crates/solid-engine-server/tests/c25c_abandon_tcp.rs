@@ -1,6 +1,6 @@
-//! C2.5-c4 / D495 : abandon de réponses par un client qui ferme sans lire (classique, réacteur, direct selon l'environnement).
-//! Oracle des effets : une seconde connexion lit chaque job. Les compteurs d'abandon sont rapportés ; leur valeur dépend de la
-//! synchronisation noyau (non déterministe) et n'est donc PAS assertée : seule l'absence de perte d'effet métier l'est.
+//! C2.5-c4 / D495 : abandoning responses by a client that closes without reading (classic, reactor, direct depending on the environment).
+//! Effects oracle: a second connection reads each job. The abandon counters are reported; their value depends on kernel
+//! synchronization (non-deterministic) and is therefore NOT asserted: only the absence of business-effect loss is.
 //! `cargo test --release -p solid-engine-server --test c25c_abandon_tcp -- --nocapture`
 use solid_engine_core::config::Config;
 use solid_engine_core::*;
@@ -25,8 +25,8 @@ fn c25c_client_closing_without_reading_keeps_effects() {
     let addr = server.tcp_addr().unwrap().to_string();
     const N: u128 = 3000;
     let mut s = TcpStream::connect(&addr).unwrap();
-    // Les 100 premières réponses sont lues : ces jobs sont admis et exécutés (oracle). Le reste est envoyé sans lecture puis la
-    // connexion est fermée : l'admission de ce reste est inconnue (le noyau peut jeter des octets non lus), donc seulement rapportée.
+    // The first 100 responses are read: these jobs are admitted and executed (oracle). The rest is sent without reading, then the
+    // connection is closed: the admission of the rest is unknown (the kernel may discard unread bytes), so it is only reported.
     const READ: u128 = 100;
     let mut sent = 0u128;
     for i in 0..N {

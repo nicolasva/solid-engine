@@ -7,7 +7,7 @@ use std::cmp::Reverse;
 use std::collections::{BTreeMap, BinaryHeap, HashMap, VecDeque};
 use std::sync::Arc;
 
-/// Marqueur du format de snapshot V3 (Exact) : octet de poids fort 0xFF, jamais produit par le format historique (next_reservation <= 2^48).
+/// Marker of the V3 (Exact) snapshot format: most significant byte 0xFF, never produced by the historical format (next_reservation <= 2^48).
 pub const SNAPSHOT_V3_SENTINEL: u64 = 0xFF00_0000_0000_0003;
 
 const STATES: usize = 6;
@@ -16,7 +16,7 @@ use crate::incarnation::{next_fence, RESERVATION_MASK};
 
 pub const AUTO_ID_ATTEMPTS: usize = 16;
 
-/// Issue interne d'un push à identifiant automatique ; `Collision` prouve l'absence totale d'effet.
+/// Internal outcome of a push with an automatic identifier; `Collision` proves the total absence of effect.
 pub enum AutoPush {
     Done(PushOutcome),
     Collision(PushRequest),
@@ -34,21 +34,21 @@ struct Job {
     lease_deadline: u64,
     scheduled_at: u64,
     created_at: u64,
-    /// C2.3 (M1) : jeton de naissance local (>= 1), immuable pendant la vie du job, non persisté.
+    /// C2.3 (M1): local birth token (>= 1), immutable during the job's life, not persisted.
     birth: u64,
-    /// Invalide les entrées périmées des files et des heaps (suppression paresseuse).
+    /// Invalidates stale entries of the queues and heaps (lazy deletion).
     seq: u64,
-    /// Longueur d'origine, conservée après la libération du payload d'un job terminal.
+    /// Original length, kept after the payload of a terminal job is released.
     payload_len: u32,
     payload: Vec<u8>,
 }
 
-/// Trace d'un job terminal (dédoublonnage, `get`, fencing) : sans payload, bail ni réservation.
+/// Trace of a terminal job (deduplication, `get`, fencing): no payload, lease or reservation.
 #[derive(Clone, Copy)]
 pub(crate) struct Done {
     pub(crate) fencing_token: u64,
     pub(crate) purge_at: u64,
-    /// `created_at` et `scheduled_at` stockés comme écart (ms) en dessous de `purge_at` ; `WIDE` renvoie à `Shard::wide`.
+    /// `created_at` and `scheduled_at` stored as an offset (ms) below `purge_at`; `WIDE` refers to `Shard::wide`.
     pub(crate) created_off: u32,
     pub(crate) scheduled_off: u32,
     pub(crate) attempts: u32,
@@ -88,7 +88,7 @@ impl Done {
     };
 }
 
-/// Clé alignée sur 8 octets : un `u128` impose 16 et gonfle l'emplacement de la table `done` (56 o au lieu de 64).
+/// Key aligned on 8 bytes: a `u128` forces 16 and bloats the `done` table slot (56 B instead of 64).
 #[derive(Clone, Copy, PartialEq, Eq, Hash)]
 #[cfg_attr(feature = "slot64", repr(align(16)))]
 pub(crate) struct Id(pub(crate) [u64; 2]);
@@ -107,7 +107,7 @@ fn offset_below(purge_at: u64, t: u64) -> Option<u32> {
 }
 
 impl Done {
-    /// Renvoie aussi les horodatages exacts quand l'un des deux ne tient pas dans un écart u32 (rare : > 49 jours ou après `purge_at`).
+    /// Also returns the exact timestamps when either does not fit in a u32 offset (rare: > 49 days or after `purge_at`).
     fn from_job(j: &Job, purge_at: u64) -> (Self, Option<(u64, u64)>) {
         let offs = offset_below(purge_at, j.created_at).zip(offset_below(purge_at, j.scheduled_at));
         let (created_off, scheduled_off) = offs.unwrap_or((WIDE, WIDE));
@@ -157,61 +157,61 @@ const LEASES_COMPACT_MIN: usize = 4096;
 
 type Deadline = Reverse<(u64, u128, u64)>;
 
-/// État exclusif d'un shard. Un seul thread le modifie : aucun verrou interne.
-/// Toutes les méthodes reçoivent `now` (ms UTC) pour rester déterministes.
+/// Exclusive state of a shard. A single thread modifies it: no internal lock.
+/// All methods receive `now` (ms UTC) to stay deterministic.
 pub struct Shard {
     id: u16,
     cfg: Arc<Config>,
     jobs: HashMap<u128, Job>,
     done: DoneTable,
     last_tick: u64,
-    /// F-R2 : plus grande échéance `purge_at` d'une trace terminale purgée PAR CE PROCESSUS (la purge n'est pas journalisée). Un Push créé après
-    /// une purge doit porter `created_at >= purge_hw`, sinon le rejeu (qui garde la trace jusqu'à ce Push) le refuserait. Mémoire locale au
-    /// propriétaire du shard, jamais persistée : un processus neuf n'a purgé aucune trace, donc la valeur initiale 0 est exacte.
+    /// F-R2: greatest `purge_at` deadline of a terminal trace purged BY THIS PROCESS (the purge is not journaled). A Push created after
+    /// a purge must carry `created_at >= purge_hw`, otherwise replay (which keeps the trace until that Push) would refuse it. Local memory of the
+    /// shard owner, never persisted: a fresh process has purged no trace, so the initial value 0 is exact.
     purge_hw: u64,
     shrink_pending: bool,
     shrink_finished: bool,
-    /// Horodatages exacts des rares jobs terminés dont l'écart à `purge_at` ne tient pas dans un u32.
+    /// Exact timestamps of the rare finished jobs whose offset from `purge_at` does not fit in a u32.
     wide: HashMap<Id, (u64, u64)>,
     queues: HashMap<ChannelRef, Queue>,
     counts: HashMap<ChannelRef, [u64; STATES]>,
     scheduled: BinaryHeap<Deadline>,
     leases: BinaryHeap<Deadline>,
-    /// Identifiants des jobs terminaux par tranche d'échéance (`purge_at >> RETENTION_SLOT_SHIFT`), dans l'ordre d'insertion.
+    /// Identifiers of terminal jobs per deadline slice (`purge_at >> RETENTION_SLOT_SHIFT`), in insertion order.
     retention: BTreeMap<u64, VecDeque<u128>>,
     retention_len: usize,
-    /// Taille du tas de leases au-delà de laquelle on le compacte (les ACK laissent des entrées périmées).
+    /// Size of the lease heap beyond which it is compacted (ACKs leave stale entries).
     leases_compact_at: usize,
     next_seq: u64,
-    /// Prochain jeton de naissance (u64, jamais enroulé : épuisement = refus des créations).
+    /// Next birth token (u64, never wrapped: exhaustion = creations refused).
     next_birth: u64,
     next_reservation: u64,
-    /// AD-5 : incarnation du shard (0 = historique/tests ; le moteur n'ouvre un shard qu'avec une incarnation >= 1).
+    /// AD-5: shard incarnation (0 = historical/tests; the engine only opens a shard with an incarnation >= 1).
     incarnation: u32,
-    /// C2.1 : faux pour un shard issu de `recover_shard` (état reconstruit, sans incarnation établie) : les opérations
-    /// worker sont refusées avant tout effet jusqu'à `set_incarnation`.
+    /// C2.1: false for a shard coming from `recover_shard` (reconstructed state, no established incarnation): worker
+    /// operations are refused before any effect until `set_incarnation`.
     recovered_only: bool,
-    /// G3-b2-R1 : vrai pour un shard configuré Balanced ou Strict tant qu'aucune incarnation n'est établie : les admissions
-    /// (push) sont refusées. Distinct de `recovered_only` pour ne pas changer le comportement des shards « état reconstruit ».
+    /// G3-b2-R1: true for a shard configured Balanced or Strict as long as no incarnation is established: admissions
+    /// (push) are refused. Distinct from `recovered_only` so as not to change the behavior of "reconstructed state" shards.
     durable_unestablished: bool,
-    /// G3-b2-R1 : identité de cet objet (jamais 0) et contexte de récupération (autorité, répertoire canonique) auquel il est lié.
+    /// G3-b2-R1: identity of this object (never 0) and recovery context (authority, canonical directory) to which it is bound.
     instance: u64,
     recovery_ctx: Option<Box<(u64, std::path::PathBuf)>>,
-    /// Vrai dès qu'un jeton de fencing a été émis : l'incarnation ne peut plus être établie (G3-a2).
+    /// True as soon as a fencing token has been issued: the incarnation can no longer be established (G3-a2).
     fence_issued: bool,
     rng: u64,
     counters: Stats,
     became_ready: bool,
     logging: bool,
     log: Vec<Record>,
-    /// C1 expérimental : contrôleur de capacité Push-only (None = comportement inchangé) et Push admis du lot en cours.
+    /// C1 experimental: Push-only capacity controller (None = behavior unchanged) and Pushes admitted in the current batch.
     capacity: Option<Arc<crate::capacity::CapacityController>>,
     pressure: Option<Arc<crate::capacity::ShardPressure>>,
     tickets: Tickets,
 }
 
-/// Push admis du lot en cours, pas encore transférés à un `Credit`. S'ils sont détruits avant `take_credit`, la marge
-/// de rotation abandonnée est enregistrée comme gelée (diagnostic seulement : ni `used` ni aucune restitution).
+/// Pushes admitted in the current batch, not yet transferred to a `Credit`. If they are dropped before `take_credit`, the abandoned
+/// rotation margin is recorded as frozen (diagnostic only: neither `used` nor any return).
 struct Tickets {
     n: u64,
     bytes: u64,
@@ -234,7 +234,7 @@ enum Popped {
     OverBudget,
 }
 
-/// Identités d'objets `Shard` : compteur de processus incrémenté à la construction (jamais sur le chemin des commandes).
+/// Identities of `Shard` objects: process counter incremented at construction (never on the command path).
 static NEXT_SHARD_INSTANCE: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
 
 impl Shard {
@@ -289,7 +289,7 @@ impl Shard {
         self.recovery_ctx.as_deref().map(|(a, p)| (*a, p.as_path()))
     }
 
-    /// Liaison unique au contexte de récupération (voir `incarnation::file::bind_recovery`).
+    /// Single binding to the recovery context (see `incarnation::file::bind_recovery`).
     pub(crate) fn bind_recovery_context(&mut self, authority: u64, canon: std::path::PathBuf) -> std::result::Result<(), crate::incarnation::file::EstablishError> {
         if self.recovery_ctx.is_some() {
             return Err(crate::incarnation::file::EstablishError::Corrupt(format!("shard {}: contexte de récupération déjà lié", self.id)));
@@ -298,8 +298,8 @@ impl Shard {
         Ok(())
     }
 
-    /// AD-5 (G3-a2) : établit l'incarnation en consommant un `IncarnationGrant` lié à ce shard. Transition unique 0 → n :
-    /// refusée si le shard a déjà une incarnation ou si un jeton de fencing a déjà été émis (admissions ouvertes).
+    /// AD-5 (G3-a2): establishes the incarnation by consuming an `IncarnationGrant` bound to this shard. Single 0 → n transition:
+    /// refused if the shard already has an incarnation or if a fencing token has already been issued (admissions open).
     pub fn establish_incarnation(&mut self, grant: crate::incarnation::IncarnationGrant) -> std::result::Result<(), crate::incarnation::GrantError> {
         use crate::incarnation::GrantError;
         if grant.shard() != self.id {
@@ -308,8 +308,8 @@ impl Shard {
         if grant.incarnation() == 0 {
             return Err(GrantError::Zero);
         }
-        // G3-b2-R1 : un grant durable n'est accepté que par l'objet Shard dont l'état a été observé et que par l'autorité
-        // à laquelle il a été lié ; le grant de test (instance 0) n'existe que sous `test`/`test-support`.
+        // G3-b2-R1: a durable grant is only accepted by the Shard object whose state was observed and by the authority
+        // to which it was bound; the test grant (instance 0) only exists under `test`/`test-support`.
         if grant.is_durable() && !(cfg!(any(test, feature = "test-support")) && grant.instance() == 0) {
             if grant.instance() != self.instance {
                 return Err(GrantError::ForeignShardInstance);
@@ -336,7 +336,7 @@ impl Shard {
         Ok(())
     }
 
-    /// Historique (tests uniquement, feature `test-support` absente des builds ordinaires) : fixe l'incarnation sans jeton.
+    /// Historical (tests only, `test-support` feature absent from ordinary builds): sets the incarnation without a token.
     #[cfg(any(test, feature = "test-support"))]
     pub fn set_incarnation(&mut self, inc: u32) {
         assert!(inc >= 1, "incarnation 0 réservée aux tokens historiques");
@@ -345,7 +345,7 @@ impl Shard {
         self.durable_unestablished = false;
     }
 
-    /// C2.1 : marque le shard comme simple état reconstruit (non opérationnel) tant qu'aucune incarnation n'est fixée.
+    /// C2.1: marks the shard as a mere reconstructed state (non-operational) as long as no incarnation is set.
     pub fn mark_recovered_only(&mut self) {
         self.recovered_only = self.incarnation == 0;
     }
@@ -357,9 +357,9 @@ impl Shard {
         self.require_established()
     }
 
-    /// G3-b2-R1 : refuse toute commande métier externe (push, claim, ack, nack, extend, cancel) sur un shard durable dont
-    /// l'incarnation n'est pas établie. Ne couvre pas les opérations internes de récupération (`apply`, `finish_recovery`, `tick`),
-    /// qui n'émettent ni jeton de fencing ni admission nouvelle.
+    /// G3-b2-R1: refuses any external business command (push, claim, ack, nack, extend, cancel) on a durable shard whose
+    /// incarnation is not established. Does not cover internal recovery operations (`apply`, `finish_recovery`, `tick`),
+    /// which issue neither a fencing token nor a new admission.
     fn require_established(&self) -> Result<()> {
         if self.durable_unestablished {
             return Err(EngineError::not_executed(ErrorCode::Internal, "shard_not_established"));
@@ -371,31 +371,31 @@ impl Shard {
         self.incarnation
     }
 
-    /// Memory : base aléatoire du compteur de réservation, dans [1, 2^47). Refusée si le shard a déjà attribué ou
-    /// récupéré une réservation.
+    /// Memory: random base of the reservation counter, in [1, 2^47). Refused if the shard has already allocated or
+    /// recovered a reservation.
     pub fn seed_reservation_counter(&mut self, base: u64) {
         assert!(self.next_reservation == 1 && (1..(1 << 47)).contains(&base));
         self.next_reservation = base;
     }
 
-    /// Plus grande incarnation observée dans les tokens (jobs actifs et terminés) : sert à l'établissement durable.
+    /// Greatest incarnation observed in tokens (active and terminal jobs): used for durable establishment.
     pub fn max_fence_incarnation(&self) -> u32 {
         let active = self.jobs.values().map(|j| crate::incarnation::token_incarnation(j.fencing_token)).max().unwrap_or(0);
         let done = self.done.iter().map(|(_, d)| crate::incarnation::token_incarnation(d.fencing_token)).max().unwrap_or(0);
         active.max(done)
     }
 
-    /// Vrai si le shard ne contient aucun job (récupéré ou non).
+    /// True if the shard contains no job (recovered or not).
     pub fn is_empty(&self) -> bool {
         self.jobs.is_empty() && self.done.len() == 0
     }
 
-    /// Active l'émission des enregistrements WAL (désactivée en mode mémoire et pendant le replay).
+    /// Enables emission of WAL records (disabled in memory mode and during replay).
     pub fn set_logging(&mut self, on: bool) {
         self.logging = on;
     }
 
-    /// Enregistrements produits depuis le dernier appel, dans l'ordre d'application.
+    /// Records produced since the last call, in application order.
     pub fn take_log(&mut self) -> Vec<Record> {
         std::mem::take(&mut self.log)
     }
@@ -410,22 +410,22 @@ impl Shard {
         self.capacity.as_ref()
     }
 
-    /// C1c : contrôleur et état de pression du shard, seulement si le snapshot sous pression est actif.
+    /// C1c: controller and pressure state of the shard, only if the under-pressure snapshot is active.
     pub fn pressure(&self) -> Option<(&Arc<crate::capacity::CapacityController>, &Arc<crate::capacity::ShardPressure>)> {
         self.capacity.as_ref().zip(self.pressure.as_ref())
     }
 
-    /// Crédit des Push admis dans le lot retourné par `take_log` : à appeler juste après, sans mutation entre les deux.
+    /// Credit of the Pushes admitted in the batch returned by `take_log`: to be called right after, with no mutation in between.
     pub fn take_credit(&mut self) -> Option<crate::capacity::Credit> {
         let n = std::mem::take(&mut self.tickets.n);
         let bytes = std::mem::take(&mut self.tickets.bytes);
         self.capacity.as_ref().and_then(|c| crate::capacity::Credit::new(c.clone(), n, bytes))
     }
 
-    /// Applique une mutation et la journalise : un seul chemin pour le live et le replay.
+    /// Applies a mutation and journals it: a single path for live and replay.
     fn commit(&mut self, rec: Record) {
         if !self.logging {
-            // Rien à journaliser : le payload passe dans le job sans copie.
+            // Nothing to journal: the payload moves into the job without a copy.
             if let Record::Push { job_id, channel_id, priority, max_attempts, created_at, scheduled_at, payload } = rec {
                 self.insert_pushed(job_id, ChannelRef::legacy(channel_id), priority, max_attempts, created_at, scheduled_at, payload);
             } else if let Record::PushExact { job_id, channel, priority, max_attempts, created_at, scheduled_at, payload } = rec {
@@ -467,14 +467,14 @@ impl Shard {
         }
     }
 
-    /// Attribue un jeton de naissance : arithmétique vérifiée, jamais d'enroulement ni de réutilisation.
+    /// Allocates a birth token: checked arithmetic, never wraps around or reuses.
     fn alloc_birth(&mut self) -> std::result::Result<u64, String> {
         let birth = self.next_birth;
         self.next_birth = birth.checked_add(1).ok_or_else(|| "birth_counter_exhausted".to_string())?;
         Ok(birth)
     }
 
-    /// Prépare l'exhaustion : vrai si une création de plus est possible.
+    /// Prepares exhaustion: true if one more creation is possible.
     fn can_alloc_birth(&self) -> bool {
         self.next_birth.checked_add(1).is_some()
     }
@@ -500,9 +500,9 @@ impl Shard {
         }
     }
 
-    /// Rejoue un enregistrement (récupération). Un Push incompatible avec l'état déjà reconstruit est refusé sans
-    /// aucune mutation (jamais d'écrasement silencieux) ; une réutilisation légitime après purge de la trace terminale
-    /// et la répétition identique d'un Push restent acceptées.
+    /// Replays a record (recovery). A Push incompatible with the already reconstructed state is refused without
+    /// any mutation (never a silent overwrite); a legitimate reuse after the terminal trace is purged
+    /// and the identical repetition of a Push remain accepted.
     pub fn apply(&mut self, rec: &Record) -> std::result::Result<(), String> {
         let push = match rec {
             Record::Push { job_id, channel_id, created_at, payload, .. } => Some((*job_id, ChannelRef::legacy(*channel_id), *created_at, payload)),
@@ -593,8 +593,8 @@ impl Shard {
         }
     }
 
-    /// Fin de récupération : les réservations de l'ancienne incarnation sont invalidées
-    /// (journalisées) avant toute nouvelle attribution, puis les jobs sont replanifiés.
+    /// End of recovery: reservations of the previous incarnation are invalidated
+    /// (journaled) before any new allocation, then jobs are rescheduled.
     pub fn finish_recovery(&mut self, now: u64) {
         let claimed: Vec<u128> =
             self.jobs.values().filter(|j| j.state == JobState::Claimed).map(|j| j.id).collect();
@@ -604,15 +604,15 @@ impl Shard {
         self.tick(now);
     }
 
-    /// Prochaine échéance (ms UTC) à traiter, pour dormir sans polling.
-    /// Tailles des structures internes, pour diagnostiquer la mémoire :
-    /// (jobs, capacité de la table, rétention, leases, planifiés, entrées de file prêtes).
+    /// Next deadline (ms UTC) to process, so as to sleep without polling.
+    /// Sizes of internal structures, to diagnose memory:
+    /// (jobs, table capacity, retention, leases, scheduled, ready queue entries).
     pub fn sizes(&self) -> [usize; 6] {
         let ready = self.queues.values().map(|q| q.ready.values().map(|d| d.len()).sum::<usize>()).sum();
         [self.jobs.len() + self.done.len(), self.jobs.capacity() + self.done.capacity(), self.retention_len, self.leases.len(), self.scheduled.len(), ready]
     }
 
-    /// Répartition estimée de la mémoire des jobs terminés et de la rétention (diagnostic).
+    /// Estimated memory breakdown of terminal jobs and retention (diagnostic).
     pub fn mem_report(&self) -> MemReport {
         let slot = std::mem::size_of::<(Id, Done)>();
         MemReport {
@@ -645,7 +645,7 @@ impl Shard {
                 .and_then(|(_, q)| q.front())
                 .and_then(|id| self.done.get(&Id::new(*id)))
                 .map(|d| d.purge_at),
-            // La réduction de la table `done` avance d'une sous-table par tick : il faut se réveiller pour la finir.
+            // Shrinking the `done` table advances one sub-table per tick: we must wake up to finish it.
             self.shrink_pending.then_some(self.last_tick + 1),
         ]
         .into_iter()
@@ -653,7 +653,7 @@ impl Shard {
         .min()
     }
 
-    /// Vrai (et réinitialisé) si au moins un job est devenu disponible depuis le dernier appel.
+    /// True (and reset) if at least one job became available since the last call.
     pub fn take_ready_flag(&mut self) -> bool {
         std::mem::take(&mut self.became_ready)
     }
@@ -682,8 +682,8 @@ impl Shard {
                 self.retry_or_die(id, None, now);
             }
         }
-        // Les tranches suivent l'ordre d'insertion : une échéance hors ordre peut retarder une purge
-        // (d'au plus une tranche), jamais l'avancer.
+        // Slices follow insertion order: an out-of-order deadline may delay a purge
+        // (by at most one slice), never advance it.
         while let Some(mut slot) = self.retention.first_entry() {
             let q = slot.get_mut();
             while let Some(&id) = q.front() {
@@ -716,8 +716,8 @@ impl Shard {
             self.leases.shrink_to_fit();
             self.leases_compact_at = 2 * self.leases.len() + LEASES_COMPACT_MIN;
         }
-        // La table ne rétrécit jamais seule : on la réduit quand l'écart de capacité devient grand
-        // (rare, donc le coût du rehash est amorti).
+        // The table never shrinks by itself: it is reduced when the capacity gap becomes large
+        // (rare, so the rehash cost is amortized).
         if self.jobs.capacity() > 4 * self.jobs.len() + 1024 {
             self.jobs.shrink_to(self.jobs.len() * 2 + 1024);
         }
@@ -726,7 +726,7 @@ impl Shard {
         self.shrink_finished |= was_pending && !self.shrink_pending;
     }
 
-    /// Vrai (et réinitialisé) quand la réduction de la table `done` vient de se terminer : bon moment pour rendre la mémoire libre à l'OS.
+    /// True (and reset) when the `done` table shrink has just finished: a good time to give free memory back to the OS.
     pub fn take_shrink_finished(&mut self) -> bool {
         std::mem::take(&mut self.shrink_finished)
     }
@@ -735,15 +735,15 @@ impl Shard {
         self.push_ref(ChannelRef::legacy(req.channel_id), req, now)
     }
 
-    /// Push vers une référence de channel quelconque (Legacy ou Exact). `req.channel_id` est ignoré : `channel` fait foi.
-    /// Une référence Exact produit un record de type 8 ; l'appelant garantit qu'elle provient du registre CHANNELS durable.
+    /// Push to any channel reference (Legacy or Exact). `req.channel_id` is ignored: `channel` is authoritative.
+    /// An Exact reference produces a type 8 record; the caller guarantees it comes from the durable CHANNELS registry.
     pub fn push_ref(&mut self, channel: ChannelRef, req: PushRequest, now: u64) -> Result<PushOutcome> {
         self.tick(now);
         if req.payload.len() > self.cfg.limits.max_payload_bytes {
             return Err(EngineError::new(ErrorCode::PayloadTooLarge, "payload exceeds max_payload_bytes"));
         }
         let id = if req.job_id == 0 { self.generate_id(now) } else { req.job_id };
-        // C2.3 D2-locale : un id connu (actif ou trace retenue) n'est un doublon que dans le même channel ; sinon conflit, sans effet.
+        // C2.3 D2-local: a known id (active or retained trace) is only a duplicate within the same channel; otherwise conflict, no effect.
         let known = match self.jobs.get(&id) {
             Some(j) => Some(j.channel_id()),
             None => self.done.get(&Id::new(id)).map(|d| d.channel_id()),
@@ -757,8 +757,8 @@ impl Shard {
         self.admit_push(channel, req, id, now)
     }
 
-    /// Push marqué : pour un identifiant automatique (`auto`), un identifiant déjà connu n'est jamais un doublon : aucune
-    /// insertion n'a lieu et la requête est rendue (`Collision`), détection et insertion dans le même tour du shard.
+    /// Marked push: for an automatic identifier (`auto`), an already known identifier is never a duplicate: no
+    /// insertion takes place and the request is returned (`Collision`), detection and insertion in the same shard turn.
     pub fn push_marked(&mut self, req: PushRequest, auto: bool, now: u64) -> Result<AutoPush> {
         if !auto {
             return self.push(req, now).map(AutoPush::Done);
@@ -774,8 +774,8 @@ impl Shard {
         self.admit_push(ChannelRef::legacy(req.channel_id), req, id, now).map(AutoPush::Done)
     }
 
-    /// C2.4-c3 : comme `push_marked`, pour une référence quelconque (`req.channel_id` ignoré). Un identifiant automatique déjà connu
-    /// n'est jamais un doublon : aucune insertion, la requête est rendue (`Collision`).
+    /// C2.4-c3: like `push_marked`, for any reference (`req.channel_id` ignored). An already known automatic identifier
+    /// is never a duplicate: no insertion, the request is returned (`Collision`).
     pub fn push_ref_marked(&mut self, channel: ChannelRef, req: PushRequest, auto: bool, now: u64) -> Result<AutoPush> {
         if !auto {
             return self.push_ref(channel, req, now).map(AutoPush::Done);
@@ -791,8 +791,8 @@ impl Shard {
         self.admit_push(channel, req, id, now).map(AutoPush::Done)
     }
 
-    /// Push d'un job sans identifiant : `next` fournit les identifiants candidats (None = épuisé). Un candidat déjà connu
-    /// (actif ou terminé) est écarté, jamais déclaré doublon ; au plus `AUTO_ID_ATTEMPTS` candidats sont essayés.
+    /// Push of a job without an identifier: `next` supplies candidate identifiers (None = exhausted). An already known candidate
+    /// (active or terminal) is discarded, never declared a duplicate; at most `AUTO_ID_ATTEMPTS` candidates are tried.
     pub fn push_auto(&mut self, req: PushRequest, now: u64, mut next: impl FnMut() -> Option<u128>) -> Result<PushOutcome> {
         self.tick(now);
         if req.payload.len() > self.cfg.limits.max_payload_bytes {
@@ -812,7 +812,7 @@ impl Shard {
 
     fn admit_push(&mut self, channel: ChannelRef, req: PushRequest, id: u128, now: u64) -> Result<PushOutcome> {
         self.require_established()?;
-        // Le record Exact (type 8) est plus long de 2 octets : la réservation de capacité reste exacte.
+        // The Exact record (type 8) is 2 bytes longer: the capacity reservation stays exact.
         let extra = if channel.is_exact() { 2 } else { 0 };
         if !self.can_alloc_birth() {
             return Err(EngineError::new(ErrorCode::Internal, "birth_counter_exhausted"));
@@ -822,7 +822,7 @@ impl Shard {
         }
         if self.logging {
             if let Some(c) = &self.capacity {
-                // Réservation avant toute mutation ; `commit` est infaillible : pas d'annulation à prévoir.
+                // Reservation before any mutation; `commit` is infallible: no rollback to plan for.
                 if !c.try_reserve(req.payload.len() + extra) {
                     c.on_refusal(self.id, req.payload.len() + extra);
                     return Err(EngineError::new(ErrorCode::Overloaded, "wal_capacity_exhausted"));
@@ -834,9 +834,9 @@ impl Shard {
         let max_attempts =
             if req.max_attempts == 0 { self.cfg.jobs.default_max_attempts } else { req.max_attempts };
         self.counters.pushed += 1;
-        // F-R2 : seule la date de création est bornée (jamais l'horloge, ni les leases, retries ou rétentions). Sans recul d'horloge
-        // (`created_at == now`) le record est identique à l'ancien. Sinon l'échéance voulue est conservée, sauf pour un délai > 0 qui doit
-        // rester strictement postérieur à `created_at` : l'état Scheduled/Ready est dérivé de `scheduled_at > created_at` au rejeu.
+        // F-R2: only the creation date is bounded (never the clock, nor leases, retries or retentions). Without a clock step back
+        // (`created_at == now`) the record is identical to the old one. Otherwise the intended deadline is kept, except for a delay > 0 which must
+        // stay strictly after `created_at`: the Scheduled/Ready state is derived from `scheduled_at > created_at` on replay.
         let created_at = now.max(self.purge_hw);
         let due = now.saturating_add(req.delay_ms);
         let scheduled_at = if created_at == now || req.delay_ms == 0 { due } else { due.max(created_at.saturating_add(1)) };
@@ -848,7 +848,7 @@ impl Shard {
         Ok(PushOutcome { job_id: id, duplicate: false })
     }
 
-    /// Plafond (octets) du corps d'une réponse `ClaimBatch` ou d'une trame `Dispatch`.
+    /// Cap (bytes) on the body of a `ClaimBatch` response or a `Dispatch` frame.
     pub fn claim_response_max_bytes(&self) -> usize {
         self.cfg.limits.claim_response_max_bytes
     }
@@ -868,7 +868,7 @@ impl Shard {
         })
     }
 
-    /// Comme `claim`, mais `f` lit le payload en place : aucune copie ni allocation pour l'appelant.
+    /// Like `claim`, but `f` reads the payload in place: no copy or allocation for the caller.
     pub fn claim_with<R>(
         &mut self,
         channel_id: u16,
@@ -886,8 +886,8 @@ impl Shard {
         now: u64,
         f: impl FnOnce(&ClaimMeta, &[u8]) -> R,
     ) -> Result<Option<R>> {
-        // P4-c2 (D866/D867) : même plafond que ClaimBatch, vérifié avant toute mutation, dans le tour du propriétaire.
-        // Un job qui ne peut pas être représenté reste intact (refus non exécuté), jamais un faux vide.
+        // P4-c2 (D866/D867): same cap as ClaimBatch, checked before any mutation, within the owner's turn.
+        // A job that cannot be represented stays intact (refusal not executed), never a false empty.
         let budget = self.cfg.limits.claim_response_max_bytes.saturating_sub(crate::CLAIM_BODY_HEADER_BYTES);
         match self.claim_ref_budgeted(channel, lease_ms, now, budget, f)? {
             ClaimStep::Claimed(r) => Ok(Some(r)),
@@ -896,8 +896,8 @@ impl Shard {
         }
     }
 
-    /// Comme `claim_with`, sous un budget d'octets encodés (`claimed_job_cost`). Sélection, contrôle du
-    /// budget et réservation ont lieu dans le même tour ; un refus (`OverBudget`) n'a aucun effet de claim.
+    /// Like `claim_with`, under an encoded-byte budget (`claimed_job_cost`). Selection, budget check
+    /// and reservation happen in the same turn; a refusal (`OverBudget`) has no claim effect.
     pub fn claim_budgeted<R>(
         &mut self,
         channel_id: u16,
@@ -921,7 +921,7 @@ impl Shard {
         self.tick(now);
         let lease_ms = if lease_ms == 0 { self.cfg.jobs.default_lease_ms } else { lease_ms }
             .min(self.cfg.jobs.max_lease_ms);
-        // Refus avant tout effet : le compteur de réservation ne wrappe jamais.
+        // Refusal before any effect: the reservation counter never wraps.
         if self.next_reservation > RESERVATION_MASK {
             return Err(EngineError::not_executed(ErrorCode::Internal, "reservation_counter_exhausted"));
         }
@@ -932,7 +932,7 @@ impl Shard {
         };
 
         let Ok(fencing_token) = next_fence(self.jobs[&id].fencing_token, self.incarnation) else {
-            // Le job redevient prêt sans record ni changement d'état : aucune réservation n'est créée.
+            // The job becomes ready again with no record or state change: no reservation is created.
             self.make_ready(id);
             return Err(EngineError::not_executed(ErrorCode::Internal, "fencing_epoch_exhausted"));
         };
@@ -968,7 +968,7 @@ impl Shard {
         Ok(())
     }
 
-    /// Renouvelle le bail ; retourne la nouvelle échéance. Ne raccourcit jamais un bail.
+    /// Renews the lease; returns the new deadline. Never shortens a lease.
     pub fn extend_lease(&mut self, r: Reservation, lease_ms: u32, now: u64) -> Result<u64> {
         self.require_operational()?;
         self.tick(now);
@@ -980,7 +980,7 @@ impl Shard {
         Ok(deadline)
     }
 
-    /// Vue Legacy. Un job Exact n'est pas représentable (`channel_id` est un u16) : refus explicite, jamais de troncature.
+    /// Legacy view. An Exact job is not representable (`channel_id` is a u16): explicit refusal, never truncation.
     pub fn get(&mut self, job_id: u128, now: u64) -> Result<JobView> {
         let v = self.get_ref(job_id, now)?;
         let channel_id = v.channel.legacy_id().ok_or_else(|| {
@@ -1049,20 +1049,20 @@ impl Shard {
         Ok(())
     }
 
-    /// Lecture sans effet de bord qui rapporte aussi le jeton de naissance (0 pour une trace terminale).
+    /// Side-effect-free read that also reports the birth token (0 for a terminal trace).
     pub fn observe(&mut self, job_id: u128, now: u64) -> Result<Observation> {
         let view = self.get(job_id, now)?;
         let birth = if self.done.contains_key(&Id::new(job_id)) { 0 } else { self.jobs.get(&job_id).map_or(0, |j| j.birth) };
         Ok(Observation { view, incarnation: self.incarnation, birth })
     }
 
-    /// Annulation conditionnée à l'identité observée : comparaison et mutation dans le même tour du shard. Un jeton
-    /// obsolète (autre incarnation, autre naissance, autre channel, job disparu) ne mute jamais.
+    /// Cancellation conditioned on the observed identity: comparison and mutation in the same shard turn. A stale
+    /// token (other incarnation, other birth, other channel, vanished job) never mutates.
     pub fn cancel_if(&mut self, obs: &Observation, now: u64) -> Result<()> {
         self.cancel_if_inner(obs.view.job_id, obs.incarnation, obs.birth, ChannelRef::legacy(obs.view.channel_id), now)
     }
 
-    /// Lecture du job dans le périmètre `(channel, job_id)` : un job d'un autre channel est traité comme absent de ce périmètre.
+    /// Read of the job within the `(channel, job_id)` scope: a job of another channel is treated as absent from this scope.
     pub fn observe_ref(&mut self, channel: ChannelRef, job_id: u128, now: u64) -> Result<ObservationRef> {
         let view = self.get_ref(job_id, now)?;
         if view.channel != channel {
@@ -1107,7 +1107,7 @@ impl Shard {
         self.stats_ref(channel_id.map(ChannelRef::legacy), now)
     }
 
-    /// `None` agrège tous les channels, Legacy et Exact.
+    /// `None` aggregates all channels, Legacy and Exact.
     pub fn stats_ref(&mut self, channel_id: Option<ChannelRef>, now: u64) -> Stats {
         self.tick(now);
         let mut s = self.counters;
@@ -1126,15 +1126,15 @@ impl Shard {
         s
     }
 
-    /// État complet du shard (jobs, réservations actives, fencing tokens, échéances).
-    /// Les compteurs cumulatifs de `Stats` ne sont pas persistés.
+    /// Complete shard state (jobs, active reservations, fencing tokens, deadlines).
+    /// The cumulative `Stats` counters are not persisted.
     ///
-    /// C2.4-c2 / D88 : un shard sans aucun job Exact produit exactement le format historique (octet pour octet). Dès qu'un job Exact existe
-    /// (actif ou trace terminale), le blob est un format V3 distinct : il commence par `SNAPSHOT_V3_SENTINEL` (octet de poids fort 0xFF, impossible
-    /// pour un `next_reservation` <= 2^48) et chaque référence de channel y est écrite en 4 octets (`ChannelRef::to_wire`).
+    /// C2.4-c2 / D88: a shard without any Exact job produces exactly the historical format (byte for byte). As soon as an Exact job exists
+    /// (active or terminal trace), the blob is a distinct V3 format: it starts with `SNAPSHOT_V3_SENTINEL` (most significant byte 0xFF, impossible
+    /// for a `next_reservation` <= 2^48) and each channel reference is written there in 4 bytes (`ChannelRef::to_wire`).
     pub fn encode_snapshot(&self) -> Vec<u8> {
         let v3 = self.has_exact();
-        // Taille exacte : 24 octets d'en-tête (+8 en V3), puis 92 octets fixes par job (+2 en V3) et les payloads.
+        // Exact size: 24 header bytes (+8 in V3), then 92 fixed bytes per job (+2 in V3) and the payloads.
         let payloads: usize = self.jobs.values().map(|j| j.payload.len()).sum();
         let expected = 24 + 8 * v3 as usize + (92 + 2 * v3 as usize) * (self.jobs.len() + self.done.len()) + payloads;
         let mut w = Wr(Vec::with_capacity(expected));
@@ -1184,23 +1184,23 @@ impl Shard {
         w.0
     }
 
-    /// Vrai si le blob est au format V3 (références de channel sur 4 octets, Exact possible).
+    /// True if the blob is in V3 format (4-byte channel references, Exact possible).
     pub fn snapshot_blob_is_v3(data: &[u8]) -> bool {
         data.len() >= 8 && u64::from_le_bytes(data[..8].try_into().unwrap()) == SNAPSHOT_V3_SENTINEL
     }
 
-    /// Plus gros payload retenu par un job actif (Ready, Scheduled, Claimed) : `(job_id, octets)`.
-    /// Sert à vérifier la compatibilité d'un état récupéré avec les limites courantes (aucun contenu exposé).
+    /// Largest payload held by an active job (Ready, Scheduled, Claimed): `(job_id, bytes)`.
+    /// Used to check the compatibility of a recovered state with the current limits (no content exposed).
     pub fn largest_job_payload(&self) -> Option<(u128, usize)> {
         self.jobs.iter().map(|(id, j)| (*id, j.payload.len())).max_by_key(|(id, n)| (*n, std::cmp::Reverse(*id)))
     }
 
-    /// Vrai si au moins un job (actif ou trace terminale) porte une référence Exact.
+    /// True if at least one job (active or terminal trace) carries an Exact reference.
     pub fn has_exact(&self) -> bool {
         self.counts.iter().any(|(c, n)| c.is_exact() && n.iter().any(|&x| x != 0))
     }
 
-    /// Références Exact portées par au moins un job, sans doublon, triées.
+    /// Exact references carried by at least one job, without duplicates, sorted.
     pub fn exact_channels(&self) -> Vec<ChannelRef> {
         let mut v: Vec<_> = self.counts.iter().filter(|(c, n)| c.is_exact() && n.iter().any(|&x| x != 0)).map(|(c, _)| *c).collect();
         v.sort();
@@ -1246,7 +1246,7 @@ impl Shard {
             jobs.push((Job { payload_len, payload, ..j }, purge_at));
         }
         r.finish()?;
-        // L'ordre FIFO est restauré grâce au numéro de séquence.
+        // FIFO order is restored thanks to the sequence number.
         jobs.sort_by_key(|(j, _)| j.seq);
         let mut expiring = Vec::new();
         for (j, purge_at) in jobs {
@@ -1324,13 +1324,13 @@ impl Shard {
     }
 
     fn finish(&mut self, id: u128, purge_at: u64) {
-        // Le job terminal quitte la table des jobs actifs : seule la trace (dédoublonnage, fencing) est conservée.
+        // The terminal job leaves the active jobs table: only the trace (deduplication, fencing) is kept.
         let j = self.jobs.remove(&id).unwrap();
         self.insert_done(id, &j, purge_at);
         self.expire_at(id, purge_at);
     }
 
-    /// `attempt` = nombre de tentatives déjà effectuées (>= 1).
+    /// `attempt` = number of attempts already made (>= 1).
     fn backoff(&mut self, attempt: u32) -> u64 {
         let r = &self.cfg.jobs.retry;
         let raw = match r.strategy {
@@ -1363,8 +1363,8 @@ impl Shard {
         self.became_ready = true;
     }
 
-    /// Retire le prochain job prêt si son coût encodé tient dans `budget`. La tête n'est examinée qu'une
-    /// fois : si elle ne tient pas (ou si son coût déborde), elle reste en place, sans effet.
+    /// Removes the next ready job if its encoded cost fits in `budget`. The head is examined only
+    /// once: if it does not fit (or if its cost overflows), it stays in place, with no effect.
     fn pop_ready_within(&mut self, channel: ChannelRef, budget: usize) -> Popped {
         let Some(queue) = self.queues.get_mut(&channel) else { return Popped::Empty };
         loop {
@@ -1438,7 +1438,7 @@ fn stale() -> EngineError {
     EngineError::new(ErrorCode::StaleReservation, "reservation is no longer active")
 }
 
-/// Encodage provisoire (arbitrage D7) : aucun nouveau code sur le fil ; `BadRequest` avec un préfixe de message stable.
+/// Provisional encoding (D7 trade-off): no new code on the wire; `BadRequest` with a stable message prefix.
 pub const ID_CONFLICT_MSG: &str = "id_conflict: job_id already used in this shard by another channel";
 
 fn id_conflict() -> EngineError {
@@ -1455,7 +1455,7 @@ mod tests {
     use super::*;
     use crate::config::BackoffStrategy;
 
-    /// C2.4-c1 / D67 : tailles des vrais types (`--nocapture`). Ce n'est pas une mesure de RSS.
+    /// C2.4-c1 / D67: sizes of the real types (`--nocapture`). This is not an RSS measurement.
     #[test]
     fn real_type_sizes_with_channel_ref() {
         use std::mem::{align_of, size_of};
@@ -1515,7 +1515,7 @@ mod tests {
         let mut s = shard_with(|c| c.jobs.retry.strategy = BackoffStrategy::Immediate);
         s.push(push(1, 0, 0), 0).unwrap();
         let old = s.claim(1, 1000, 0).unwrap().unwrap();
-        // Le bail expire : le job est ré-attribué avec un token supérieur.
+        // The lease expires: the job is re-assigned with a higher token.
         let new = s.claim(1, 1000, 1000).unwrap().unwrap();
         assert!(new.fencing_token > old.fencing_token);
         assert_eq!(s.ack(res(&old), 1001).unwrap_err().code, ErrorCode::StaleReservation);
@@ -1597,8 +1597,8 @@ mod tests {
         assert_eq!(s.get(1, 10).unwrap_err().code, ErrorCode::NotFound);
     }
 
-    /// Après une grosse purge, la table `done` finit de rétrécir sans activité : `next_deadline` réveille le shard
-    /// jusqu'à ce que `tick` n'ait plus rien à réduire.
+    /// After a large purge, the `done` table keeps shrinking without activity: `next_deadline` wakes the shard
+    /// until `tick` has nothing left to shrink.
     #[test]
     fn done_table_shrinks_completely_after_large_purge() {
         let mut s = shard_with(|c| c.jobs.completed_retention_ms = 1000);
@@ -1659,7 +1659,7 @@ mod tests {
         assert_eq!(restored.done.get(&Id::new(1)).unwrap().payload_len, len);
     }
 
-    /// Garde de taille. Référence 56 octets jusqu'à C2.4-b ; 64 avec `ChannelRef` 32 bits (D60 : surcoût +8 o accepté, mesuré).
+    /// Size guard. Reference 56 bytes up to C2.4-b; 64 with 32-bit `ChannelRef` (D60: +8 B overhead accepted, measured).
     #[test]
     fn done_slot_is_64_bytes_with_channel_ref() {
         assert_eq!(std::mem::size_of::<(Id, Done)>(), 64);
@@ -1676,7 +1676,7 @@ mod tests {
     #[test]
     fn schedule_after_purge_deadline_stays_exact_through_snapshot_and_purge() {
         let mut s = shard_with(|c| c.jobs.completed_retention_ms = 1000);
-        // Annulé avant son échéance, qui tombe après `purge_at`.
+        // Cancelled before its deadline, which falls after `purge_at`.
         s.push(push(2, 0, 10_000_000), 5).unwrap();
         s.cancel(2, 5).unwrap();
         assert_eq!(s.wide.len(), 1);
@@ -1707,11 +1707,11 @@ mod tests {
         assert!(r.wide.is_empty());
     }
 
-    // ---- C2.1 : incarnation, compteurs, identifiants automatiques ----
+    // ---- C2.1: incarnation, counters, automatic identifiers ----
 
     #[test]
     fn c21_old_reservation_rejected_across_incarnations_without_mutation() {
-        // Deux « démarrages » sans record Claim : mêmes job, même compteur de réservation, incarnations différentes.
+        // Two "startups" without a Claim record: same job, same reservation counter, different incarnations.
         for op in 0..4 {
             let mut old = shard_with(|_| {});
             old.set_incarnation(1);
@@ -1744,7 +1744,7 @@ mod tests {
         let mut s = shard_with(|c| c.jobs.default_max_attempts = u32::MAX);
         s.set_incarnation(1);
         s.push(push(1, 0, 0), 0).unwrap();
-        // dernier token de l'incarnation : utilisable ; le suivant est refusé avant tout effet
+        // last token of the incarnation: usable; the next is refused before any effect
         s.jobs.get_mut(&1).unwrap().fencing_token = (1 << 32) + 0xFFFF_FFFE;
         let c = s.claim(1, 10, 0).unwrap().unwrap();
         assert_eq!(c.fencing_token, (1 << 32) + 0xFFFF_FFFF);
@@ -1757,7 +1757,7 @@ mod tests {
         assert!(s.take_log().is_empty(), "aucun record");
         let v = s.get(1, 2).unwrap();
         assert_eq!((v.state, v.attempts, v.fencing_token), (JobState::Ready, attempts, (1 << 32) + 0xFFFF_FFFF));
-        // compteur de réservation : dernier utilisable, puis refus sans wrap
+        // reservation counter: last usable, then refusal without wrap
         let mut s = shard_with(|_| {});
         s.set_incarnation(1);
         s.push(push(1, 0, 0), 0).unwrap();
@@ -1776,18 +1776,18 @@ mod tests {
         s.push(push(10, 0, 0), 0).unwrap();
         s.push(push(11, 0, 0), 0).unwrap();
         let c = s.claim(1, 10, 0).unwrap().unwrap();
-        s.ack(res(&c), 0).unwrap(); // un id terminal reste connu (table done)
+        s.ack(res(&c), 0).unwrap(); // a terminal id stays known (done table)
         let known = [10u128, 11];
         let mut n = 9u128;
         let out = s.push_auto(push(0, 0, 0), 0, || { n += 1; Some(n) }).unwrap();
         assert!(!out.duplicate && !known.contains(&out.job_id) && out.job_id == 12, "ids 10 et 11 écartés");
-        // épuisement du générateur et bornes des tentatives
+        // generator exhaustion and attempt bounds
         let e = s.push_auto(push(0, 0, 0), 0, || None).unwrap_err();
         assert_eq!(e.message, "auto_id_counter_exhausted");
         let e = s.push_auto(push(0, 0, 0), 0, || Some(10)).unwrap_err();
         assert_eq!(e.message, "auto_id_collisions");
         assert_eq!(s.stats(Some(1), 0).pushed, 3);
-        // un doublon explicite garde son comportement
+        // an explicit duplicate keeps its behavior
         assert!(s.push(push(11, 0, 0), 0).unwrap().duplicate);
     }
 
@@ -1795,7 +1795,7 @@ mod tests {
     fn c21_historical_tokens_and_snapshot_roundtrip() {
         let mut s = shard_with(|_| {});
         s.push(push(1, 0, 0), 0).unwrap();
-        let c = s.claim(1, 10, 0).unwrap().unwrap(); // incarnation 0 : token historique (< 2^32)
+        let c = s.claim(1, 10, 0).unwrap().unwrap(); // incarnation 0: historical token (< 2^32)
         assert!(c.fencing_token < 1 << 32);
         assert_eq!(s.max_fence_incarnation(), 0);
         let mut r = Shard::from_snapshot(0, s.cfg.clone(), &s.encode_snapshot()).unwrap();

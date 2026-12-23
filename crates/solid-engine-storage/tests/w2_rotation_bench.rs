@@ -1,6 +1,6 @@
-//! AN-C-WAL-02 : microbenchmark ciblé de rotation (API publique uniquement : compile avant et après la correction).
-//! Chaque enregistrement = push + append + sync (une durabilité par enregistrement). Une « rotation » est détectée
-//! quand la taille du segment actif diminue après l'appel. Lancer : `W2B_ROT=<n> cargo test --release --test w2_rotation_bench -- --nocapture`.
+//! AN-C-WAL-02 : targeted rotation microbenchmark (public API only: compiles before and after the fix).
+//! Each record = push + append + sync (one durability per record). A "rotation" is detected
+//! when the size of the active segment decreases after the call. Run: `W2B_ROT=<n> cargo test --release --test w2_rotation_bench -- --nocapture`.
 use solid_engine_core::config::Config;
 use solid_engine_core::*;
 use solid_engine_storage::recover_shard;

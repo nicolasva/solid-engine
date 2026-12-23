@@ -11,7 +11,7 @@ loom = "0.7"
 
 [features]
 test-hooks = []
-# Mutants discriminants (D1164) : jamais activés dans le moteur.
+# Discriminating mutants (D1164): never enabled in the engine.
 mut_publish_after_seal = []
 mut_read_before_publish = []
 mut_early_reuse = []

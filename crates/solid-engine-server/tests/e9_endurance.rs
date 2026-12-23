@@ -1,8 +1,8 @@
-//! E9-A (expérimental, NON commité) : endurance à charge constante, puis crash SIGKILL et vérification.
-//! Charge : E9_RATE pushes/s (canal 1, consommés par 2 workers ClaimBatch/AckBatch) ; 1 push sur 50 va au canal 2
-//! (« sentinelles », jamais consommées) : ce sont elles qui servent à vérifier la récupération.
-//! Variables : E9_DUR (memory|balanced|strict), E9_SNAP, E9_SECS, E9_RATE, E9_PAYLOAD, E9_OUT (répertoire),
-//! E9_DATA (répertoire de données), SOLID_ENGINE_SNAPSHOT_WORKER, SOLID_ENGINE_SNAPSHOT_MAX_CONCURRENT.
+//! E9-A (experimental, NOT committed): constant-load endurance, then SIGKILL crash and verification.
+//! Load: E9_RATE pushes/s (channel 1, consumed by 2 ClaimBatch/AckBatch workers); 1 push in 50 goes to channel 2
+//! ("sentinels", never consumed): these are what verify recovery.
+//! Variables: E9_DUR (memory|balanced|strict), E9_SNAP, E9_SECS, E9_RATE, E9_PAYLOAD, E9_OUT (directory),
+//! E9_DATA (data directory), SOLID_ENGINE_SNAPSHOT_WORKER, SOLID_ENGINE_SNAPSHOT_MAX_CONCURRENT.
 use solid_engine_core::*;
 use solid_engine_protocol::client::Client;
 use solid_engine_protocol::{Request, Response};
@@ -83,7 +83,7 @@ impl Daemon {
         let _ = self.child.kill();
         let _ = self.child.wait();
     }
-    /// Lecture incrémentale de tout stderr (plus de fenêtre de fin de fichier) : retient la dernière ligne de chaque préfixe.
+    /// Incremental read of all stderr (no more end-of-file window): keeps the last line of each prefix.
     fn tail_line(&mut self, prefix: &str) -> Option<String> {
         if let Ok(mut f) = std::fs::File::open(&self.err) {
             if f.seek(SeekFrom::Start(self.pos)).is_ok() {
@@ -135,7 +135,7 @@ fn proc_status(pid: u32) -> (u64, u64, u64) {
     (g("VmRSS:"), g("Threads:"), ticks)
 }
 
-/// (octets WAL, octets snapshots, nombre de .snap)
+/// (WAL bytes, snapshot bytes, number of .snap)
 fn disk(data: &Path) -> (u64, u64, u64) {
     let (mut w, mut s, mut n) = (0, 0, 0);
     if let Ok(rd) = std::fs::read_dir(data) {
@@ -207,7 +207,7 @@ fn verify_get(c: &mut Client<UnixStream>, ids: &[u128], len: usize) -> Verify {
     v
 }
 
-/// Consomme le canal 2 : (jobs lus, doublons, payloads corrompus, ids absents de `acked`, ids acquittés introuvables).
+/// Consumes channel 2: (jobs read, duplicates, corrupted payloads, ids absent from `acked`, acknowledged ids not found).
 fn drain_ch2(c: &mut Client<UnixStream>, acked: &HashSet<u128>) -> (usize, usize, usize, usize, usize) {
     let (mut seen, mut dups, mut bad) = (HashSet::new(), 0, 0);
     let mut empties = 0;
@@ -256,7 +256,7 @@ fn e9_endurance() {
     let aborted = Arc::new(AtomicBool::new(false));
     const PUSHERS: u64 = 4;
     let lats: Vec<Arc<Mutex<Vec<u32>>>> = (0..PUSHERS).map(|_| Arc::new(Mutex::new(Vec::new()))).collect();
-    // E9-B6B : push lents (début en µs d'horloge murale, durée, canal) ; désactivé si E9_SLOW_US n'est pas défini.
+    // E9-B6B: slow pushes (start in µs of wall clock, duration, channel); disabled if E9_SLOW_US is not defined.
     let slow_us: u64 = std::env::var("E9_SLOW_US").ok().and_then(|v| v.parse().ok()).unwrap_or(0);
     let slows: Vec<Arc<Mutex<Vec<(u64, u32, u8)>>>> = (0..PUSHERS).map(|_| Arc::new(Mutex::new(Vec::new()))).collect();
     let mut slow_log = (slow_us > 0).then(|| {
@@ -383,7 +383,7 @@ fn e9_endurance() {
         })
         .collect();
 
-    // Échantillonnage : t=10 s (« initial »), puis toutes les 60 s.
+    // Sampling: t=10 s ("initial"), then every 60 s.
     let mut mon = d.client();
     let (mut last_push, mut last_ack, mut last_t, mut last_ticks) = (0u64, 0u64, Instant::now(), proc_status(pid).2);
     let step = envn("E9_STEP", 60);
@@ -504,7 +504,7 @@ fn e9_endurance() {
     if let Some(h) = rotator {
         h.join().unwrap();
     }
-    // Drainage : les workers continuent jusqu'à ready == 0 et claimed == 0 (ou timeout, jamais masqué).
+    // Drain: workers continue until ready == 0 and claimed == 0 (or timeout, never masked).
     let drain_max = Duration::from_secs(envn("E9_DRAIN_S", 30));
     let drain_t0 = Instant::now();
     let (drain_ok, drain_diag) = if aborted.load(Relaxed) {
@@ -587,7 +587,7 @@ fn e9_endurance() {
         return;
     }
 
-    // E9-H2 : run diagnostique (durabilité non garantie) : pas de crash ni de récupération, inventaire du WAL.
+    // E9-H2: diagnostic run (durability not guaranteed): no crash or recovery, WAL inventory.
     if std::env::var("E9_DIAG").is_ok_and(|v| v == "1") {
         let _ = Command::new("kill").arg("-TERM").arg(pid.to_string()).status();
         let _ = d.child.wait();
@@ -614,7 +614,7 @@ fn e9_endurance() {
         return;
     }
 
-    // Phase 2 : crash après une pause (> sync_interval_ms) ; tout ce qui a été acquitté doit être retrouvé.
+    // Phase 2: crash after a pause (> sync_interval_ms); everything that was acknowledged must be found.
     std::thread::sleep(Duration::from_secs(3));
     d.sigkill();
     let (mut d2, ready1) = Daemon::start(&out, &data, &dur, snap, 1);
@@ -646,7 +646,7 @@ fn e9_endurance() {
     let v1 = verify_get(&mut c, &s1_ids, plen);
     put("crash1_idle_verify", format!("{v1:?}"));
 
-    // Phase 3 : crash immédiat après le dernier ACK d'une salve de sentinelles.
+    // Phase 3: immediate crash after the last ACK of a burst of sentinels.
     let burst: Vec<_> = (0..4u128)
         .map(|t| {
             let mut c = d2.client();
@@ -692,7 +692,7 @@ fn e9_endurance() {
     put("drain_extra_unacked_present", extra.to_string());
     put("drain_acked_missing", lost.to_string());
     put("tmp_after_drain2", tmp_list(&data));
-    // 50 échantillons à 20 ms : un .tmp qui change de nom/séquence est une publication en cours, pas un résidu.
+    // 50 samples at 20 ms: a .tmp that changes name/sequence is a publication in progress, not a leftover.
     let mut samples_with_tmp = 0;
     let mut names = std::collections::BTreeSet::new();
     for _ in 0..50 {

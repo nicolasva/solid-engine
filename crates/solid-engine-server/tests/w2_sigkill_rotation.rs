@@ -1,6 +1,6 @@
-//! AN-C-WAL-02 : SIGKILL serveur synchronisé sur les frontières de création de segment (pause + marqueur, puis kill).
-//! `W2_RUNS` (défaut 20) exécutions par mode ; les frontières 5,6,7,11,12,8,13 sont parcourues cycliquement.
-//! SIGKILL n'est pas une coupure d'alimentation : seule la perte de processus est exercée.
+//! AN-C-WAL-02: server SIGKILL synchronized on segment creation boundaries (pause + marker, then kill).
+//! `W2_RUNS` (default 20) runs per mode; boundaries 5,6,7,11,12,8,13 are cycled through.
+//! SIGKILL is not a power cut: only process loss is exercised.
 use solid_engine_core::config::{Config, Durability};
 use solid_engine_core::*;
 use solid_engine_protocol::client::Client;
@@ -68,7 +68,7 @@ fn connect(sock: &Path, child: &mut Child) -> Option<Client<std::os::unix::net::
     }
 }
 
-/// Inventaire physique indépendant : nom -> (dev, ino, nlink, octets). Inclut les `.init`.
+/// Independent physical inventory: name -> (dev, ino, nlink, bytes). Includes `.init` files.
 fn inventory(dir: &Path) -> BTreeMap<String, (u64, u64, u64, Vec<u8>)> {
     let mut m = BTreeMap::new();
     let Ok(rd) = std::fs::read_dir(dir.join("data").join("shard-0")) else { return m };
@@ -151,7 +151,7 @@ fn one_run(mode_s: &str, mode: Durability, boundary: u8, run: usize) -> Outcome 
     assert_eq!(st.signal(), Some(9), "{tag}: SIGKILL");
     let _ = pusher.join();
     let acked = acked.load(Ordering::SeqCst) as u128;
-    // État attendu à la frontière : le temporaire / définitif nouvellement créé
+    // Expected state at the boundary: the newly created temporary / final file
     let (init_names, final_names): (Vec<_>, Vec<_>) = (
         before.keys().filter(|n| n.ends_with(".log.init")).cloned().collect(),
         before.keys().filter(|n| is_final(n)).cloned().collect(),
@@ -171,7 +171,7 @@ fn one_run(mode_s: &str, mode: Durability, boundary: u8, run: usize) -> Outcome 
         let b = &before[f].3;
         assert!(b.len() >= 8 && &b[..8] == b"SEWAL\0\0\x01", "{tag}: définitif {f} sans en-tête complet");
     }
-    // Seconde interruption pendant la récupération (applicable seulement si la récupération atteint la frontière).
+    // Second interruption during recovery (applicable only if recovery reaches the boundary).
     let mut second_reached = false;
     if run % 2 == 0 {
         let envs2 = [("SOLID_ENGINE_TEST_SNAPSHOT_CRASH_AT", boundary.to_string()), ("SOLID_ENGINE_TEST_ROTATION_CRASH_NTH", "1".to_string())];
@@ -194,7 +194,7 @@ fn one_run(mode_s: &str, mode: Durability, boundary: u8, run: usize) -> Outcome 
     std::env::remove_var(ROT[0].0);
     std::env::remove_var(ROT[1].0);
     let after = inventory(&dir);
-    // Pas d'écrasement : tout définitif pré-existant conservé (même inode) est un préfixe octet à octet.
+    // No overwrite: every pre-existing final file kept (same inode) is a byte-for-byte prefix.
     for f in &final_names {
         if let Some(a) = after.get(f) {
             assert_eq!(a.1, before[f].1, "{tag}: inode de {f} modifié");
@@ -207,7 +207,7 @@ fn one_run(mode_s: &str, mode: Durability, boundary: u8, run: usize) -> Outcome 
         }
     }
     let finals = after.keys().filter(|n| is_final(n)).count();
-    // Reconstruction des crédits : segment_facts = noms définitifs (le `.init` n'est jamais compté)
+    // Credits reconstruction: segment_facts = final names (`.init` is never counted)
     let copy = fresh_dir(&format!("copy-{mode_s}-{boundary}-{run}"));
     for (n, v) in &after {
         if !n.ends_with(".sock") {

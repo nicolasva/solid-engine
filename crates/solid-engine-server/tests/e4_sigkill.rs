@@ -1,6 +1,6 @@
-//! E4 (expérimental, NON commité) : SIGKILL appairé snapshot worker OFF/ON.
-//! Matrice : mode (strict, balanced) x scénario (A après ACK sans snapshot, B `.tmp` visible, C nouveau `.snap` visible)
-//! x worker (0/1) x seeds. Oracle disque indépendant (copie de `durability.rs`). Variables : E4_OUT, E4_KEEP, E4_SEEDS, E4_ONLY.
+//! E4 (experimental, NOT committed): paired SIGKILL snapshot worker OFF/ON.
+//! Matrix: mode (strict, balanced) x scenario (A after ACK without snapshot, B `.tmp` visible, C new `.snap` visible)
+//! x worker (0/1) x seeds. Independent disk oracle (copy of `durability.rs`). Variables: E4_OUT, E4_KEEP, E4_SEEDS, E4_ONLY.
 use solid_engine_core::*;
 use solid_engine_protocol::client::Client;
 use solid_engine_protocol::{Request, Response};
@@ -9,7 +9,7 @@ use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::time::{Duration, Instant};
 
-/// Taille du payload (E4_PAYLOAD, au moins 16 octets) : permet de franchir le budget d'octets WAL.
+/// Payload size (E4_PAYLOAD, at least 16 bytes): allows crossing the WAL byte budget.
 fn pl() -> usize {
     static PL: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
     *PL.get_or_init(|| std::env::var("E4_PAYLOAD").ok().and_then(|v| v.parse().ok()).unwrap_or(16).max(16))
@@ -92,8 +92,8 @@ struct Recoverable {
     bad_records: u64,
 }
 
-/// Ensemble récupérable d'après le disque (réimplémentation indépendante de `recover_shard`) : dernier snapshot valide,
-/// puis records WAL de seq consécutive jusqu'au premier record invalide, tronqué ou rupture de séquence.
+/// Recoverable set according to the disk (independent reimplementation of `recover_shard`): last valid snapshot,
+/// then WAL records of consecutive seq up to the first invalid, truncated or sequence-break record.
 fn recoverable_from_disk(data: &Path) -> Recoverable {
     let table = crc_table();
     let mut r = Recoverable { ids: vec![0; ORACLE_WORDS], unexpected: 0, bad_records: 0 };
@@ -173,7 +173,7 @@ fn recoverable_from_disk(data: &Path) -> Recoverable {
     r
 }
 
-/// Fichiers présents par shard : (nombre de .tmp, seq du dernier snapshot, premiers seq des segments WAL, nombre de snapshots).
+/// Files present per shard: (number of .tmp, seq of the last snapshot, first seqs of the WAL segments, number of snapshots).
 fn scan(data: &Path) -> Vec<(usize, u64, Vec<u64>, usize)> {
     (0..ORACLE_SHARDS)
         .map(|sh| {
@@ -215,9 +215,9 @@ fn has_tmp(data: &Path) -> bool {
     scan(data).iter().any(|s| s.0 > 0)
 }
 
-/// Classe l'état disque après le kill. `B_tmp` : snapshot en cours d'écriture (un .tmp subsiste).
-/// `C_in_window` : snapshot publié ET segment WAL entièrement couvert encore présent (nettoyage de `snapshot_finish` pas terminé) ;
-/// c'est la seule preuve disque d'un kill entre publication et fin de finish. `C_published_indet` : snapshot publié, instant exact indéterminé.
+/// Classifies the disk state after the kill. `B_tmp`: snapshot being written (a .tmp remains).
+/// `C_in_window`: snapshot published AND fully covered WAL segment still present (`snapshot_finish` cleanup not finished);
+/// this is the only disk proof of a kill between publication and end of finish. `C_published_indet`: snapshot published, exact instant indeterminate.
 fn classify(post: &[(usize, u64, Vec<u64>, usize)]) -> &'static str {
     if post.iter().any(|s| s.0 > 0) {
         return "B_tmp";
@@ -345,7 +345,7 @@ fn run_one(mode: &str, worker: &str, scen: char, seed: u64, keep: &Path) -> (Str
                 .count()
         })
         .sum();
-    // Contrat : strict = tout ACK doit survivre (lost == 0) ; balanced = perte permise seulement si le record manque sur disque (I2).
+    // Contract: strict = every ACK must survive (lost == 0); balanced = loss allowed only if the record is missing on disk (I2).
     let strict_viol = u64::from(mode == "strict" && lost > 0);
     let ok = i1 == 0 && i3 == 0 && i4 == 0 && (lost == i2) && strict_viol == 0 && oracle.unexpected == 0 && oracle.bad_records == 0 && dup == 0 && above_sent == 0 && unacked <= 4 && stderr_issues == 0;
     let line = format!(

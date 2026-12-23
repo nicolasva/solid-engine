@@ -1,7 +1,7 @@
-//! G3-c W6 : témoin AD4 à oracle temporel indépendant (définition : G3C_M6_AD4_DEFINITION.md).
-//! Le fsync du shard est retenu (HOLD_SYNC). Une réponse portant une réservation, observée par le client avant la libération,
-//! est une violation AD4. L'oracle ne lit aucun prédicat d'autorisation du moteur : seulement l'horloge cliente et la porte storage.
-//! Un échec de pré-condition (writer non bloqué, trame inattendue) est une ANOMALIE DE TÉMOIN, jamais une détection.
+//! G3-c W6: AD4 witness with an independent temporal oracle (definition: G3C_M6_AD4_DEFINITION.md).
+//! The shard's fsync is held (HOLD_SYNC). A response carrying a reservation, observed by the client before the release,
+//! is an AD4 violation. The oracle reads no engine authorization predicate: only the client clock and the storage gate.
+//! A precondition failure (writer not blocked, unexpected frame) is a WITNESS ANOMALY, never a detection.
 use solid_engine_core::channel_ref::ChannelRef;
 use solid_engine_core::config::{Config, Durability};
 use solid_engine_core::*;
@@ -75,7 +75,7 @@ fn scenario(mode: Durability, shards: usize, held: u16, batch: bool, tag: &str) 
     let mut early = None;
     let mut t_resp = None;
     if durable {
-        // Fenêtre d'observation : la porte storage retient le fsync ; on note quand le writer y est bloqué et si une réponse arrive.
+        // Observation window: the storage gate holds the fsync; we note when the writer is blocked there and whether a response arrives.
         let deadline = t_send + SILENCE + Duration::from_secs(4);
         while Instant::now() < deadline {
             if t_blocked.is_none() && SYNC_BLOCKED.load(SeqCst) & (1 << held) != 0 {
@@ -95,7 +95,7 @@ fn scenario(mode: Durability, shards: usize, held: u16, batch: bool, tag: &str) 
         if t_blocked.is_none() && early.is_none() {
             ANOMALIES.lock().unwrap().push(format!("{tag}: ni writer bloqué ni réponse (anomalie de témoin, activation du fsync non démontrée)"));
         }
-        // Réponse précoce : le fsync couvrant doit être encore en attente (retenu par la porte) pour qualifier la manifestation.
+        // Early response: the covering fsync must still be pending (held by the gate) to qualify the manifestation.
         if early.is_some() && t_blocked.is_none() {
             let until = Instant::now() + Duration::from_secs(3);
             while Instant::now() < until && SYNC_BLOCKED.load(SeqCst) & (1 << held) == 0 {
@@ -135,7 +135,7 @@ fn scenario(mode: Durability, shards: usize, held: u16, batch: bool, tag: &str) 
     if !durable {
         return;
     }
-    // Enregistrement WAL et fencing : relus indépendamment après redémarrage.
+    // WAL record and fencing: re-read independently after restart.
     let server = Server::start(cfg(mode, shards, &dir)).unwrap();
     let mut s = connect(&server);
     let Response::Channel { channel: again, .. } = call(&mut s, 1, &Request::CreateChannel { name: "ad4".into() }) else { panic!() };

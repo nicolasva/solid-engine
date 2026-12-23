@@ -1,8 +1,8 @@
-//! Niveau C — C-2.3 : finalisation des callbacks à la mort du writer. Features `levelc-fault` + `snapshot-fault-injection`.
-//! Tests séquentiels (`--test-threads=1`). Oracle : une et une seule réponse par requête admise (jamais de silence,
-//! jamais de doublon), Known conservé (sync réussi avant la panique), Unknown sinon (jamais de succès non prouvé),
-//! admissions refusées après défaillance, shard sain actif. Le client recevant `Internal` ne suffit pas : on vérifie aussi
-//! le message (« outcome unknown »), l'absence de doublon et l'état durable (flag `AfterSyncOk`).
+//! Level C — C-2.3: callback finalization on writer death. Features `levelc-fault` + `snapshot-fault-injection`.
+//! Sequential tests (`--test-threads=1`). Oracle: one and only one response per admitted request (never silence,
+//! never a duplicate), Known preserved (sync succeeded before the panic), Unknown otherwise (never an unproven success),
+//! admissions refused after failure, healthy shard active. The client receiving `Internal` is not enough: we also check
+//! the message ("outcome unknown"), the absence of duplicates and the durable state (`AfterSyncOk` flag).
 use solid_engine_core::config::{Config, Durability};
 use solid_engine_core::*;
 use solid_engine_protocol::{read_frame, write_frame, Request, Response};
@@ -96,7 +96,7 @@ enum Fault {
     AfterSyncOk,
 }
 
-/// W-C-WD-1..5, 10 : requête victime unique, panique du writer à chaque frontière.
+/// W-C-WD-1..5, 10: single victim request, writer panic at each boundary.
 fn scenario(mode: Durability, victim_claim: bool, f: Fault) -> bool {
     let name = format!("{mode:?}_{}_{f:?}", if victim_claim { "Claim" } else { "Push" });
     let d = dir(&name);
@@ -151,8 +151,8 @@ fn c23_single_victim() {
     assert!(all);
 }
 
-/// W-C-WD-4/6/7 : un lot retenu au sync (barrière SYNC_BLOCKED), d'autres lots en file (3 requêtes pipelinées + 2 connexions),
-/// panique du writer à la libération. Chaque requête reçoit exactement une réponse « outcome unknown ».
+/// W-C-WD-4/6/7: a batch held at sync (SYNC_BLOCKED barrier), other batches queued (3 pipelined requests + 2 connections),
+/// writer panic on release. Each request receives exactly one "outcome unknown" response.
 fn hold_case(mode: Durability, victim_claim: bool) -> bool {
     let name = format!("hold_{mode:?}_{}", if victim_claim { "Claim" } else { "Push" });
     let d = dir(&name);
@@ -165,7 +165,7 @@ fn hold_case(mode: Durability, victim_claim: bool) -> bool {
     }
     std::thread::sleep(Duration::from_millis(150));
     let mk = |i: u64| if victim_claim { claim() } else { push(1000 + i as u128, b"") };
-    // Requête déjà autorisée avant la retenue : son contenu ne doit pas changer.
+    // Request already authorized before the hold: its content must not change.
     let authorized = kind(&rt(&mut a, 5, &mk(5), T));
     HOLD_SYNC.store(1, SeqCst);
     for i in 10..13u64 {
@@ -220,7 +220,7 @@ fn c23_held_batches() {
     assert!(all);
 }
 
-/// W-C-WD-11 : la mort du writer du shard 0 n'arrête pas le shard 1.
+/// W-C-WD-11: the death of shard 0's writer does not stop shard 1.
 #[test]
 fn c23_isolation() {
     let d = dir("iso");

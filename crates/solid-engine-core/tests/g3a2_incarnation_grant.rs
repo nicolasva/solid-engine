@@ -1,5 +1,5 @@
-//! G3-a2 (D1124–D1127) : témoins WI-1 à WI-7 de la restriction de l'API d'incarnation (`IncarnationGrant`).
-//! Additif : aucun test historique modifié. Ce fichier est compilé avec la feature `test-support` (dev-dependency du crate).
+//! G3-a2 (D1124–D1127): witnesses WI-1 to WI-7 of the restriction of the incarnation API (`IncarnationGrant`).
+//! Additive: no historical test modified. This file is compiled with the `test-support` feature (dev-dependency of the crate).
 use solid_engine_core::config::{Config, Durability};
 use solid_engine_core::incarnation::{GrantError, IncarnationGrant};
 use solid_engine_core::shard::Shard;
@@ -21,29 +21,29 @@ fn durable_grant(shard: u16, inc: u32) -> IncarnationGrant {
     IncarnationGrant::for_test_durable(shard, inc).unwrap()
 }
 
-/// WI-1 : un second établissement est refusé et l'incarnation reste inchangée.
+/// WI-1: a second establishment is refused and the incarnation stays unchanged.
 #[test]
 fn wi1_second_establishment_refused() {
     let mut s = Shard::new(2, cfg());
     s.establish_incarnation(durable_grant(2, 5)).unwrap();
     assert_eq!(s.establish_incarnation(durable_grant(2, 9)), Err(GrantError::AlreadyEstablished));
     assert_eq!(s.incarnation(), 5);
-    // Baisse : refusée aussi.
+    // Decrease: refused too.
     assert_eq!(s.establish_incarnation(durable_grant(2, 1)), Err(GrantError::AlreadyEstablished));
     assert_eq!(s.incarnation(), 5);
 }
 
-/// WI-2 : l'incarnation 0 est impossible à émettre.
+/// WI-2: incarnation 0 cannot be issued.
 #[test]
 fn wi2_zero_unissuable() {
     assert_eq!(IncarnationGrant::for_test_durable(0, 0).unwrap_err(), GrantError::Zero);
 }
 
-/// WI-3 : établissement refusé après l'émission d'un premier jeton de fencing (admissions ouvertes) ; état inchangé.
+/// WI-3: establishment refused after the first fencing token is issued (admissions open); state unchanged.
 #[test]
 fn wi3_refused_after_admissions_open() {
     let mut s = Shard::new(0, cfg());
-    // Shard historique (incarnation 0, opérationnel) : une réservation émet un jeton de fencing.
+    // Historical shard (incarnation 0, operational): a reservation issues a fencing token.
     s.push(req(1), 1000).unwrap();
     let r = s.claim(1, 1000, 1000).unwrap();
     assert!(r.is_some());
@@ -51,7 +51,7 @@ fn wi3_refused_after_admissions_open() {
     assert_eq!(s.incarnation(), 0);
 }
 
-/// WI-3b : établissement avant toute admission : accepté, puis les jetons portent l'incarnation.
+/// WI-3b: establishment before any admission: accepted, then the tokens carry the incarnation.
 #[test]
 fn wi3b_before_admissions_accepted() {
     let mut s = Shard::new(0, cfg());
@@ -61,7 +61,7 @@ fn wi3b_before_admissions_accepted() {
     assert_eq!(incarnation::token_incarnation(c.fencing_token), 3);
 }
 
-/// WI-4 (liaison au shard) : jeton émis pour un autre shard refusé.
+/// WI-4 (binding to the shard): token issued for another shard refused.
 #[test]
 fn wi4_shard_binding() {
     let mut s = Shard::new(1, cfg());
@@ -69,7 +69,7 @@ fn wi4_shard_binding() {
     assert_eq!(s.incarnation(), 0);
 }
 
-/// WI-4b : Memory : jeton local au crate, non nul, base valide, une seule incarnation par shard.
+/// WI-4b: Memory: crate-local token, non-zero, valid base, a single incarnation per shard.
 #[test]
 fn wi4b_memory_grant() {
     let (g, base) = IncarnationGrant::memory(0).unwrap();
@@ -79,19 +79,19 @@ fn wi4b_memory_grant() {
     s.establish_incarnation(g).unwrap();
 }
 
-/// WI-6 : AD-5 inchangé : un shard reconstruit non opérationnel refuse claim tant que rien n'est établi.
+/// WI-6: AD-5 unchanged: a rebuilt non-operational shard refuses claim as long as nothing is established.
 #[test]
 fn wi6_recovered_only_refuses_until_established() {
     let mut s = Shard::new(0, cfg());
-    s.mark_recovered_only(); // incarnation 0 : reconstruit
+    s.mark_recovered_only(); // incarnation 0: rebuilt
     s.push(req(1), 1000).unwrap();
     assert!(s.claim(1, 1000, 1000).is_err());
     s.establish_incarnation(durable_grant(0, 1)).unwrap();
     assert!(s.claim(1, 1000, 1000).unwrap().is_some());
 }
 
-/// WI-7 (contrôle négatif discriminant) : l'API historique `set_incarnation` (réservée à `test-support`) accepte la
-/// baisse 5 → 1 ; l'API de production la refuse (WI-1). Le témoin échouerait si WI-1 acceptait la baisse.
+/// WI-7 (discriminating negative control): the historical API `set_incarnation` (reserved to `test-support`) accepts the
+/// decrease 5 → 1; the production API refuses it (WI-1). The witness would fail if WI-1 accepted the decrease.
 #[test]
 fn wi7_legacy_api_accepts_downgrade_production_api_does_not() {
     let mut legacy = Shard::new(0, cfg());

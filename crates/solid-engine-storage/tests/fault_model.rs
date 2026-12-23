@@ -1,7 +1,7 @@
-//! camp31 : tests de propriétés du WAL contre un modèle de référence indépendant, avec coupures simulées
-//! (préfixes, écritures partielles, bit flips) et erreurs d'I/O injectées. Séquences reproductibles par seed.
+//! camp31: WAL property tests against an independent reference model, with simulated cuts
+//! (prefixes, partial writes, bit flips) and injected I/O errors. Sequences are reproducible by seed.
 //!
-//! `CAMP31_SEEDS` (défaut 200) et `CAMP31_BASE` (défaut 0) pilotent la campagne ; chaque échec cite sa seed.
+//! `CAMP31_SEEDS` (default 200) and `CAMP31_BASE` (default 0) drive the campaign; each failure cites its seed.
 
 use solid_engine_core::config::Config;
 use solid_engine_core::shard::Shard;
@@ -14,12 +14,12 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 
 const MAGIC_LEN: u64 = 8;
-// Le drapeau d'injection est global au processus : les tests du fichier sont sérialisés.
+// The injection flag is process-global: the tests in this file are serialized.
 static SERIAL: Mutex<()> = Mutex::new(());
 
-// Horloge virtuelle : toutes les dates passées au moteur et à la récupération en dérivent, jamais de l'horloge
-// murale (une veille ou un saut d'horloge dépassant la rétention des jobs terminés purgerait les jobs attendus).
-// Comme le drapeau d'injection, elle est globale au processus : les tests du fichier sont sérialisés.
+// Virtual clock: all timestamps passed to the engine and to recovery derive from it, never from the wall
+// clock (a suspend or clock jump exceeding the retention of finished jobs would purge the expected jobs).
+// Like the injection flag, it is process-global: the tests in this file are serialized.
 const T0: u64 = 1_700_000_000_000;
 static CLOCK: AtomicU64 = AtomicU64::new(T0);
 
@@ -37,7 +37,7 @@ fn advance_clock(ms: u64) {
 
 fn recover(dir: &Path) -> std::result::Result<(Shard, Wal), solid_engine_storage::StorageError> {
     let (mut shard, wal) = recover_shard_at(dir, 0, cfg(), clock_now())?;
-    shard.set_incarnation(1); // C2.1 : transition explicite (état reconstruit non opérationnel)
+    shard.set_incarnation(1); // C2.1: explicit transition (rebuilt state is not operational)
     Ok((shard, wal))
 }
 
@@ -98,10 +98,10 @@ fn copy_dir(from: &Path, to: &Path) {
     }
 }
 
-/// Modèle de référence : états attendus par job, sans réutiliser le moteur.
+/// Reference model: expected state per job, without reusing the engine.
 type Model = BTreeMap<u128, JobState>;
 
-/// Après récupération, les réservations sont invalidées : un job réservé redevient prêt.
+/// After recovery, reservations are invalidated: a reserved job becomes ready again.
 fn after_recovery(m: &Model) -> Model {
     m.iter().map(|(k, v)| (*k, if *v == JobState::Claimed { JobState::Ready } else { *v })).collect()
 }
@@ -128,7 +128,7 @@ fn push_req(id: u128) -> PushRequest {
     }
 }
 
-/// Point de cohérence du journal : taille du segment courant une fois l'opération écrite, et état attendu.
+/// Journal consistency point: size of the current segment once the operation is written, and expected state.
 struct Entry {
     len: u64,
     model: Model,
@@ -158,7 +158,7 @@ impl Run {
         r
     }
 
-    /// Applique une opération aléatoire au moteur et au modèle, puis vérifie leur accord immédiat.
+    /// Applies a random operation to the engine and the model, then checks they agree immediately.
     fn op(&mut self, rng: &mut Rng, seed: u64) {
         advance_clock(1);
         let now = clock_now();
@@ -197,7 +197,7 @@ impl Run {
         }
     }
 
-    /// Écrit le journal de l'opération (appliquée, mise en file, écrite) puis, parfois, le synchronise.
+    /// Writes the operation's journal (applied, queued, written) then, sometimes, syncs it.
     fn persist(&mut self, sync: bool) -> std::io::Result<()> {
         let log = self.shard.take_log();
         self.wal.append(&log)?;
@@ -218,11 +218,11 @@ fn truncated_copy(run: &Run, len: u64, tag: &str) -> TempDir {
     d
 }
 
-/// Récupère la copie ; le résultat doit être exactement l'état du dernier point de cohérence contenu dans le préfixe.
+/// Recovers the copy; the result must be exactly the state of the last consistency point contained in the prefix.
 fn check_prefix(run: &Run, len: u64, tag: &str, seed: u64) -> TempDir {
     let d = truncated_copy(run, len, tag);
     let want = run.entries.iter().rev().find(|e| e.len <= len).map(|e| e.model.clone()).unwrap_or_default();
-    // Q-C10 option A : seule une coupure sur une frontière d'enregistrement est récupérable ; toute autre queue est refusée, octets intacts.
+    // Q-C10 option A: only a cut on a record boundary is recoverable; any other tail is rejected, bytes left intact.
     if len > MAGIC_LEN && !run.entries.iter().any(|e| e.len == len) {
         let seg = files(&d.0, "wal-").pop().unwrap();
         let before = fs::read(&seg).unwrap();
@@ -243,14 +243,14 @@ fn one_seed(seed: u64) {
     for _ in 0..n_ops {
         match rng.below(40) {
             0 => {
-                // Instantané : le nouveau segment repart de l'état courant, déjà écrit et synchronisé.
+                // Snapshot: the new segment restarts from the current state, already written and synced.
                 run.persist(true).unwrap();
                 run.wal.snapshot(&run.shard.encode_snapshot()).unwrap();
                 run.entries = vec![Entry { len: run.seg_len(), model: run.model.clone() }];
                 run.synced = 0;
             }
             1 => {
-                // Erreur d'écriture injectée : l'appel échoue, le moteur serait en échec, rien n'est écrit.
+                // Injected write error: the call fails, the engine would be in failure, nothing is written.
                 run.op(&mut rng, seed);
                 INJECT_IO_ERROR.store(true, Ordering::SeqCst);
                 let r = run.persist(false);
@@ -259,7 +259,7 @@ fn one_seed(seed: u64) {
                 break;
             }
             2 => {
-                // Erreur de synchronisation : l'écriture a eu lieu, mais rien ne doit être déclaré durable.
+                // Sync error: the write happened, but nothing must be declared durable.
                 run.op(&mut rng, seed);
                 run.persist(false).unwrap();
                 INJECT_IO_ERROR.store(true, Ordering::SeqCst);
@@ -279,23 +279,23 @@ fn one_seed(seed: u64) {
     let len = run.seg_len();
     let synced_len = run.entries[run.synced].len;
 
-    // SIGKILL : tout le contenu écrit survit au crash du processus.
+    // SIGKILL: all written content survives the process crash.
     let d = check_prefix(&run, len, "sigkill", seed);
-    // Perte de tout ce qui n'est pas synchronisé (coupure d'alimentation idéale) : l'état synchronisé est exact.
+    // Loss of everything not synced (ideal power cut): the synced state is exact.
     check_prefix(&run, synced_len, "synced", seed);
-    // Écritures partielles : coupure à des positions arbitraires du segment courant.
+    // Partial writes: cut at arbitrary positions of the current segment.
     for _ in 0..6 {
         let l = MAGIC_LEN + rng.below(len - MAGIC_LEN + 1);
         check_prefix(&run, l, "partial", seed);
     }
-    // Coupure juste avant la fin et au milieu du dernier enregistrement.
+    // Cut just before the end and in the middle of the last record.
     for l in [len.saturating_sub(1), len.saturating_sub(5)] {
         if l >= MAGIC_LEN {
             check_prefix(&run, l, "tail", seed);
         }
     }
 
-    // Le journal récupéré reste appendable et stable à travers des redémarrages répétés.
+    // The recovered journal stays appendable and stable across repeated restarts.
     let (mut shard, mut wal) = recover(&d.0).unwrap();
     let mut want = after_recovery(&run.entries.last().unwrap().model);
     let id = run.next_id;
@@ -310,7 +310,7 @@ fn one_seed(seed: u64) {
         drop(wal);
     }
 
-    // Bit flip : la récupération échoue explicitement ou retombe sur un préfixe valide, jamais sur un état inventé.
+    // Bit flip: recovery fails explicitly or falls back to a valid prefix, never to an invented state.
     for _ in 0..4 {
         let d = TempDir::new("flip");
         copy_dir(&run.dir.0, &d.0);
@@ -356,9 +356,9 @@ fn recovered_at(dir: &Path, upto: u128, now: u64) -> Model {
     out
 }
 
-/// La purge des jobs terminés dépend uniquement de l'horloge fournie : avant l'échéance l'état est intact,
-/// à l'échéance (et après une avance de plus de 60 s) les jobs en état terminal (terminé, annulé) disparaissent
-/// et les jobs prêts ou réservés (devenus prêts à la récupération) subsistent.
+/// Purging of finished jobs depends only on the supplied clock: before the deadline the state is intact,
+/// at the deadline (and after advancing by more than 60 s) jobs in a terminal state (finished, cancelled) disappear
+/// and ready or reserved jobs (made ready again by recovery) remain.
 #[test]
 fn completed_retention_follows_the_virtual_clock() {
     let _g = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
@@ -388,6 +388,6 @@ fn completed_retention_follows_the_virtual_clock() {
     assert_eq!(recovered_at(&dir.0, 4, t0 + retention), purged, "à l'échéance");
     assert_eq!(recovered_at(&dir.0, 4, t0 + 61_000), purged, "après une avance simulée de 61 s");
     assert_eq!(recovered_at(&dir.0, 4, t0 + 3_600_000), purged, "après une avance d'une heure");
-    // La récupération est rejouée à partir du journal : relire à l'instant d'origine redonne l'état complet.
+    // Recovery is replayed from the journal: re-reading at the original instant restores the full state.
     assert_eq!(recovered_at(&dir.0, 4, t0), kept);
 }

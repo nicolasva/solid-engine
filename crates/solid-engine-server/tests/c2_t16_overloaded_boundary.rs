@@ -1,8 +1,8 @@
-//! E9-H3 C2-T16 : le refus `Overloaded` précède-t-il toute mutation, et quelle sémantique batch existe-t-elle ?
-//! Moteur inchangé, sans contrôleur C2. Le seul refus de capacité existant, `max_jobs_per_shard` (shard.rs:448,
-//! `Overloaded` « shard job limit reached »), sert de substitut observable : même code d'erreur, même position
-//! (avant `commit`). Les chemins claim/extend/cancel n'ont aucun refus de capacité aujourd'hui : ils sont audités
-//! par lecture de code (§42), pas testés ici.
+//! E9-H3 C2-T16: does the `Overloaded` refusal precede any mutation, and what batch semantics exist?
+//! Engine unchanged, without the C2 controller. The only existing capacity refusal, `max_jobs_per_shard` (shard.rs:448,
+//! `Overloaded` "shard job limit reached"), serves as an observable substitute: same error code, same position
+//! (before `commit`). The claim/extend/cancel paths have no capacity refusal today: they are audited
+//! by code reading (§42), not tested here.
 //! `cargo test --release -p solid-engine-server --test c2_t16_overloaded_boundary -- --nocapture --test-threads=1`
 use solid_engine_core::config::{Config, Durability};
 use solid_engine_core::record::Record;
@@ -44,7 +44,7 @@ fn c2_t16_1_push_refused_before_mutation() {
     let e = s.push(preq(99, 3), 1).unwrap_err();
     let (stats1, sizes1) = (s.stats(None, 1), s.encode_snapshot());
     let recs = drain(&mut s);
-    // push d'un id existant à la limite : doublon accepté sans écriture (le contrôle de doublon précède la capacité)
+    // push of an existing id at the limit: duplicate accepted without a write (the duplicate check precedes capacity)
     let dup = s.push(preq(3, 3), 1).unwrap();
     let dup_recs = drain(&mut s);
     println!(
@@ -64,7 +64,7 @@ fn c2_t16_1_push_refused_before_mutation() {
 
 #[test]
 fn c2_t16_1b_refusal_after_tick_may_write_funded_records() {
-    // Le tick précède le contrôle : un refus peut être précédé d'écritures autonomes (déjà financées par le crédit).
+    // The tick precedes the check: a refusal may be preceded by autonomous writes (already funded by the credit).
     let mut s = limited_shard(3);
     for i in 1..=3 {
         s.push(preq(i, 5), 0).unwrap();
@@ -133,9 +133,9 @@ fn run_batch(tag: &str, shards: usize, limit: usize, n: u128) {
         .map(|(i, _)| i)
         .collect();
     let other = res.len() - ok.len() - over.len();
-    // préfixe contigu ?
+    // contiguous prefix?
     let prefix = ok.iter().enumerate().all(|(k, &i)| i == k as u128 + 1);
-    // les refusés sont-ils absents (GetJob) ?
+    // are the refused ones absent (GetJob)?
     let leaked = over.iter().filter(|&&i| matches!(c.call(&Request::GetJob { job_id: i }), Ok(Response::Job(_)))).count();
     drop(c);
     srv.shutdown();
@@ -159,9 +159,9 @@ fn run_batch(tag: &str, shards: usize, limit: usize, n: u128) {
 
 #[test]
 fn c2_t16_2_pushbatch_semantics() {
-    // 1 shard : le lot dépasse la capacité restante en cours de route
+    // 1 shard: the batch exceeds the remaining capacity partway through
     run_batch("S1", 1, 20, 30);
-    // 4 shards : chaque sous-lot est appliqué séparément ; les refus ne forment pas un préfixe
+    // 4 shards: each sub-batch is applied separately; the refusals do not form a prefix
     run_batch("S4", 4, 5, 60);
 }
 

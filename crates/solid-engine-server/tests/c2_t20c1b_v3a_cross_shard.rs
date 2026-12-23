@@ -1,11 +1,11 @@
-//! C1b-V3-A : intégration à deux shards, le pending est sur B (inactif), le refus sur A.
+//! C1b-V3-A: two-shard integration, the pending is on B (inactive), the refusal on A.
 //! `cargo test --release -p solid-engine-server --features snapshot-fault-injection --test c2_t20c1b_v3a_cross_shard -- --nocapture --test-threads=1`
 use solid_engine_core::config::{Config, Durability};
 use solid_engine_core::*;
 use solid_engine_server::Engine;
 use std::sync::Arc;
 
-/// Le moteur route par `partition_key` quand elle est non vide : on épingle le shard par une clé choisie.
+/// The engine routes by `partition_key` when it is non-empty: the shard is pinned with a chosen key.
 fn pk_for(shard: usize) -> Vec<u8> {
     (0..=255u8).map(|n| vec![n]).find(|k| shard_for(1, k, 2) == shard).unwrap()
 }
@@ -63,7 +63,7 @@ fn v3a_pending_on_idle_b_is_released_by_refusal_on_a() {
     for _ in 0..2000 {
         let _ = e.push(req(id, chb));
         id += 1;
-        // Le snapshot supprime des segments après le retour du Push : on laisse le writer publier avant d'échantillonner.
+        // The snapshot deletes segments after the Push returns: let the writer publish before sampling.
         std::thread::sleep(std::time::Duration::from_millis(12));
         let p = e.capacity_pending_by_shard();
         if p.iter().any(|(s, b)| *s == 1 && *b > 0) {
@@ -78,7 +78,7 @@ fn v3a_pending_on_idle_b_is_released_by_refusal_on_a() {
     assert_eq!(seen, 1, "B doit détenir du pending");
     assert!(before.iter().any(|(sh, b)| *sh == 1 && *b > 0), "B reste inactif avec du pending");
     assert_eq!(before.iter().find(|(sh, _)| *sh == 0).map(|x| x.1), Some(0), "A n'a aucun pending");
-    // Un Push de A dont le déficit (300 o) est couvert par le seul pending de B.
+    // A Push from A whose deficit (300 B) is covered by B's pending alone.
     let free = d0.limit - d0.used;
     let big = (free + 300 - solid_engine_core::capacity::push_cost(0)) as usize;
     let mut r = req(id, cha);

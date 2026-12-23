@@ -1,4 +1,4 @@
-//! Serveur réseau : sockets Unix et TCP, connexions persistantes, requêtes en vol multiples.
+//! Network server: Unix and TCP sockets, persistent connections, multiple in-flight requests.
 
 use crate::engine::Engine;
 use solid_engine_core::config::Config;
@@ -16,7 +16,7 @@ use std::sync::{Arc, Condvar, Mutex};
 use std::thread::JoinHandle;
 use std::time::Duration;
 
-/// Délai maximal avant de revérifier l'arrêt ; une connexion entrante réveille l'acceptation immédiatement.
+/// Maximum delay before rechecking shutdown; an incoming connection wakes the accept immediately.
 const ACCEPT_POLL: Duration = Duration::from_millis(20);
 
 #[repr(C)]
@@ -30,7 +30,7 @@ extern "C" {
     fn poll(fds: *mut PollFd, nfds: u64, timeout: i32) -> i32;
 }
 
-/// Attend une connexion entrante sur le socket d'écoute (au plus `ACCEPT_POLL`) ; sinon dort après une erreur.
+/// Waits for an incoming connection on the listening socket (at most `ACCEPT_POLL`); otherwise sleeps after an error.
 fn pause_after_accept_error(e: &std::io::Error, fd: std::os::fd::RawFd) {
     if e.kind() == std::io::ErrorKind::WouldBlock {
         let mut p = PollFd {
@@ -43,7 +43,7 @@ fn pause_after_accept_error(e: &std::io::Error, fd: std::os::fd::RawFd) {
         std::thread::sleep(ACCEPT_POLL);
     }
 }
-/// Marge pour l'enveloppe et les champs fixes autour du payload.
+/// Margin for the envelope and fixed fields around the payload.
 const BODY_OVERHEAD: usize = 4096;
 
 pub struct Server {
@@ -64,7 +64,7 @@ impl Server {
         let mut accept_threads = Vec::new();
         let (mut tcp_addr, mut unix_path) = (None, None);
 
-        // En mode direct, chaque shard est possédé par son propre réacteur.
+        // In direct mode, each shard is owned by its own reactor.
         let reactors = direct_shards.unwrap_or_else(reactor_count);
         #[cfg(target_os = "linux")]
         let handles = if reactors > 0 {
@@ -104,7 +104,7 @@ impl Server {
                                         continue;
                                     }
                                     if !crate::reactor::place(&handles, &mut next, s, needs_auth) {
-                                        // Aucun réacteur vivant : flux fermé, capacité restituée une fois (R-P3-6).
+                                        // No live reactor: stream closed, capacity released once (R-P3-6).
                                         c.fetch_sub(1, Ordering::SeqCst);
                                     }
                                 }
@@ -242,7 +242,7 @@ fn accept_loop<R, W>(
             Ok((r, w, fd)) => {
                 if conns.fetch_add(1, Ordering::SeqCst) >= engine.config().limits.max_connections {
                     conns.fetch_sub(1, Ordering::SeqCst);
-                    continue; // fermeture immédiate : limite de connexions atteinte
+                    continue; // immediate close: connection limit reached
                 }
                 let (e, c, a) = (engine.clone(), conns.clone(), auth.clone());
                 let _ = std::thread::Builder::new()
@@ -252,23 +252,23 @@ fn accept_loop<R, W>(
                         c.fetch_sub(1, Ordering::SeqCst);
                     });
             }
-            Err(_) => {} // la pause est faite par la fermeture `accept`
+            Err(_) => {} // the pause is done by the `accept` close
         }
     }
 }
 
-/// Requêtes asynchrones simultanément en vol par connexion (backpressure de la lecture).
+/// Asynchronous requests simultaneously in flight per connection (read backpressure).
 const MAX_IN_FLIGHT: usize = 256;
 
-/// Réponse en file pour le writer : encodée par le thread writer (défaut), ce qui décharge les shards, ou, avec
-/// `SOLID_ENGINE_WRITER_ENCODE=0`, par le callback qui la libère (ancien comportement).
-/// Dispositions terminales d'une responsabilité de sortie qui n'a pas été close par une écriture complète (C4). Le porteur
-/// (`OutCarrier`, non clonable) n'ajoute ni allocation ni atomique sur le chemin nominal : seules les sorties anormales comptent.
-/// Un abandon ne dit rien de l'exécution métier de l'opération, et une écriture complète côté serveur n'est pas un ACK applicatif.
+/// Response queued for the writer: encoded by the writer thread (default), which offloads the shards, or, with
+/// `SOLID_ENGINE_WRITER_ENCODE=0`, by the callback that releases it (old behavior).
+/// Terminal dispositions of an output responsibility that was not closed by a complete write (C4). The carrier
+/// (`OutCarrier`, not cloneable) adds neither allocation nor atomic on the nominal path: only abnormal outputs count.
+/// An abandonment says nothing about the business execution of the operation, and a complete server-side write is not an application ACK.
 pub static OUT_ABANDONED_QUEUED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
-/// Écriture tentée, échec sans aucun octet accepté (lot entier non écrit).
+/// Write attempted, failed with no byte accepted (whole batch unwritten).
 pub static OUT_ABANDONED_ZERO: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
-/// Écriture tentée, échec après acceptation d'au moins un octet du lot (borne supérieure : des trames du lot ont pu partir en entier).
+/// Write attempted, failed after at least one byte of the batch was accepted (upper bound: frames of the batch may have left in full).
 pub static OUT_ABANDONED_PARTIAL: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
 pub(crate) fn out_abandon(counter: &std::sync::atomic::AtomicU64, n: u64) {
@@ -277,9 +277,9 @@ pub(crate) fn out_abandon(counter: &std::sync::atomic::AtomicU64, n: u64) {
     }
 }
 
-/// Porteur exclusif d'une réponse en file. Sa clôture est `take` (le writer en devient responsable) ; détruit sans `take` (canal
-/// détruit avec des messages, writer terminé), il enregistre l'abandon : jamais de disparition silencieuse.
-/// P4-c : la charge d'octets du porteur (`OutMsg::cost`, déterministe) est imputée à `push` et restituée une seule fois par le writer.
+/// Exclusive carrier of a queued response. Its closure is `take` (the writer becomes responsible); destroyed without `take` (channel
+/// destroyed with messages, writer terminated), it records the abandonment: never a silent disappearance.
+/// P4-c: the carrier's byte charge (`OutMsg::cost`, deterministic) is charged at `push` and released exactly once by the writer.
 struct OutCarrier(Option<OutMsg>);
 
 impl OutCarrier {
@@ -298,7 +298,7 @@ impl Drop for OutCarrier {
     }
 }
 
-/// Trame retirée du canal mais non écrite (tampon plein) : abandonnée si le writer se termine avant de l'écrire.
+/// Frame removed from the channel but not written (buffer full): abandoned if the writer terminates before writing it.
 struct Carry(Option<(Frame, usize)>);
 
 impl Drop for Carry {
@@ -330,26 +330,26 @@ impl OutMsg {
     }
 }
 
-/// Réponses en file pour le writer d'une connexion. Le lecteur cesse de lire de nouvelles commandes quand
-/// la file atteint `limit` : un client qui n'écrit sans jamais lire ne fait plus grossir la mémoire, et les
-/// shards ne bloquent jamais (seul le thread lecteur de cette connexion attend).
+/// Responses queued for a connection's writer. The reader stops reading new commands when
+/// the queue reaches `limit`: a client that writes without ever reading no longer grows memory, and
+/// shards never block (only this connection's reader thread waits).
 pub(crate) struct OutQueue {
     depth: std::sync::atomic::AtomicUsize,
-    /// Octets estimés des réponses en file ou engagées (réservations comprises) ; borne `byte_limit` (P4-c).
+    /// Estimated bytes of queued or committed responses (reservations included); bounded by `byte_limit` (P4-c).
     bytes: std::sync::atomic::AtomicUsize,
     byte_limit: usize,
     closed: std::sync::atomic::AtomicBool,
     limit: usize,
     mu: Mutex<()>,
     cv: Condvar,
-    /// Octets attendus par l'unique demandeur bloqué dans `wait_reserve` (0 si aucun). Écrit sous `mu` avant le dernier test du
-    /// prédicat ; lu par les restitutions pour ne notifier que lorsque ce demandeur peut être admis.
+    /// Bytes awaited by the single requester blocked in `wait_reserve` (0 if none). Written under `mu` before the last test of the
+    /// predicate; read by releases to notify only when this requester can be admitted.
     need: std::sync::atomic::AtomicUsize,
     #[cfg(any(test, feature = "p4c-wait-stats"))]
     stats: WaitStats,
 }
 
-/// Compteurs locaux (par connexion, bornés, sans allocation) du diagnostic de l'attente de capacité ; absents des builds ordinaires.
+/// Local counters (per connection, bounded, allocation-free) for capacity-wait diagnostics; absent from ordinary builds.
 #[cfg(any(test, feature = "p4c-wait-stats"))]
 #[derive(Default)]
 pub(crate) struct WaitStats {
@@ -360,9 +360,9 @@ pub(crate) struct WaitStats {
     wait_ns: std::sync::atomic::AtomicU64,
     need_max: std::sync::atomic::AtomicU64,
     free_at_block_sum: std::sync::atomic::AtomicU64,
-    /// Restitutions après lesquelles le prédicat du demandeur bloqué est vrai.
+    /// Releases after which the blocked requester's predicate is true.
     rel_true: std::sync::atomic::AtomicU64,
-    /// Parmi elles, celles que l'ancienne condition (`OUT_SLACK`) ne notifiait pas.
+    /// Among them, those that the old condition (`OUT_SLACK`) did not notify.
     rel_true_below_old: std::sync::atomic::AtomicU64,
     notif_sent: std::sync::atomic::AtomicU64,
 }
@@ -409,8 +409,8 @@ impl Drop for OutQueue {
     }
 }
 
-/// P4-c2 / D904 (témoins uniquement) : capacité de sortie effectivement détenue par la connexion AU MOMENT où une requête à
-/// grosse réponse est admise, juste avant toute mutation métier. Observe l'état de la file (octets détenus), pas la formule.
+/// P4-c2 / D904 (witnesses only): output capacity actually held by the connection AT THE MOMENT a large-response
+/// request is admitted, just before any business mutation. Observes the queue state (bytes held), not the formula.
 #[cfg(feature = "snapshot-fault-injection")]
 pub mod wd6_probe {
     use std::sync::atomic::{AtomicI64, AtomicU64, AtomicUsize, Ordering::SeqCst};
@@ -429,7 +429,7 @@ pub mod wd6_probe {
         MIN_HELD.fetch_min(held, SeqCst);
         MIN_TOTAL.fetch_min(total, SeqCst);
     }
-    /// Réacteur : `out_reserved - somme des réservations de requêtes en cours` (>= 0 : les engagements détenus couvrent chaque réservation).
+    /// Reactor: `out_reserved - sum of in-progress request reservations` (>= 0: the held commitments cover each reservation).
     #[cfg(target_os = "linux")]
     pub(crate) fn record_cover(c: i64) {
         MIN_COVER.fetch_min(c, SeqCst);
@@ -437,7 +437,7 @@ pub mod wd6_probe {
     pub fn min_cover() -> i64 {
         MIN_COVER.load(SeqCst)
     }
-    /// (admissions observées, plus petite capacité détenue pour une requête, plus petit total détenu par la connexion).
+    /// (observed admissions, smallest capacity held for a request, smallest total held by the connection).
     pub fn snapshot() -> (u64, usize, usize) {
         (COUNT.load(SeqCst), MIN_HELD.load(SeqCst), MIN_TOTAL.load(SeqCst))
     }
@@ -445,7 +445,7 @@ pub mod wd6_probe {
 
 static OUT_PEAK: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
 
-/// Plus grande profondeur de file writer observée dans ce processus (diagnostic et tests).
+/// Largest writer queue depth observed in this process (diagnostics and tests).
 pub fn out_queue_peak() -> usize {
     OUT_PEAK.load(std::sync::atomic::Ordering::Relaxed)
 }
@@ -461,11 +461,11 @@ fn out_limit() -> usize {
     })
 }
 
-/// Marge de la limite d'octets : en-têtes, trames de contrôle et réponses non réservées individuellement.
+/// Margin of the byte limit: headers, control frames and responses not individually reserved.
 pub(crate) const OUT_SLACK: usize = 64 * 1024;
 const OUT_BYTES_DEFAULT: usize = 32 * 1024 * 1024;
 
-/// Budget d'octets de sortie par connexion (`SOLID_ENGINE_OUT_BYTES`, défaut 32 Mio).
+/// Output byte budget per connection (`SOLID_ENGINE_OUT_BYTES`, default 32 MiB).
 pub(crate) fn out_bytes_limit() -> usize {
     static LIMIT: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
     *LIMIT.get_or_init(|| {
@@ -473,7 +473,7 @@ pub(crate) fn out_bytes_limit() -> usize {
     })
 }
 
-/// Refuse une configuration où une réponse maximale ne pourrait jamais être admise (progression impossible).
+/// Refuses a configuration where a maximal response could never be admitted (progress impossible).
 pub fn validate_out_budget(cfg: &solid_engine_core::config::Config) -> std::result::Result<(), String> {
     validate_out_budget_with(cfg, out_bytes_limit())
 }
@@ -486,12 +486,12 @@ pub(crate) fn validate_out_budget_with(cfg: &solid_engine_core::config::Config, 
     Ok(())
 }
 
-/// Octets estimés d'une trame encodée.
+/// Estimated bytes of an encoded frame.
 pub(crate) fn frame_cost(f: &Frame) -> usize {
     solid_engine_protocol::HEADER_LEN + f.body.len() + 4
 }
 
-/// Octets estimés d'une réponse une fois encodée : exact pour les grandes réponses (claims), majorant constant ailleurs.
+/// Estimated bytes of a response once encoded: exact for large responses (claims), constant upper bound elsewhere.
 pub(crate) fn resp_cost(r: &Response) -> usize {
     use solid_engine_core::claimed_job_cost;
     let jobs = |v: &[ClaimedJob]| solid_engine_core::CLAIM_BODY_HEADER_BYTES + v.iter().map(|j| claimed_job_cost(j.payload.len()).unwrap_or(0)).sum::<usize>();
@@ -507,7 +507,7 @@ pub(crate) fn resp_cost(r: &Response) -> usize {
         }
 }
 
-/// Octets à réserver avant d'exécuter `req` ; 0 si la réponse est petite (bornée par `MAX_IN_FLIGHT`).
+/// Bytes to reserve before executing `req`; 0 if the response is small (bounded by `MAX_IN_FLIGHT`).
 pub(crate) fn claim_reserve(cfg: &solid_engine_core::config::Config, req: &Request) -> usize {
     use solid_engine_core::claimed_job_cost;
     let frame = solid_engine_protocol::HEADER_LEN + 4;
@@ -527,8 +527,8 @@ pub(crate) fn claim_reserve(cfg: &solid_engine_core::config::Config, req: &Reque
     }
 }
 
-/// Capacité d'octets réservée avant une opération qui la consommera. Un seul propriétaire (non clonable) : consommée par
-/// `Out::send_reserved`, sinon restituée à la destruction (annulation, panique, callback perdu).
+/// Byte capacity reserved before an operation that will consume it. A single owner (not cloneable): consumed by
+/// `Out::send_reserved`, otherwise released on destruction (cancellation, panic, lost callback).
 struct Resv {
     q: Arc<OutQueue>,
     n: usize,
@@ -541,7 +541,7 @@ impl Drop for Resv {
 }
 
 impl OutQueue {
-    /// Restitue `n` octets ; réveille les attentes de capacité si la limite était atteinte.
+    /// Releases `n` bytes; wakes capacity waiters if the limit was reached.
     fn release(&self, n: usize) {
         use std::sync::atomic::Ordering::SeqCst;
         if n == 0 {
@@ -551,11 +551,11 @@ impl OutQueue {
         self.wake_after_decrease(before, n, false);
     }
 
-    /// Notifie après une décrémentation de `bytes` de `before` à `before - n` : (1) ancienne condition (budget quasi plein
-    /// avant la restitution : réveille `wait_room`) ; (2) le demandeur bloqué dans `wait_reserve`, si la capacité libérée
-    /// suffit à son besoin. Le besoin est publié sous `mu` avant le dernier test du prédicat et lu ici après la décrémentation
-    /// (SeqCst des deux côtés) : soit ce côté voit le besoin et prend `mu` (le demandeur est alors endormi ou a déjà
-    /// réussi), soit le demandeur voit la capacité libérée et ne s'endort pas.
+    /// Notifies after a decrement of `bytes` from `before` to `before - n`: (1) old condition (budget nearly full
+    /// before the release: wakes `wait_room`); (2) the requester blocked in `wait_reserve`, if the freed capacity
+    /// meets its need. The need is published under `mu` before the last predicate test and read here after the decrement
+    /// (SeqCst on both sides): either this side sees the need and takes `mu` (the requester is then asleep or has already
+    /// succeeded), or the requester sees the freed capacity and does not go to sleep.
     fn wake_after_decrease(&self, before: usize, n: usize, force: bool) {
         use std::sync::atomic::Ordering::SeqCst;
         let near_full = before.saturating_add(OUT_SLACK) >= self.byte_limit;
@@ -576,7 +576,7 @@ impl OutQueue {
         }
     }
 
-    /// Réserve `n` octets si la place existe (sans attente).
+    /// Reserves `n` bytes if room exists (no waiting).
     fn try_reserve(&self, n: usize) -> bool {
         use std::sync::atomic::Ordering::SeqCst;
         let mut cur = self.bytes.load(SeqCst);
@@ -622,7 +622,7 @@ impl Drop for CloseOnDrop {
 struct Out(std::sync::mpsc::Sender<OutCarrier>, Arc<OutQueue>);
 
 impl Out {
-    /// `charge` : octets déjà imputés (réservation transférée) ; sinon l'estimation de `msg` est imputée ici.
+    /// `charge`: bytes already charged (transferred reservation); otherwise the estimate of `msg` is charged here.
     fn push_charged(&self, msg: OutMsg, charge: Option<usize>) -> std::result::Result<(), ()> {
         use std::sync::atomic::Ordering::{Relaxed, SeqCst};
         let cost = msg.cost();
@@ -656,7 +656,7 @@ impl Out {
         self.push(OutMsg::Frame(f))
     }
 
-    /// Réserve entre `lo` et `hi` octets selon la place disponible ; `None` si moins de `lo` est libre.
+    /// Reserves between `lo` and `hi` bytes depending on available room; `None` if less than `lo` is free.
     fn try_reserve_up_to(&self, lo: usize, hi: usize) -> Option<Resv> {
         use std::sync::atomic::Ordering::SeqCst;
         let q = &self.1;
@@ -674,7 +674,7 @@ impl Out {
         }
     }
 
-    /// Attente de capacité sans activité (tranche bornée à 50 ms, pour observer l'arrêt de l'appelant).
+    /// Capacity wait with no activity (slice bounded to 50 ms, to observe the caller's shutdown).
     fn nap(&self) {
         let q = &self.1;
         let g = q.mu.lock().unwrap();
@@ -687,8 +687,8 @@ impl Out {
         self.1.closed.load(std::sync::atomic::Ordering::SeqCst)
     }
 
-    /// Réserve `n` octets ; attend la place (tranches de 50 ms, filet d'arrêt). Réveillé dès qu'une restitution libère assez
-    /// pour `n` (voir `wake_after_decrease`). Un seul demandeur par connexion (thread lecteur) ; `need` est remis à 0 sur tout chemin de sortie.
+    /// Reserves `n` bytes; waits for room (50 ms slices, shutdown safety net). Woken as soon as a release frees enough
+    /// for `n` (see `wake_after_decrease`). A single requester per connection (reader thread); `need` is reset to 0 on every exit path.
     fn wait_reserve(&self, n: usize) -> Option<Resv> {
         use std::sync::atomic::Ordering::SeqCst;
         struct NeedClear<'a>(&'a std::sync::atomic::AtomicUsize);
@@ -750,7 +750,7 @@ impl Out {
         let _ = self.push(msg);
     }
 
-    /// Attend que la file writer redescende sous la limite ; `false` si le writer s'est arrêté.
+    /// Waits for the writer queue to drop below the limit; `false` if the writer has stopped.
     fn wait_room(&self) -> bool {
         use std::sync::atomic::Ordering::SeqCst;
         let q = &self.1;
@@ -769,7 +769,7 @@ impl Out {
 struct InFlight {
     count: Mutex<usize>,
     cv: Condvar,
-    /// Descripteur de la socket du pair (sonde de fermeture) et porte d'annulation de la connexion (R-P3-4).
+    /// Descriptor of the peer's socket (close probe) and the connection's cancellation gate (R-P3-4).
     peer_fd: Option<i32>,
     gate: Arc<crate::engine::CancelGate>,
 }
@@ -788,15 +788,15 @@ fn peer_gone(fd: i32) -> bool {
     const POLLRDHUP: i16 = 0x2000;
     const POLLERR_HUP: i16 = 0x8 | 0x10;
     let mut p = PollFd { fd, events: POLLRDHUP, revents: 0 };
-    // Délai nul : sonde non bloquante ; `POLLRDHUP` est signalé même si des octets non lus précèdent la fin du flux.
+    // Zero timeout: non-blocking probe; `POLLRDHUP` is signaled even if unread bytes precede the end of the stream.
     unsafe { poll(&mut p, 1, 0) > 0 && p.revents & (POLLRDHUP | POLLERR_HUP) != 0 }
 }
 
 #[cfg(target_os = "macos")]
 fn peer_gone(fd: i32) -> bool {
-    // Pas de POLLRDHUP sous macOS (`POLLHUP` n'apparaît qu'à la fermeture dans les deux sens) : `EVFILT_READ` signale `EV_EOF`
-    // dès que le pair a fermé son émission, même quand des octets non lus le précèdent. Aucune donnée n'est lue ; kqueue
-    // éphémère, uniquement sur le chemin « fenêtre pleine » (une fois par tranche de 50 ms).
+    // No POLLRDHUP on macOS (`POLLHUP` only appears on close in both directions): `EVFILT_READ` signals `EV_EOF`
+    // as soon as the peer has closed its sending side, even when unread bytes precede it. No data is read; ephemeral
+    // kqueue, only on the "window full" path (once per 50 ms slice).
     #[repr(C)]
     struct KEvent {
         ident: usize,
@@ -841,8 +841,8 @@ fn peer_gone(_fd: i32) -> bool {
 }
 
 impl InFlight {
-    /// Quand la fenêtre est pleine, le lecteur ne peut pas lire (donc ne voit pas l'EOF derrière les octets non lus) :
-    /// il sonde périodiquement la fermeture du pair et annule alors les attentes de la connexion, sans relâcher de slot lui-même.
+    /// When the window is full, the reader cannot read (so does not see the EOF behind unread bytes):
+    /// it periodically probes the peer's closure and then cancels the connection's waits, without releasing a slot itself.
     fn acquire(&self) {
         let mut n = self.count.lock().unwrap();
         while *n >= MAX_IN_FLIGHT {
@@ -866,14 +866,14 @@ impl InFlight {
     }
 }
 
-/// Accès aux tests d'intégration (processus dédié, compteurs d'abandon exacts) : même fonction, sans authentification.
+/// Access for integration tests (dedicated process, exact abandonment counters): same function, without authentication.
 #[cfg(feature = "snapshot-fault-injection")]
 #[doc(hidden)]
 pub fn serve_connection_for_witness<R: Read, W: Write + Send + 'static>(engine: Arc<Engine>, reader: R, writer: W) {
     serve_connection(engine, reader, writer, None, None)
 }
 
-/// `write_all` qui rapporte les octets effectivement acceptés par le système (offset d'écriture), y compris en cas d'échec.
+/// `write_all` that reports the bytes actually accepted by the system (write offset), including on failure.
 fn write_all_counted<W: Write>(w: &mut W, buf: &[u8]) -> (bool, usize) {
     let mut off = 0;
     while off < buf.len() {
@@ -887,9 +887,9 @@ fn write_all_counted<W: Write>(w: &mut W, buf: &[u8]) -> (bool, usize) {
     (false, off)
 }
 
-/// Les réponses passent par un canal et un thread d'écriture dédié par connexion : les threads
-/// du moteur (shards, writer WAL) ne touchent jamais la socket, et les réponses d'une même
-/// connexion peuvent sortir dans le désordre (corrélées par `request_id`).
+/// Responses go through a channel and a dedicated writer thread per connection: the engine
+/// threads (shards, WAL writer) never touch the socket, and responses of a single
+/// connection may go out of order (correlated by `request_id`).
 fn serve_connection<R: Read, W: Write + Send + 'static>(
     engine: Arc<Engine>,
     reader: R,
@@ -918,17 +918,17 @@ fn serve_connection<R: Read, W: Write + Send + 'static>(
         .spawn(move || {
             let _close = CloseOnDrop(queue.clone());
             let mut buf = Vec::with_capacity(16 * 1024);
-            // Toutes les réponses déjà prêtes partent dans un seul write.
+            // All already-ready responses go out in a single write.
             let mut gate = crate::engine::SpinGate::default();
             let mut tally =
                 crate::stats::Tally::default().with_cpu_role(crate::stats::C::CpuWriterNs);
             let yield_once = std::env::var("SOLID_ENGINE_WRITER_YIELD").map_or(true, |v| v != "0");
             let linger_us = crate::engine::writer_linger_us();
             let mut linger_gate = crate::engine::SpinGate::default();
-            // Trame déjà retirée du canal mais non écrite parce que le tampon était plein.
+            // Frame already removed from the channel but not written because the buffer was full.
             let mut carry = Carry(None);
             loop {
-                // Courte attente active avant de dormir : évite un réveil (appel système) par réponse.
+                // Short busy wait before sleeping: avoids a wakeup (system call) per response.
                 let budget = gate.budget(crate::engine::writer_spin_us());
                 let spin_until =
                     std::time::Instant::now() + std::time::Duration::from_micros(budget);
@@ -970,7 +970,7 @@ fn serve_connection<R: Read, W: Write + Send + 'static>(
                 let mut charged = 0usize;
                 let mut yielded = false;
                 let (mut frame, mut charge) = first;
-                // Grosse trame : écrite avec `buf` en un `writev`, sans recopier son corps.
+                // Large frame: written with `buf` in a single `writev`, without copying its body.
                 let mut big: Option<Frame> = None;
                 loop {
                     written += 1;
@@ -989,7 +989,7 @@ fn serve_connection<R: Read, W: Write + Send + 'static>(
                             std::thread::yield_now();
                             r = out_rx.try_recv().map(OutCarrier::into_parts);
                         } else {
-                            // Attente bornée d'une trame de plus, seulement si la porte adaptative l'autorise.
+                            // Bounded wait for one more frame, only if the adaptive gate allows it.
                             let budget = linger_gate.budget(linger_us);
                             if budget > 0 {
                                 let until = std::time::Instant::now()
@@ -1024,7 +1024,7 @@ fn serve_connection<R: Read, W: Write + Send + 'static>(
                     None => write_all_counted(&mut writer, &buf),
                 };
                 if failed {
-                    // `accepted == 0` : rien de parti ; sinon (y compris grande trame, inobservable) départ possible d'une partie du lot.
+                    // `accepted == 0`: nothing left; otherwise (including a large frame, unobservable) part of the batch may have left.
                     out_abandon(if accepted == 0 { &OUT_ABANDONED_ZERO } else { &OUT_ABANDONED_PARTIAL }, written as u64);
                 }
                 if tally.is_on() {
@@ -1041,7 +1041,7 @@ fn serve_connection<R: Read, W: Write + Send + 'static>(
         });
     let mut reader =
         std::io::BufReader::with_capacity(64 * 1024, crate::stats::CountingReader::new(reader));
-    // Annule les attentes de réservation de cette connexion à sa disparition (arbitrage par le shard, C3).
+    // Cancels this connection's reservation waits when it disappears (arbitration by the shard, C3).
     let gate = crate::engine::CancelGate::new();
     let in_flight = Arc::new(InFlight {
         count: Mutex::new(0),
@@ -1065,14 +1065,14 @@ fn serve_connection<R: Read, W: Write + Send + 'static>(
             Ok(f) => f,
             Err(ProtocolError::Eof) | Err(ProtocolError::Io(_)) => return,
             Err(e) => {
-                // Flux désynchronisé ou invalide : on répond puis on ferme.
+                // Desynchronized or invalid stream: we reply then close.
                 let resp = Response::Error(EngineError::new(ErrorCode::BadRequest, e.to_string()));
                 let _ = out.send(resp.to_frame(0, 0));
                 return;
             }
         };
         let (ty, id) = (frame.msg_type, frame.request_id);
-        // Soumet sans attendre : la réponse est mise en file par le callback.
+        // Submits without waiting: the response is queued by the callback.
         macro_rules! submit {
             ($call:expr, $map:expr) => {{
                 in_flight.acquire();
@@ -1093,8 +1093,8 @@ fn serve_connection<R: Read, W: Write + Send + 'static>(
             }
             continue;
         }
-        // P4-c : la capacité de la réponse est réservée avant d'engager toute réservation métier (D789) ; la réservation
-        // est libérée après l'envoi (le cadre est alors chargé séparément : surcomptage transitoire, jamais de sous-comptage).
+        // P4-c: the response's capacity is reserved before committing any business reservation (D789); the reservation
+        // is released after the send (the frame is then charged separately: transient overcount, never an undercount).
         let mut resv = match &decoded {
             Ok(r) if bound || !requires_binding(r) => match claim_reserve(engine.config(), r) {
                 0 => None,
@@ -1144,7 +1144,7 @@ fn serve_connection<R: Read, W: Write + Send + 'static>(
                     });
                 }
             },
-            // Sans attente : le lecteur enchaîne sur la trame suivante (ex. `Credit`) pendant que les shards acquittent.
+            // Without waiting: the reader moves on to the next frame (e.g. `Credit`) while the shards acknowledge.
             Ok(Request::AckBatch(rs)) => match ack_batch_too_large(rs.len()) {
                 Some(e) => {
                     let _ = out.send(Response::Error(e).to_frame(ty, id));
@@ -1180,12 +1180,12 @@ fn serve_connection<R: Read, W: Write + Send + 'static>(
                 let (e, out, in_flight) = (engine.clone(), out.clone(), in_flight.clone());
                 let gate = gate.clone();
                 let engine = engine.clone();
-                // Une claim sur huit repart du balayage tournant, pour ne pas affamer les autres shards.
+                // One claim in eight restarts from the rotating sweep, so as not to starve the other shards.
                 claims = claims.wrapping_add(1);
                 let hint = last_push_shard.filter(|_| affinity && claims % 8 != 0);
                 let resv = resv.take();
                 let done = move |result: Result<Option<_>>| match result {
-                    // Rien de disponible : l'attente se fait hors des threads du moteur.
+                    // Nothing available: the wait happens outside the engine threads.
                     Ok(None) if wait_ms > 0 => {
                         e.spawn_claim_wait(channel_id, lease_ms, wait_ms, gate, move |r| {
                             let resp = to_response(r.map(Response::Claim));
@@ -1210,7 +1210,7 @@ fn serve_connection<R: Read, W: Write + Send + 'static>(
                 lease_ms,
                 credits,
             }) => start_subscription(&engine, &out, &mut sub, Target::Legacy(channel_id), lease_ms, credits, ty, id),
-            // Référence publiée vérifiée avant toute souscription : un refus ne crée ni thread ni crédit.
+            // Published reference checked before any subscription: a refusal creates neither thread nor credit.
             Ok(Request::SubscribeExact {
                 channel,
                 lease_ms,
@@ -1232,7 +1232,7 @@ fn serve_connection<R: Read, W: Write + Send + 'static>(
                 channel_id,
                 timeout_ms,
             }) if timeout_ms > 0 => {
-                // Thread temporaire sous le quota local et le plafond global, acquis avant le `spawn`.
+                // Temporary thread under the local quota and the global cap, acquired before the `spawn`.
                 let (out, g) = (out.clone(), gate.clone());
                 engine.spawn_wait(
                     &gate,
@@ -1242,7 +1242,7 @@ fn serve_connection<R: Read, W: Write + Send + 'static>(
                     },
                 );
             }
-            // D458 : attentes qui bloquaient le thread de lecture (EOF inobservable) ; désormais sous la porte d'annulation.
+            // D458: waits that used to block the reading thread (EOF unobservable); now under the cancellation gate.
             Ok(Request::ClaimBatch { channel_id, lease_ms, max, wait_ms }) if wait_ms > 0 && max > 0 => {
                 let max = max.min(MAX_BATCH) as usize;
                 let g = gate.clone();
@@ -1296,12 +1296,12 @@ fn start_subscription(
     let _ = out.send(Response::Subscribed.to_frame(ty, id));
 }
 
-/// Hyperlane : crédits d'un abonnement. Le serveur ne pousse jamais plus de jobs que de crédits.
+/// Hyperlane: credits of a subscription. The server never pushes more jobs than credits.
 struct Subscription {
     credits: Mutex<u64>,
     cv: Condvar,
     stop: std::sync::atomic::AtomicBool,
-    /// Arbitre l'arrêt face aux réservations du dispatcher (C2.5-d, HG-1) : après `stop`, aucune nouvelle réservation.
+    /// Arbitrates shutdown against the dispatcher's reservations (C2.5-d, HG-1): after `stop`, no new reservation.
     gate: Arc<crate::engine::CancelGate>,
 }
 
@@ -1319,12 +1319,12 @@ impl Subscription {
     }
 }
 
-/// Arrête le dispatcher à la fermeture de la connexion.
+/// Stops the dispatcher when the connection closes.
 struct StopOnDrop(*mut Option<Arc<Subscription>>);
 
 impl Drop for StopOnDrop {
     fn drop(&mut self) {
-        // SAFETY: pointe vers la variable locale de serve_connection, vivante pendant ce drop.
+        // SAFETY: points to serve_connection's local variable, alive during this drop.
         if let Some(s) = unsafe { &*self.0 } {
             s.stop();
         }
@@ -1333,10 +1333,10 @@ impl Drop for StopOnDrop {
 
 const DISPATCH_POLL_MS: u32 = 100;
 const DISPATCH_MAX: u64 = 256;
-/// Au-delà, le writer n'ajoute pas le corps de la trame à son tampon.
+/// Beyond this, the writer does not add the frame body to its buffer.
 const BIG_FRAME_BYTES: usize = 16 * 1024;
 pub(crate) const DISPATCH_MAX_BYTES: usize = 256 * 1024;
-/// En-tête, CRC et compteur d'une trame `Dispatch`.
+/// Header, CRC and counter of a `Dispatch` frame.
 const DISPATCH_FRAME_BYTES: usize = solid_engine_protocol::HEADER_LEN + 4 + 4;
 
 fn spawn_dispatcher(
@@ -1351,7 +1351,7 @@ fn spawn_dispatcher(
     let _ = std::thread::Builder::new()
         .name("se-dispatch".into())
         .spawn(move || {
-            // Temps cumulés (ns) : attente de crédits, réservation, envoi au writer.
+            // Cumulative times (ns): credit wait, reservation, send to the writer.
             let (mut t_credit, mut t_claim, mut t_send) = (0u64, 0u64, 0u64);
             let (mut n_disp, mut n_jobs, mut n_empty, mut n_frames) = (0u64, 0u64, 0u64, 0u64);
             let mut want_sum = 0u64;
@@ -1393,8 +1393,8 @@ fn spawn_dispatcher(
                 if sub.stop.load(Ordering::Acquire) {
                     break;
                 }
-                // P4-c : capacité de sortie réservée AVANT d'engager des réservations métier (D789, D792). Le crédit n'est qu'une
-                // autorisation logique ; la ronde est bornée par la place libre (au moins un job de taille maximale).
+                // P4-c: output capacity reserved BEFORE committing business reservations (D789, D792). The credit is only a logical
+                // authorization; the round is bounded by free room (at least one job of maximum size).
                 let cfg = engine.config();
                 let per_job = solid_engine_core::claimed_job_cost(cfg.limits.max_payload_bytes).unwrap_or(usize::MAX).saturating_add(DISPATCH_FRAME_BYTES);
                 let lo = per_job.saturating_add(DISPATCH_FRAME_BYTES * 2);
@@ -1413,7 +1413,7 @@ fn spawn_dispatcher(
                 let round = resv.n.saturating_sub(DISPATCH_FRAME_BYTES * (resv.n / DISPATCH_MAX_BYTES + 2));
                 let t1 = std::time::Instant::now();
                 t_credit += (t1 - t0).as_nanos() as u64;
-                // Exact : même chemin AD4 que `ClaimBatch` Exact (réponse différée jusqu'à la synchronisation du WAL).
+                // Exact: same AD4 path as Exact `ClaimBatch` (response deferred until the WAL sync).
                 let claimed = match target {
                     Target::Legacy(channel_id) => engine
                         .claim_dispatch_stream_gated(channel_id, lease_ms, want, round, DISPATCH_POLL_MS, Some(sub.gate.clone()))
@@ -1443,7 +1443,7 @@ fn spawn_dispatcher(
                 n_disp += 1;
                 n_jobs += got as u64;
                 want_sum += want as u64;
-                // Trames bornées en octets : un lot de gros payloads ne monopolise pas le writer.
+                // Frames bounded in bytes: a batch of large payloads does not monopolize the writer.
                 let mut closed = false;
                 for body in bodies {
                     n_frames += 1;
@@ -1504,8 +1504,8 @@ pub(crate) fn handle(engine: &Engine, req: Request) -> Result<Response> {
             if max == 0 {
                 return Ok(Response::ClaimBatch(Vec::new()));
             }
-            // Seule l'attente d'un premier job est bloquante ; le budget d'octets de la réponse est contrôlé
-            // avant chaque réservation, premier job compris. Les jobs déjà réservés sont toujours rendus.
+            // Only the wait for a first job is blocking; the response's byte budget is checked
+            // before each reservation, first job included. Jobs already reserved are always returned.
             Response::ClaimBatch(engine.claim_batch_wait(channel_id, lease_ms, max, wait_ms)?)
         }
         Request::ResolveChannel { name } => {
@@ -1559,21 +1559,21 @@ pub(crate) fn handle(engine: &Engine, req: Request) -> Result<Response> {
     })
 }
 
-/// Plafond de jobs par requête par lot.
+/// Cap on jobs per batch request.
 pub(crate) const MAX_BATCH: u32 = 1024;
-/// Jobs par `PushBatch`, et taille maximale (octets) d'une trame de lot.
+/// Jobs per `PushBatch`, and maximum size (bytes) of a batch frame.
 pub(crate) const MAX_PUSH_BATCH: usize = 256;
 pub(crate) const MAX_BATCH_BODY: usize = 4 << 20;
 
-/// Corps de requête maximal accepté par la boucle de connexion TCP/Unix de ce fichier.
+/// Maximum request body accepted by this file's TCP/Unix connection loop.
 pub(crate) fn conn_max_body(cfg: &solid_engine_core::config::Config) -> usize {
     (cfg.limits.max_payload_bytes + BODY_OVERHEAD).max(MAX_BATCH_BODY)
 }
 
-/// Jeton aléatoire de 128 bits tiré à l'ouverture de chaque `Engine` (`/dev/urandom`) : identité **probabiliste** d'instance,
-/// égalité seulement, aucune garantie d'unicité, aucun lien avec l'incarnation durable (C2.1). Un redémarrage, ou une seconde
-/// ouverture dans le même processus, change le jeton. 0 si la source d'entropie est indisponible : l'instance est alors
-/// inconnue et aucune liaison Exact n'est possible. Aucun accès disque par requête.
+/// Random 128-bit token drawn at the opening of each `Engine` (`/dev/urandom`): **probabilistic** instance identity,
+/// equality only, no uniqueness guarantee, no link with the durable incarnation (C2.1). A restart, or a second
+/// opening in the same process, changes the token. 0 if the entropy source is unavailable: the instance is then
+/// unknown and no Exact binding is possible. No disk access per request.
 pub(crate) fn fresh_instance_token() -> u128 {
     use std::io::Read;
     let mut b = [0u8; 16];
@@ -1583,8 +1583,8 @@ pub(crate) fn fresh_instance_token() -> u128 {
     }
 }
 
-/// Trames qui exigent une connexion liée à l'instance (R12-1, D225). `Ack`/`Nack`/`Extend` restent historiques : elles ne
-/// portent aucune `ChannelRef` et sont validées par `(job_id, reservation_id, fencing_token)`.
+/// Frames that require a connection bound to the instance (R12-1, D225). `Ack`/`Nack`/`Extend` remain historical: they
+/// carry no `ChannelRef` and are validated by `(job_id, reservation_id, fencing_token)`.
 pub(crate) fn requires_binding(r: &Request) -> bool {
     matches!(
         r,
@@ -1601,8 +1601,8 @@ pub(crate) fn requires_binding(r: &Request) -> bool {
     )
 }
 
-/// `BindExactInstance` : état local à la connexion, aucune mutation métier, aucun accès disque, aucun verrou. Un refus
-/// invalide aussi une liaison antérieure : un client qui présente une instance incohérente doit se re-lier explicitement.
+/// `BindExactInstance`: connection-local state, no business mutation, no disk access, no lock. A refusal
+/// also invalidates a previous binding: a client presenting an inconsistent instance must rebind explicitly.
 pub(crate) fn bind_step(current: u128, expected: u128, bound: &mut bool) -> Response {
     if expected == 0 || current == 0 || expected != current {
         *bound = false;
@@ -1622,9 +1622,9 @@ pub(crate) fn unbound_response() -> Response {
     ))
 }
 
-/// Réponse à `GetCapabilities` pour une connexion dont le corps de requête est borné par `max_body`.
-/// `dispatch` : la boucle de connexion sert `Subscribe`/`Dispatch`. Lecture pure : ne touche aucun shard.
-/// Ce qui n'est pas implémenté n'est jamais annoncé `Supported` (identité exacte, opérations enrichies).
+/// Response to `GetCapabilities` for a connection whose request body is bounded by `max_body`.
+/// `dispatch`: the connection loop serves `Subscribe`/`Dispatch`. Pure read: touches no shard.
+/// What is not implemented is never advertised as `Supported` (exact identity, enriched operations).
 pub(crate) fn capabilities_response(
     cfg: &solid_engine_core::config::Config,
     max_body: usize,
@@ -1648,7 +1648,7 @@ pub(crate) fn capabilities_response(
             e(cap::MAX_PUSH_BATCH, true, MAX_PUSH_BATCH as u64),
             e(cap::MAX_CLAIM_BATCH, true, MAX_BATCH as u64),
             e(cap::MAX_ACK_BATCH, true, MAX_BATCH as u64),
-            // Bit 1 : identité Exact, annoncée seulement si le registre existe et si l'instance est identifiable (liaison possible).
+            // Bit 1: Exact identity, advertised only if the registry exists and the instance is identifiable (binding possible).
             e(cap::CHANNEL_IDENTITY_MODES, true, if exact && instance != 0 { 0b11 } else { 0b01 }),
             e(cap::LEGACY_ENABLED, true, 1),
             e(cap::ENRICHED_OPS, false, 0),
@@ -1658,8 +1658,8 @@ pub(crate) fn capabilities_response(
     })
 }
 
-/// Rejette un lot trop gros avant tout traitement : rien n'est publié.
-/// Un lot d'ACK au-delà de `MAX_BATCH` est refusé en entier, avant toute mutation (jamais tronqué).
+/// Rejects an oversized batch before any processing: nothing is published.
+/// An ACK batch beyond `MAX_BATCH` is refused in full, before any mutation (never truncated).
 pub(crate) fn ack_batch_too_large(n: usize) -> Option<EngineError> {
     (n > MAX_BATCH as usize).then(|| {
         EngineError::new(
@@ -1678,7 +1678,7 @@ pub(crate) fn push_batch_too_large(n: usize) -> Option<EngineError> {
     })
 }
 
-/// Jeton exigé sur TCP : SOLID_ENGINE_AUTH_TOKEN, sinon `auth_token_file`, sinon `auth_token`.
+/// Token required on TCP: SOLID_ENGINE_AUTH_TOKEN, otherwise `auth_token_file`, otherwise `auth_token`.
 fn resolve_token(
     cfg: &solid_engine_core::config::ServerConfig,
 ) -> std::io::Result<Option<Arc<Vec<u8>>>> {
@@ -1705,13 +1705,13 @@ fn resolve_token(
     Ok(Some(Arc::new(token.into_bytes())))
 }
 
-/// Comparaison sans sortie anticipée sur le contenu (la longueur peut fuiter).
+/// Comparison with no early exit on the content (the length may leak).
 fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
     a.len() == b.len() && a.iter().zip(b).fold(0u8, |acc, (x, y)| acc | (x ^ y)) == 0
 }
 
-/// Barrière d'authentification d'une connexion non authentifiée. Renvoie la réponse à envoyer et
-/// si la connexion doit être fermée ; toute commande autre que AUTH, ou un jeton faux, la ferme.
+/// Authentication barrier for an unauthenticated connection. Returns the response to send and
+/// whether the connection must be closed; any command other than AUTH, or a wrong token, closes it.
 pub(crate) fn auth_step(expected: &[u8], authed: &mut bool, req: &Request) -> (Response, bool) {
     match req {
         Request::Auth(t) if constant_time_eq(t, expected) => {

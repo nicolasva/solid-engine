@@ -1,4 +1,4 @@
-//! AD-5 : le mécanisme d'établissement de l'incarnation (fichier INCARNATION, format, CRC, protocole write/sync/rename/sync_dir)
-//! vit désormais dans le crate core (G3-b2, D1172) afin que l'autorité `IncarnationGrant` ne soit constructible nulle part ailleurs.
-//! Ce module ne fait que ré-exporter la même API ; format et ordre des écritures sont inchangés.
+//! AD-5: the incarnation establishment mechanism (INCARNATION file, format, CRC, write/sync/rename/sync_dir protocol)
+//! now lives in the core crate (G3-b2, D1172) so that the `IncarnationGrant` authority cannot be constructed anywhere else.
+//! This module only re-exports the same API; the format and the write order are unchanged.
 pub use solid_engine_core::incarnation::file::*;

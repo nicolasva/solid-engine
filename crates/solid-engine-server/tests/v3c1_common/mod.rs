@@ -1,4 +1,4 @@
-//! V3-C1 : infrastructure commune (3 shards ; B = shard 1 remplie puis inactive, A = shard 0, C = shard 2).
+//! V3-C1: common infrastructure (3 shards; B = shard 1 filled then inactive, A = shard 0, C = shard 2).
 use solid_engine_core::capacity::{push_cost, Diag};
 use solid_engine_core::config::{Config, Durability};
 use solid_engine_core::*;
@@ -73,8 +73,8 @@ pub fn env_off() {
     std::env::remove_var("SOLID_ENGINE_REACTOR_DIRECT");
 }
 
-/// `direct` (Linux) : `SOLID_ENGINE_REACTOR_DIRECT=1`, sans thread de shard : chaque shard est possédé et servi par un reactor
-/// (`flush` appelé depuis `direct_flush`), comme la variante Mailbox de `c2_t20c1c_v3b_wake`. Les Push passent par les mailboxes.
+/// `direct` (Linux): `SOLID_ENGINE_REACTOR_DIRECT=1`, no shard thread: each shard is owned and served by a reactor
+/// (`flush` called from `direct_flush`), like the Mailbox variant of `c2_t20c1c_v3b_wake`. Pushes go through the mailboxes.
 pub fn rig_mode(tag: &str, direct: bool) -> (Arc<Engine>, std::path::PathBuf, u64, usize) {
     env_on();
     std::env::remove_var("SOLID_ENGINE_REACTOR_DIRECT");
@@ -106,10 +106,10 @@ pub fn rig_mode(tag: &str, direct: bool) -> (Arc<Engine>, std::path::PathBuf, u6
     (e, root, cap, big)
 }
 
-/// Suite commune : B est terminal (fail-stop) ; A reçoit 12 jobs ; un refus sur C doit sélectionner A (donneur sain) malgré
-/// le plus gros `reclaimable` de B, puis C est admis après une récupération réelle. Le total de jobs acquittés ajouté ici
-/// est de 13 (A : 12, C : 1).
-/// `probe_b = false` : ne pousse pas sur B (reactor propriétaire mort : un `push` vers lui ne rend jamais la main).
+/// Common suite: B is terminal (fail-stop); A receives 12 jobs; a refusal on C must select A (healthy donor) despite
+/// B's larger `reclaimable`, then C is admitted after a real recovery. The total of acknowledged jobs added here
+/// is 13 (A: 12, C: 1).
+/// `probe_b = false`: does not push to B (owning reactor dead: a `push` to it never returns).
 pub fn healthy_donor_serves_c_ex(e: &Engine, expect_cycles: u64, probe_b: bool) {
     if probe_b {
         assert!(e.push(req(9998, 1, 8)).is_err(), "B est en échec définitif");

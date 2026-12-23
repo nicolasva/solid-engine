@@ -1,6 +1,6 @@
-//! WI-P12 (D1300, D1315, D1316) au niveau Engine : la libération du verrou du stockage ne précède jamais l'extinction effective des threads
-//! de shard. Oracle : nombre de threads du processus (observé hors du moteur) comparé à la ligne de base, et acquisition du verrou.
-//! Un seul `#[test]` : les threads sont comptés pour le processus entier.
+//! WI-P12 (D1300, D1315, D1316) at Engine level: the release of the storage lock never precedes the effective shutdown of the shard
+//! threads. Oracle: process thread count (observed outside the engine) compared to the baseline, and lock acquisition.
+//! A single `#[test]`: threads are counted for the whole process.
 use solid_engine_core::config::{Config, Durability};
 use solid_engine_server::Engine;
 use solid_engine_storage::lock_data_dir;
@@ -42,7 +42,7 @@ fn wi_p12_engine_authority_outlives_every_shard_thread() {
     let base = threads();
     println!("WI-P12 ligne de base threads={base}");
 
-    // A. Échec partiel : shard-1 corrompu pendant que shard-0 et shard-2 ont déjà démarré leurs threads.
+    // A. Partial failure: shard-1 corrupted while shard-0 and shard-2 have already started their threads.
     let r = root("partial");
     {
         let e = Engine::start(cfg(&r, 3)).expect("précondition : démarrage sain");
@@ -50,7 +50,7 @@ fn wi_p12_engine_authority_outlives_every_shard_thread() {
     }
     let inc1 = r.join("shard-1").join("INCARNATION");
     assert!(inc1.exists(), "précondition : INCARNATION du shard 1");
-    // INCARNATION valide (CRC correct) au maximum : le pré-contrôle ne la refuse pas, l'établissement dans le thread du shard échoue.
+    // Valid INCARNATION (correct CRC) at the maximum: the pre-check does not refuse it, establishment in the shard thread fails.
     let corrupt = solid_engine_storage::incarnation::encode(1, u32::MAX).to_vec();
     std::fs::write(&inc1, &corrupt).unwrap();
     let t0 = Instant::now();
@@ -68,7 +68,7 @@ fn wi_p12_engine_authority_outlives_every_shard_thread() {
     assert_eq!(std::fs::read(&inc1).unwrap(), corrupt, "A : le fichier n'est ni réparé ni supprimé");
     let _ = std::fs::remove_dir_all(&r);
 
-    // B. Arrêt normal et exclusion : un second démarrage concurrent est refusé tant que le premier est vivant.
+    // B. Normal shutdown and exclusion: a concurrent second start is refused while the first is alive.
     let r = root("normal");
     let e = Engine::start(cfg(&r, 2)).expect("démarrage");
     let running = threads();
@@ -83,7 +83,7 @@ fn wi_p12_engine_authority_outlives_every_shard_thread() {
     e2.shutdown();
     let _ = std::fs::remove_dir_all(&r);
 
-    // C. Abandon sans shutdown : le verrou ne doit être acquérable qu'une fois les threads éteints.
+    // C. Abandon without shutdown: the lock must only be acquirable once the threads are stopped.
     let r = root("abandon");
     let e = Engine::start(cfg(&r, 2)).expect("démarrage");
     drop(e);
@@ -92,7 +92,7 @@ fn wi_p12_engine_authority_outlives_every_shard_thread() {
     while t0.elapsed() < Duration::from_secs(10) {
         if lock_free(&r, 2) {
             first_free = Some(t0.elapsed());
-            // Verrou obtenu : plus aucun thread de shard ne doit exister (sinon violation d'exclusivité).
+            // Lock obtained: no shard thread must exist anymore (otherwise exclusivity violation).
             break;
         }
         std::thread::sleep(Duration::from_millis(5));
@@ -106,7 +106,7 @@ fn wi_p12_engine_authority_outlives_every_shard_thread() {
     let _ = std::fs::remove_dir_all(&r);
 }
 
-/// D1336 : échec d'établissement du shard `bad` parmi `n` shards (plusieurs threads déjà créés) ; mêmes oracles que A.
+/// D1336: establishment failure of shard `bad` among `n` shards (several threads already created); same oracles as A.
 fn partial_failure(n: usize, bad: usize, base: usize) {
     let r = root(&format!("multi-{n}-{bad}"));
     Engine::start(cfg(&r, n)).expect("précondition : démarrage sain").shutdown();
@@ -114,7 +114,7 @@ fn partial_failure(n: usize, bad: usize, base: usize) {
     let corrupt = solid_engine_storage::incarnation::encode(bad as u16, u32::MAX).to_vec();
     std::fs::write(&f, &corrupt).unwrap();
     let err = Engine::start(cfg(&r, n)).err().expect("démarrage refusé");
-    // L'extinction des threads de shard est asynchrone : attendre le retour à la base.
+    // Shard thread shutdown is asynchronous: wait for the return to baseline.
     let deadline = std::time::Instant::now() + Duration::from_secs(5);
     while threads() != base && std::time::Instant::now() < deadline {
         std::thread::sleep(Duration::from_millis(10));
@@ -134,7 +134,7 @@ fn wi_p12_engine_multi_thread_and_publication_failures() {
     partial_failure(4, 0, base);
     partial_failure(4, 3, base);
     partial_failure(6, 2, base);
-    // Second appel d'abort_start : échec de publication d'ENGINE_GEN alors que tous les shards sont établis (threads vivants).
+    // Second abort_start call: ENGINE_GEN publication failure while all shards are established (threads alive).
     let r = root("gen");
     std::fs::create_dir_all(r.join("ENGINE_GEN.tmp")).unwrap();
     let err = Engine::start(cfg(&r, 3)).err().expect("publication d'ENGINE_GEN impossible : démarrage refusé");
