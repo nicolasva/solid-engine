@@ -49,7 +49,7 @@ Test: `doubtful_tail_is_refused_and_bytes_are_preserved` in `crates/solid-engine
 
 The channel registry has its own rule: an incomplete body at the end of the file is a never-confirmed tail (publication follows the sync), whereas a complete record or header with an invalid CRC is refused as corruption.
 
-> The earlier fault campaign B1 (below) was run before this decision and described a tail truncation by recovery. Its figures are kept as history; with Q-C10 the same situations are refused instead of repaired.
+> The earlier fault campaign B1 (below) was run before this decision and described a tail truncation by recovery. Its figures are kept as history; with Q-C10 the same situations are refused instead of repaired. `c2_b1_partial_wal` no longer passes as written (see the reserves in [VALIDATION.md](VALIDATION.md#known-reserves)); an adapted re-run refused the partial tail with the WAL left intact in 12/12 scenarios.
 
 ## Unknown result after a persistence error
 

@@ -1,4 +1,4 @@
-//! E4 (experimental, NOT committed): paired SIGKILL snapshot worker OFF/ON.
+//! E4 (experimental bench, `#[ignore]`): paired SIGKILL snapshot worker OFF/ON.
 //! Matrix: mode (strict, balanced) x scenario (A after ACK without snapshot, B `.tmp` visible, C new `.snap` visible)
 //! x worker (0/1) x seeds. Independent disk oracle (copy of `durability.rs`). Variables: E4_OUT, E4_KEEP, E4_SEEDS, E4_ONLY.
 use solid_engine_core::*;

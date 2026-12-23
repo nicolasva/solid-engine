@@ -1,4 +1,4 @@
-//! E9-A (experimental, NOT committed): constant-load endurance, then SIGKILL crash and verification.
+//! E9-A (experimental bench, `#[ignore]`): constant-load endurance, then SIGKILL crash and verification.
 //! Load: E9_RATE pushes/s (channel 1, consumed by 2 ClaimBatch/AckBatch workers); 1 push in 50 goes to channel 2
 //! ("sentinels", never consumed): these are what verify recovery.
 //! Variables: E9_DUR (memory|balanced|strict), E9_SNAP, E9_SECS, E9_RATE, E9_PAYLOAD, E9_OUT (directory),
