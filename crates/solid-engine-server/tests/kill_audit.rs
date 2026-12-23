@@ -41,8 +41,11 @@ impl Daemon {
     fn start(dir: &Path, durability: &str, every: u64, single_flight: bool) -> Self {
         let sock = dir.join("e.sock");
         let cfg_path = dir.join("engine.toml");
+        // The verification sends one GetJob per acknowledged push (up to ~2·10^5): on a loaded machine it can outlast
+        // the default 60 s retention, and the Completed traces purged meanwhile would be reported as lost
+        // (same setting as kill_audit_load).
         let toml = format!(
-            "[engine]\nshards = 2\n\n[server]\ntcp_addr = \"127.0.0.1:0\"\nunix_socket = \"{}\"\n\n\
+            "[engine]\nshards = 2\n\n[jobs]\ncompleted_retention_ms = 3600000\n\n[server]\ntcp_addr = \"127.0.0.1:0\"\nunix_socket = \"{}\"\n\n\
              [storage]\ndurability = \"{durability}\"\ndata_dir = \"{}\"\nsnapshot_every_records = {every}\nsnapshot_single_flight = {single_flight}\n",
             sock.display(),
             dir.join("data").display(),
@@ -74,6 +77,11 @@ impl Daemon {
 
 /// Identifiers (low u32) found in the WAL and snapshot files: a job's payload is its id on 16 bytes
 /// little-endian, i.e. 4 useful bytes followed by 12 zeros.
+///
+/// Upper bound, not an oracle: any small integer followed by 12 zero bytes matches, e.g. the `seq` of an active
+/// snapshot entry followed by its `purge_at` (always 0 for active jobs), and a match says nothing about whether
+/// recovery must replay the record (sequence break, superseded generation). A non-zero "on disk" count is therefore
+/// not by itself a recovery defect: `e4_sigkill` holds the exact oracle (last valid snapshot + consecutive WAL prefix).
 fn ids_on_disk(data: &Path) -> HashSet<u32> {
     let mut out = HashSet::new();
     fn walk(p: &Path, out: &mut HashSet<u32>) {
@@ -223,7 +231,7 @@ fn kill_audit() {
         for rep in 1..=3 {
             let r = audit(durability, every, sf, 1500);
             println!(
-                "AUDIT {label} r{rep}: push_acquittés={} perdus={} (sur disque avant récupération: {}) étendue_queue={} | acks={} acks_perdus={} | présents_non_acquittés={}",
+                "AUDIT {label} r{rep}: push_acquittés={} perdus={} (sur disque avant récupération, borne haute: {}) étendue_queue={} | acks={} acks_perdus={} | présents_non_acquittés={}",
                 r.acked_push, r.lost_push, r.lost_on_disk, r.tail_span, r.acked_ack, r.lost_ack, r.unacked_present
             );
         }
