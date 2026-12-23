@@ -1,0 +1,19 @@
+[package]
+name = "solid-engine-tests"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+description = "Cross-crate integration tests of the SolidEngine workspace."
+publish = false
+
+[dev-dependencies]
+solid-engine-core = { path = "../crates/solid-engine-core" }
+solid-engine-storage = { path = "../crates/solid-engine-storage" }
+solid-snapshot = { path = "../crates/solid-snapshot" }
+solid-wal = { path = "../crates/solid-wal" }
+crc32fast.workspace = true
+
+[[test]]
+name = "persistent_formats"
+path = "persistent_formats.rs"

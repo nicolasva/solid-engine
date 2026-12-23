@@ -1,0 +1,19 @@
+[package]
+name = "solid-snapshot"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Atomic CRC32-checked shard snapshots: publication (temporary file, sync, rename, stamped directory sync), strict reading and generation retention (SolidEngine)"
+repository.workspace = true
+readme = "README.md"
+
+[dependencies]
+solid-wal = { path = "../solid-wal", version = "1.2.1" }
+crc32fast.workspace = true
+
+[features]
+# Validation only, never in production: publication boundaries (injected failures, holds,
+# SOLID_ENGINE_TEST_SNAPSHOT_CRASH_AT) and publication delay (SNAPSHOT_DELAY_MS, SOLID_ENGINE_TEST_SNAPSHOT_DELAY_MS).
+fault-injection = []
+# Diagnostic publication variants (E9-H2, SOLID_ENGINE_DIAG_PUBLISH): durability NOT guaranteed, never in production.
+diag-publish = []

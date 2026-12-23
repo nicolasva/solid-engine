@@ -18,7 +18,7 @@
 //! No ordering relation is invented between independent producers.
 
 use super::{refuse_cmd, Cmd, EngineError, SendResult};
-use solid_engine_spsc::{Consumer, Producer, PushError, WakeGate};
+use solid_spsc::{Consumer, Producer, PushError, WakeGate};
 use std::cell::RefCell;
 use std::collections::VecDeque;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -333,14 +333,14 @@ pub(super) fn build(opts: SpscOpts, txs: &[SyncSender<Cmd>], mailbox_capacity: u
     if opts.producers == 0 || txs.is_empty() {
         return Err("SPSC: aucun producteur ou aucun shard".into());
     }
-    solid_engine_spsc::capacity::plan::<Cmd>(opts.producers, txs.len(), opts.slots).map_err(|e| format!("SPSC: capacité refusée avant admission: {e:?}"))?;
+    solid_spsc::plan::<Cmd>(opts.producers, txs.len(), opts.slots).map_err(|e| format!("SPSC: capacité refusée avant admission: {e:?}"))?;
     let mut sets: Vec<LaneSet> = Vec::new();
     let mut sides: Vec<ProducerSide> = (0..opts.producers).map(|_| ProducerSide { by_shard: Vec::new() }).collect();
     for (s, tx) in txs.iter().enumerate() {
         let gate = Arc::new(WakeGate::default());
         let mut lanes = Vec::new();
         for (p, side) in sides.iter_mut().enumerate() {
-            let (prod, cons) = solid_engine_spsc::channel::<Cmd>(opts.slots).map_err(|e| format!("SPSC: {e:?}"))?;
+            let (prod, cons) = solid_spsc::channel::<Cmd>(opts.slots).map_err(|e| format!("SPSC: {e:?}"))?;
             let lane = (p * txs.len() + s) as u32;
             let epoch = NEXT_EPOCH.fetch_add(1, Ordering::Relaxed);
             side.by_shard.push(Some(LaneProd { p: prod, gate: gate.clone(), tx: tx.clone(), lane, epoch, barriered: 0 }));

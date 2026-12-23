@@ -1,12 +1,12 @@
 //! C1b-A: `loom` model of the `DirSyncClock` proof protocol (publish after unlink, capture before sync_dir).
-//! Run: `RUSTFLAGS="--cfg loom" cargo test --release -p solid-engine-storage --test loom_dirsync`.
+//! Run: `RUSTFLAGS="--cfg loom" cargo test --release -p solid-wal --test loom_dirsync`.
 //! Validates only the model's synchronization properties, not filesystem durability.
 #![cfg(loom)]
 
 use loom::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use loom::sync::Arc;
 use loom::thread;
-use solid_engine_storage::dirsync::DirSyncClock;
+use solid_wal::DirSyncClock;
 
 /// Effect of the unlink (visible to the filesystem): written Relaxed, the only ordering comes from the clock.
 struct Fs(AtomicBool);
@@ -14,7 +14,10 @@ struct Fs(AtomicBool);
 #[test]
 fn published_before_capture_is_covered_after_successful_sync() {
     loom::model(|| {
-        let (clk, fs) = (Arc::new(DirSyncClock::new()), Arc::new(Fs(AtomicBool::new(false))));
+        let (clk, fs) = (
+            Arc::new(DirSyncClock::new()),
+            Arc::new(Fs(AtomicBool::new(false))),
+        );
         let (c2, f2) = (clk.clone(), fs.clone());
         let writer = thread::spawn(move || {
             f2.0.store(true, Ordering::Relaxed); // unlink_1 done
@@ -81,7 +84,10 @@ fn inverted_syncs_never_regress_synced() {
 fn negative_control_publish_before_unlink_is_detected() {
     let r = std::panic::catch_unwind(|| {
         loom::model(|| {
-            let (clk, fs) = (Arc::new(DirSyncClock::new()), Arc::new(Fs(AtomicBool::new(false))));
+            let (clk, fs) = (
+                Arc::new(DirSyncClock::new()),
+                Arc::new(Fs(AtomicBool::new(false))),
+            );
             let (c2, f2) = (clk.clone(), fs.clone());
             let writer = thread::spawn(move || {
                 c2.publish(1); // WRONG: published before the unlink
@@ -95,5 +101,8 @@ fn negative_control_publish_before_unlink_is_detected() {
             }
         });
     });
-    assert!(r.is_err(), "loom aurait dû trouver l'ordonnancement dangereux");
+    assert!(
+        r.is_err(),
+        "loom aurait dû trouver l'ordonnancement dangereux"
+    );
 }

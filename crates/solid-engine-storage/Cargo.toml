@@ -11,22 +11,21 @@ readme = "README.md"
 
 [dependencies]
 solid-engine-core = { path = "../solid-engine-core", version = "1.2.1", default-features = false }
+solid-wal = { path = "../solid-wal", version = "1.2.1" }
+solid-snapshot = { path = "../solid-snapshot", version = "1.2.1" }
 crc32fast.workspace = true
 
 [features]
 # Disabled by default. Snapshot crash/failure/delay hooks driven by SOLID_ENGINE_TEST_* (validation only).
-snapshot-fault-injection = ["solid-engine-core/snapshot-fault-injection"]
+snapshot-fault-injection = ["solid-engine-core/snapshot-fault-injection", "solid-wal/fs-fault-injection", "solid-snapshot/fault-injection"]
 # Level C (C-1b): targeted shard x operation x occurrence x fault injection and event journal. Never in production.
-levelc-fault = []
+levelc-fault = ["solid-wal/levelc-fault"]
 # WAL fault injection for the witnesses (INJECT_IO_ERROR, HOLD_SYNC, SYNC_BLOCKED). Never in production; distinct from `snapshot-fault-injection`.
-wal-fault-injection = []
+wal-fault-injection = ["solid-wal/io-fault-injection"]
 # WAL diagnostic timers (measurement campaigns only).
 wal-diagnostics = []
 # Diagnostic snapshot-publication variants (E9-H2): durability NOT guaranteed, never in production.
-diag-publish = []
-
-[target.'cfg(loom)'.dependencies]
-loom = "0.7"
+diag-publish = ["solid-snapshot/diag-publish"]
 
 [dev-dependencies]
 solid-engine-core = { path = "../solid-engine-core", default-features = false, features = ["test-support"] }
@@ -38,6 +37,3 @@ required-features = ["wal-fault-injection"]
 [[test]]
 name = "fault_model2"
 required-features = ["wal-fault-injection"]
-
-[lints.rust]
-unexpected_cfgs = { level = "warn", check-cfg = ['cfg(loom)'] }

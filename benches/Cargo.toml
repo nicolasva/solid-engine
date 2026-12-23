@@ -1,0 +1,28 @@
+[package]
+name = "solid-engine-benches"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+description = "Micro-benchmarks of the SolidEngine building blocks (WAL, SPSC lanes, MPSC mailboxes)."
+publish = false
+
+[dev-dependencies]
+solid-mpsc = { path = "../crates/solid-mpsc" }
+solid-spsc = { path = "../crates/solid-spsc" }
+solid-wal = { path = "../crates/solid-wal" }
+
+[[bench]]
+name = "wal_commit"
+path = "wal_commit.rs"
+harness = false
+
+[[bench]]
+name = "spsc_handoff"
+path = "spsc_handoff.rs"
+harness = false
+
+[[bench]]
+name = "mpsc_handoff"
+path = "mpsc_handoff.rs"
+harness = false

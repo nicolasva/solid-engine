@@ -110,6 +110,9 @@ jobs:
     name: clippy (standard et features combinées)
     runs-on: ubuntu-latest
     timeout-minutes: 20
+    env:
+      # Validation features of the standalone libraries (the solid-spsc mut_* negative controls are excluded).
+      LIB_FEATURES: solid-wal/io-fault-injection,solid-wal/fs-fault-injection,solid-wal/levelc-fault,solid-snapshot/fault-injection,solid-snapshot/diag-publish,solid-spsc/test-hooks,solid-mpsc/fault-injection
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@master
@@ -131,6 +134,12 @@ jobs:
           --all-targets --features snapshot-fault-injection,wal-diagnostics
         env:
           RUSTFLAGS: -D warnings
+      - name: rustc sans warning (bibliothèques solid-*, features de validation)
+        run: >
+          cargo check -p solid-wal -p solid-snapshot -p solid-spsc -p solid-mpsc
+          --all-targets --features "$LIB_FEATURES"
+        env:
+          RUSTFLAGS: -D warnings
       # Historical clippy style warnings do not block; any #[allow] does.
       - name: clippy standard
         run: >
@@ -141,3 +150,13 @@ jobs:
           cargo clippy -p solid-engine-storage -p solid-engine-server
           --all-targets --features snapshot-fault-injection,wal-diagnostics --
           -D clippy::allow_attributes -D clippy::allow_attributes_without_reason
+      - name: clippy bibliothèques solid-* (features de validation)
+        run: >
+          cargo clippy -p solid-wal -p solid-snapshot -p solid-spsc -p solid-mpsc
+          --all-targets --features "$LIB_FEATURES" --
+          -D clippy::allow_attributes -D clippy::allow_attributes_without_reason
+      # Standalone workspace: compiled with the pinned stable toolchain; running the targets requires cargo-fuzz (nightly).
+      - name: cibles de fuzzing (compilation sans warning)
+        run: >
+          cargo clippy --manifest-path fuzz/Cargo.toml --
+          -D warnings -D clippy::allow_attributes -D clippy::allow_attributes_without_reason

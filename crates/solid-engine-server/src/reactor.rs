@@ -625,7 +625,7 @@ impl Reactor {
             use std::sync::atomic::Ordering::SeqCst;
             let (idx, ready) = {
                 let d = self.direct.as_ref().unwrap().borrow();
-                (d.index, !REACTOR_PANIC_NEEDS_CMD.load(SeqCst) || d.mailbox.has_cmds())
+                (d.index, !REACTOR_PANIC_NEEDS_CMD.load(SeqCst) || !d.mailbox.is_empty())
             };
             if ready && REACTOR_PANIC_SHARD.compare_exchange(idx, usize::MAX, SeqCst, SeqCst).is_ok() {
                 panic!("R1-A injected reactor panic (shard {idx})");
@@ -635,7 +635,7 @@ impl Reactor {
         let index = d.index;
         let Direct { shard, durable, failed, pending, waiters, mailbox, .. } = &mut *d;
         let now = now_ms();
-        mailbox.apply(shard, pending, failed, now);
+        crate::engine::apply_mailbox(mailbox, shard, pending, failed, now);
         #[cfg(feature = "snapshot-fault-injection")]
         if !pending.is_empty()
             && crate::engine::fault::REACTOR_PANIC_AFTER_APPLY
@@ -1794,7 +1794,7 @@ mod tests {
         /// Makes S1 serve: the received remote commands are executed and their responses released.
         fn serve_s1(&mut self) {
             let mut pending: crate::engine::Pending = Vec::new();
-            self.mb1.apply(&mut self.s1, &mut pending, &None, now_ms());
+            crate::engine::apply_mailbox(&self.mb1, &mut self.s1, &mut pending, &None, now_ms());
             for p in pending {
                 p(None);
             }
@@ -1804,7 +1804,7 @@ mod tests {
         /// returned to the caller is `Internal` with indeterminate effect.
         fn serve_s1_unknown(&mut self) {
             let mut pending: crate::engine::Pending = Vec::new();
-            self.mb1.apply(&mut self.s1, &mut pending, &None, now_ms());
+            crate::engine::apply_mailbox(&self.mb1, &mut self.s1, &mut pending, &None, now_ms());
             let unknown = EngineError::new(ErrorCode::Internal, "flush failed; outcome unknown");
             for p in pending {
                 p(Some(&unknown));

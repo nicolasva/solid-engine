@@ -1,0 +1,515 @@
+//! Crash recovery of a shard: last valid snapshot, then strict replay of the WAL records, and reopening of the WAL
+//! for new writes.
+//!
+//! Q-C10 (option A): no doubtful tail is repaired automatically. An incomplete record, a short header, a wrong CRC or
+//! a segment whose header is truncated is an explicit `Corrupt` error; startup is refused and the WAL stays intact
+//! byte for byte. Any other anomaly (sequence gap, corrupted old segment, invalid snapshot without alternative) is
+//! also an explicit `Corrupt` error.
+
+use crate::coordinator::{exact_refused, ExactValidator, Wal};
+use crate::{corrupt, incarnation, StorageError};
+use solid_engine_core::config::Config;
+use solid_engine_core::record::{Record, RECORD_VERSION};
+use solid_engine_core::shard::Shard;
+use solid_snapshot::publication::diag_mode;
+use solid_snapshot::reader::{self as snapshot_reader, ReadError};
+use solid_wal::reader::{classify_segment, frames, SegClass};
+use solid_wal::sync::{sync_dir, sync_dir_stamped};
+use solid_wal::{segment, Writer};
+use std::fs::{self, OpenOptions};
+use std::io;
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+use std::time::Instant;
+
+#[cfg(test)]
+thread_local! {
+    /// Tests: simulates `SOLID_ENGINE_SNAPSHOT_RETAIN_GENERATIONS` for this thread only (the environment is shared).
+    pub(crate) static TEST_RETAIN: std::cell::Cell<Option<u8>> = const { std::cell::Cell::new(None) };
+}
+
+/// `SOLID_ENGINE_SNAPSHOT_RETAIN_GENERATIONS`: absent = 1; only the values 1 and 2 are accepted.
+fn retain_generations_from_env() -> io::Result<u8> {
+    #[cfg(test)]
+    if let Some(n) = TEST_RETAIN.with(|c| c.get()) {
+        return Ok(n);
+    }
+    match std::env::var("SOLID_ENGINE_SNAPSHOT_RETAIN_GENERATIONS") {
+        Err(_) => Ok(1),
+        Ok(v) => match v.trim() {
+            "1" => Ok(1),
+            "2" => Ok(2),
+            other => Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                format!("SOLID_ENGINE_SNAPSHOT_RETAIN_GENERATIONS={other:?} invalide (1 ou 2)"),
+            )),
+        },
+    }
+}
+
+/// `SOLID_ENGINE_WAL_ROTATE_BYTES` (0/absent = historical) and `SOLID_ENGINE_WAL_SEGMENT_HARD_BYTES`
+/// (default 2 × threshold, never below the threshold). Returns (threshold, ceiling).
+fn rotation_from_env() -> (u64, u64) {
+    let get = |k: &str| {
+        std::env::var(k)
+            .ok()
+            .and_then(|v| v.trim().parse::<u64>().ok())
+    };
+    let rotate = get("SOLID_ENGINE_WAL_ROTATE_BYTES").unwrap_or(0);
+    if rotate == 0 {
+        return (0, 0);
+    }
+    let hard = get("SOLID_ENGINE_WAL_SEGMENT_HARD_BYTES")
+        .unwrap_or(rotate.saturating_mul(2))
+        .max(rotate);
+    (rotate, hard)
+}
+
+/// Strict parsing of a WAL segment: each record is checked structurally (`solid_wal::reader::frames`), then its
+/// version, its shard and its decoding, before the next one is read. Returns the records with their sequence.
+pub(crate) fn parse_segment(
+    data: &[u8],
+    shard_id: u16,
+    max_payload: usize,
+    name: &str,
+) -> Result<Vec<(u64, Record)>, StorageError> {
+    let anomaly = |e| StorageError::Corrupt(format!("{name}: {e}"));
+    let mut records = Vec::new();
+    for frame in frames(data, max_payload).map_err(anomaly)? {
+        let frame = frame.map_err(anomaly)?;
+        if frame.version != RECORD_VERSION {
+            return corrupt(format!(
+                "{name}: unsupported record version {}",
+                frame.version
+            ));
+        }
+        if frame.shard_id != shard_id {
+            return corrupt(format!(
+                "{name}: record for shard {} found in shard {shard_id}",
+                frame.shard_id
+            ));
+        }
+        let rec = Record::decode(frame.record_type, frame.job_id, frame.payload)
+            .map_err(|e| StorageError::Corrupt(format!("{name}: {e}")))?;
+        records.push((frame.seq, rec));
+    }
+    Ok(records)
+}
+
+/// Recovers a shard's state: last valid snapshot, then replay of the valid WAL records.
+/// Returns the shard (logging enabled) and the WAL ready to accept new writes.
+///
+/// C2.1 / AD-5: the returned shard is a **reconstructed, non-operational** state (no incarnation established): `claim`,
+/// `ack`, `nack` and `extend_lease` are refused (`Internal`, `shard_not_operational`) before any effect, until an
+/// explicit `Shard::set_incarnation(>= 1)` transition. The engine goes through `recover_shard_durable`, which durably
+/// establishes the incarnation.
+///
+/// G3 (deliberate compatibility break, `docs/INCARNATION.md`): in durable mode (`balanced`, `strict`), this recovery shard
+/// also refuses `push` and `cancel` (`shard_not_established`) before any effect; only a shard established by `recover_shard_durable` admits
+/// business mutations. In `memory` mode, `push` and `cancel` remain accepted (`claim`, `ack`, `nack`, `extend_lease` remain refused).
+pub fn recover_shard(
+    dir: &Path,
+    shard_id: u16,
+    cfg: Arc<Config>,
+) -> Result<(Shard, Wal), StorageError> {
+    recover_shard_at(dir, shard_id, cfg, solid_engine_core::now_ms())
+}
+
+/// Like `recover_shard`, with the recovery end instant (ms UTC) supplied by the caller:
+/// it drives the invalidation of reservations and the purge of terminal jobs. Tests use it
+/// with a virtual clock; production goes through `recover_shard` and the wall clock.
+pub fn recover_shard_at(
+    dir: &Path,
+    shard_id: u16,
+    cfg: Arc<Config>,
+    now: u64,
+) -> Result<(Shard, Wal), StorageError> {
+    // Fallback to the previous generation after a decode failure: reserved to C1 retention (2 generations).
+    let two_generations = retain_generations_from_env()? >= 2;
+    recover_shard_with(
+        dir,
+        shard_id,
+        cfg,
+        now,
+        two_generations,
+        two_generations && !test_skip_disabled(),
+    )
+}
+
+/// A/B bench only (feature `snapshot-fault-injection`): `SOLID_ENGINE_TEST_WAL_SKIP=0` disables S4-B
+/// while keeping two generations. Without the feature: always false, no production setting.
+#[cfg(feature = "snapshot-fault-injection")]
+fn test_skip_disabled() -> bool {
+    std::env::var("SOLID_ENGINE_TEST_WAL_SKIP").is_ok_and(|v| v == "0")
+}
+
+#[cfg(not(feature = "snapshot-fault-injection"))]
+#[inline(always)]
+fn test_skip_disabled() -> bool {
+    false
+}
+
+/// `skip_unneeded` (S4-B3, C1 two generations): segments classified `Skippable` for the retained generation are
+/// not parsed; corruption of their payload is therefore detected only on fallback to a generation that needs them.
+/// `decode_fallback`: a snapshot with a valid CRC but an undecodable state (structural error) is discarded
+/// in favor of the previous generation; otherwise the failure is explicit. I/O errors never trigger a fallback,
+/// and the WAL chain of the retained generation is verified anyway (otherwise failure with all diagnostics).
+pub(crate) fn recover_shard_with(
+    dir: &Path,
+    shard_id: u16,
+    cfg: Arc<Config>,
+    now: u64,
+    decode_fallback: bool,
+    skip_unneeded: bool,
+) -> Result<(Shard, Wal), StorageError> {
+    recover_shard_impl(
+        dir,
+        shard_id,
+        cfg,
+        RecoverOpts {
+            now,
+            decode_fallback,
+            skip_unneeded,
+            authority: None,
+            exact_validator: None,
+        },
+    )
+}
+
+/// Like `recover_shard_at`, with an Exact references validator (CHANNELS registry already open).
+pub fn recover_shard_exact_at(
+    dir: &Path,
+    shard_id: u16,
+    cfg: Arc<Config>,
+    now: u64,
+    validator: ExactValidator,
+) -> Result<(Shard, Wal), StorageError> {
+    let two_generations = retain_generations_from_env()? >= 2;
+    recover_shard_impl(
+        dir,
+        shard_id,
+        cfg,
+        RecoverOpts {
+            now,
+            decode_fallback: two_generations,
+            skip_unneeded: two_generations && !test_skip_disabled(),
+            authority: None,
+            exact_validator: Some(validator),
+        },
+    )
+}
+
+/// Like `recover_shard_durable`, with an Exact references validator.
+pub fn recover_shard_durable_exact(
+    auth: &solid_engine_core::incarnation::DirAuthority,
+    dir: &Path,
+    shard_id: u16,
+    cfg: Arc<Config>,
+    validator: ExactValidator,
+) -> Result<(Shard, Wal), StorageError> {
+    let two_generations = retain_generations_from_env()? >= 2;
+    recover_shard_impl(
+        dir,
+        shard_id,
+        cfg,
+        RecoverOpts {
+            now: solid_engine_core::now_ms(),
+            decode_fallback: two_generations,
+            skip_unneeded: two_generations && !test_skip_disabled(),
+            authority: Some(auth),
+            exact_validator: Some(validator),
+        },
+    )
+}
+
+/// Engine path (AD-5): like `recover_shard`, but durably establishes the shard's incarnation (`INCARNATION`
+/// file) after reading the state and before any recovery write. The returned shard carries an
+/// incarnation >= 1; any error leaves the shard closed.
+pub fn recover_shard_durable(
+    auth: &solid_engine_core::incarnation::DirAuthority,
+    dir: &Path,
+    shard_id: u16,
+    cfg: Arc<Config>,
+) -> Result<(Shard, Wal), StorageError> {
+    let two_generations = retain_generations_from_env()? >= 2;
+    recover_shard_impl(
+        dir,
+        shard_id,
+        cfg,
+        RecoverOpts {
+            now: solid_engine_core::now_ms(),
+            decode_fallback: two_generations,
+            skip_unneeded: two_generations && !test_skip_disabled(),
+            authority: Some(auth),
+            exact_validator: None,
+        },
+    )
+}
+
+struct RecoverOpts<'a> {
+    now: u64,
+    decode_fallback: bool,
+    skip_unneeded: bool,
+    authority: Option<&'a solid_engine_core::incarnation::DirAuthority>,
+    exact_validator: Option<ExactValidator>,
+}
+
+fn recover_shard_impl(
+    dir: &Path,
+    shard_id: u16,
+    cfg: Arc<Config>,
+    opts: RecoverOpts<'_>,
+) -> Result<(Shard, Wal), StorageError> {
+    let RecoverOpts {
+        now,
+        decode_fallback,
+        skip_unneeded,
+        authority,
+        exact_validator,
+    } = opts;
+    fs::create_dir_all(dir)?;
+    // Structural bound of a record, independent of the current configuration: payload compatibility with
+    // `max_payload_bytes` is judged on the final recovered state (below), not per record (D862/D863).
+    let max_payload = solid_engine_core::config::MAX_CLAIM_RESPONSE_MAX_BYTES + 4096;
+    let configured_max = cfg.limits.max_payload_bytes;
+
+    let mut chosen: Option<(u64, Shard)> = None;
+    let mut snapshot_errors = Vec::new();
+    for (_, path) in solid_snapshot::format::list(dir)?.into_iter().rev() {
+        match snapshot_reader::read(&path, shard_id) {
+            // Each attempt starts from a blank state: `from_snapshot` builds a new shard.
+            Ok((seq, data)) => match Shard::from_snapshot(shard_id, cfg.clone(), &data) {
+                Ok(sh) => {
+                    chosen = Some((seq, sh));
+                    break;
+                }
+                Err(e) if decode_fallback => {
+                    snapshot_errors.push(format!("{}: snapshot state: {e}", path.display()))
+                }
+                Err(e) => return Err(StorageError::Corrupt(format!("snapshot state: {e}"))),
+            },
+            Err(ReadError::Corrupt(m)) => snapshot_errors.push(m),
+            Err(ReadError::Io(e)) => return Err(StorageError::Io(e)),
+        }
+    }
+    let snapshot_seq = chosen.as_ref().map_or(0, |s| s.0);
+    let skipped = if snapshot_errors.is_empty() {
+        String::new()
+    } else {
+        format!(" [snapshots écartés: {}]", snapshot_errors.join("; "))
+    };
+    let mut shard = match chosen {
+        Some((_, sh)) => sh,
+        None => Shard::new(shard_id, cfg.clone()),
+    };
+    // G3-b2-R1: binds the shard to the directory and to the authority of THIS recovery before any replay.
+    if let Some(auth) = authority {
+        incarnation::bind_recovery(auth, dir, &mut shard).map_err(|e| match e {
+            incarnation::EstablishError::Io(e) => StorageError::Io(e),
+            incarnation::EstablishError::Corrupt(m) => StorageError::Corrupt(m),
+        })?;
+    }
+    // Exact references of the snapshot (active jobs and terminal traces): each must be published in CHANNELS.
+    for c in shard.exact_channels() {
+        if !exact_validator.as_ref().is_some_and(|v| v(c)) {
+            return corrupt(format!("snapshot: {}", exact_refused(c)));
+        }
+    }
+
+    let segments = segment::list(dir)?;
+    let mut expected = snapshot_seq + 1;
+    // Last segment (always parsed, never skipped): path, length, first sequence. The WAL reopens it in append mode.
+    let mut last_valid: Option<(PathBuf, u64, u64)> = None;
+    // Recovery counters (off the ACK path): classes, bytes walked, classification time.
+    let (mut n_skip, mut n_req, mut n_unk, mut walk_bytes, mut classify_ns) =
+        (0u32, 0u32, 0u32, 0u64, 0u128);
+    let t_replay = Instant::now();
+    for (i, (first, path)) in segments.iter().enumerate() {
+        let is_last = i + 1 == segments.len();
+        let name = path.file_name().unwrap().to_string_lossy().into_owned();
+        let data = fs::read(path)?;
+        if skip_unneeded {
+            let t = Instant::now();
+            let class = classify_segment(&segments, i, &data, snapshot_seq, shard_id, max_payload);
+            classify_ns += t.elapsed().as_nanos();
+            match class {
+                SegClass::Skippable => {
+                    n_skip += 1;
+                    walk_bytes += data.len() as u64;
+                    continue;
+                }
+                SegClass::Required => n_req += 1,
+                SegClass::Unknown => {
+                    n_unk += 1;
+                    walk_bytes += data.len() as u64;
+                }
+            }
+        }
+        let records = parse_segment(&data, shard_id, max_payload, &name)?;
+        for (seq, rec) in &records {
+            if *seq < expected {
+                continue; // already included in the snapshot
+            }
+            if *seq != expected {
+                return corrupt(format!(
+                    "{name}: sequence gap (expected {expected}, found {seq}){skipped}"
+                ));
+            }
+            if let Record::PushExact { channel, .. } = rec {
+                if !exact_validator.as_ref().is_some_and(|v| v(*channel)) {
+                    return corrupt(format!(
+                        "{name}: sequence {seq}: {}",
+                        exact_refused(*channel)
+                    ));
+                }
+            }
+            // Necessary inconsistency: open refused, WAL and snapshot intact (no destructive repair).
+            if let Err(e) = shard.apply(rec) {
+                return corrupt(format!(
+                    "{name}: replay refused at sequence {seq}: {e}{skipped}"
+                ));
+            }
+            expected += 1;
+        }
+        if is_last {
+            last_valid = Some((path.clone(), data.len() as u64, *first));
+        }
+    }
+    #[cfg(feature = "snapshot-fault-injection")]
+    eprintln!(
+        "wal_recovery shard={shard_id} skip={} segments={} skippable={n_skip} required={n_req} unknown={n_unk} walk_bytes={walk_bytes} classify_us={} replay_us={} snapshot_seq={snapshot_seq}",
+        skip_unneeded as u8,
+        segments.len(),
+        classify_ns / 1000,
+        t_replay.elapsed().as_micros()
+    );
+    #[cfg(not(feature = "snapshot-fault-injection"))]
+    let _ = (n_skip, n_req, n_unk, walk_bytes, classify_ns, t_replay);
+    // A corrupted snapshot is tolerated only if the remaining WAL covers the whole necessary history.
+    match segments.first() {
+        Some((first, _)) if *first > snapshot_seq + 1 => {
+            return corrupt(format!(
+                "WAL starts at sequence {first} but recovery needs {}{skipped}",
+                snapshot_seq + 1
+            ))
+        }
+        None if !snapshot_errors.is_empty() => {
+            return corrupt(format!("no valid snapshot: {}", snapshot_errors.join("; ")))
+        }
+        _ => {}
+    }
+
+    // D862: refusal before any recovery write and before any business admission. No data is modified.
+    if let Some((job_id, size)) = shard.largest_job_payload() {
+        if size > configured_max {
+            return Err(StorageError::ConfigIncompatible(format!(
+                "shard {shard_id}: job {job_id} retains a payload of {size} bytes > limits.max_payload_bytes = {configured_max} (recovered from snapshot seq {snapshot_seq} + WAL up to seq {}); restore a compatible configuration (>= {size})",
+                expected - 1
+            )));
+        }
+    }
+
+    // AD-5 / E.3: the state is read and validated; the incarnation is durably established before any recovery
+    // write (cleanup of .tmp files, WAL opening, invalidation of reservations).
+    if let Some(auth) = authority {
+        let (grant, origin) = incarnation::establish(auth, dir, &shard).map_err(|e| match e {
+            incarnation::EstablishError::Io(e) => StorageError::Io(e),
+            incarnation::EstablishError::Corrupt(m) => StorageError::Corrupt(m),
+        })?;
+        // Durable proof published (file synced): the authority could only be built inside `establish` (core crate).
+        let inc = grant.incarnation();
+        shard.establish_incarnation(grant).map_err(|e| {
+            StorageError::Corrupt(format!("shard {shard_id}: incarnation non établie ({e:?})"))
+        })?;
+        eprintln!("shard {shard_id}: incarnation {inc} établie durablement ({origin:?})");
+    } else {
+        shard.mark_recovered_only();
+    }
+    // `.tmp` files are interrupted snapshots: they were never visible.
+    for entry in fs::read_dir(dir)? {
+        let path = entry?.path();
+        if path.extension().is_some_and(|e| e == "tmp") {
+            fs::remove_file(path)?;
+        }
+    }
+
+    let (file, segment_first_seq, segment_bytes) = match last_valid {
+        Some((path, len, first)) => (OpenOptions::new().append(true).open(path)?, first, len),
+        None => (
+            segment::create(dir, expected, None)?,
+            expected,
+            segment::MAGIC.len() as u64,
+        ),
+    };
+    let (rotate_bytes, hard_bytes) = rotation_from_env();
+    let retain_generations = retain_generations_from_env()?;
+    let mut writer = Writer::new(
+        dir,
+        shard_id,
+        file,
+        segment_first_seq,
+        segment_bytes,
+        expected,
+    );
+    writer.set_rotation(rotate_bytes, hard_bytes);
+    let mut wal = Wal {
+        exact_validator,
+        writer,
+        snapshot_seq,
+        since_snapshot: expected - 1 - snapshot_seq,
+        retain_generations,
+    };
+
+    // Durable invalidation of the previous incarnation's reservations before any assignment.
+    shard.set_logging(true);
+    shard.finish_recovery(now);
+    let records = shard.take_log();
+    wal.append(&records)?;
+    wal.sync()?;
+    // Cleanup is optional: a failure leaves the segments in place (replayed at the next startup).
+    if snapshot_errors.is_empty() {
+        if let Err(e) = wal.finish_covered_cleanup(max_payload) {
+            eprintln!("wal shard {shard_id}: nettoyage des segments couverts reporté : {e}");
+        }
+    }
+    Ok((shard, wal))
+}
+
+impl Wal {
+    /// Recovery: completes the cleanup interrupted by a shutdown between snapshot durability and `remove_covered`.
+    /// Single generation only (the 2-generation mode keeps its invariant "no cleanup without confirmation").
+    /// Only leading segments whose upper bound is PROVEN `<= snapshot_seq` by their content (`classify_segment`
+    /// = `Skippable`) are removed; never the last one, no snapshot, no record written. `sync_dir` BEFORE makes
+    /// the snapshot entry durable; `sync_dir` AFTER makes the unlinks durable. Idempotent.
+    fn finish_covered_cleanup(&mut self, max_payload: usize) -> io::Result<()> {
+        let seq = self.snapshot_seq;
+        if seq == 0 || diag_mode() != 0 || self.retain_generations >= 2 {
+            return Ok(());
+        }
+        let segments = segment::list(self.writer.dir())?;
+        let mut doomed = Vec::new();
+        for i in 0..segments.len().saturating_sub(1) {
+            let data = fs::read(&segments[i].1)?;
+            if classify_segment(
+                &segments,
+                i,
+                &data,
+                seq,
+                self.writer.shard_id(),
+                max_payload,
+            ) != SegClass::Skippable
+            {
+                break;
+            }
+            doomed.push(i);
+        }
+        if doomed.is_empty() {
+            return Ok(());
+        }
+        sync_dir(self.writer.dir())?;
+        for i in doomed {
+            self.writer.remove_segment(segments[i].0, &segments[i].1)?;
+        }
+        sync_dir_stamped(self.writer.dir(), self.writer.clock())
+    }
+}

@@ -28,9 +28,16 @@ Shared-nothing means: no lock on the shard's internal state, no cross-shard tran
 |---|---|
 | `solid-engine-core` | Job model, shard state machine (leases, fencing, retries, deduplication), configuration, records, channel naming |
 | `solid-engine-protocol` | Binary wire protocol (frames, message types, error codes) |
-| `solid-engine-storage` | Per-shard WAL, snapshots, recovery, channel registry |
-| `solid-engine-spsc` | Bounded single-producer / single-consumer lane (experimental fast path, enabled by `SOLID_ENGINE_SPSC`) |
+| `solid-engine-storage` | Per-shard storage: recovery (last valid snapshot, then WAL replay), coordination of the WAL and of snapshot publication, WAL disk-capacity accounting, channel registry, incarnation |
 | `solid-engine-server` | Engine runtime (shard threads, WAL writers), TCP/Unix network layer, optional reactor, `solid-engine-server` binary |
+| `solid-wal` | Write-ahead log: record framing and checksum, segments, strict reader, writer, rotation, group commit, directory sync |
+| `solid-snapshot` | Snapshot files: format and checksum, writer, strict reader, atomic publication, retention |
+| `solid-spsc` | Bounded single-producer / single-consumer lane (experimental fast path, enabled by `SOLID_ENGINE_SPSC`) |
+| `solid-mpsc` | Bounded multi-producer / single-consumer mailbox of the shards owned by a reactor (direct mode) |
+
+Dependencies: `solid-engine-protocol` and `solid-engine-storage` use `solid-engine-core`; `solid-engine-storage` also uses `solid-wal` and `solid-snapshot` (which itself uses `solid-wal`); `solid-engine-server` uses `solid-engine-core`, `solid-engine-protocol`, `solid-engine-storage`, `solid-spsc` and `solid-mpsc`. `solid-wal`, `solid-snapshot`, `solid-spsc` and `solid-mpsc` know nothing of jobs: the record and state encodings and the recovery policy stay in `solid-engine-core` and `solid-engine-storage`.
+
+Outside `crates/`: `tests/` (cross-crate tests of the persistent formats), `benches/` (micro-benchmarks of the WAL and of the queues, `cargo bench -p solid-engine-benches`), `fuzz/` (fuzz targets of the WAL, snapshot and protocol parsers) and `docs/`.
 
 ## Request path
 

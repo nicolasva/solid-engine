@@ -3,6 +3,9 @@
 //! (`current_exe`) with a crash boundary: a SIGABRT shutdown proves the boundary was reached.
 use super::*;
 use solid_engine_core::*;
+use solid_engine_core::config::Config;
+use solid_wal::segment::{create as create_segment, ident_of, init_name as segment_init_name, list_numbered as list, name as segment_name, nlink_of, MAGIC as SEGMENT_MAGIC};
+use std::path::PathBuf;
 use std::sync::atomic::{AtomicU64, Ordering};
 
 fn reps() -> usize {
@@ -280,6 +283,7 @@ fn wal02_partial_header_temp_states_recover_and_are_reclaimed() {
 #[cfg(feature = "snapshot-fault-injection")]
 mod fi {
     use super::*;
+    use solid_wal::fault::{set_rotation_fail_at, set_rotation_fail_errno, take_create_trace, DIR_SYNC_FAIL_LOCAL};
     use std::process::Command;
 
     #[test]

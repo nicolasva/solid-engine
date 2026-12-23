@@ -1,0 +1,12 @@
+[package]
+name = "solid-mpsc"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Bounded multi-producer single-consumer mailbox: single-use opening, closing linearized with insertion, descriptor wake-up (SolidEngine)"
+repository.workspace = true
+readme = "README.md"
+
+[features]
+# Validation only: suppression of the consumer wake-up (`Sender::suppress_wakeup`). Never in production.
+fault-injection = []

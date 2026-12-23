@@ -623,147 +623,34 @@ impl Notifier {
     }
 }
 
-/// Mailbox of a shard owned by a reactor (direct mode): the reactor drains it on every turn.
+/// Receiving side of the mailbox of a shard owned by a reactor (direct mode): the reactor drains it on every turn.
 #[cfg(any(test, target_os = "linux"))]
-pub(crate) struct Mailbox {
-    queue: Mutex<Inner>,
-    capacity: usize,
-    wake_fd: std::sync::atomic::AtomicI32,
-    #[cfg(feature = "snapshot-fault-injection")]
-    no_wake_fd: AtomicBool,
-}
+pub(crate) type Mailbox = solid_mpsc::Receiver<Cmd>;
 
-/// `dead` and the queue share the same lock: `dead = true` is the linearization point between insertion and closing.
+/// Executes the commands received on the shard; returns true if a shutdown was requested.
 #[cfg(any(test, target_os = "linux"))]
-struct Inner {
-    cmds: Vec<Cmd>,
-    dead: bool,
-    /// Read by `open` only (never by `push`): once true (opening or closing), `open` has no effect. A closed
-    /// mailbox can therefore never be reopened, without a state machine on the admission path.
-    opened: bool,
-}
-
-#[cfg(any(test, target_os = "linux"))]
-impl Mailbox {
-    fn new(capacity: usize) -> Self {
-        Self {
-            queue: Mutex::new(Inner { cmds: Vec::new(), dead: false, opened: true }),
-            capacity,
-            wake_fd: std::sync::atomic::AtomicI32::new(-1),
-            #[cfg(feature = "snapshot-fault-injection")]
-            no_wake_fd: AtomicBool::new(false),
+pub(crate) fn apply_mailbox(mailbox: &Mailbox, shard: &mut Shard, pending: &mut Pending, failed: &Option<EngineError>, now: u64) -> bool {
+    // Poisoning: explicit shutdown, picked up by the reactor boundary (like the former `unwrap`).
+    let cmds = mailbox.take().expect("shard mailbox poisoned");
+    #[cfg(not(feature = "snapshot-fault-injection"))]
+    let stop = {
+        let mut stop = false;
+        for cmd in cmds {
+            stop |= apply_cmd(shard, pending, failed, cmd, now);
         }
-    }
-
-    /// Mailbox of a direct shard: refuses any command (same path as `dead`, no test added in `push`) until
-    /// its armed consumer has called `open`. No command can therefore be admitted without a recovery owner.
-    fn new_unopened(capacity: usize) -> Self {
-        let m = Self::new(capacity);
-        {
-            let mut q = m.queue.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
-            q.dead = true;
-            q.opened = false;
-        }
-        m
-    }
-
-    /// Opens admissions; called by the sole reactor owning the shard, from inside the `catch_unwind` perimeter
-    /// (armed recovery thread). Single use: no effect after an opening or a closing (`seal`, `close_and_drain`).
-    #[cfg(any(test, target_os = "linux"))]
-    pub(crate) fn open(&self) {
-        let mut q = self.queue.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
-        if !q.opened {
-            q.opened = true;
-            q.dead = false;
-        }
-    }
-
-    #[cfg(target_os = "linux")]
-    pub(crate) fn set_wake_fd(&self, fd: i32) {
-        self.wake_fd.store(fd, Ordering::SeqCst);
-    }
-
-    /// Forbids any new command; those already present remain recoverable by `close_and_drain`.
-    /// No callback or allocation: usable from a `Drop` during an unwind.
-    #[cfg(all(feature = "snapshot-fault-injection", target_os = "linux"))]
-    pub(crate) fn has_cmds(&self) -> bool {
-        !self.queue.lock().unwrap_or_else(std::sync::PoisonError::into_inner).cmds.is_empty()
-    }
-    #[cfg(any(test, target_os = "linux"))]
-    pub(crate) fn seal(&self) {
-        let mut q = self.queue.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
-        q.dead = true;
-        q.opened = true;
-    }
-
-    /// Seals the mailbox and returns the commands it still holds, exactly once: a second call returns an
-    /// empty vector. The replies are to be finalized by the caller, outside the lock.
-    #[cfg(any(test, target_os = "linux"))]
-    fn close_and_drain(&self) -> Vec<Cmd> {
-        let mut q = self.queue.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
-        q.dead = true;
-        q.opened = true;
-        std::mem::take(&mut q.cmds)
-    }
-
-    fn push(&self, cmd: Cmd) -> SendResult {
-        // Poisoned mutex: the command is refused, never accepted in an unknown state.
-        let Ok(mut q) = self.queue.lock() else {
-            return Err(Box::new(TrySendError::Disconnected(cmd)));
-        };
-        if q.dead {
-            return Err(Box::new(TrySendError::Disconnected(cmd)));
-        }
-        if q.cmds.len() >= self.capacity {
-            return Err(Box::new(TrySendError::Full(cmd)));
-        }
-        let was_empty = q.cmds.is_empty();
-        q.cmds.push(cmd);
-        drop(q);
-        let fd = self.wake_fd.load(Ordering::SeqCst);
-        #[cfg(feature = "snapshot-fault-injection")]
-        let fd = if self.no_wake_fd.load(Ordering::SeqCst) { -1 } else { fd };
-        if was_empty && fd >= 0 {
-            extern "C" {
-                fn write(fd: i32, buf: *const std::ffi::c_void, n: usize) -> isize;
-            }
-            let one = 1u64.to_ne_bytes();
-            unsafe { write(fd, one.as_ptr().cast(), 8) };
-        }
-        Ok(())
-    }
-
-    /// Executes the commands received on the shard; returns true if a shutdown was requested.
-    #[cfg(any(test, target_os = "linux"))]
-    pub(crate) fn apply(
-        &self,
-        shard: &mut Shard,
-        pending: &mut Pending,
-        failed: &Option<EngineError>,
-        now: u64,
-    ) -> bool {
-        // Poisoning: explicit shutdown, picked up by the reactor boundary (like the former `unwrap`).
-        let cmds = std::mem::take(&mut self.queue.lock().unwrap().cmds);
-        #[cfg(not(feature = "snapshot-fault-injection"))]
-        let stop = {
-            let mut stop = false;
-            for cmd in cmds {
-                stop |= apply_cmd(shard, pending, failed, cmd, now);
-            }
-            stop
-        };
-        // C-2.3 Linux validation: panic in the middle of the batch (remaining commands destroyed by the unwind, armed thread).
-        #[cfg(feature = "snapshot-fault-injection")]
-        let stop = cmds.into_iter().enumerate().fold(false, |stop, (i, cmd)| {
-            let v = fault::REACTOR_APPLY_PANIC.load(Ordering::SeqCst);
-            let want = ((shard.id() as usize) << 32) | i;
-            if v == want && fault::REACTOR_APPLY_PANIC.compare_exchange(v, usize::MAX, Ordering::SeqCst, Ordering::SeqCst).is_ok() {
-                panic!("C-2.3 injected reactor panic inside apply (shard {}, command {i})", shard.id());
-            }
-            apply_cmd(shard, pending, failed, cmd, now) || stop
-        });
         stop
-    }
+    };
+    // C-2.3 Linux validation: panic in the middle of the batch (remaining commands destroyed by the unwind, armed thread).
+    #[cfg(feature = "snapshot-fault-injection")]
+    let stop = cmds.into_iter().enumerate().fold(false, |stop, (i, cmd)| {
+        let v = fault::REACTOR_APPLY_PANIC.load(Ordering::SeqCst);
+        let want = ((shard.id() as usize) << 32) | i;
+        if v == want && fault::REACTOR_APPLY_PANIC.compare_exchange(v, usize::MAX, Ordering::SeqCst, Ordering::SeqCst).is_ok() {
+            panic!("C-2.3 injected reactor panic inside apply (shard {}, command {i})", shard.id());
+        }
+        apply_cmd(shard, pending, failed, cmd, now) || stop
+    });
+    stop
 }
 
 mod spsc;
@@ -786,7 +673,7 @@ enum ShardTx {
     /// before admission by the reservation sweeps (P3-c, R-P3-1).
     Channel(SyncSender<Cmd>, Arc<AtomicU64>),
     #[cfg(any(test, target_os = "linux"))]
-    Mailbox(Arc<Mailbox>),
+    Mailbox(solid_mpsc::Sender<Cmd>),
 }
 
 impl ShardTx {
@@ -794,7 +681,7 @@ impl ShardTx {
         match self {
             ShardTx::Channel(tx, _) => tx.try_send(cmd).map_err(Box::new),
             #[cfg(any(test, target_os = "linux"))]
-            ShardTx::Mailbox(m) => m.push(cmd),
+            ShardTx::Mailbox(m) => m.push(cmd).map_err(Box::new),
         }
     }
 
@@ -804,7 +691,7 @@ impl ShardTx {
         match self {
             ShardTx::Channel(tx, _) => spsc::send(shard, tx, cmd),
             #[cfg(any(test, target_os = "linux"))]
-            ShardTx::Mailbox(m) => m.push(cmd),
+            ShardTx::Mailbox(m) => m.push(cmd).map_err(Box::new),
         }
     }
 
@@ -900,7 +787,7 @@ fn spsc_opts_from_env() -> std::result::Result<Option<SpscOpts>, String> {
     }
     let slots = match std::env::var("SOLID_ENGINE_SPSC_SLOTS") {
         Ok(v) => v.parse::<usize>().map_err(|_| format!("SOLID_ENGINE_SPSC_SLOTS invalide: {v}"))?,
-        Err(_) => solid_engine_spsc::capacity::DEFAULT_SLOTS,
+        Err(_) => solid_spsc::DEFAULT_SLOTS,
     };
     Ok(Some(SpscOpts { producers, slots }))
 }
@@ -1131,7 +1018,7 @@ impl Engine {
     #[cfg(feature = "spsc-test-hooks")]
     #[doc(hidden)]
     pub fn spsc_plan_bytes(producers: usize, shards: usize, slots: usize) -> std::result::Result<(usize, usize), String> {
-        solid_engine_spsc::capacity::plan::<Cmd>(producers, shards, slots).map(|b| (b, std::mem::size_of::<Cmd>())).map_err(|e| format!("{e:?}"))
+        solid_spsc::plan::<Cmd>(producers, shards, slots).map(|b| (b, std::mem::size_of::<Cmd>())).map_err(|e| format!("{e:?}"))
     }
 
     /// Covers the SPSC publications of the current thread before a multi-shard request or a temporary thread (D2).
@@ -1212,13 +1099,13 @@ impl Engine {
         let spawned = if direct_enabled() {
             for id in 0..cfg.engine.shards {
                 let (shard, durable) = open_shard(id, &cfg, capacity.clone(), validator.clone(), authority.as_deref())?;
-                let mailbox = Arc::new(Mailbox::new_unopened(cfg.engine.mailbox_capacity));
-                senders.push(ShardTx::Mailbox(mailbox.clone()));
+                let (tx, mailbox) = solid_mpsc::channel(cfg.engine.mailbox_capacity);
                 if let Some(c) = capacity.as_ref() {
-                    let mb = mailbox.clone();
-                    c.register_wake_sender(id as u16, Box::new(move |epoch| wake_result(mb.push(Cmd::PressureWake(epoch)))));
+                    let tx = tx.clone();
+                    c.register_wake_sender(id as u16, Box::new(move |epoch| wake_result(tx.push(Cmd::PressureWake(epoch)).map_err(Box::new))));
                 }
-                direct.push(Some((shard, durable, mailbox)));
+                senders.push(ShardTx::Mailbox(tx));
+                direct.push(Some((shard, durable, Arc::new(mailbox))));
             }
             0
         } else {
@@ -1347,7 +1234,7 @@ impl Engine {
     #[cfg(all(feature = "snapshot-fault-injection", target_os = "linux"))]
     pub fn suppress_mailbox_wake_fd(&self, shard: usize, on: bool) {
         if let ShardTx::Mailbox(m) = &self.shards[shard] {
-            m.no_wake_fd.store(on, Ordering::SeqCst);
+            m.suppress_wakeup(on);
         }
     }
 
@@ -6122,142 +6009,15 @@ mod mailbox_close_tests {
     use super::*;
     use std::sync::mpsc::channel;
 
-    /// Isolated primitive: `open` is single-use; a closed mailbox (before or after opening) never reopens.
-    #[test]
-    fn unopened_mailbox_refuses_opens_once_and_never_reopens_after_close() {
-        let refused = |m: &Mailbox| match m.push(Cmd::Get(1, Reply::new(|_| {}))).map_err(|e| *e) {
-            Err(TrySendError::Disconnected(c)) => {
-                refuse_cmd(c, &shutting_down());
-                true
-            }
-            _ => false,
-        };
-        let m = Mailbox::new_unopened(4);
-        assert!(refused(&m));
-        m.open();
-        assert!(m.push(Cmd::Get(2, Reply::new(|_| {}))).is_ok());
-        m.seal();
-        m.open();
-        assert!(refused(&m), "rouverte après fermeture");
-        let drained = m.close_and_drain();
-        assert_eq!(drained.len(), 1);
-        for c in drained {
-            if let Cmd::Get(_, r) = c {
-                let _ = r.send(Err(shutting_down()));
-            }
-        }
-        // Closed before any opening (engine never started): final as well.
-        let n = Mailbox::new_unopened(4);
-        n.seal();
-        n.open();
-        assert!(refused(&n));
-    }
-
     fn get(id: u128) -> Cmd {
         Cmd::Get(id, Reply::new(|_| {}))
     }
 
-    fn ids(cmds: Vec<Cmd>) -> Vec<u128> {
-        cmds.into_iter()
-            .map(|c| match c {
-                Cmd::Get(id, _) => id,
-                _ => unreachable!(),
-            })
-            .collect()
+    fn is_disconnected(r: std::result::Result<(), TrySendError<Cmd>>) -> bool {
+        matches!(r, Err(TrySendError::Disconnected(_)))
     }
 
-    fn is_disconnected(r: SendResult) -> bool {
-        matches!(r.map_err(|e| *e), Err(TrySendError::Disconnected(_)))
-    }
-
-    #[test]
-    fn seal_keeps_commands_and_drain_returns_them_exactly_once() {
-        let mb = Mailbox::new(16);
-        for i in 1..=3 {
-            mb.push(get(i)).ok().unwrap();
-        }
-        mb.seal();
-        mb.seal();
-        assert!(is_disconnected(mb.push(get(9))));
-        assert_eq!(ids(mb.close_and_drain()), vec![1, 2, 3]);
-        assert!(mb.close_and_drain().is_empty());
-        assert!(is_disconnected(mb.push(get(9))));
-    }
-
-    #[test]
-    fn closed_wins_over_full() {
-        let mb = Mailbox::new(1);
-        mb.push(get(1)).ok().unwrap();
-        assert!(matches!(mb.push(get(2)).map_err(|e| *e), Err(TrySendError::Full(_))));
-        mb.seal();
-        assert!(is_disconnected(mb.push(get(3))));
-        assert_eq!(ids(mb.close_and_drain()), vec![1]);
-    }
-
-    #[test]
-    fn refused_command_is_handed_back_to_the_caller() {
-        let mb = Mailbox::new(4);
-        mb.seal();
-        match mb.push(get(7)).map_err(|e| *e) {
-            Err(TrySendError::Disconnected(Cmd::Get(7, _))) => {}
-            _ => panic!("la commande refusée doit être rendue"),
-        }
-    }
-
-    /// Each accepted `push` is found exactly once (applied or drained); none is accepted after closing.
-    #[test]
-    fn concurrent_push_and_close_lose_and_duplicate_nothing() {
-        for round in 0..1000u32 {
-            let mb = Arc::new(Mailbox::new(1 << 16));
-            let go = Arc::new(std::sync::Barrier::new(5));
-            let pushers: Vec<_> = (0..4u128)
-                .map(|t| {
-                    let (mb, go) = (mb.clone(), go.clone());
-                    std::thread::spawn(move || {
-                        go.wait();
-                        let mut accepted = Vec::new();
-                        for k in 0..2000u128 {
-                            let id = t * 1_000_000 + k;
-                            match mb.push(get(id)).map_err(|e| *e) {
-                                Ok(()) => accepted.push(id),
-                                Err(TrySendError::Disconnected(_)) => break,
-                                Err(TrySendError::Full(_)) => {}
-                            }
-                        }
-                        accepted
-                    })
-                })
-                .collect();
-            go.wait();
-            for _ in 0..(round % 50) {
-                std::hint::spin_loop();
-            }
-            let mut got = ids(mb.close_and_drain());
-            let mut accepted: Vec<u128> = pushers.into_iter().flat_map(|h| h.join().unwrap()).collect();
-            got.sort_unstable();
-            accepted.sort_unstable();
-            assert_eq!(accepted, got, "tour {round}");
-            assert!(mb.close_and_drain().is_empty());
-        }
-    }
-
-    #[test]
-    fn poisoned_mutex_refuses_pushes_but_can_still_be_closed() {
-        let mb = Arc::new(Mailbox::new(4));
-        mb.push(get(1)).ok().unwrap();
-        let m = mb.clone();
-        let _ = std::thread::spawn(move || {
-            let _guard = m.queue.lock().unwrap();
-            panic!("empoisonnement volontaire");
-        })
-        .join();
-        assert!(mb.queue.is_poisoned());
-        assert!(is_disconnected(mb.push(get(2))));
-        mb.seal();
-        assert_eq!(ids(mb.close_and_drain()), vec![1]);
-    }
-
-    fn two_shard_engine() -> (Arc<Engine>, Arc<Mailbox>) {
+    fn two_shard_engine() -> (Arc<Engine>, solid_mpsc::Sender<Cmd>, Arc<Mailbox>) {
         std::env::set_var("SOLID_ENGINE_REACTOR_DIRECT", "1");
         let mut cfg = Config::default();
         cfg.engine.shards = 2;
@@ -6265,7 +6025,9 @@ mod mailbox_close_tests {
         let (_shard, _, mb) = e.take_direct(0).unwrap();
         mb.open();
         std::mem::forget(_shard);
-        (e, mb)
+        let ShardTx::Mailbox(tx) = &e.shards[0] else { unreachable!("mode direct") };
+        let tx = tx.clone();
+        (e, tx, mb)
     }
 
     fn stats_cmd(tx: std::sync::mpsc::Sender<(u32, ErrorCode, String)>, tag: u32) -> Cmd {
@@ -6277,19 +6039,20 @@ mod mailbox_close_tests {
 
     #[test]
     fn abandoned_commands_are_refused_outside_the_lock_and_isolated_from_each_other() {
-        let (e, mb) = two_shard_engine();
+        let (e, sender, mb) = two_shard_engine();
         let (tx, rx) = channel();
-        mb.push(stats_cmd(tx.clone(), 1)).ok().unwrap();
-        mb.push(Cmd::Stats(None, Reply::new(|_| panic!("callback en panic")))).ok().unwrap();
+        sender.push(stats_cmd(tx.clone(), 1)).ok().unwrap();
+        sender.push(Cmd::Stats(None, Reply::new(|_| panic!("callback en panic")))).ok().unwrap();
         // Reentrant: the callback pushes again into the closed mailbox, without deadlock.
-        let (mb2, tx2) = (mb.clone(), tx.clone());
-        mb.push(Cmd::Stats(None, Reply::new(move |_| {
-            assert!(is_disconnected(mb2.push(stats_cmd(tx2, 99))));
-            let _ = mb2.push(get(5));
-        })))
-        .ok()
-        .unwrap();
-        mb.push(stats_cmd(tx, 3)).ok().unwrap();
+        let (sender2, tx2) = (sender.clone(), tx.clone());
+        sender
+            .push(Cmd::Stats(None, Reply::new(move |_| {
+                assert!(is_disconnected(sender2.push(stats_cmd(tx2, 99))));
+                let _ = sender2.push(get(5));
+            })))
+            .ok()
+            .unwrap();
+        sender.push(stats_cmd(tx, 3)).ok().unwrap();
         let before = mailbox_close_counters();
         // Watchdog: a reentrant callback run under lock would block here.
         let (done_tx, done_rx) = channel();
@@ -6312,19 +6075,20 @@ mod mailbox_close_tests {
 
     #[test]
     fn a_blocked_callback_keeps_the_mailbox_closed_and_delays_only_later_replies() {
-        let (e, mb) = two_shard_engine();
+        let (e, sender, mb) = two_shard_engine();
         let (tx, rx) = channel();
         let (release_tx, release_rx) = channel::<()>();
-        mb.push(Cmd::Stats(None, Reply::new(move |_| {
-            let _ = release_rx.recv();
-        })))
-        .ok()
-        .unwrap();
-        mb.push(stats_cmd(tx, 2)).ok().unwrap();
+        sender
+            .push(Cmd::Stats(None, Reply::new(move |_| {
+                let _ = release_rx.recv();
+            })))
+            .ok()
+            .unwrap();
+        sender.push(stats_cmd(tx, 2)).ok().unwrap();
         let (e2, mb2) = (e.clone(), mb.clone());
         let h = std::thread::spawn(move || e2.abandon_mailbox(0, &mb2, true));
         std::thread::sleep(Duration::from_millis(300));
-        assert!(is_disconnected(mb.push(get(1))), "la mailbox reste fermée");
+        assert!(is_disconnected(sender.push(get(1))), "la mailbox reste fermée");
         assert!(rx.try_recv().is_err(), "limite connue (R1-B) : la réponse suivante attend le callback bloqué");
         release_tx.send(()).unwrap();
         h.join().unwrap();
@@ -6555,10 +6319,8 @@ mod c8_routing_tests {
         cfg.engine.mailbox_capacity = 1;
         let e = Engine::start(cfg).unwrap();
         // Harness without a reactor: all mailboxes are open, including those of unserved shards (they fill up).
-        for s in &e.shards {
-            if let ShardTx::Mailbox(m) = s {
-                m.open();
-            }
+        for (_, _, m) in e.direct.lock().unwrap().iter().flatten() {
+            m.open();
         }
         let mut served: Vec<Option<(Shard, Arc<Mailbox>)>> = (0..n).map(|_| None).collect();
         for &i in serve {
@@ -6581,7 +6343,7 @@ mod c8_routing_tests {
         fn serve(&mut self, i: usize, failed: Option<EngineError>) -> usize {
             let (shard, mb) = self.served[i].as_mut().unwrap();
             let mut pending: Pending = Vec::new();
-            mb.apply(shard, &mut pending, &failed, 1);
+            apply_mailbox(mb, shard, &mut pending, &failed, 1);
             let n = pending.len();
             for p in pending {
                 p(failed.as_ref());

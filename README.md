@@ -16,7 +16,7 @@ It is the storage and scheduling core of the SolidJobs ecosystem (SolidJobs, Sol
 - Three durability modes: `memory`, `balanced`, `strict`
 - Binary protocol over Unix sockets and TCP, with AUTH; TLS through an external terminator
 - Bounded resources: per-connection backpressure in responses and bytes, retention windows
-- Fault injection and Loom models for the concurrency-critical parts
+- Fault injection and Loom models for the concurrency-critical parts, fuzz targets for the on-disk and wire parsers
 
 ## Architecture
 
@@ -33,6 +33,24 @@ flowchart LR
 ```
 
 Only a shard's own thread mutates its state. Other threads send it commands. There is no cross-shard transaction. See [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md).
+
+## Repository layout
+
+```text
+crates/
+  solid-engine-core/      job model, shard state machine, configuration, records
+  solid-engine-protocol/  binary wire protocol
+  solid-engine-storage/   per-shard storage: recovery, WAL and snapshot coordination, disk capacity
+  solid-engine-server/    engine runtime, network layer, server binary
+  solid-wal/              write-ahead log (segments, records, group commit, directory sync)
+  solid-snapshot/         snapshot files (format, atomic publication, retention)
+  solid-spsc/             bounded single-producer / single-consumer lane
+  solid-mpsc/             bounded multi-producer / single-consumer mailbox
+tests/                    cross-crate tests of the persistent formats
+benches/                  micro-benchmarks (cargo bench -p solid-engine-benches)
+fuzz/                     fuzz targets (cargo-fuzz)
+docs/                     documentation
+```
 
 ## Durability modes
 

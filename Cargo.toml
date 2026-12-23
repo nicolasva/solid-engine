@@ -5,7 +5,12 @@ members = [
     "crates/solid-engine-protocol",
     "crates/solid-engine-storage",
     "crates/solid-engine-server",
-    "crates/solid-engine-spsc",
+    "crates/solid-mpsc",
+    "crates/solid-snapshot",
+    "crates/solid-spsc",
+    "crates/solid-wal",
+    "benches",
+    "tests",
 ]
 
 [workspace.package]

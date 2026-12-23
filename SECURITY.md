@@ -15,7 +15,7 @@ Please do not open a public issue for a security problem. Open a private GitHub 
 
 If a token is configured, every **TCP** connection must send `AUTH` (message 11) before any command. A prior command or a wrong token returns `Unauthorized` (code 9), then the connection is closed. A repeated `AUTH` on an already authenticated connection is accepted.
 
-Token source, by priority: the `SOLID_ENGINE_AUTH_TOKEN` environment variable, then `server.auth_token_file` (first line), then `server.auth_token`. There is no default token; an empty token is refused at startup. Without a token, behaviour is unchanged. Valid in classic, reactor and Zero-Dispatch modes (`tests/auth.rs`, 16 suites green in the three modes).
+Token source, by priority: the `SOLID_ENGINE_AUTH_TOKEN` environment variable, then `server.auth_token_file` (first line), then `server.auth_token`. There is no default token; an empty token is refused at startup. Without a token, behaviour is unchanged. Valid in classic, reactor and Zero-Dispatch modes (`crates/solid-engine-server/tests/auth.rs`, 16 suites green in the three modes).
 
 The Unix socket is not subject to the token: protect it with its permissions (`server.unix_socket_mode`, e.g. `0o600`).
 
@@ -25,7 +25,7 @@ The Unix socket is not subject to the token: protect it with its permissions (`s
 - No per-IP attempt limiting, no dedicated delay for unauthenticated connections (closed at the first failure or the first non-AUTH command).
 - The token travels in clear text: **this is not a substitute for TLS**; on an untrusted network, use a TLS proxy.
 - Measured cost (Docker Desktop, Zero-Dispatch, 4 shards, Memory, 8×8, 50 k jobs/s, 300 k jobs, 3 interleaved passes): CPU/job 26.7–29.7 µs without AUTH versus 27.0–28.8 µs with AUTH (overlapping ranges, no measurable difference); p99 3.4–3.6 ms in both cases. Short connections: the accept loop used to sleep `ACCEPT_POLL` = 20 ms, delaying the first request of any new connection by ≈ 21 ms (connect 38–40 µs, AUTH 20.6–21.0 ms, with or without AUTH). It now waits with `poll()` (immediate wake-up, shutdown check every 20 ms): medians of 200, classic / Reactor / direct, connect 12–13 µs, AUTH 50–84 µs, Ping 49–92 µs. Saturation with AUTH was not measured.
-- A valid `AUTH` and commands sent in the same packet are processed in order; a command before a valid AUTH is never executed (test in `tests/auth.rs`).
+- A valid `AUTH` and commands sent in the same packet are processed in order; a command before a valid AUTH is never executed (test in `crates/solid-engine-server/tests/auth.rs`).
 
 ## TLS through an HAProxy proxy
 

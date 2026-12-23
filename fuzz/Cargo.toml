@@ -1,0 +1,42 @@
+[package]
+name = "solid-engine-fuzz"
+version = "0.0.0"
+edition = "2021"
+license = "LGPL-3.0-or-later"
+description = "Fuzz targets of the SolidEngine parsers (WAL segments, snapshots, wire protocol)."
+publish = false
+
+[package.metadata]
+cargo-fuzz = true
+
+[dependencies]
+libfuzzer-sys = "0.4"
+solid-engine-core = { path = "../crates/solid-engine-core" }
+solid-engine-protocol = { path = "../crates/solid-engine-protocol" }
+solid-snapshot = { path = "../crates/solid-snapshot" }
+solid-wal = { path = "../crates/solid-wal" }
+
+# Standalone workspace: libFuzzer stays out of the main workspace builds.
+[workspace]
+members = ["."]
+
+[[bin]]
+name = "wal_segment"
+path = "fuzz_targets/wal_segment.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "snapshot_file"
+path = "fuzz_targets/snapshot_file.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "protocol_frame"
+path = "fuzz_targets/protocol_frame.rs"
+test = false
+doc = false
+bench = false

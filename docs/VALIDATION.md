@@ -12,7 +12,7 @@ GitHub Actions runs on every push and pull request:
 | wal-diagnostics | tests with the `wal-diagnostics` feature |
 | snapshot-fault-injection | tests with `snapshot-fault-injection,wal-fault-injection` |
 | combined features | combined feature configuration |
-| clippy | `cargo check` with `-D warnings`, `clippy` with `-D clippy::allow_attributes -D clippy::allow_attributes_without_reason`, standard and combined features |
+| clippy | `cargo check` with `-D warnings`, `clippy` with `-D clippy::allow_attributes -D clippy::allow_attributes_without_reason`, standard and combined features, validation features of the `solid-wal`, `solid-snapshot`, `solid-spsc` and `solid-mpsc` libraries; compilation of the fuzz targets |
 
 Code-quality policy: warnings are fixed at their cause, never silenced with `#[allow(...)]` (see `.github/copilot-instructions.md`).
 
@@ -39,13 +39,18 @@ The SIGKILL campaigns (`e4_sigkill`, `e5_inject`) are experimental benches, not 
 
 ## Concurrency verification
 
-- **Loom model tests** exist for the SPSC lane (`crates/solid-engine-spsc`, `sync` shim) and for the directory-sync proof protocol (`crates/solid-engine-storage/tests/loom_dirsync.rs`). They validate the synchronisation properties of those models only, not file-system durability. They run with `RUSTFLAGS="--cfg loom"` and are **not part of the CI**.
+- **Loom model tests** exist for the SPSC lane (`crates/solid-spsc/tests/loom_spsc.rs`, `sync` shim) and for the directory-sync proof protocol (`crates/solid-wal/tests/loom_dirsync.rs`). They validate the synchronisation properties of those models only, not file-system durability. They run with `RUSTFLAGS="--cfg loom"` and are **not part of the CI**.
 - No ThreadSanitizer run and no memory-leak test have been performed.
-- Unit tests of `solid-engine-spsc` cover FIFO order, full lane, wraparound, seal, `drain_until`, single destruction of pending values and the slot guard on panic.
-- Multiplexing tests (`tests/pipelining.rs`, 3 modes): out-of-order responses over 256 in-flight requests, and 24 brutal disconnections with a limit of 4 connections.
-- Durable-ACK boundary (`tests/durable_ack.rs`): in `strict`, no success while the `fsync` of the concerned shard is held; a failed `fsync` confirms nothing and leaves the shard failed; one shard's `fsync` never releases another shard's responses; in `balanced` the response precedes the `fsync` **except for claims** (AD-4). There is no explicit `durable_seq` counter: the guarantee is structural (responses travel in the `Commit`).
+- Unit tests of `solid-spsc` cover FIFO order, full lane, wraparound, seal, `drain_until`, single destruction of pending values and the slot guard on panic.
+- Multiplexing tests (`crates/solid-engine-server/tests/pipelining.rs`, 3 modes): out-of-order responses over 256 in-flight requests, and 24 brutal disconnections with a limit of 4 connections.
+- Durable-ACK boundary (`crates/solid-engine-server/tests/durable_ack.rs`): in `strict`, no success while the `fsync` of the concerned shard is held; a failed `fsync` confirms nothing and leaves the shard failed; one shard's `fsync` never releases another shard's responses; in `balanced` the response precedes the `fsync` **except for claims** (AD-4). There is no explicit `durable_seq` counter: the guarantee is structural (responses travel in the `Commit`).
 
 No deadlock has been observed, which is not a proof of absence of deadlocks.
+
+## Persistent formats and parsers
+
+- **Format tests** (`tests/persistent_formats.rs`, package `solid-engine-tests`): a WAL segment written by `solid-wal` with records encoded by `solid-engine-core`, and a snapshot published by `solid-snapshot`, are compared byte for byte with their documented layout, then recovered by `solid-engine-storage`. They run with `cargo test --workspace`.
+- **Fuzz targets** (`fuzz/`, cargo-fuzz layout, standalone workspace): `wal_segment` (segment framing, checksums, record decoding), `snapshot_file` (snapshot container, shard state decoding) and `protocol_frame` (framing, request and response decoding). Every input must be decoded or rejected with an error, never cause a panic. Run with `cargo +nightly fuzz run <target>` (requires `cargo-fuzz`); CI only compiles them. An initial run of 120 s per target (coverage instrumentation, without AddressSanitizer) found no crash; this is not a fuzzing campaign.
 
 ## Known reserves
 

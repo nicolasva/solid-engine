@@ -1,0 +1,26 @@
+[package]
+name = "solid-wal"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Segmented write-ahead log with CRC32-framed records, crash-safe segment creation, rotation, group commit and directory-sync proofs (SolidEngine)"
+repository.workspace = true
+readme = "README.md"
+
+[dependencies]
+crc32fast.workspace = true
+
+[target.'cfg(loom)'.dependencies]
+loom = "0.7"
+
+[features]
+# Validation only, never in production: failing WAL writes/fsyncs and held fsyncs (INJECT_IO_ERROR, HOLD_SYNC, SYNC_BLOCKED).
+io-fault-injection = []
+# Validation only, never in production: segment-creation boundaries, removal and directory-sync failures
+# (thread-local setters, statics and SOLID_ENGINE_TEST_* variables).
+fs-fault-injection = []
+# Level C (C-1b): targeted shard x operation x occurrence x fault injection and event journal. Never in production.
+levelc-fault = []
+
+[lints.rust]
+unexpected_cfgs = { level = "warn", check-cfg = ['cfg(loom)'] }

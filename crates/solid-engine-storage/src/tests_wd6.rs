@@ -3,7 +3,12 @@
 //! no truncation, no incarnation), then successful recovery under a compatible configuration.
 use super::*;
 use solid_engine_core::*;
+use solid_engine_core::config::Config;
+use solid_engine_core::shard::Shard;
+use solid_wal::record::HEADER_LEN as RECORD_HEADER_LEN;
+use solid_wal::segment::{list_numbered as list, MAGIC as SEGMENT_MAGIC};
 use std::collections::BTreeMap;
+use std::path::PathBuf;
 
 const BIG: usize = 60 * 1024;
 

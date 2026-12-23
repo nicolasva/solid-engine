@@ -1,5 +1,17 @@
 use super::*;
 use solid_engine_core::*;
+use solid_engine_core::config::Config;
+use solid_engine_core::record::Record;
+use solid_engine_core::shard::Shard;
+use solid_snapshot::format::{name as snapshot_name, MAGIC as SNAPSHOT_MAGIC};
+#[cfg(feature = "snapshot-fault-injection")]
+use solid_snapshot::publication::set_local_snapshot_fail_at;
+#[cfg(feature = "snapshot-fault-injection")]
+use solid_wal::fault::set_rotation_fail_at;
+use solid_wal::record::HEADER_LEN as RECORD_HEADER_LEN;
+use solid_wal::rotation::{WAL_OVERSIZE_BATCHES, WAL_ROTATIONS_SNAPSHOT};
+use solid_wal::segment::{list_numbered as list, name as segment_name, MAGIC as SEGMENT_MAGIC};
+use std::path::PathBuf;
 
 /// C2.1: `recover_shard` returns a non-operational state; these format tests exercise worker transitions on a
 /// rebuilt shard: explicit transition to incarnation 1 (without a file, outside the engine).
@@ -548,7 +560,7 @@ fn normal_open_refuses_a_diagnostic_data_dir() {
 #[cfg(feature = "diag-publish")]
 mod diag_publish {
     use super::*;
-    use crate::diagpub::set_thread_mode;
+    use solid_snapshot::publication::{set_thread_mode, DIAG_NO_CLEANUP, DIAG_SKIP_ALL, DIAG_SKIP_FILE_SYNC, DIAG_SKIP_SYNC};
 
     fn run(mode: u8, cap: Option<u64>, cycles: u128) -> (TempDir, std::io::Result<()>) {
         let t = TempDir::new(&format!("diag-{mode}-{}", cap.is_some()));
@@ -992,6 +1004,11 @@ mod c1_boundary {
 #[cfg(feature = "snapshot-fault-injection")]
 mod c1_selection {
     use super::*;
+    use crate::recovery::{parse_segment, recover_shard_with, TEST_RETAIN};
+    use solid_snapshot::reader::read as read_snapshot;
+    use solid_wal::checksum::CRC_LEN;
+    use solid_wal::reader::walk_segment_bounds;
+    use std::time::Instant;
 
     struct Outcome {
         selected: u64,
@@ -1633,7 +1650,7 @@ mod c1_selection {
             }
             let name = path.file_name().unwrap().to_string_lossy().into_owned();
             let parsed = parse_segment(&fs::read(path).unwrap(), 0, max_payload, &name).map_err(|e| format!("{e:?}"))?;
-            for (seq, rec) in &parsed.records {
+            for (seq, rec) in &parsed {
                 if *seq < expected {
                     continue;
                 }
@@ -1778,7 +1795,7 @@ mod c1_selection {
                 acked = id;
             }
             snapshot_cycle(&mut shard, &mut wal);
-            crate::set_rotation_fail_at(boundary_n);
+            set_rotation_fail_at(boundary_n);
             for id in 21..=200u128 {
                 shard.push(push(id), now_ms()).unwrap();
                 let recs = shard.take_log();
@@ -1788,7 +1805,7 @@ mod c1_selection {
                 let _ = wal.sync();
                 acked = id;
             }
-            crate::set_rotation_fail_at(0);
+            set_rotation_fail_at(0);
             assert!(acked < 200, "la rotation injectée aurait dû échouer");
             drop((shard, wal));
             let segs = list(&t.0, "wal-", ".log").unwrap();
