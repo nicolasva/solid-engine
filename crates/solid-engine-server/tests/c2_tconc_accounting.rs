@@ -15,7 +15,7 @@ enum Class {
 }
 
 fn sub(a: &AtomicU64, n: u64, what: &str) {
-    if let Err(v) = a.fetch_update(SeqCst, SeqCst, |v| v.checked_sub(n)) {
+    if let Err(v) = a.try_update(SeqCst, SeqCst, |v| v.checked_sub(n)) {
         panic!("sous-dépassement {what}: {v} - {n}");
     }
 }

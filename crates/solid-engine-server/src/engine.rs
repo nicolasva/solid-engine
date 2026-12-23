@@ -2853,7 +2853,7 @@ impl CancelGate {
 
     pub(crate) fn enter(&self) -> bool {
         self.0
-            .fetch_update(Ordering::SeqCst, Ordering::SeqCst, |v| (v & GATE_CANCELLED == 0).then(|| v + 1))
+            .try_update(Ordering::SeqCst, Ordering::SeqCst, |v| (v & GATE_CANCELLED == 0).then(|| v + 1))
             .is_ok()
     }
 
@@ -3123,7 +3123,7 @@ struct ConnSlot(Arc<CancelGate>);
 impl ConnSlot {
     fn acquire(gate: &Arc<CancelGate>) -> Option<Self> {
         let limit = conn_wait_limit();
-        gate.1.fetch_update(Ordering::SeqCst, Ordering::SeqCst, |n| (n < limit).then(|| n + 1)).ok()?;
+        gate.1.try_update(Ordering::SeqCst, Ordering::SeqCst, |n| (n < limit).then(|| n + 1)).ok()?;
         Some(Self(gate.clone()))
     }
 }
@@ -3171,7 +3171,7 @@ pub(crate) struct WaitSlot(bool);
 impl WaitSlot {
     pub(crate) fn acquire() -> Option<Self> {
         WAIT_THREADS
-            .fetch_update(Ordering::SeqCst, Ordering::SeqCst, |n| (n < wait_limit()).then(|| n + 1))
+            .try_update(Ordering::SeqCst, Ordering::SeqCst, |n| (n < wait_limit()).then(|| n + 1))
             .ok()
             .map(|_| Self(true))
     }
@@ -3648,7 +3648,7 @@ shard_field!(BYTES_WRITTEN, BytesWritten, std::sync::atomic::AtomicU64, cons.byt
 fn snapshot_gate_acquire() -> bool {
     use std::sync::atomic::Ordering::SeqCst;
     let limit = snapshot_gate_limit();
-    SNAP_GATE_ACTIVE.fetch_update(SeqCst, SeqCst, |n| (n < limit).then_some(n + 1)).is_ok()
+    SNAP_GATE_ACTIVE.try_update(SeqCst, SeqCst, |n| (n < limit).then_some(n + 1)).is_ok()
 }
 fn snapshot_gate_release() {
     if snapshot_gate_limit() > 0 {
@@ -6202,7 +6202,7 @@ pub mod wal_trace {
         SEND.record(wait);
     }
     pub fn received(records: usize) {
-        let Ok(d) = DEPTH.fetch_update(Ordering::Relaxed, Ordering::Relaxed, |d| d.checked_sub(1)) else {
+        let Ok(d) = DEPTH.try_update(Ordering::Relaxed, Ordering::Relaxed, |d| d.checked_sub(1)) else {
             DEPTH_UNPAIRED.fetch_add(1, Ordering::Relaxed);
             return;
         };

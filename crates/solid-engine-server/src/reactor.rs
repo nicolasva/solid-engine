@@ -131,7 +131,7 @@ impl Prof {
 /// Credit addition without silent fallback: maximum representable capacity `u64::MAX`, saturating (like the portable path).
 /// The counter is a storage bound; U never exceeds the committed credits (`min(unproven, rwant − consumed)`).
 fn add_saturating(a: &AtomicU64, n: u64) {
-    let _ = a.fetch_update(Ordering::AcqRel, Ordering::Acquire, |v| Some(v.saturating_add(n)));
+    let _ = a.try_update(Ordering::AcqRel, Ordering::Acquire, |v| Some(v.saturating_add(n)));
 }
 
 /// Settlement of the credits of a completed remote reservation (ledger B = A + E + C + U + T): `rwant` committed credits, `consumed`

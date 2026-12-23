@@ -890,11 +890,11 @@ impl CapacityController {
             self.release_rejected.fetch_add(1, SeqCst);
             return Err(ReleaseRejected::StaleGeneration);
         }
-        if self.credited_live.fetch_update(SeqCst, SeqCst, |c| c.checked_sub(t.bytes)).is_err() {
+        if self.credited_live.try_update(SeqCst, SeqCst, |c| c.checked_sub(t.bytes)).is_err() {
             self.double_release_rejected.fetch_add(1, SeqCst);
             return Err(ReleaseRejected::ExceedsCredited);
         }
-        if self.used.fetch_update(SeqCst, SeqCst, |u| u.checked_sub(t.bytes)).is_err() {
+        if self.used.try_update(SeqCst, SeqCst, |u| u.checked_sub(t.bytes)).is_err() {
             self.credited_live.fetch_add(t.bytes, SeqCst);
             self.release_rejected.fetch_add(1, SeqCst);
             return Err(ReleaseRejected::ExceedsUsed);

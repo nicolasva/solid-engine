@@ -196,7 +196,7 @@ pub static EXPLICIT_BARRIER_FAIL: std::sync::atomic::AtomicU32 =
 #[cfg(feature = "fs-fault-injection")]
 pub fn remove_file(path: &Path) -> io::Result<()> {
     let global = GLOBAL_REMOVE_FAIL
-        .fetch_update(
+        .try_update(
             std::sync::atomic::Ordering::SeqCst,
             std::sync::atomic::Ordering::SeqCst,
             |n| n.checked_sub(1),

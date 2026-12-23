@@ -148,7 +148,7 @@ impl Writer {
         }
         #[cfg(feature = "fs-fault-injection")]
         if fault::EXPLICIT_BARRIER_FAIL
-            .fetch_update(
+            .try_update(
                 std::sync::atomic::Ordering::SeqCst,
                 std::sync::atomic::Ordering::SeqCst,
                 |n| n.checked_sub(1),
