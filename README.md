@@ -106,7 +106,7 @@ SolidEngine is under active development. Qualification is "with reservations": n
 
 ## Code quality
 
-No `#[allow]`, no dead code kept for later, no global warning suppression: the cause of a warning is fixed, not hidden. CI enforces `-D warnings` on `cargo check` and denies `clippy::allow_attributes`. See [.github/copilot-instructions.md](.github/copilot-instructions.md).
+No `#[allow]`, no dead code kept for later, no global warning suppression: the cause of a warning is fixed, not hidden. CI enforces `-D warnings` on `cargo check` (every feature alone included) and denies `clippy::allow_attributes`. The code is formatted with `cargo fmt --all` (default configuration), checked by CI. See [.github/copilot-instructions.md](.github/copilot-instructions.md).
 
 ## License
 

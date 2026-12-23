@@ -1,0 +1,5 @@
+# Mechanical commits ignored by `git blame` (GitHub applies this file automatically;
+# locally: git config blame.ignoreRevsFile .git-blame-ignore-revs).
+
+# Format the workspace with rustfmt
+9b71ab70ea7a150a3e3b5ee74e849564027699b6

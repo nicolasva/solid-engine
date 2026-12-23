@@ -118,10 +118,15 @@ jobs:
       - uses: dtolnay/rust-toolchain@master
         with:
           toolchain: ${{ env.RUST_TOOLCHAIN }}
-          components: clippy
+          components: clippy, rustfmt
       - uses: Swatinem/rust-cache@v2
         with:
           key: clippy
+      # Default rustfmt configuration; the fuzz workspace is standalone (without --all: its path dependencies are the workspace crates).
+      - name: formatage (rustfmt)
+        run: |
+          cargo fmt --all -- --check
+          cargo fmt --manifest-path fuzz/Cargo.toml -- --check
       # Policy: fix the cause of warnings, never mask them (see .github/copilot-instructions.md).
       # No rustc warning (dead code, unused imports...) and no #[allow]/#![allow] is tolerated.
       - name: rustc sans warning (standard)
