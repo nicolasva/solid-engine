@@ -419,6 +419,7 @@ fn w_c6_replay_legit_reuse() {
 
 /// [API/read] C-5: difference between certain absence / observed / incomplete. A healthy shard contains the id: Ok despite an unavailable shard
 /// is not distinguishable from a certain single result. Requires direct Linux (REACTOR_PANIC_SHARD): ignored here.
+#[cfg(feature = "snapshot-fault-injection")]
 #[test]
 #[ignore = "Linux direct (SOLID_ENGINE_REACTORS=1 SOLID_ENGINE_REACTOR_DIRECT=1)"]
 fn w_c5_unavailable_shard() {

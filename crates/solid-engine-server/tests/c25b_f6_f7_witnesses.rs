@@ -1,13 +1,14 @@
 //! C2.5-b: reference witnesses F-6 (ambiguous Internal, fanout) and F-7 (calls without timeout). Test only, engine unmodified.
 //! Injection points (HOLD_SYNC, INJECT_IO_ERROR) are process-global: a lock serializes the scenarios.
-//! `cargo test --release -p solid-engine-server --features snapshot-fault-injection --test c25b_f6_f7_witnesses -- --nocapture --test-threads=1`
+//! F-6/T7 and F-7 also need `Engine::stall_shard` (feature `snapshot-fault-injection`); with `wal-fault-injection` alone they are not compiled.
+//! `cargo test --release -p solid-engine-server --features wal-fault-injection,snapshot-fault-injection --test c25b_f6_f7_witnesses -- --nocapture --test-threads=1`
 use solid_engine_core::config::{Config, Durability};
 use solid_engine_core::*;
 use solid_engine_server::Engine;
 use solid_engine_storage::{HOLD_SYNC, INJECT_IO_ERROR, SYNC_BLOCKED};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::Ordering::SeqCst;
-use std::sync::{Arc, Mutex};
+use std::sync::Mutex;
 use std::time::{Duration, Instant};
 
 static SERIAL: Mutex<()> = Mutex::new(());
@@ -143,6 +144,7 @@ fn c25_f6_prefix_masks_unknown_obligation() {
 
 /// F-6 / T7 after C2.5-c1: an indeterminate shard first keeps its potential load; the next shard does not receive
 /// the whole request (the C2.5-b witness observed 8 reservations for max=4). The next shard is held by a gate.
+#[cfg(feature = "snapshot-fault-injection")]
 #[test]
 fn c25_f6_unknown_first_budget_not_reused() {
     let _g = SERIAL.lock().unwrap_or_else(|p| p.into_inner());
@@ -195,8 +197,10 @@ fn c25_f6_unknown_first_budget_not_reused() {
 
 /// F-7: a blocked shard returns `Overloaded` after the sweep timeout; stats/call have no timeout;
 /// late callbacks are harmless.
+#[cfg(feature = "snapshot-fault-injection")]
 #[test]
 fn c25_f7_stalled_shard_sweep_and_untimed_call() {
+    use std::sync::Arc;
     let _g = SERIAL.lock().unwrap_or_else(|p| p.into_inner());
     reset();
     let mut c = Config::default();

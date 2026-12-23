@@ -74,6 +74,7 @@ impl Done {
 }
 
 impl Done {
+    #[cfg(any(feature = "dense-done", test))]
     pub(crate) const EMPTY: Done = Done {
         fencing_token: 0,
         purge_at: 0,

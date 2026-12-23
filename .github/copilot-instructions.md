@@ -24,6 +24,7 @@ Ne jamais modifier, pour faire disparaître un warning : les garanties de durabi
 - `cargo clippy --workspace --all-targets`
 - `cargo test --workspace`
 - Builds des features compatibles (production et mécanismes expérimentaux), y compris le code `target_os = "linux"` (cross-check depuis macOS).
+- `scripts/check_each_feature.sh` (chaque feature seule, `-D warnings`), avec un `CARGO_TARGET_DIR` dédié ; pour Linux : `--target x86_64-unknown-linux-gnu`.
 
 ## Modularisation
 

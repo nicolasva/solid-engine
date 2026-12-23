@@ -13,6 +13,7 @@ GitHub Actions runs on every push and pull request:
 | snapshot-fault-injection | tests with `snapshot-fault-injection,wal-fault-injection` |
 | combined features | combined feature configuration |
 | clippy | `cargo check` with `-D warnings`, `clippy` with `-D clippy::allow_attributes -D clippy::allow_attributes_without_reason`, standard and combined features, validation features of the `solid-wal`, `solid-snapshot`, `solid-spsc` and `solid-mpsc` libraries; compilation of the fuzz targets |
+| features | `scripts/check_each_feature.sh`: every package checked (`--all-targets`, `-D warnings`) with its default features, without them, and with each of its features enabled alone (validation features and `mut_*` mutants included) |
 
 Code-quality policy: warnings are fixed at their cause, never silenced with `#[allow(...)]` (see `.github/copilot-instructions.md`).
 

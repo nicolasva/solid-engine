@@ -160,3 +160,19 @@ jobs:
         run: >
           cargo clippy --manifest-path fuzz/Cargo.toml --
           -D warnings -D clippy::allow_attributes -D clippy::allow_attributes_without_reason
+
+  features:
+    name: chaque feature seule (compilation sans warning)
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: ${{ env.RUST_TOOLCHAIN }}
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: features
+      # Each package with its default features, without them, and with each feature enabled alone (-D warnings).
+      - name: scripts/check_each_feature.sh
+        run: scripts/check_each_feature.sh
