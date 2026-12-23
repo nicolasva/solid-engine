@@ -53,9 +53,12 @@ mod std_table {
         pub fn iter(&self) -> impl Iterator<Item = (Id, &Done)> {
             self.0.iter().map(|(k, v)| (*k, v))
         }
+        /// `HashMap` shrinks at once. Same contract as the dense table: true if the table was shrunk; the next call
+        /// returns false, which ends the shrink and signals it (`Shard::take_shrink_finished`).
         pub fn shrink_to(&mut self, n: usize) -> bool {
+            let before = self.0.capacity();
             self.0.shrink_to(n);
-            false
+            self.0.capacity() < before
         }
         pub fn stats(&self) -> TableStats {
             TableStats::default()
