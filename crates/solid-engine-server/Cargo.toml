@@ -60,6 +60,10 @@ name = "snapshot_worker_faults"
 required-features = ["snapshot-fault-injection"]
 
 [[test]]
+name = "e5_inject"
+required-features = ["snapshot-fault-injection"]
+
+[[test]]
 name = "c1_durability"
 required-features = ["snapshot-fault-injection"]
 

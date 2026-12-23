@@ -1,9 +1,12 @@
-//! E5 (experimental, NOT committed): deterministic fault injection at snapshot finalization boundaries (worker ON).
-//! `SOLID_ENGINE_TEST_SNAPSHOT_CRASH_AT=n` + `..._CRASH_SKIP=k`: server abort at the (k+1)-th occurrence of boundary n.
-//! Boundaries: 4 after rename, 7 complete publication (before SnapDone), 5 start of `snapshot_finish` (SnapDone handled),
-//! 6 after rotation (before deletion), 8 after each segment deletion, 9 after all segment deletions,
-//! 10 after deletion of old snapshots. Independent disk oracle, invariants I1 to I4, sequence continuity on disk,
-//! then activity resumption, second SIGKILL and second recovery. Variables: E5_OUT, E5_KEEP, E5_SEEDS, E5_ONLY.
+//! E5 (experimental bench, `#[ignore]`): server abort (`SOLID_ENGINE_TEST_SNAPSHOT_CRASH_AT=n`, first occurrence of
+//! boundary n) on both snapshot paths. Worker ON (`SOLID_ENGINE_SNAPSHOT_WORKER=1`, experimental): `publish` boundaries
+//! 1 before the .tmp, 2 after the write, 3 after `sync_all`, 4 after the rename, 9 before the directory sync, then
+//! `snapshot_finish` boundaries 5 (start) and 6 (after rotation, before removal of the covered segments). Worker OFF
+//! (default, synchronous `snapshot`): 2 after the write, 9 after the rename (before the directory sync), 10 after
+//! rotation (before removal). The `segment::create` boundaries numbered 5 to 8 as well (WAL-02, covered by
+//! `w2_sigkill_rotation`) are made unreachable here. Independent disk oracle, invariants I1 to I4, sequence continuity
+//! on disk, then activity resumption, second SIGKILL and second recovery. Variables: E5_OUT, E5_KEEP, E5_SEEDS
+//! (repetitions per case), E5_ONLY (boundaries).
 use solid_engine_core::*;
 use solid_engine_protocol::client::Client;
 use solid_engine_protocol::{Request, Response};
@@ -31,7 +34,7 @@ struct Daemon {
 }
 
 impl Daemon {
-    fn start(dir: &Path, durability: &str, gen: u32, crash: Option<(u8, u64)>) -> Self {
+    fn start(dir: &Path, durability: &str, worker: bool, gen: u32, crash: Option<u8>) -> Self {
         let sock = dir.join("e.sock");
         let cfg_path = dir.join("engine.toml");
         let toml = format!(
@@ -45,11 +48,16 @@ impl Daemon {
         let mut cmd = Command::new(env!("CARGO_BIN_EXE_solid-engine-server"));
         cmd.arg("--config")
             .arg(&cfg_path)
-            .env("SOLID_ENGINE_SNAPSHOT_WORKER", "1")
+            .env(
+                "SOLID_ENGINE_SNAPSHOT_WORKER",
+                if worker { "1" } else { "0" },
+            )
             .stderr(Stdio::from(err));
-        if let Some((n, skip)) = crash {
+        if let Some(n) = crash {
+            // `segment::create` reads the same variable for its boundaries 5 to 8 (startup, rotations): without an
+            // unreachable occurrence, the server would abort while creating its first segment.
             cmd.env("SOLID_ENGINE_TEST_SNAPSHOT_CRASH_AT", n.to_string())
-                .env("SOLID_ENGINE_TEST_SNAPSHOT_CRASH_SKIP", skip.to_string());
+                .env("SOLID_ENGINE_TEST_ROTATION_CRASH_NTH", u32::MAX.to_string());
         }
         let child = cmd.spawn().unwrap();
         let deadline = Instant::now() + Duration::from_secs(20);
@@ -418,17 +426,17 @@ fn verify(
     r
 }
 
-fn run_one(mode: &str, boundary: u8, seed: u64, keep: &Path) -> (String, bool) {
-    let label = format!("e5_{mode}_b{boundary}_s{seed}");
+fn run_one(mode: &str, worker: bool, boundary: u8, seed: u64, keep: &Path) -> (String, bool) {
+    let w = u8::from(worker);
+    let label = format!("e5_{mode}_w{w}_b{boundary}_s{seed}");
     let dir = std::env::temp_dir().join(format!(
-        "se-e5-{}-{mode}{boundary}{seed}",
+        "se-e5-{}-{mode}-w{w}b{boundary}s{seed}",
         std::process::id()
     ));
     let _ = std::fs::remove_dir_all(&dir);
     std::fs::create_dir_all(&dir).unwrap();
     let data = dir.join("data");
-    let skip = [0u64, 1, 3, 6, 10][(seed as usize - 1) % 5];
-    let daemon = Daemon::start(&dir, mode, 0, Some((boundary, skip)));
+    let daemon = Daemon::start(&dir, mode, worker, 0, Some(boundary));
     let handles: Vec<_> = (0..4u128)
         .map(|t| {
             let mut c = daemon.client();
@@ -463,7 +471,7 @@ fn run_one(mode: &str, boundary: u8, seed: u64, keep: &Path) -> (String, bool) {
 
     // Recovery 1.
     let t_rec = Instant::now();
-    let d1 = Daemon::start(&dir, mode, 1, None);
+    let d1 = Daemon::start(&dir, mode, worker, 1, None);
     let rec_ms = t_rec.elapsed().as_secs_f64() * 1000.0;
     let mut c = d1.client();
     let v1 = verify(&mut c, &confirmed, &oracle, durable);
@@ -484,7 +492,7 @@ fn run_one(mode: &str, boundary: u8, seed: u64, keep: &Path) -> (String, bool) {
             .into_iter()
             .map(|s| format!("apres_reprise:{s}")),
     );
-    let d2 = Daemon::start(&dir, mode, 2, None);
+    let d2 = Daemon::start(&dir, mode, worker, 2, None);
     let mut c = d2.client();
     let v2 = verify(&mut c, &confirmed2, &oracle2, durable2);
     drop(c);
@@ -517,7 +525,7 @@ fn run_one(mode: &str, boundary: u8, seed: u64, keep: &Path) -> (String, bool) {
         && oracle.unexpected + oracle.bad_records + oracle2.unexpected + oracle2.bad_records == 0
         && stderr_issues == 0;
     let line = format!(
-        "{label} crashed_by_abort={crashed} skip={skip} acked={} durable={durable} rec1[acked_recovered={} lost={} I1={} I2={} I3={} I4={} unacked={} total={} dup={} ms={rec_ms:.1}] \
+        "{label} crashed_by_abort={crashed} acked={} durable={durable} rec1[acked_recovered={} lost={} I1={} I2={} I3={} I4={} unacked={} total={} dup={} ms={rec_ms:.1}] \
          rec2[acked={} recovered={} lost={} I1={} I2={} I3={} I4={} unacked={} total={}] strict_viol={strict_viol} bad_crc={} unexpected={} stderr_issues={stderr_issues} \
          disk_viol={dv:?} pre={pre} OK={ok}",
         confirmed.len(),
@@ -565,13 +573,26 @@ fn e5_matrix() {
         .append(true)
         .open(&out)
         .unwrap();
-    for boundary in [7u8, 5, 6, 8, 9, 10, 4] {
+    // (worker, boundary): worker path (publication then finalization), then synchronous path.
+    let cases = [
+        (true, 1u8),
+        (true, 2),
+        (true, 3),
+        (true, 4),
+        (true, 9),
+        (true, 5),
+        (true, 6),
+        (false, 2),
+        (false, 9),
+        (false, 10),
+    ];
+    for (worker, boundary) in cases {
         if only.as_ref().is_some_and(|o| !o.contains(&boundary)) {
             continue;
         }
         for mode in ["strict", "balanced"] {
             for seed in 1..=seeds {
-                let (line, ok) = run_one(mode, boundary, seed, &keep);
+                let (line, ok) = run_one(mode, worker, boundary, seed, &keep);
                 writeln!(f, "{line}").unwrap();
                 f.flush().unwrap();
                 assert!(ok, "violation E5, arrêt de la campagne : {line}");
