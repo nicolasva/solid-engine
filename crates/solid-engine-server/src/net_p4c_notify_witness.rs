@@ -58,7 +58,7 @@ fn restitution_suffisante_reveille_sans_timeout() {
     q.bytes.fetch_add(1, SeqCst);
     assert_eq!(q.stats.notif_sent.load(SeqCst), 0);
     // Sufficient return, but does not cross the old threshold: before = 3 NEED + 64 KiB < LIMIT - OUT_SLACK.
-    assert!(3 * NEED + OUT_SLACK < LIMIT);
+    const { assert!(3 * NEED + OUT_SLACK < LIMIT) };
     drop(held.remove(0));
     let r = h.join().unwrap().expect("admis");
     assert_eq!(q.stats.timeouts.load(SeqCst), 0, "le demandeur a attendu l'expiration du timeout");

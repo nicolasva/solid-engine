@@ -64,11 +64,14 @@ fn key_for(ch: ChannelRef, shard: usize, shards: usize) -> Vec<u8> {
 
 /// `batch`: ClaimBatch (max 10) otherwise ClaimNext (1 job). Returns the reservations handed out.
 fn scenario(mode: Durability, shards: usize, held: u16, cap: usize, batch: bool, expect: usize, tag: &str) {
-    scenario_k(mode, shards, held, cap, batch, false, expect, tag)
+    scenario_k(mode, (shards, held), cap, (batch, false), expect, tag)
 }
 
 /// `dispatch`: Exact subscription (`SubscribeExact`, 10 credits); reservations arrive as `Dispatch` frames.
-fn scenario_k(mode: Durability, shards: usize, held: u16, cap: usize, batch: bool, dispatch: bool, expect: usize, tag: &str) {
+/// `topology`: (shard count, held shard); `claim`: (`batch`, `dispatch`).
+fn scenario_k(mode: Durability, topology: (usize, u16), cap: usize, claim: (bool, bool), expect: usize, tag: &str) {
+    let (shards, held) = topology;
+    let (batch, dispatch) = claim;
     let dir = std::env::temp_dir().join(format!("c3-ad4x-{tag}-{}-{}", std::process::id(), now_ms()));
     let server = Server::start(cfg(mode, shards, cap, &dir)).unwrap();
     let mut s = connect(&server);
@@ -170,12 +173,12 @@ fn dispatch_sync_error(mode: Durability) {
 fn dispatch_cases() {
     for mode in [Durability::Balanced, Durability::Strict] {
         let m = format!("{mode:?}").to_lowercase();
-        scenario_k(mode, 1, 0, 8 << 20, true, true, 6, &format!("{m}_dispatch_single"));
-        scenario_k(mode, 2, 0, 8 << 20, true, true, 6, &format!("{m}_dispatch_two_shards_hold0"));
-        scenario_k(mode, 2, 1, 8 << 20, true, true, 6, &format!("{m}_dispatch_two_shards_hold1"));
+        scenario_k(mode, (1, 0), 8 << 20, (true, true), 6, &format!("{m}_dispatch_single"));
+        scenario_k(mode, (2, 0), 8 << 20, (true, true), 6, &format!("{m}_dispatch_two_shards_hold0"));
+        scenario_k(mode, (2, 1), 8 << 20, (true, true), 6, &format!("{m}_dispatch_two_shards_hold1"));
         dispatch_sync_error(mode);
     }
-    scenario_k(Durability::Memory, 1, 0, 8 << 20, true, true, 6, "memory_dispatch");
+    scenario_k(Durability::Memory, (1, 0), 8 << 20, (true, true), 6, "memory_dispatch");
 }
 
 #[test]

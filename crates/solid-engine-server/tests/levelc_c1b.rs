@@ -310,7 +310,9 @@ fn w_c_claim() {
 }
 
 // ---------- W-C-IO ----------
-fn io_case(name: &str, mode: Durability, op: Op, nth: u32, kind: Kind, phase: Phase, pushes: u128, gap_ms: u64) {
+/// `fault`: (targeted operation, nth occurrence, error kind, phase of the injection).
+fn io_case(name: &str, mode: Durability, fault: (Op, u32, Kind, Phase), pushes: u128, gap_ms: u64) {
+    let (op, nth, kind, phase) = fault;
     let d = dir(name);
     levelc::reset();
     let (server, mut s) = start(mode, 1, &d).unwrap();
@@ -360,21 +362,21 @@ fn io_case(name: &str, mode: Durability, op: Op, nth: u32, kind: Kind, phase: Ph
 fn w_c_io() {
     use Durability::*;
     // W-C-IO-1: ENOSPC targeted at the 3rd append (before effect), then after full effect.
-    io_case("io1a_enospc_append3_avant", Strict, Op::Append, 3, Kind::Enospc, Phase::Before, 6, 0);
-    io_case("io1b_enospc_append3_complet", Strict, Op::Append, 3, Kind::Enospc, Phase::AfterFull, 6, 0);
+    io_case("io1a_enospc_append3_avant", Strict, (Op::Append, 3, Kind::Enospc, Phase::Before), 6, 0);
+    io_case("io1b_enospc_append3_complet", Strict, (Op::Append, 3, Kind::Enospc, Phase::AfterFull), 6, 0);
     // W-C-IO-2: targeted EIO.
-    io_case("io2a_eio_append3_avant", Strict, Op::Append, 3, Kind::Eio, Phase::Before, 6, 0);
-    io_case("io2b_eio_append3_complet", Strict, Op::Append, 3, Kind::Eio, Phase::AfterFull, 6, 0);
-    io_case("io2c_eio_append3_balanced", Balanced, Op::Append, 3, Kind::Eio, Phase::Before, 12, 2);
+    io_case("io2a_eio_append3_avant", Strict, (Op::Append, 3, Kind::Eio, Phase::Before), 6, 0);
+    io_case("io2b_eio_append3_complet", Strict, (Op::Append, 3, Kind::Eio, Phase::AfterFull), 6, 0);
+    io_case("io2c_eio_append3_balanced", Balanced, (Op::Append, 3, Kind::Eio, Phase::Before), 12, 2);
     // W-C-IO-3: partial write (approximately half of an 87-byte Push record).
-    io_case("io3a_partiel_append3_40o", Strict, Op::Append, 3, Kind::Eio, Phase::Partial(40), 6, 0);
-    io_case("io3b_partiel_append3_86o", Strict, Op::Append, 3, Kind::Enospc, Phase::Partial(86), 6, 0);
+    io_case("io3a_partiel_append3_40o", Strict, (Op::Append, 3, Kind::Eio, Phase::Partial(40)), 6, 0);
+    io_case("io3b_partiel_append3_86o", Strict, (Op::Append, 3, Kind::Enospc, Phase::Partial(86)), 6, 0);
     // W-C-IO-4: sync failure (before the call, then after a successful sync but with a failing return).
-    io_case("io4a_sync3_avant_strict", Strict, Op::Sync, 3, Kind::Eio, Phase::Before, 6, 0);
-    io_case("io4b_sync3_complet_strict", Strict, Op::Sync, 3, Kind::Eio, Phase::AfterFull, 6, 0);
-    io_case("io4c_sync2_avant_balanced", Balanced, Op::Sync, 2, Kind::Eio, Phase::Before, 40, 2);
+    io_case("io4a_sync3_avant_strict", Strict, (Op::Sync, 3, Kind::Eio, Phase::Before), 6, 0);
+    io_case("io4b_sync3_complet_strict", Strict, (Op::Sync, 3, Kind::Eio, Phase::AfterFull), 6, 0);
+    io_case("io4c_sync2_avant_balanced", Balanced, (Op::Sync, 2, Kind::Eio, Phase::Before), 40, 2);
     // Writer death (panic injected into the writer thread).
-    io_case("io5_panique_append3", Strict, Op::Append, 3, Kind::Panic, Phase::Before, 6, 0);
+    io_case("io5_panique_append3", Strict, (Op::Append, 3, Kind::Panic, Phase::Before), 6, 0);
 }
 
 // ---------- W-C-ISO ----------
@@ -473,7 +475,7 @@ fn w_c_cap() {
     println!("RESULT cap CAP-BORNE plus_petite_capacite_admettant_1_push={cmin} admis_a_cmin-1={below}/1 admis_a_cmin={at}/3 admis_a_cmin+87={plus}/3 (cout_push_annonce=87 pour payload 16)");
     // Last unit: two concurrent clients on capacity = cmin, 15 rounds.
     let mut over = 0;
-    let mut hist = vec![0u32; 3];
+    let mut hist = [0u32; 3];
     for round in 0..15u128 {
         let d = dir("cap2");
         unsafe { std::env::set_var("SOLID_ENGINE_WAL_CAPACITY_BYTES", cmin.to_string()) };

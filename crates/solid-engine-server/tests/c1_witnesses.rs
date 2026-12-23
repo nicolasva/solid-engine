@@ -8,7 +8,7 @@ use solid_engine_protocol::{read_frame, write_frame, Request, Response};
 use solid_engine_server::Server;
 use std::io::Read;
 use std::net::TcpStream;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 type C = Client<TcpStream>;
@@ -24,7 +24,7 @@ fn dir(tag: &str) -> PathBuf {
     p
 }
 
-fn cfg(d: &PathBuf, mode: Durability, shards: usize) -> Config {
+fn cfg(d: &Path, mode: Durability, shards: usize) -> Config {
     let mut c = Config::default();
     c.server.tcp_addr = Some("127.0.0.1:0".into());
     c.engine.shards = shards;
@@ -110,7 +110,7 @@ fn ack(c: &mut C, r: Reservation) -> String {
     }
 }
 
-fn tree(d: &PathBuf) -> String {
+fn tree(d: &Path) -> String {
     let mut v = vec![];
     fn walk(p: &std::path::Path, root: &std::path::Path, v: &mut Vec<String>) {
         if let Ok(rd) = std::fs::read_dir(p) {

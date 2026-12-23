@@ -6,7 +6,7 @@ use solid_engine_core::*;
 use solid_engine_server::Engine;
 use solid_engine_storage::channels::{ChannelRegistry, Resolved};
 use solid_engine_storage::{lock_data_dir, recover_shard_durable_exact, ExactValidator};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 fn tmp(tag: &str) -> PathBuf {
@@ -16,7 +16,7 @@ fn tmp(tag: &str) -> PathBuf {
     p
 }
 
-fn cfg(root: &PathBuf) -> Config {
+fn cfg(root: &Path) -> Config {
     let mut c = Config::default();
     c.engine.shards = 1;
     c.storage.durability = Durability::Strict;
@@ -29,7 +29,7 @@ fn req(id: u128) -> PushRequest {
 }
 
 /// Writes a shard-0 WAL containing PushExact to channels 1 and `extra`, with a registry publishing `published` names.
-fn build(root: &PathBuf, published: &[&str], extra: u32) {
+fn build(root: &Path, published: &[&str], extra: u32) {
     let lock = lock_data_dir(root, 1).unwrap();
     let reg = Arc::new(ChannelRegistry::open(&lock, root, 1, 100).unwrap());
     let mut first = None;

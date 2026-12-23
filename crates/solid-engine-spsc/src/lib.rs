@@ -16,7 +16,9 @@ pub mod sync;
 use std::marker::PhantomData;
 use std::mem::MaybeUninit;
 use std::ptr;
-use sync::{fence, Arc, AtomicBool, AtomicU64, Cell, Ordering};
+#[cfg(not(feature = "mut_no_fence"))]
+use sync::fence;
+use sync::{Arc, AtomicBool, AtomicU64, Cell, Ordering};
 
 const SEAL: u64 = 1;
 
@@ -249,8 +251,8 @@ impl<T> Drop for Lane<T> {
         let tail = self.tail.0.load(Ordering::Acquire) >> 1;
         let mut h = self.head.0.load(Ordering::Acquire);
         #[cfg(feature = "mut_double_drop")]
-        if h > 0 {
-            h -= 1; // MUTANT: destroys the last already-consumed slot again
+        {
+            h = h.saturating_sub(1); // MUTANT: destroys the last already-consumed slot again
         }
         while h != tail {
             let idx = (h & (self.cap - 1)) as usize;

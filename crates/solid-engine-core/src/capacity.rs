@@ -164,8 +164,10 @@ const TOKEN_EPOCH_MASK: u64 = (1 << 48) - 1;
 const ARB_DECIDED: u64 = u64::MAX;
 
 #[cfg(test)]
+type BeginHookFn = Box<dyn FnMut(u8)>;
+#[cfg(test)]
 thread_local! {
-    pub(crate) static BEGIN_HOOK: std::cell::RefCell<Option<Box<dyn FnMut(u8)>>> = const { std::cell::RefCell::new(None) };
+    pub(crate) static BEGIN_HOOK: std::cell::RefCell<Option<BeginHookFn>> = const { std::cell::RefCell::new(None) };
 }
 #[cfg(test)]
 fn begin_hook(step: u8) {
@@ -1085,11 +1087,10 @@ impl CapacityController {
                     self.wake_donor(donor, p, epoch);
                 }
             }
-            P_INFLIGHT => {
-                if p.inflight_age_us().is_some_and(|a| a >= self.inflight_stall_us.load(SeqCst)) && !p.stalled.swap(true, SeqCst) {
+            P_INFLIGHT
+                if p.inflight_age_us().is_some_and(|a| a >= self.inflight_stall_us.load(SeqCst)) && !p.stalled.swap(true, SeqCst) => {
                     self.p_inflight_stalled.fetch_add(1, SeqCst);
                 }
-            }
             _ => {}
         }
         false

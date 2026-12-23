@@ -238,21 +238,19 @@ fn accept_loop<R, W>(
     W: Write + Send + 'static,
 {
     while !engine.is_shutting_down() {
-        match accept() {
-            Ok((r, w, fd)) => {
-                if conns.fetch_add(1, Ordering::SeqCst) >= engine.config().limits.max_connections {
-                    conns.fetch_sub(1, Ordering::SeqCst);
-                    continue; // immediate close: connection limit reached
-                }
-                let (e, c, a) = (engine.clone(), conns.clone(), auth.clone());
-                let _ = std::thread::Builder::new()
-                    .name("se-reader".into())
-                    .spawn(move || {
-                        serve_connection(e, r, w, a, fd);
-                        c.fetch_sub(1, Ordering::SeqCst);
-                    });
+        // On error, the pause is done by the `accept` close.
+        if let Ok((r, w, fd)) = accept() {
+            if conns.fetch_add(1, Ordering::SeqCst) >= engine.config().limits.max_connections {
+                conns.fetch_sub(1, Ordering::SeqCst);
+                continue; // immediate close: connection limit reached
             }
-            Err(_) => {} // the pause is done by the `accept` close
+            let (e, c, a) = (engine.clone(), conns.clone(), auth.clone());
+            let _ = std::thread::Builder::new()
+                .name("se-reader".into())
+                .spawn(move || {
+                    serve_connection(e, r, w, a, fd);
+                    c.fetch_sub(1, Ordering::SeqCst);
+                });
         }
     }
 }
@@ -948,20 +946,21 @@ fn serve_connection<R: Read, W: Write + Send + 'static>(
                             Err(_) if std::time::Instant::now() < spin_until => {
                                 std::hint::spin_loop()
                             }
-                            Err(_) => match {
+                            Err(_) => {
                                 tally.add(crate::stats::C::NetWriterBlockWaits, 1);
                                 tally.flush();
-                                out_rx.recv().map(OutCarrier::into_parts)
-                            } {
-                                Ok(f) => {
-                                    tally.add(crate::stats::C::NetWriterWakeups, 1);
-                                    if spinning {
-                                        gate.record(false);
+                                let blocked = out_rx.recv().map(OutCarrier::into_parts);
+                                match blocked {
+                                    Ok(f) => {
+                                        tally.add(crate::stats::C::NetWriterWakeups, 1);
+                                        if spinning {
+                                            gate.record(false);
+                                        }
+                                        break f;
                                     }
-                                    break f;
+                                    Err(_) => return,
                                 }
-                                Err(_) => return,
-                            },
+                            }
                         }
                     }
                 };
@@ -1209,14 +1208,24 @@ fn serve_connection<R: Read, W: Write + Send + 'static>(
                 channel_id,
                 lease_ms,
                 credits,
-            }) => start_subscription(&engine, &out, &mut sub, Target::Legacy(channel_id), lease_ms, credits, ty, id),
+            }) => start_subscription(
+                &engine,
+                &out,
+                &mut sub,
+                SubscribeArgs { target: Target::Legacy(channel_id), lease_ms, credits, ty, id },
+            ),
             // Published reference checked before any subscription: a refusal creates neither thread nor credit.
             Ok(Request::SubscribeExact {
                 channel,
                 lease_ms,
                 credits,
             }) => match engine.check_ref(channel) {
-                Ok(()) => start_subscription(&engine, &out, &mut sub, Target::Exact(channel), lease_ms, credits, ty, id),
+                Ok(()) => start_subscription(
+                    &engine,
+                    &out,
+                    &mut sub,
+                    SubscribeArgs { target: Target::Exact(channel), lease_ms, credits, ty, id },
+                ),
                 Err(e) => {
                     let _ = out.send(Response::Error(e).to_frame(ty, id));
                 }
@@ -1270,16 +1279,21 @@ enum Target {
     Exact(solid_engine_core::channel_ref::ChannelRef),
 }
 
-fn start_subscription(
-    engine: &Arc<Engine>,
-    out: &Out,
-    sub: &mut Option<Arc<Subscription>>,
+struct SubscribeArgs {
     target: Target,
     lease_ms: u32,
     credits: u32,
     ty: u8,
     id: u64,
+}
+
+fn start_subscription(
+    engine: &Arc<Engine>,
+    out: &Out,
+    sub: &mut Option<Arc<Subscription>>,
+    args: SubscribeArgs,
 ) {
+    let SubscribeArgs { target, lease_ms, credits, ty, id } = args;
     if sub.is_some() {
         let e = EngineError::new(ErrorCode::BadRequest, "already subscribed");
         let _ = out.send(Response::Error(e).to_frame(ty, id));

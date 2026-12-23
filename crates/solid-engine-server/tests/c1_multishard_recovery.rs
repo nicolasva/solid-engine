@@ -96,7 +96,7 @@ fn copy_dir(from: &Path, to: &Path) {
     }
 }
 
-fn pct(v: &mut Vec<u32>, p: f64) -> u32 {
+fn pct(v: &mut [u32], p: f64) -> u32 {
     v.sort();
     v[((v.len() as f64 * p) as usize).min(v.len() - 1)]
 }

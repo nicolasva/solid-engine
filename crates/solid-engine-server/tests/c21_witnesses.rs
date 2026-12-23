@@ -387,7 +387,7 @@ fn c21_injected_faults_close_admissions() {
                 let _ = ch.wait();
                 out("FLT", &format!("{k}.after_recovery"), end);
                 assert!(end > after.unwrap().max(prev.unwrap()) || end == after.unwrap() + 1);
-                assert!(end >= prev.unwrap() + 1);
+                assert!(end > prev.unwrap());
             }
         }
     }

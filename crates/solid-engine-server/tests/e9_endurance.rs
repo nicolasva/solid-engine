@@ -15,6 +15,8 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering::*};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
+type SlowLog = Arc<Mutex<Vec<(u64, u32, u8)>>>;
+
 fn envn(k: &str, d: u64) -> u64 {
     std::env::var(k).ok().and_then(|v| v.parse().ok()).unwrap_or(d)
 }
@@ -258,7 +260,7 @@ fn e9_endurance() {
     let lats: Vec<Arc<Mutex<Vec<u32>>>> = (0..PUSHERS).map(|_| Arc::new(Mutex::new(Vec::new()))).collect();
     // E9-B6B: slow pushes (start in µs of wall clock, duration, channel); disabled if E9_SLOW_US is not defined.
     let slow_us: u64 = std::env::var("E9_SLOW_US").ok().and_then(|v| v.parse().ok()).unwrap_or(0);
-    let slows: Vec<Arc<Mutex<Vec<(u64, u32, u8)>>>> = (0..PUSHERS).map(|_| Arc::new(Mutex::new(Vec::new()))).collect();
+    let slows: Vec<SlowLog> = (0..PUSHERS).map(|_| Arc::new(Mutex::new(Vec::new()))).collect();
     let mut slow_log = (slow_us > 0).then(|| {
         let mut f = std::fs::File::create(out.join("slow_acks.csv")).unwrap();
         writeln!(f, "start_wall_us,lat_us,channel,pusher,shard").unwrap();
@@ -322,7 +324,7 @@ fn e9_endurance() {
         std::thread::spawn(move || {
             while !stop.load(Relaxed) {
                 std::thread::sleep(Duration::from_millis(500));
-                let ready = stats_of(&mut c, 2).ready as u64;
+                let ready = stats_of(&mut c, 2).ready;
                 if ready <= sent_pop {
                     continue;
                 }

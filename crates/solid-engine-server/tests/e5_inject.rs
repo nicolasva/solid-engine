@@ -333,7 +333,7 @@ fn verify(c: &mut Client<std::os::unix::net::UnixStream>, confirmed: &[u128], or
         }
     }
     let Response::Stats(s) = c.call(&Request::GetQueueStats { channel_id: Some(1) }).unwrap() else { panic!() };
-    r.total = (s.ready + s.claimed + s.completed) as u64;
+    r.total = s.ready + s.claimed + s.completed;
     r.i4 += r.total.abs_diff(durable);
     r
 }

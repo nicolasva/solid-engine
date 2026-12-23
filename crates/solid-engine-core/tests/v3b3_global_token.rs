@@ -325,6 +325,8 @@ fn f4_all_donors_terminal_never_starts_a_cycle() {
     assert!(r.log.lock().unwrap().is_empty());
 }
 
+type CycleOp = Box<dyn FnOnce(&ShardPressure, &CapacityController) -> bool + Send>;
+
 /// C1: `finish(failure)`, `finish(success)`, `mark_terminal` and a late `abort_cycle` racing on an `InFlight` cycle:
 /// token kept until finalization, released exactly once, a single counter incremented, no abandon accepted.
 #[test]
@@ -336,7 +338,7 @@ fn c1_finish_fail_abort_races_release_exactly_once() {
         let tok = token_value(1, ep);
         assert_eq!(token_of(&r), tok, "tour {round} : InFlight conserve le jeton");
         let barrier = Arc::new(Barrier::new(4));
-        let spawn = |f: Box<dyn FnOnce(&ShardPressure, &CapacityController) -> bool + Send>| {
+        let spawn = |f: CycleOp| {
             let (p, c, b) = (r.p[1].clone(), r.c.clone(), barrier.clone());
             std::thread::spawn(move || {
                 b.wait();

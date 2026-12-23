@@ -134,7 +134,7 @@ impl Rig {
     }
 
     fn jobs(&self) -> u64 {
-        self.e.stats(Some(1)).map(|s| (s.ready + s.claimed + s.scheduled) as u64).unwrap_or(0)
+        self.e.stats(Some(1)).map(|s| s.ready + s.claimed + s.scheduled).unwrap_or(0)
     }
 }
 

@@ -1979,7 +1979,7 @@ pub(crate) fn recover_shard_with(
     decode_fallback: bool,
     skip_unneeded: bool,
 ) -> Result<(Shard, Wal), StorageError> {
-    recover_shard_impl(dir, shard_id, cfg, now, decode_fallback, skip_unneeded, None, None)
+    recover_shard_impl(dir, shard_id, cfg, RecoverOpts { now, decode_fallback, skip_unneeded, authority: None, exact_validator: None })
 }
 
 /// Like `recover_shard_at`, with an Exact references validator (CHANNELS registry already open).
@@ -1991,7 +1991,7 @@ pub fn recover_shard_exact_at(
     validator: ExactValidator,
 ) -> Result<(Shard, Wal), StorageError> {
     let two_generations = retain_generations_from_env()? >= 2;
-    recover_shard_impl(dir, shard_id, cfg, now, two_generations, two_generations && !test_skip_disabled(), None, Some(validator))
+    recover_shard_impl(dir, shard_id, cfg, RecoverOpts { now, decode_fallback: two_generations, skip_unneeded: two_generations && !test_skip_disabled(), authority: None, exact_validator: Some(validator) })
 }
 
 /// Like `recover_shard_durable`, with an Exact references validator.
@@ -2003,7 +2003,7 @@ pub fn recover_shard_durable_exact(
     validator: ExactValidator,
 ) -> Result<(Shard, Wal), StorageError> {
     let two_generations = retain_generations_from_env()? >= 2;
-    recover_shard_impl(dir, shard_id, cfg, solid_engine_core::now_ms(), two_generations, two_generations && !test_skip_disabled(), Some(auth), Some(validator))
+    recover_shard_impl(dir, shard_id, cfg, RecoverOpts { now: solid_engine_core::now_ms(), decode_fallback: two_generations, skip_unneeded: two_generations && !test_skip_disabled(), authority: Some(auth), exact_validator: Some(validator) })
 }
 
 /// Engine path (AD-5): like `recover_shard`, but durably establishes the shard's incarnation (`INCARNATION`
@@ -2016,19 +2016,19 @@ pub fn recover_shard_durable(
     cfg: Arc<Config>,
 ) -> Result<(Shard, Wal), StorageError> {
     let two_generations = retain_generations_from_env()? >= 2;
-    recover_shard_impl(dir, shard_id, cfg, solid_engine_core::now_ms(), two_generations, two_generations && !test_skip_disabled(), Some(auth), None)
+    recover_shard_impl(dir, shard_id, cfg, RecoverOpts { now: solid_engine_core::now_ms(), decode_fallback: two_generations, skip_unneeded: two_generations && !test_skip_disabled(), authority: Some(auth), exact_validator: None })
 }
 
-fn recover_shard_impl(
-    dir: &Path,
-    shard_id: u16,
-    cfg: Arc<Config>,
+struct RecoverOpts<'a> {
     now: u64,
     decode_fallback: bool,
     skip_unneeded: bool,
-    authority: Option<&solid_engine_core::incarnation::DirAuthority>,
+    authority: Option<&'a solid_engine_core::incarnation::DirAuthority>,
     exact_validator: Option<ExactValidator>,
-) -> Result<(Shard, Wal), StorageError> {
+}
+
+fn recover_shard_impl(dir: &Path, shard_id: u16, cfg: Arc<Config>, opts: RecoverOpts<'_>) -> Result<(Shard, Wal), StorageError> {
+    let RecoverOpts { now, decode_fallback, skip_unneeded, authority, exact_validator } = opts;
     fs::create_dir_all(dir)?;
     // Structural bound of a record, independent of the current configuration: payload compatibility with
     // `max_payload_bytes` is judged on the final recovered state (below), not per record (D862/D863).

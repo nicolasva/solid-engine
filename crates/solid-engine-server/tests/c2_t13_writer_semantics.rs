@@ -11,7 +11,7 @@ use std::path::PathBuf;
 use std::sync::atomic::Ordering::SeqCst;
 use std::time::{Duration, Instant};
 
-fn cfg(mode: Durability, dir: &PathBuf) -> Config {
+fn cfg(mode: Durability, dir: &std::path::Path) -> Config {
     let mut cfg = Config::default();
     cfg.engine.shards = 1;
     cfg.server.tcp_addr = Some("127.0.0.1:0".into());
@@ -52,7 +52,7 @@ fn wait_blocked() {
     }
 }
 
-fn wal_len(dir: &PathBuf) -> u64 {
+fn wal_len(dir: &std::path::Path) -> u64 {
     std::fs::read_dir(dir.join("shard-0"))
         .unwrap()
         .flatten()

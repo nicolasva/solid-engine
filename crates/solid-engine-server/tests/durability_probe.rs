@@ -35,6 +35,7 @@ fn push(id: u128) -> Request {
 }
 
 type Lag = Arc<Mutex<Vec<[u64; 4]>>>;
+type PrevIteration = (u64, u128, Vec<[u64; 4]>, usize, [u128; 4]);
 
 struct Daemon {
     child: Child,
@@ -187,7 +188,7 @@ fn balanced_loss_probe() {
     let (mut lost_total, mut checked_total) = (0usize, 0usize);
     // Disk state right after the last SIGKILL, and description of the killed iteration.
     let mut disk: Option<Disk> = None;
-    let mut prev: Option<(u64, u128, Vec<[u64; 4]>, usize, [u128; 4])> = None;
+    let mut prev: Option<PrevIteration> = None;
     let (mut lost_wal, mut lost_snap, mut lost_neither, mut lost_old) = (0usize, 0usize, 0usize, 0usize);
     for iter in 0..12u64 {
         let mut daemon = Daemon::start(&dir, lag_on);

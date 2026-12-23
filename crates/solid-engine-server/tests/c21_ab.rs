@@ -35,7 +35,7 @@ fn rss_kb() -> u64 {
         .unwrap_or(0)
 }
 
-fn pct(v: &mut Vec<u64>, p: f64) -> u64 {
+fn pct(v: &mut [u64], p: f64) -> u64 {
     v.sort_unstable();
     if v.is_empty() {
         0

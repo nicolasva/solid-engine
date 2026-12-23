@@ -7,7 +7,7 @@ use solid_engine_storage::recover_shard;
 use std::sync::Arc;
 use std::time::Instant;
 
-fn pct(v: &mut Vec<u128>, p: f64) -> u128 {
+fn pct(v: &mut [u128], p: f64) -> u128 {
     v.sort_unstable();
     v[((v.len() as f64 - 1.0) * p) as usize]
 }

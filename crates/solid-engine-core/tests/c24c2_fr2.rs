@@ -229,6 +229,7 @@ fn t5_repeated_regressions() {
 }
 
 /// 6. Restart with a clock moved back: the bound is not persisted (0 in a fresh process), which is correct since no purge happened there.
+///
 /// A's trace, resurrected by the replay, stays retained while the clock is below its deadline, then is purged.
 #[test]
 fn t6_restart_with_regressed_clock() {

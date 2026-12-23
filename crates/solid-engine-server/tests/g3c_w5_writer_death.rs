@@ -127,10 +127,11 @@ fn scenario(mode: Durability, death: Death, pipelined: u64) -> Vec<String> {
     let deadline = Instant::now() + Duration::from_secs(12);
     while first.len() < total as usize && Instant::now() < deadline {
         if let Some((rid, r, t)) = cn.recv(Duration::from_millis(500)) {
-            if first.contains_key(&rid) {
-                dup += 1;
-            } else {
-                first.insert(rid, (r, t));
+            match first.entry(rid) {
+                std::collections::hash_map::Entry::Occupied(_) => dup += 1,
+                std::collections::hash_map::Entry::Vacant(v) => {
+                    v.insert((r, t));
+                }
             }
         }
     }

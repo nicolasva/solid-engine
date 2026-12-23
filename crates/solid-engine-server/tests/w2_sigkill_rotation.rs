@@ -173,7 +173,7 @@ fn one_run(mode_s: &str, mode: Durability, boundary: u8, run: usize) -> Outcome 
     }
     // Second interruption during recovery (applicable only if recovery reaches the boundary).
     let mut second_reached = false;
-    if run % 2 == 0 {
+    if run.is_multiple_of(2) {
         let envs2 = [("SOLID_ENGINE_TEST_SNAPSHOT_CRASH_AT", boundary.to_string()), ("SOLID_ENGINE_TEST_ROTATION_CRASH_NTH", "1".to_string())];
         let (mut ch2, sock2) = spawn(&dir, mode_s, &envs2);
         let c2 = connect(&sock2, &mut ch2);

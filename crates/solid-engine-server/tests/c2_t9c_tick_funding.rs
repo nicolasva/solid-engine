@@ -9,6 +9,8 @@ use solid_engine_core::*;
 use std::collections::HashMap;
 use std::sync::Arc;
 
+type Rec = (u8, u128, u64);
+
 const CREDIT: u64 = 52;
 const RETRY: u8 = 5;
 const DEAD: u8 = 6;
@@ -183,7 +185,7 @@ fn c2_t9c3_four_shards_mixed() {
     for (si, s) in ss.iter_mut().enumerate() {
         let recs = replay(si, s, &mut led);
         // shard 3's push writes a Push (63+32=95), to be funded by admission, not by a credit
-        let (own, extra): (Vec<&(u8, u128, u64)>, Vec<&(u8, u128, u64)>) = recs.iter().partition(|r| r.0 == RETRY || r.0 == DEAD);
+        let (own, extra): (Vec<&Rec>, Vec<&Rec>) = recs.iter().partition(|r| r.0 == RETRY || r.0 == DEAD);
         total += own.len();
         println!("C2T9c3 shard {si} : {} transitions autonomes, autres records={}", own.len(), extra.len());
         if si == 3 {

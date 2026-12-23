@@ -13,7 +13,7 @@ fn env_usize(k: &str, d: usize) -> usize {
     std::env::var(k).ok().and_then(|v| v.parse().ok()).unwrap_or(d)
 }
 
-fn pct(v: &mut Vec<u64>, p: f64) -> u64 {
+fn pct(v: &mut [u64], p: f64) -> u64 {
     v.sort_unstable();
     if v.is_empty() { 0 } else { v[((v.len() - 1) as f64 * p) as usize] }
 }
@@ -39,7 +39,17 @@ fn run(clients: usize, addr: std::net::SocketAddr, f: impl Fn(usize, &mut Client
     (t0.elapsed().as_secs_f64(), outs)
 }
 
-fn scenario(name: &str, addr: std::net::SocketAddr, clients: usize, round_jobs: usize, payload: usize, max: u32, secs: f64, maxr: usize) {
+struct Scenario {
+    name: &'static str,
+    round_jobs: usize,
+    payload: usize,
+    max: u32,
+    secs: f64,
+    maxr: usize,
+}
+
+fn scenario(addr: std::net::SocketAddr, clients: usize, sc: Scenario) {
+    let Scenario { name, round_jobs, payload, max, secs, maxr } = sc;
     let per = round_jobs / clients;
     let bs = if payload > 1024 { 16 } else { 100 };
     let (mut claim_s, mut total, mut calls, mut rounds, mut lat, mut bytes) = (0.0f64, 0usize, 0usize, 0usize, Vec::<u64>::new(), 0u64);
@@ -134,10 +144,10 @@ fn c22_perf2() {
     println!("PF env mode={mode:?} shards={shards} clients={clients} secs={secs} maxr={maxr} os={}", std::env::consts::OS);
     let only = std::env::var("AB_ONLY").unwrap_or_default();
     if only.is_empty() || only == "small" {
-        scenario("claim_batch256_small", addr, clients, 100_000, 8, 256, secs, maxr);
+        scenario(addr, clients, Scenario { name: "claim_batch256_small", round_jobs: 100_000, payload: 8, max: 256, secs, maxr });
     }
     if only.is_empty() || only == "64k" {
-        scenario("claim_batch100_64k", addr, clients, 800, 65536, 100, secs, maxr);
+        scenario(addr, clients, Scenario { name: "claim_batch100_64k", round_jobs: 800, payload: 65536, max: 100, secs, maxr });
     }
     s.shutdown();
     let _ = std::fs::remove_dir_all(&d);

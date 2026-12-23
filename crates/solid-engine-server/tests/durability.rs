@@ -3,7 +3,7 @@ use solid_engine_core::*;
 use solid_engine_protocol::client::Client;
 use solid_engine_protocol::{Request, Response};
 use solid_engine_server::Server;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::time::{Duration, Instant};
 
@@ -30,7 +30,7 @@ fn reservation(j: &ClaimedJob) -> Reservation {
     Reservation { job_id: j.job_id, reservation_id: j.reservation_id, fencing_token: j.fencing_token }
 }
 
-fn config(dir: &PathBuf, durability: Durability) -> Config {
+fn config(dir: &Path, durability: Durability) -> Config {
     let mut cfg = Config::default();
     cfg.server.tcp_addr = Some("127.0.0.1:0".into());
     cfg.storage.durability = durability;
@@ -84,15 +84,15 @@ struct Daemon {
 }
 
 impl Daemon {
-    fn start(dir: &PathBuf) -> Self {
+    fn start(dir: &Path) -> Self {
         Self::start_with(dir, 100_000)
     }
 
-    fn start_with(dir: &PathBuf, snapshot_every_records: u64) -> Self {
+    fn start_with(dir: &Path, snapshot_every_records: u64) -> Self {
         Self::start_cfg(dir, snapshot_every_records, "strict", false)
     }
 
-    fn start_cfg(dir: &PathBuf, snapshot_every_records: u64, durability: &str, single_flight: bool) -> Self {
+    fn start_cfg(dir: &Path, snapshot_every_records: u64, durability: &str, single_flight: bool) -> Self {
         // Short name: `sun_path` is limited to 104 bytes on macOS and `$TMPDIR` is already long there.
         let sock = dir.join("e.sock");
         let cfg_path = dir.join("engine.toml");

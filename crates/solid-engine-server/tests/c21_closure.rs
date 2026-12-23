@@ -150,7 +150,7 @@ fn c21x_a_recovery_write_precedes_admissions() {
         let len = std::fs::metadata(&last).map(|m| m.len()).unwrap_or(0);
         let inc = read_inc(&d);
         let l = TcpStream::connect_timeout(&format!("127.0.0.1:{port}").parse().unwrap(), Duration::from_millis(50)).is_ok();
-        if series.last().map_or(true, |s| (s.1, s.2, s.3) != (len, inc, l)) {
+        if series.last().is_none_or(|s| (s.1, s.2, s.3) != (len, inc, l)) {
             series.push((t0.elapsed().as_micros(), len, inc, l));
         }
         if l {

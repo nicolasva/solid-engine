@@ -401,7 +401,7 @@ impl<T: Default + Send + Sync + 'static> PerShard<T> {
             // SAFETY: the pointer comes from `Box::into_raw` and is never freed nor replaced.
             return unsafe { &*p };
         }
-        let fresh = Box::into_raw(Box::new(T::default()));
+        let fresh = Box::into_raw(Box::default());
         match slot.compare_exchange(std::ptr::null_mut(), fresh, AcqRel, Acquire) {
             // SAFETY: same; `fresh` is now published.
             Ok(_) => unsafe { &*fresh },

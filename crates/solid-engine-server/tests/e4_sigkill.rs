@@ -329,7 +329,7 @@ fn run_one(mode: &str, worker: &str, scen: char, seed: u64, keep: &Path) -> (Str
         }
     }
     let Response::Stats(s) = c.call(&Request::GetQueueStats { channel_id: Some(1) }).unwrap() else { panic!() };
-    let total = (s.ready + s.claimed + s.completed) as u64;
+    let total = s.ready + s.claimed + s.completed;
     i4 += total.abs_diff(durable);
     let above_sent = u64::from(total as u128 > sent_max);
     daemon.sigkill();

@@ -8,7 +8,7 @@ use solid_engine_protocol::{read_frame, Request, Response};
 use solid_engine_server::Server;
 use std::net::{SocketAddr, TcpStream};
 use std::os::unix::io::FromRawFd;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -25,7 +25,7 @@ fn dir(tag: &str) -> PathBuf {
     p
 }
 
-fn cfg(d: &PathBuf, mode: Durability, shards: usize) -> Config {
+fn cfg(d: &Path, mode: Durability, shards: usize) -> Config {
     let mut c = Config::default();
     c.server.tcp_addr = Some("127.0.0.1:0".into());
     c.engine.shards = shards;
@@ -218,26 +218,28 @@ fn free_port() -> u16 {
     l.local_addr().unwrap().port()
 }
 
-fn spawn_server(d: &PathBuf, mode: &str, sync_ms: u64, port: u16) -> std::process::Child {
+fn spawn_server(d: &Path, mode: &str, sync_ms: u64, port: u16) -> std::process::Child {
     let toml = format!(
         "[server]\ntcp_addr = \"127.0.0.1:{port}\"\n[engine]\nshards = 1\n[storage]\ndurability = \"{mode}\"\ndata_dir = \"{}\"\nsync_interval_ms = {sync_ms}\n",
         d.join("data").display()
     );
     let f = d.join("cfg.toml");
     std::fs::write(&f, toml).unwrap();
-    let child = std::process::Command::new(env!("CARGO_BIN_EXE_solid-engine-server"))
+    let mut child = std::process::Command::new(env!("CARGO_BIN_EXE_solid-engine-server"))
         .args(["--config", f.to_str().unwrap()])
         .stderr(std::process::Stdio::null())
         .spawn()
         .unwrap();
     let t0 = Instant::now();
-    loop {
-        if TcpStream::connect(("127.0.0.1", port)).is_ok() {
-            return child;
+    while TcpStream::connect(("127.0.0.1", port)).is_err() {
+        if t0.elapsed() >= Duration::from_secs(10) {
+            let _ = child.kill();
+            let _ = child.wait();
+            panic!("serveur non démarré");
         }
-        assert!(t0.elapsed() < Duration::from_secs(10), "serveur non démarré");
         std::thread::sleep(Duration::from_millis(20));
     }
+    child
 }
 
 #[test]
@@ -556,7 +558,7 @@ fn c1c_w3f_shard_unavailable() {
     let r1 = push(&mut c, pr(0x79, 1, &pb, &vec![1u8; 4096]));
     out(w, "fault.push_to_other_shard_1", &r1);
     out(w, "fault.push_to_other_shard_2", push(&mut c, pr(0x7a, 1, &pb, b"after")));
-    set_fsize(libc::RLIM_INFINITY as u64);
+    set_fsize(libc::RLIM_INFINITY);
     let failed = !r1.starts_with("id=");
     out(w, "precondition_other_shard_failed", failed);
     out(w, "Get.X", view(&mut c, 0x77));

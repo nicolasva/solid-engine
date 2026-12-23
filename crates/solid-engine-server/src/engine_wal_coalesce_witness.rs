@@ -63,7 +63,7 @@ impl H {
     fn commit(&mut self, idx: usize, ids: &[u128], pad: usize) -> u64 {
         let log = self.log.clone();
         let shard = self.shard;
-        let cb: Box<dyn FnOnce(Option<&EngineError>) + Send> = Box::new(move |f| {
+        let cb: Finalizer = Box::new(move |f| {
             log.lock().unwrap().push(Seen { idx, failed: f.is_some(), lag_synced: LAG_SYNCED[shard].load(SeqCst) })
         });
         let r = Responsible::new(vec![cb], self.w.as_ref().unwrap().orphans.clone());

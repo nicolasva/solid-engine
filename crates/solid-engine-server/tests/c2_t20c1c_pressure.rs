@@ -292,7 +292,8 @@ fn i6_failed_snapshot_releases_nothing() {
 #[test]
 fn i7_failed_unlink_or_sync_never_refunds() {
     // `DIR_SYNC_FAIL` also breaks the ordinary rotation: a failure of the barrier alone cannot be isolated here.
-    for case in ["unlink"] {
+    {
+        let case = "unlink";
         with_env(true, || {
             let init = init_bytes("i7");
             let root = dir("i7");

@@ -7,7 +7,7 @@ use solid_engine_protocol::client::Client;
 use solid_engine_protocol::{Request, Response};
 use solid_engine_server::Server;
 use std::collections::BTreeMap;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 const N: u128 = 40;
@@ -19,7 +19,7 @@ fn temp_dir(tag: &str) -> PathBuf {
     p
 }
 
-fn config(dir: &PathBuf, durability: Durability, shards: usize) -> Config {
+fn config(dir: &Path, durability: Durability, shards: usize) -> Config {
     let mut cfg = Config::default();
     cfg.server.tcp_addr = Some("127.0.0.1:0".into());
     cfg.engine.shards = shards;

@@ -18,7 +18,7 @@ fn dir(tag: &str) -> PathBuf {
     d
 }
 
-fn start(mode: Durability, d: &PathBuf) -> std::result::Result<(Server, TcpStream), String> {
+fn start(mode: Durability, d: &std::path::Path) -> std::result::Result<(Server, TcpStream), String> {
     let mut cfg = Config::default();
     cfg.engine.shards = 1;
     cfg.server.tcp_addr = Some("127.0.0.1:0".into());

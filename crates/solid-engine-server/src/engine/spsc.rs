@@ -14,9 +14,10 @@
 //!   after exhausting the mailbox (or consuming at least its capacity, which covers everything present at
 //!   the snapshot). An MPSC command sent before the publication of an SPSC command from the same producer is therefore applied
 //!   before it.
+//!
 //! No ordering relation is invented between independent producers.
 
-use super::{refuse_cmd, Cmd, EngineError};
+use super::{refuse_cmd, Cmd, EngineError, SendResult};
 use solid_engine_spsc::{Consumer, Producer, PushError, WakeGate};
 use std::cell::RefCell;
 use std::collections::VecDeque;
@@ -124,7 +125,7 @@ pub(super) fn uninstall() {
 
 /// Send to the mailbox of shard `shard` (`tx`), via the current thread's lane if it exists and the command is eligible.
 /// No automatic fallback: a full or closed lane refuses (command returned by value, not admitted).
-pub(super) fn send(shard: usize, tx: &SyncSender<Cmd>, cmd: Cmd) -> Result<(), TrySendError<Cmd>> {
+pub(super) fn send(shard: usize, tx: &SyncSender<Cmd>, cmd: Cmd) -> SendResult {
     PROD.with(|c| {
         let mut b = c.borrow_mut();
         let lane = b.as_mut().and_then(|s| s.by_shard.get_mut(shard)).and_then(|l| l.as_mut());
@@ -138,7 +139,7 @@ pub(super) fn send(shard: usize, tx: &SyncSender<Cmd>, cmd: Cmd) -> Result<(), T
             if r.is_ok() {
                 super::spsc_hooks::record_at(pre, super::spsc_hooks::STAGE_PUB_MAILBOX, 0, tag.0, tag.1);
             }
-            return r;
+            return r.map_err(Box::new);
         };
         #[cfg(feature = "spsc-test-hooks")]
         let tag = super::spsc_hooks::kind_of(&cmd);
@@ -160,9 +161,9 @@ pub(super) fn send(shard: usize, tx: &SyncSender<Cmd>, cmd: Cmd) -> Result<(), T
                     stat!(FULL, 1);
                     #[cfg(feature = "spsc-test-hooks")]
                     super::spsc_hooks::record_at(pre, super::spsc_hooks::STAGE_FULL, 0, tag.0, tag.1);
-                    Err(TrySendError::Full(c))
+                    Err(Box::new(TrySendError::Full(c)))
                 }
-                Err(PushError::Closed(c)) => Err(TrySendError::Disconnected(c)),
+                Err(PushError::Closed(c)) => Err(Box::new(TrySendError::Disconnected(c))),
             }
         } else {
             stat!(MPSC_CMDS, 1);
@@ -173,10 +174,10 @@ pub(super) fn send(shard: usize, tx: &SyncSender<Cmd>, cmd: Cmd) -> Result<(), T
                     if r.is_ok() {
                         super::spsc_hooks::record_at(pre, super::spsc_hooks::STAGE_PUB_MAILBOX, 0, tag.0, tag.1);
                     }
-                    r
+                    r.map_err(Box::new)
                 }
-                Err(TrySendError::Full(())) => Err(TrySendError::Full(cmd)),
-                Err(TrySendError::Disconnected(())) => Err(TrySendError::Disconnected(cmd)),
+                Err(TrySendError::Full(())) => Err(Box::new(TrySendError::Full(cmd))),
+                Err(TrySendError::Disconnected(())) => Err(Box::new(TrySendError::Disconnected(cmd))),
             }
         }
     })

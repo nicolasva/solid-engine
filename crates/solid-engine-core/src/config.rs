@@ -2,6 +2,7 @@ use serde::Deserialize;
 
 #[derive(Clone, Debug, Deserialize)]
 #[serde(default)]
+#[derive(Default)]
 pub struct Config {
     pub engine: EngineConfig,
     pub jobs: JobsConfig,
@@ -102,17 +103,6 @@ pub struct ServerConfig {
     pub auth_token_file: Option<String>,
 }
 
-impl Default for Config {
-    fn default() -> Self {
-        Self {
-            engine: EngineConfig::default(),
-            jobs: JobsConfig::default(),
-            limits: LimitsConfig::default(),
-            server: ServerConfig::default(),
-            storage: StorageConfig::default(),
-        }
-    }
-}
 
 impl Default for EngineConfig {
     fn default() -> Self {

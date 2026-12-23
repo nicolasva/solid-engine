@@ -25,8 +25,7 @@ fn state(p: &ShardPressure) -> u8 {
 /// 1. abort wins before begin.
 #[test]
 fn s1_abort_before_begin() {
-    let (c, p) = (ctl(), ());
-    let _ = p;
+    let c = ctl();
     let p = shard(&c, 1);
     let e = c.start_cycle(1, &p, 100, 100).unwrap();
     assert!(p.abort_cycle(&c, e));
@@ -48,8 +47,7 @@ fn s2_begin_before_abort() {
     assert_eq!(c.global_token(), 0);
 }
 
-/// 4. abort won the arbitration but the return is delayed: begin loses, the token stays held (K=1), no other
-/// donor obtains it, then the return completes exactly once.
+/// 4. abort won the arbitration but the return is delayed: begin loses, the token stays held (K=1), no other donor obtains it, then the return completes exactly once.
 #[test]
 fn s4_abort_won_release_delayed() {
     let c = ctl();
@@ -291,7 +289,7 @@ fn g3_stale_begin_after_full_reuse_is_lost() {
 fn g4_epoch_domain_excludes_arb_decided_and_exhaustion_is_refused() {
     let c = ctl();
     let p = shard(&c, 1);
-    assert!(ARB_DECIDED > TOKEN_EPOCH_MASK);
+    const { assert!(ARB_DECIDED > TOKEN_EPOCH_MASK) };
     c.wake_epoch.store(TOKEN_EPOCH_MASK - 1, SeqCst);
     let last = c.start_cycle(1, &p, 100, 100).unwrap();
     assert_eq!(last, TOKEN_EPOCH_MASK);

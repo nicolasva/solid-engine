@@ -13,7 +13,7 @@ fn env_usize(k: &str, d: usize) -> usize {
     std::env::var(k).ok().and_then(|v| v.parse().ok()).unwrap_or(d)
 }
 
-fn pct(v: &mut Vec<u64>, p: f64) -> u64 {
+fn pct(v: &mut [u64], p: f64) -> u64 {
     v.sort_unstable();
     if v.is_empty() { 0 } else { v[((v.len() - 1) as f64 * p) as usize] }
 }

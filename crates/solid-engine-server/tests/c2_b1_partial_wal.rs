@@ -154,7 +154,7 @@ fn scenario(base: &Path, small: &Path, nb: usize, pl: usize, leave: u64) -> Repo
         for (id, o) in ids.iter().zip(&outs) {
             outcome.insert(*id, *o);
         }
-        if outs.iter().any(|o| *o == Out::Refused) {
+        if outs.contains(&Out::Refused) {
             last_batch = ids;
             break;
         }

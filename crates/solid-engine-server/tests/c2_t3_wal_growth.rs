@@ -180,7 +180,7 @@ fn c2_t3_wal_growth_under_delayed_snapshot() {
         }
         last_wal = w;
         last_t = tsec;
-        if tsec % 5 == 0 {
+        if tsec.is_multiple_of(5) {
             let ops = ctr.pushed.load(SeqCst) + ctr.acked.load(SeqCst);
             let phase = match delayed_at {
                 None => "warm",

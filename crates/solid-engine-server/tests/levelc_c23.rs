@@ -20,7 +20,7 @@ fn dir(tag: &str) -> PathBuf {
     let _ = std::fs::remove_dir_all(&d);
     d
 }
-fn start(mode: Durability, shards: usize, d: &PathBuf) -> (Server, TcpStream) {
+fn start(mode: Durability, shards: usize, d: &std::path::Path) -> (Server, TcpStream) {
     let mut cfg = Config::default();
     cfg.engine.shards = shards;
     cfg.server.tcp_addr = Some("127.0.0.1:0".into());

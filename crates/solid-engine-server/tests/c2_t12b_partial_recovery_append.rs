@@ -21,7 +21,7 @@ fn preq(id: u128) -> PushRequest {
         job_id: id,
         channel_id: 1,
         priority: 0,
-        max_attempts: if id % 10 == 0 { 1 } else { 5 },
+        max_attempts: if id.is_multiple_of(10) { 1 } else { 5 },
         delay_ms: 0,
         partition_key: vec![],
         payload: vec![7; 32],
@@ -311,7 +311,7 @@ fn scenario(tag: &str, shards: usize, jobs: u128, rotate: Option<(u64, u64)>, ta
         ("b3  phase B complète (tous les octets)".into(), ends[n - 1], "EXACT"),
     ];
     for (name, cut, exp) in cuts {
-        let d = variant_dir(&f, &format!("{}", name.split_whitespace().next().unwrap().to_owned() + &cut.to_string()));
+        let d = variant_dir(&f, &(name.split_whitespace().next().unwrap().to_owned() + &cut.to_string()));
         truncate(&at(&d), cut);
         check(&f, tag, &name, &d, target, exp, fails);
     }
@@ -336,7 +336,7 @@ fn scenario(tag: &str, shards: usize, jobs: u128, rotate: Option<(u64, u64)>, ta
         let d = variant_dir(&f, &format!("zeros{zeros}"));
         truncate(&at(&d), rec_start(n / 2));
         let mut data = std::fs::read(at(&d)).unwrap();
-        data.extend(std::iter::repeat(0u8).take(zeros));
+        data.extend(std::iter::repeat_n(0u8, zeros));
         std::fs::write(at(&d), data).unwrap();
         check(&f, tag, &format!("b2h {} records puis {zeros} octets nuls", n / 2), &d, target, exp, fails);
     }

@@ -49,7 +49,7 @@ fn phys(root: &Path) -> u64 {
     (0..2).map(|s| files(&root.join(format!("shard-{s}"))).iter().filter(|(n, _)| n.starts_with("wal-")).map(|(_, l)| *l).sum::<u64>()).sum()
 }
 fn jobs(e: &Engine) -> u64 {
-    e.stats(Some(1)).map(|s| (s.ready + s.claimed + s.scheduled) as u64).unwrap_or(0)
+    e.stats(Some(1)).map(|s| s.ready + s.claimed + s.scheduled).unwrap_or(0)
 }
 fn wait(what: &str, secs: u64, mut f: impl FnMut() -> bool) {
     let t = Instant::now();

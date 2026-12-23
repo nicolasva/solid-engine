@@ -369,7 +369,7 @@ fn u10_partial_write_keeps_full_buffer_accounted_until_complete() {
     }
     wait_for("restitution après écriture complète", || bytes(&c.q) == 0);
     let total = c.st.inner.lock().unwrap().0;
-    assert!(total >= 20_000 && total < 20_200, "réponse complète livrée : {total} octets");
+    assert!((20_000..20_200).contains(&total), "réponse complète livrée : {total} octets");
     let mut c = c;
     c.tx.take();
     c.h.take().unwrap().join().unwrap();

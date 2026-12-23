@@ -113,10 +113,12 @@ fn replay_restores_jobs_and_invalidates_old_reservations() {
     persist(&mut shard, &mut wal);
 }
 
+type WalMutation = fn(&mut Vec<u8>);
+
 /// Q-C10 option A: any doubtful tail is refused and the WAL stays byte-for-byte intact.
 #[test]
 fn doubtful_tail_is_refused_and_bytes_are_preserved() {
-    let mutations: [(&str, fn(&mut Vec<u8>)); 4] = [
+    let mutations: [(&str, WalMutation); 4] = [
         ("truncated", |d| d.truncate(d.len() - 5)),
         ("short_header", |d| d.truncate(d.len() - 79 + 10)),
         ("final_crc", |d| {
@@ -1795,7 +1797,7 @@ mod c1_selection {
             assert!(o.exact);
             for walk in [false, true] {
                 println!("C1S S4B2 B11 plan walk={walk}: {}", plan_str(&t.0, o.selected, walk));
-                assert_eq!(proto_recover(&t.0, walk, acked).unwrap().1, true);
+                assert!(proto_recover(&t.0, walk, acked).unwrap().1);
             }
         }
     }
@@ -1856,7 +1858,7 @@ mod c1_selection {
                     assert!(plan[..plan.len() - 1].iter().all(|x| x.1 == Class::Skippable), "toutes les bornes issues des successeurs doivent être prouvées");
                 }
             }
-            assert_eq!(proto_recover(&t.0, true, total).unwrap().1, true);
+            assert!(proto_recover(&t.0, true, total).unwrap().1);
         }
     }
 
@@ -1874,7 +1876,7 @@ mod c1_selection {
         assert!(recover_fb("S4B3 réf. sans skip", &c.0, true, f.total).is_err());
         assert_eq!(recover_skip(&c.0, f.total).unwrap(), (f.s3, true), "B1/B5");
         // Content modified, consistent structure (payload, then header job_id, then CRC): ignored.
-        for off in [33usize, 20, 8 + RECORD_HEADER_LEN + 0] {
+        for off in [33usize, 20, 8 + RECORD_HEADER_LEN] {
             let c = clone_dir(&f.dir.0, "c1s4b3-struct");
             let i = infos.iter().find(|i| i.name_first == 41).unwrap();
             flip(&c.0.join(nm(i)), i.offsets[1].1 + off);
@@ -1969,7 +1971,7 @@ mod c1_selection {
                         req.payload = vec![0xAB; payload];
                     }
                     shard.push(req, now_ms()).unwrap();
-                    if *total % 500 == 0 {
+                    if total.is_multiple_of(500) {
                         persist(shard, wal);
                     }
                 }

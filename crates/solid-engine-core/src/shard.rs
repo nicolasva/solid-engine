@@ -237,6 +237,16 @@ enum Popped {
 /// Identities of `Shard` objects: process counter incremented at construction (never on the command path).
 static NEXT_SHARD_INSTANCE: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
 
+struct PushedJob {
+    job_id: u128,
+    channel: ChannelRef,
+    priority: u8,
+    max_attempts: u32,
+    created_at: u64,
+    scheduled_at: u64,
+    payload: Vec<u8>,
+}
+
 impl Shard {
     pub fn id(&self) -> u16 {
         self.id
@@ -427,9 +437,9 @@ impl Shard {
         if !self.logging {
             // Nothing to journal: the payload moves into the job without a copy.
             if let Record::Push { job_id, channel_id, priority, max_attempts, created_at, scheduled_at, payload } = rec {
-                self.insert_pushed(job_id, ChannelRef::legacy(channel_id), priority, max_attempts, created_at, scheduled_at, payload);
+                self.insert_pushed(PushedJob { job_id, channel: ChannelRef::legacy(channel_id), priority, max_attempts, created_at, scheduled_at, payload });
             } else if let Record::PushExact { job_id, channel, priority, max_attempts, created_at, scheduled_at, payload } = rec {
-                self.insert_pushed(job_id, channel, priority, max_attempts, created_at, scheduled_at, payload);
+                self.insert_pushed(PushedJob { job_id, channel, priority, max_attempts, created_at, scheduled_at, payload });
             } else {
                 self.apply_unchecked(&rec);
             }
@@ -439,7 +449,8 @@ impl Shard {
         self.log.push(rec);
     }
 
-    fn insert_pushed(&mut self, job_id: u128, channel: ChannelRef, priority: u8, max_attempts: u32, created_at: u64, scheduled_at: u64, payload: Vec<u8>) {
+    fn insert_pushed(&mut self, pushed: PushedJob) {
+        let PushedJob { job_id, channel, priority, max_attempts, created_at, scheduled_at, payload } = pushed;
         let birth = self.alloc_birth().expect("birth_counter_exhausted : refusé en amont par admit_push");
         let job = Job {
             id: job_id,
@@ -540,10 +551,10 @@ impl Shard {
     fn apply_unchecked(&mut self, rec: &Record) {
         match rec {
             Record::Push { job_id, channel_id, priority, max_attempts, created_at, scheduled_at, payload } => {
-                self.insert_pushed(*job_id, ChannelRef::legacy(*channel_id), *priority, *max_attempts, *created_at, *scheduled_at, payload.clone());
+                self.insert_pushed(PushedJob { job_id: *job_id, channel: ChannelRef::legacy(*channel_id), priority: *priority, max_attempts: *max_attempts, created_at: *created_at, scheduled_at: *scheduled_at, payload: payload.clone() });
             }
             Record::PushExact { job_id, channel, priority, max_attempts, created_at, scheduled_at, payload } => {
-                self.insert_pushed(*job_id, *channel, *priority, *max_attempts, *created_at, *scheduled_at, payload.clone());
+                self.insert_pushed(PushedJob { job_id: *job_id, channel: *channel, priority: *priority, max_attempts: *max_attempts, created_at: *created_at, scheduled_at: *scheduled_at, payload: payload.clone() });
             }
             Record::Claim { job_id, reservation_id, fencing_token, lease_deadline } => {
                 let Some(job) = self.jobs.get_mut(job_id) else { return };
@@ -1654,7 +1665,7 @@ mod tests {
         let c = s.claim(1, 0, 0).unwrap().unwrap();
         s.ack(res(&c), 0).unwrap();
         assert_eq!(s.get(1, 1).unwrap().payload_length, len);
-        assert!(s.jobs.get(&1).is_none());
+        assert!(!s.jobs.contains_key(&1));
         let restored = Shard::from_snapshot(0, s.cfg.clone(), &s.encode_snapshot()).unwrap();
         assert_eq!(restored.done.get(&Id::new(1)).unwrap().payload_len, len);
     }

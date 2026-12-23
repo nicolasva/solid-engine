@@ -147,7 +147,7 @@ fn wal02_collision_never_overwrites_existing_segment() {
         let fin = t.0.join(segment_name(first));
         fs::write(&fin, content).unwrap();
         let ino = ident_of(&fs::metadata(&fin).unwrap());
-        let e = create_segment(&t.0, first, None).err().expect("collision refusée");
+        let e = create_segment(&t.0, first, None).expect_err("collision refusée");
         assert_eq!(e.kind(), io::ErrorKind::AlreadyExists);
         assert_eq!(fs::read(&fin).unwrap(), content, "octets du segment existant conservés");
         assert_eq!(ident_of(&fs::metadata(&fin).unwrap()), ino, "identité conservée");

@@ -44,7 +44,7 @@ fn connect(addr: &str) -> TcpStream {
 
 fn works(addr: &str) {
     let mut c = Client::connect_tcp(addr).unwrap();
-    assert!(matches!(c.call(&Request::Ping).unwrap(), Response::Pong { .. }));
+    assert!(matches!(c.call(&Request::Ping).unwrap(), Response::Pong));
 }
 
 #[test]

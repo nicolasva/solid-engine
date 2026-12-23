@@ -26,7 +26,7 @@ fn req(id: u128) -> PushRequest {
     PushRequest { job_id: id, channel_id: 1, priority: 0, max_attempts: 0, delay_ms: 0, partition_key: vec![], payload: vec![1; 32] }
 }
 
-fn start(root: &PathBuf, mode: Durability) -> Arc<Engine> {
+fn start(root: &std::path::Path, mode: Durability) -> Arc<Engine> {
     let mut cfg = Config::default();
     cfg.engine.shards = 1;
     cfg.storage.durability = mode;

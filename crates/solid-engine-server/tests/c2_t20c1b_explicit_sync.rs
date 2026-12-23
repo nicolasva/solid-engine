@@ -280,7 +280,7 @@ fn e10_diag_is_consistent_under_explicit_sync() {
     });
 }
 
-fn pct(v: &mut Vec<u64>, q: usize) -> u64 {
+fn pct(v: &mut [u64], q: usize) -> u64 {
     v.sort_unstable();
     v.get(v.len().saturating_sub(1) * q / 100).copied().unwrap_or(0)
 }

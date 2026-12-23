@@ -59,10 +59,12 @@ fn spawn_failure_stops_started_shards_before_releasing_the_lock() {
             let after = threads();
             let free = dur == Durability::Memory || lock_data_dir(&r, 4).is_ok();
             println!("SPAWN {w} : erreur={:?} ; threads avant={before} après={after} (base {base}) ; verrou acquérable={free}", err.as_ref().map(|e| e.to_string()));
-            if err.is_none() {
-                violations.push(format!("{w} : démarrage accepté malgré l'échec injecté"));
-            } else if !err.as_ref().unwrap().to_string().contains("injected shard thread spawn failure") {
-                violations.push(format!("{w} : erreur inattendue {err:?}"));
+            match &err {
+                None => violations.push(format!("{w} : démarrage accepté malgré l'échec injecté")),
+                Some(e) if !e.to_string().contains("injected shard thread spawn failure") => {
+                    violations.push(format!("{w} : erreur inattendue {err:?}"));
+                }
+                Some(_) => {}
             }
             if after != base {
                 violations.push(format!("{w} : {} thread(s) vivant(s) après l'échec", after as i64 - base as i64));

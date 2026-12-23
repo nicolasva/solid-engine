@@ -2,6 +2,7 @@
 //! - L4: the writer is already failed when the `Snapshot` message of an `InFlight` cycle arrives: the cycle must be
 //!   finalized (token released) although no snapshot started;
 //! - C1-2: a fail-stop failure observed only on the shard side (dead writer) publishes `terminal`: the donor is no longer chosen.
+//!
 //! `cargo test --release -p solid-engine-server --features snapshot-fault-injection --test c2_t20c1c_v3c1_finalize -- --nocapture --test-threads=1`
 mod v3c1_common;
 use solid_engine_server::engine::fault;

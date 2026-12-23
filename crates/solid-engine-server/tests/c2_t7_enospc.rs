@@ -262,7 +262,7 @@ fn run(base: &Path, c: &Case) -> std::result::Result<(), String> {
     let mut kinds = std::collections::BTreeMap::<String, usize>::new();
     for e in &o.errs {
         let k = if e.contains("sync") { "sync" } else if e.contains("write") { "write" } else { "autre" };
-        *kinds.entry(format!("{k}")).or_default() += 1;
+        *kinds.entry(k.to_string()).or_default() += 1;
     }
     println!(
         "C2T7 {:<6} libre au départ={free0} fin={free_end} | tentées={} confirmées={} erreurs={} {kinds:?} déconnexions={} | 1er message : {}",
@@ -700,12 +700,12 @@ fn f8_enospc(base: &Path, keep: &Path) {
     println!("C2F8 C Stats(canal 1) = {}", show(&c.call(&Request::GetQueueStats { channel_id: Some(1) })));
     println!("C2F8 C Claim(canal 1) = {}", show(&c.call(&Request::ClaimNextJob { channel_id: 1, lease_ms: 30_000, wait_ms: 0 })));
     let mut accepted = vec![];
-    for k in 0..shards {
-        let r = c.call(&Request::PushJob(preq(new_ids[k], 8)));
+    for (k, &id) in new_ids.iter().enumerate().take(shards) {
+        let r = c.call(&Request::PushJob(preq(id, 8)));
         if matches!(r, Ok(Response::Push(_))) {
-            accepted.push(new_ids[k]);
+            accepted.push(id);
         }
-        println!("C2F8 D shard {k} Push({}) = {}", new_ids[k], show(&r));
+        println!("C2F8 D shard {k} Push({}) = {}", id, show(&r));
     }
     // F: space freed without restart.
     let _ = std::fs::remove_file(base.join("ballast"));
@@ -1241,7 +1241,8 @@ fn c2_r_claim_routing_with_failed_shard() {
 use solid_engine_server::Engine;
 
 type Got = std::result::Result<(usize, Vec<u128>), ErrorCode>;
-type Site = (&'static str, Box<dyn Fn(&Arc<Engine>) -> Got>);
+type SiteFn = Box<dyn Fn(&Arc<Engine>) -> Got>;
+type Site = (&'static str, SiteFn);
 
 fn sites(big: usize) -> Vec<Site> {
     let lease = 600_000;
@@ -1478,7 +1479,7 @@ fn c2_r_all_shards_failed() {
 }
 
 // ---- Deterministic C8: Overloaded (shard fsync held + full mailbox) versus Internal (ENOSPC) ----
-fn async_site(start: usize) -> Box<dyn Fn(&Arc<Engine>) -> Got> {
+fn async_site(start: usize) -> SiteFn {
     Box::new(move |e: &Arc<Engine>| {
         let (tx, rx) = std::sync::mpsc::channel();
         e.try_claim_async_from(1, 600_000, start, move |r| {

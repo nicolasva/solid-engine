@@ -130,7 +130,8 @@ fn wi_p15_extra_witnesses() {
             ecarts.push(format!("{dur:?} x7(i) incarnation non supérieure aux jetons"));
         }
         // (ii) lowered shard fabricated against this lower file
-        for f in ["INCARNATION"] {
+        {
+            let f = "INCARNATION";
             std::fs::write(dir.join(f), incarnation::encode(0, 1)).unwrap();
         }
         let auth = DirAuthority::acquire(&root).unwrap();
