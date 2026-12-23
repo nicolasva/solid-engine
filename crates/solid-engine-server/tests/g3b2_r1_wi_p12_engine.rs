@@ -106,6 +106,14 @@ fn wi_p12_engine_authority_outlives_every_shard_thread() {
     let _ = std::fs::remove_dir_all(&r);
 }
 
+/// Shard thread shutdown is asynchronous: wait (up to 5 s) for the return to baseline.
+fn wait_for_threads(base: usize) {
+    let deadline = std::time::Instant::now() + Duration::from_secs(5);
+    while threads() != base && std::time::Instant::now() < deadline {
+        std::thread::sleep(Duration::from_millis(10));
+    }
+}
+
 /// D1336: establishment failure of shard `bad` among `n` shards (several threads already created); same oracles as A.
 fn partial_failure(n: usize, bad: usize, base: usize) {
     let r = root(&format!("multi-{n}-{bad}"));
@@ -114,11 +122,7 @@ fn partial_failure(n: usize, bad: usize, base: usize) {
     let corrupt = solid_engine_storage::incarnation::encode(bad as u16, u32::MAX).to_vec();
     std::fs::write(&f, &corrupt).unwrap();
     let err = Engine::start(cfg(&r, n)).err().expect("démarrage refusé");
-    // Shard thread shutdown is asynchronous: wait for the return to baseline.
-    let deadline = std::time::Instant::now() + Duration::from_secs(5);
-    while threads() != base && std::time::Instant::now() < deadline {
-        std::thread::sleep(Duration::from_millis(10));
-    }
+    wait_for_threads(base);
     let (after, free) = (threads(), lock_free(&r, n));
     println!("WI-P12 multi n={n} bad={bad} : {err} ; threads={after} (base {base}) ; verrou acquérable={free}");
     assert_eq!(after, base, "multi n={n} bad={bad} : aucun thread de shard ne doit survivre à l'échec");
@@ -138,6 +142,7 @@ fn wi_p12_engine_multi_thread_and_publication_failures() {
     let r = root("gen");
     std::fs::create_dir_all(r.join("ENGINE_GEN.tmp")).unwrap();
     let err = Engine::start(cfg(&r, 3)).err().expect("publication d'ENGINE_GEN impossible : démarrage refusé");
+    wait_for_threads(base);
     let (after, free) = (threads(), lock_free(&r, 3));
     println!("WI-P12 publication : {err} ; threads={after} (base {base}) ; verrou acquérable={free}");
     assert_eq!(after, base, "publication : aucun thread de shard ne doit survivre");
