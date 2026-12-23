@@ -420,7 +420,9 @@ fn batch_claim_waits_for_first_job() {
 #[test]
 fn subscription_pushes_jobs_within_credits() {
     // Hyperlane is only supported by the reactor in direct mode (Fusion).
-    if std::env::var("SOLID_ENGINE_REACTORS").is_ok() && std::env::var("SOLID_ENGINE_REACTOR_DIRECT").is_err() {
+    if std::env::var("SOLID_ENGINE_REACTORS").is_ok()
+        && std::env::var("SOLID_ENGINE_REACTOR_DIRECT").is_err()
+    {
         return;
     }
     let (_server, addr) = start(|_| {});
@@ -479,22 +481,33 @@ fn subscription_pushes_jobs_within_credits() {
 
 #[test]
 fn subscription_delivers_every_large_job_across_coalesced_writes() {
-    if std::env::var("SOLID_ENGINE_REACTORS").is_ok() && std::env::var("SOLID_ENGINE_REACTOR_DIRECT").is_err() {
+    if std::env::var("SOLID_ENGINE_REACTORS").is_ok()
+        && std::env::var("SOLID_ENGINE_REACTOR_DIRECT").is_err()
+    {
         return;
     }
     let (_server, addr) = start(|_| {});
     let mut producer = Client::connect_tcp(&addr).unwrap();
     let mut sub = Client::connect_tcp(&addr).unwrap();
     for id in 1..=60u128 {
-        let Request::PushJob(mut p) = push(id, 0) else { unreachable!() };
+        let Request::PushJob(mut p) = push(id, 0) else {
+            unreachable!()
+        };
         p.payload = vec![7; 30 * 1024];
         producer.call(&Request::PushJob(p)).unwrap();
     }
-    sub.send(&Request::Subscribe { channel_id: 1, lease_ms: 30_000, credits: 60 }).unwrap();
+    sub.send(&Request::Subscribe {
+        channel_id: 1,
+        lease_ms: 30_000,
+        credits: 60,
+    })
+    .unwrap();
     sub.recv().unwrap();
     let mut seen = std::collections::HashSet::new();
     while seen.len() < 60 {
-        let Response::Dispatch(jobs) = sub.recv().unwrap().1 else { panic!("expected dispatch") };
+        let Response::Dispatch(jobs) = sub.recv().unwrap().1 else {
+            panic!("expected dispatch")
+        };
         seen.extend(jobs.iter().map(|j| j.job_id));
     }
     assert_eq!(seen.len(), 60);
@@ -503,7 +516,9 @@ fn subscription_delivers_every_large_job_across_coalesced_writes() {
 #[test]
 fn subscription_jobs_return_after_disconnect_lease_expiry() {
     // Hyperlane is only supported by the reactor in direct mode (Fusion).
-    if std::env::var("SOLID_ENGINE_REACTORS").is_ok() && std::env::var("SOLID_ENGINE_REACTOR_DIRECT").is_err() {
+    if std::env::var("SOLID_ENGINE_REACTORS").is_ok()
+        && std::env::var("SOLID_ENGINE_REACTOR_DIRECT").is_err()
+    {
         return;
     }
     let (_server, addr) = start(|_| {});
@@ -517,7 +532,9 @@ fn subscription_jobs_return_after_disconnect_lease_expiry() {
     })
     .unwrap();
     sub.recv().unwrap();
-    let Response::Dispatch(first) = sub.recv().unwrap().1 else { panic!() };
+    let Response::Dispatch(first) = sub.recv().unwrap().1 else {
+        panic!()
+    };
     assert_eq!(first.len(), 1);
     let first_token = first[0].fencing_token;
     drop(sub);
@@ -624,7 +641,12 @@ fn pipelined_ack_batches_are_answered_by_request_id_and_do_not_block_the_reader(
         c.call(&push(id, 0)).unwrap();
     }
     let Response::ClaimBatch(jobs) = c
-        .call(&Request::ClaimBatch { channel_id: 1, lease_ms: 30_000, max: 6, wait_ms: 0 })
+        .call(&Request::ClaimBatch {
+            channel_id: 1,
+            lease_ms: 30_000,
+            max: 6,
+            wait_ms: 0,
+        })
         .unwrap()
     else {
         panic!()
@@ -632,7 +654,11 @@ fn pipelined_ack_batches_are_answered_by_request_id_and_do_not_block_the_reader(
     assert_eq!(jobs.len(), 6);
     let mut bad: Vec<_> = jobs[3..].iter().map(reservation).collect();
     bad[1].fencing_token += 100;
-    let a = c.send(&Request::AckBatch(jobs[..3].iter().map(reservation).collect())).unwrap();
+    let a = c
+        .send(&Request::AckBatch(
+            jobs[..3].iter().map(reservation).collect(),
+        ))
+        .unwrap();
     let b = c.send(&Request::AckBatch(bad)).unwrap();
     let ping = c.send(&Request::Ping).unwrap();
     let mut seen = std::collections::HashMap::new();
@@ -640,8 +666,12 @@ fn pipelined_ack_batches_are_answered_by_request_id_and_do_not_block_the_reader(
         let (id, resp) = c.recv().unwrap();
         seen.insert(id, resp);
     }
-    let Some(Response::AckBatch(ra)) = seen.remove(&a) else { panic!() };
-    let Some(Response::AckBatch(rb)) = seen.remove(&b) else { panic!() };
+    let Some(Response::AckBatch(ra)) = seen.remove(&a) else {
+        panic!()
+    };
+    let Some(Response::AckBatch(rb)) = seen.remove(&b) else {
+        panic!()
+    };
     assert!(matches!(seen.remove(&ping), Some(Response::Pong)));
     assert!(ra.iter().all(Option::is_none));
     assert_eq!(rb.len(), 3);
@@ -664,15 +694,26 @@ fn acknowledged_batch_survives_restart_in_strict_mode() {
             c.call(&push(id, 0)).unwrap();
         }
         let Response::ClaimBatch(jobs) = c
-            .call(&Request::ClaimBatch { channel_id: 1, lease_ms: 30_000, max: 3, wait_ms: 0 })
+            .call(&Request::ClaimBatch {
+                channel_id: 1,
+                lease_ms: 30_000,
+                max: 3,
+                wait_ms: 0,
+            })
             .unwrap()
         else {
             panic!()
         };
         assert_eq!(jobs.len(), 3);
         // The response only arrives after durability: a confirmed ACK must survive the restart.
-        let acks = jobs.iter().filter(|j| j.job_id != 3).map(reservation).collect();
-        let Response::AckBatch(r) = c.call(&Request::AckBatch(acks)).unwrap() else { panic!() };
+        let acks = jobs
+            .iter()
+            .filter(|j| j.job_id != 3)
+            .map(reservation)
+            .collect();
+        let Response::AckBatch(r) = c.call(&Request::AckBatch(acks)).unwrap() else {
+            panic!()
+        };
         assert!(r.iter().all(Option::is_none));
         drop(c);
         server.shutdown();
@@ -681,6 +722,9 @@ fn acknowledged_batch_survives_restart_in_strict_mode() {
     let mut c = Client::connect_tcp(&addr).unwrap();
     let job = claim(&mut c, 0).expect("le job non acquitté est redistribué");
     assert_eq!(job.job_id, 3);
-    assert!(claim(&mut c, 0).is_none(), "les jobs acquittés ne reviennent pas");
+    assert!(
+        claim(&mut c, 0).is_none(),
+        "les jobs acquittés ne reviennent pas"
+    );
     let _ = std::fs::remove_dir_all(&dir);
 }

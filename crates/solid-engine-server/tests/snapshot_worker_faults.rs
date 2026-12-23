@@ -23,14 +23,26 @@ fn strict() -> bool {
 }
 
 fn push_req(id: u128) -> Request {
-    Request::PushJob(PushRequest { job_id: id, channel_id: 1, priority: 0, max_attempts: 0, delay_ms: 0, partition_key: vec![], payload: vec![9; 32] })
+    Request::PushJob(PushRequest {
+        job_id: id,
+        channel_id: 1,
+        priority: 0,
+        max_attempts: 0,
+        delay_ms: 0,
+        partition_key: vec![],
+        payload: vec![9; 32],
+    })
 }
 
 fn config(dir: &Path) -> Config {
     let mut cfg = Config::default();
     cfg.server.tcp_addr = Some("127.0.0.1:0".into());
     cfg.engine.shards = 1;
-    cfg.storage.durability = if strict() { Durability::Strict } else { Durability::Balanced };
+    cfg.storage.durability = if strict() {
+        Durability::Strict
+    } else {
+        Durability::Balanced
+    };
     cfg.storage.data_dir = Some(dir.join("data").to_string_lossy().into());
     cfg.storage.snapshot_every_records = 20;
     cfg
@@ -38,20 +50,33 @@ fn config(dir: &Path) -> Config {
 
 /// Returns the number of jobs present; fails if the set is not the prefix 1..=k of 1..=max.
 fn check_recovery(dir: &Path, max: u128, tag: &str) -> u128 {
-    let server = Server::start(config(dir)).unwrap_or_else(|e| panic!("{tag}: la récupération échoue : {e:?}"));
+    let server = Server::start(config(dir))
+        .unwrap_or_else(|e| panic!("{tag}: la récupération échoue : {e:?}"));
     let mut c = Client::connect_tcp(server.tcp_addr().unwrap()).unwrap();
     let mut present = 0u128;
     let mut gap_after = None;
     for id in 1..=max {
-        let here = matches!(c.call(&Request::GetJob { job_id: id }).unwrap(), Response::Job(_));
+        let here = matches!(
+            c.call(&Request::GetJob { job_id: id }).unwrap(),
+            Response::Job(_)
+        );
         if here {
-            assert!(gap_after.is_none(), "{tag}: job {id} présent après le trou {gap_after:?}");
+            assert!(
+                gap_after.is_none(),
+                "{tag}: job {id} présent après le trou {gap_after:?}"
+            );
             present += 1;
         } else if gap_after.is_none() {
             gap_after = Some(id);
         }
     }
-    assert!(matches!(c.call(&push_req(max + 1_000_000)).unwrap(), Response::Push(_)), "{tag}: push après récupération");
+    assert!(
+        matches!(
+            c.call(&push_req(max + 1_000_000)).unwrap(),
+            Response::Push(_)
+        ),
+        "{tag}: push après récupération"
+    );
     server.shutdown();
     present
 }
@@ -106,11 +131,17 @@ fn worker_crash_at_each_boundary_recovers_consistently() {
             std::thread::sleep(Duration::from_millis(500));
             child.try_wait().unwrap().is_some()
         };
-        assert!(died, "frontière {boundary} : le processus n'a pas été arrêté");
+        assert!(
+            died,
+            "frontière {boundary} : le processus n'a pas été arrêté"
+        );
         let _ = child.wait();
         let present = check_recovery(&dir, sent + 50, &format!("crash@{boundary}"));
         println!("crash@{boundary}: envoyés={sent} présents={present}");
-        assert!(!strict() || present >= sent, "strict : ACK perdu à la frontière {boundary} ({present} < {sent})");
+        assert!(
+            !strict() || present >= sent,
+            "strict : ACK perdu à la frontière {boundary} ({present} < {sent})"
+        );
         let _ = std::fs::remove_dir_all(&dir);
     }
 }
@@ -154,7 +185,10 @@ fn worker_injected_errors_fail_shard_and_recover() {
         }
         let present = check_recovery(&dir, sent + 50, &format!("err@{boundary}"));
         println!("err@{boundary}: acquittés={sent} présents={present}");
-        assert!(!strict() || present >= sent, "strict : ACK perdu à la frontière {boundary} ({present} < {sent})");
+        assert!(
+            !strict() || present >= sent,
+            "strict : ACK perdu à la frontière {boundary} ({present} < {sent})"
+        );
         let _ = std::fs::remove_dir_all(&dir);
     }
 }
@@ -173,12 +207,18 @@ fn worker_rapid_restart_cycles_release_lock_and_keep_prefix() {
         for _ in 0..45 {
             total += 1;
             let r = c.call(&push_req(total));
-            assert!(matches!(r, Ok(Response::Push(_))), "tour {round}, push {total} : {r:?}");
+            assert!(
+                matches!(r, Ok(Response::Push(_))),
+                "tour {round}, push {total} : {r:?}"
+            );
         }
         server.shutdown();
     }
     let present = check_recovery(&dir, total, "cycle");
-    assert_eq!(present, total, "arrêts propres : tous les jobs doivent être présents");
+    assert_eq!(
+        present, total,
+        "arrêts propres : tous les jobs doivent être présents"
+    );
     let _ = std::fs::remove_dir_all(&dir);
 }
 
@@ -199,7 +239,10 @@ fn worker_pending_snapshot_keeps_records_appended_after_its_state() {
         for _ in 0..45 {
             total += 1;
             let r = c.call(&push_req(total));
-            assert!(matches!(r, Ok(Response::Push(_))), "tour {round}, push {total} : {r:?}");
+            assert!(
+                matches!(r, Ok(Response::Push(_))),
+                "tour {round}, push {total} : {r:?}"
+            );
         }
         std::thread::sleep(Duration::from_millis(700));
         server.shutdown();

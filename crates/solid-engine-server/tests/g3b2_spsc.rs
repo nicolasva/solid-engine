@@ -25,11 +25,22 @@ fn cfg(shards: usize) -> Config {
 }
 
 fn pr(id: u128) -> PushRequest {
-    PushRequest { job_id: id, channel_id: 1, priority: 0, max_attempts: 3, delay_ms: 0, partition_key: vec![], payload: vec![7; 16] }
+    PushRequest {
+        job_id: id,
+        channel_id: 1,
+        priority: 0,
+        max_attempts: 3,
+        delay_ms: 0,
+        partition_key: vec![],
+        payload: vec![7; 16],
+    }
 }
 
 fn pr_key(id: u128, key: &[u8]) -> PushRequest {
-    PushRequest { partition_key: key.to_vec(), ..pr(id) }
+    PushRequest {
+        partition_key: key.to_vec(),
+        ..pr(id)
+    }
 }
 
 fn start(shards: usize, producers: usize, slots: usize) -> Arc<Engine> {
@@ -54,8 +65,16 @@ fn push_async_tx(e: &Engine, req: PushRequest, tx: &Sender<(u128, Result<PushOut
     });
 }
 
-fn recv_all(rx: &Receiver<(u128, Result<PushOutcome>)>, n: usize) -> Vec<(u128, Result<PushOutcome>)> {
-    (0..n).map(|_| rx.recv_timeout(Duration::from_secs(10)).expect("réponse attendue (aucune perte de responsabilité)")).collect()
+fn recv_all(
+    rx: &Receiver<(u128, Result<PushOutcome>)>,
+    n: usize,
+) -> Vec<(u128, Result<PushOutcome>)> {
+    (0..n)
+        .map(|_| {
+            rx.recv_timeout(Duration::from_secs(10))
+                .expect("réponse attendue (aucune perte de responsabilité)")
+        })
+        .collect()
 }
 
 // ------------------------------------------------------------------ activation
@@ -70,7 +89,11 @@ fn t01_default_is_off() {
         e.push(pr(i)).unwrap();
     }
     assert_eq!(e.get(7).unwrap().state, JobState::Ready);
-    assert_eq!(delta(before), [0; 7], "aucun compteur SPSC/MPSC-routé quand désactivé");
+    assert_eq!(
+        delta(before),
+        [0; 7],
+        "aucun compteur SPSC/MPSC-routé quand désactivé"
+    );
     e.shutdown();
 }
 
@@ -84,7 +107,12 @@ fn t02_on_full_cycle_push_claim_ack() {
     }
     let mut seen = 0;
     while let Some(c) = e.claim(1, 5_000, 0).unwrap() {
-        e.ack(Reservation { job_id: c.job_id, reservation_id: c.reservation_id, fencing_token: c.fencing_token }).unwrap();
+        e.ack(Reservation {
+            job_id: c.job_id,
+            reservation_id: c.reservation_id,
+            fencing_token: c.fencing_token,
+        })
+        .unwrap();
         seen += 1;
     }
     assert_eq!(seen, 200);
@@ -116,7 +144,10 @@ fn t03_word_push_then_get_and_cancel_pipelined() {
     }
     let r = recv_all(&rx, 2 * n as usize);
     assert!(r.iter().all(|(_, r)| r.is_ok()));
-    eprintln!("W-ORD push->get violations={get_viol} push->cancel violations={cancel_viol} stats={:?}", spsc_stats::snapshot());
+    eprintln!(
+        "W-ORD push->get violations={get_viol} push->cancel violations={cancel_viol} stats={:?}",
+        spsc_stats::snapshot()
+    );
     assert_eq!((get_viol, cancel_viol), (0, 0));
     e.shutdown();
 }
@@ -138,7 +169,12 @@ fn t04_word_push_then_claim_batch() {
             viol += 1;
         }
         for c in got {
-            e.ack(Reservation { job_id: c.job_id, reservation_id: c.reservation_id, fencing_token: c.fencing_token }).unwrap();
+            e.ack(Reservation {
+                job_id: c.job_id,
+                reservation_id: c.reservation_id,
+                fencing_token: c.fencing_token,
+            })
+            .unwrap();
         }
     }
     let _ = recv_all(&rx, 1500);
@@ -157,7 +193,10 @@ fn t05_word_push_then_temp_thread_with_fence() {
         push_async_tx(&e, pr(i), &tx);
         e.lane_fence().unwrap();
         let e2 = e.clone();
-        if std::thread::spawn(move || e2.get(i).is_err()).join().unwrap() {
+        if std::thread::spawn(move || e2.get(i).is_err())
+            .join()
+            .unwrap()
+        {
             viol += 1;
         }
     }
@@ -177,12 +216,19 @@ fn t06_word_claim_ack_extend_then_get() {
     let (mut stale_viol, mut state_viol) = (0, 0);
     for _ in 0..100 {
         let c = e.claim(1, 5_000, 0).unwrap().unwrap();
-        let r = Reservation { job_id: c.job_id, reservation_id: c.reservation_id, fencing_token: c.fencing_token };
+        let r = Reservation {
+            job_id: c.job_id,
+            reservation_id: c.reservation_id,
+            fencing_token: c.fencing_token,
+        };
         let (atx, arx) = channel();
         let (etx, erx) = channel();
         e.ack_async(r, move |x| atx.send(x).unwrap());
         e.extend_lease_async(r, 1000, move |x| etx.send(x).unwrap());
-        if e.get(c.job_id).map(|v| v.state != JobState::Completed).unwrap_or(true) {
+        if e.get(c.job_id)
+            .map(|v| v.state != JobState::Completed)
+            .unwrap_or(true)
+        {
             state_viol += 1;
         }
         assert!(arx.recv_timeout(Duration::from_secs(5)).unwrap().is_ok());
@@ -207,11 +253,19 @@ fn t07_word_mpsc_then_spsc_reverse() {
         e.test_cancel_async(0, i, move |r| ctx.send((i, r)).unwrap());
         push_async_tx(&e, pr(i), &ptx);
     }
-    let cancels: Vec<_> = (0..n).map(|_| crx.recv_timeout(Duration::from_secs(10)).unwrap()).collect();
+    let cancels: Vec<_> = (0..n)
+        .map(|_| crx.recv_timeout(Duration::from_secs(10)).unwrap())
+        .collect();
     let viol = cancels.iter().filter(|(_, r)| r.is_ok()).count();
     let _ = recv_all(&prx, n as usize);
-    eprintln!("W-ORD mpsc->spsc violations={viol} stats={:?}", spsc_stats::snapshot());
-    assert_eq!(viol, 0, "un Cancel envoyé avant le Push ne doit jamais l'annuler");
+    eprintln!(
+        "W-ORD mpsc->spsc violations={viol} stats={:?}",
+        spsc_stats::snapshot()
+    );
+    assert_eq!(
+        viol, 0,
+        "un Cancel envoyé avant le Push ne doit jamais l'annuler"
+    );
     e.shutdown();
 }
 
@@ -229,18 +283,33 @@ fn t08_saturation_refuses_without_loss_and_control_progresses() {
         push_async_tx(&e, pr(i), &tx);
     }
     // The 44 refusals are immediate: non-admission, returned by value.
-    let refused: Vec<_> = (0..44).map(|_| rx.recv_timeout(Duration::from_secs(5)).expect("refus immédiat")).collect();
-    assert!(refused.iter().all(|(_, r)| r.as_ref().err().is_some_and(|e| e.is_not_executed() && e.code == ErrorCode::Overloaded)));
+    let refused: Vec<_> = (0..44)
+        .map(|_| {
+            rx.recv_timeout(Duration::from_secs(5))
+                .expect("refus immédiat")
+        })
+        .collect();
+    assert!(refused.iter().all(|(_, r)| r
+        .as_ref()
+        .err()
+        .is_some_and(|e| e.is_not_executed() && e.code == ErrorCode::Overloaded)));
     // Control command (MPSC) submitted during saturation: it progresses as soon as capacity is freed.
     let (ctx, crx) = channel();
     e.test_cancel_async(0, 999_999, move |r| ctx.send(r).unwrap());
     stall.release();
     let accepted = recv_all(&rx, 256);
     assert!(accepted.iter().all(|(_, r)| r.is_ok()));
-    assert!(crx.recv_timeout(Duration::from_secs(5)).unwrap().is_err(), "contrôle appliqué (NotFound)");
+    assert!(
+        crx.recv_timeout(Duration::from_secs(5)).unwrap().is_err(),
+        "contrôle appliqué (NotFound)"
+    );
     let refused_ids: std::collections::HashSet<u128> = refused.iter().map(|(i, _)| *i).collect();
     for i in 1..=300u128 {
-        assert_eq!(e.get(i).is_ok(), !refused_ids.contains(&i), "job {i} : présent ssi accepté");
+        assert_eq!(
+            e.get(i).is_ok(),
+            !refused_ids.contains(&i),
+            "job {i} : présent ssi accepté"
+        );
     }
     assert_eq!(delta(before)[2], 44, "compteur Full");
     e.shutdown();
@@ -249,9 +318,21 @@ fn t08_saturation_refuses_without_loss_and_control_progresses() {
 #[test]
 fn t09_isolation_between_shards_and_independent_producer() {
     let _g = serial();
-    let e = Engine::start_experimental_spsc(cfg(2), SpscOpts { producers: 2, slots: 256 }).unwrap();
+    let e = Engine::start_experimental_spsc(
+        cfg(2),
+        SpscOpts {
+            producers: 2,
+            slots: 256,
+        },
+    )
+    .unwrap();
     assert!(e.install_lane_producers(0));
-    let key = |shard: usize| (0u8..=255).map(|b| vec![b]).find(|k| shard_for(1, k, 2) == shard).unwrap();
+    let key = |shard: usize| {
+        (0u8..=255)
+            .map(|b| vec![b])
+            .find(|k| shard_for(1, k, 2) == shard)
+            .unwrap()
+    };
     let (k0, k1) = (key(0), key(1));
     let stall = e.stall_shard(0);
     stall.wait_started();
@@ -259,7 +340,9 @@ fn t09_isolation_between_shards_and_independent_producer() {
     for i in 1..=300u128 {
         push_async_tx(&e, pr_key(i, &k0), &tx);
     }
-    let refused = (0..44).filter(|_| rx.recv_timeout(Duration::from_secs(5)).unwrap().1.is_err()).count();
+    let refused = (0..44)
+        .filter(|_| rx.recv_timeout(Duration::from_secs(5)).unwrap().1.is_err())
+        .count();
     assert_eq!(refused, 44);
     // Shard 1: no influence from shard 0's saturation.
     for i in 1000..1020u128 {
@@ -298,7 +381,9 @@ fn t10_wakeup_liveness_after_idle() {
     for i in 1..=300u128 {
         std::thread::sleep(Duration::from_millis(2));
         push_async_tx(&e, pr(i), &tx);
-        let (_, r) = rx.recv_timeout(Duration::from_secs(5)).expect("réveil perdu : aucune réponse");
+        let (_, r) = rx
+            .recv_timeout(Duration::from_secs(5))
+            .expect("réveil perdu : aucune réponse");
         assert!(r.is_ok());
     }
     let d = delta(before);
@@ -327,8 +412,13 @@ fn t11_shutdown_refuses_unconsumed_commands_by_value() {
     e.shutdown();
     rel.join().unwrap();
     for (id, r) in recv_all(&rx, 10) {
-        let err = r.expect_err(&format!("job {id} publié non consommé : jamais exécuté après arrêt"));
-        assert!(err.is_not_executed(), "refus par valeur, non-exécution prouvée");
+        let err = r.expect_err(&format!(
+            "job {id} publié non consommé : jamais exécuté après arrêt"
+        ));
+        assert!(
+            err.is_not_executed(),
+            "refus par valeur, non-exécution prouvée"
+        );
     }
     // Sealed lane: no more publication, immediate refusal.
     push_async_tx(&e, pr(99), &tx);
@@ -341,17 +431,60 @@ fn t11_shutdown_refuses_unconsumed_commands_by_value() {
 #[test]
 fn t12_direct_mode_excluded_and_capacity_refused_before_admission() {
     let _g = serial();
-    assert!(Engine::start_experimental_spsc(cfg(1), SpscOpts { producers: 257, slots: 256 }).is_err(), "257 lanes > 256");
-    assert!(Engine::start_experimental_spsc(cfg(1), SpscOpts { producers: 1, slots: 300 }).is_err(), "300 slots interdits");
-    assert!(Engine::start_experimental_spsc(cfg(1), SpscOpts { producers: 0, slots: 256 }).is_err());
-    assert!(Engine::start_experimental_spsc(cfg(4), SpscOpts { producers: 128, slots: 1024 }).is_err(), "512 lanes");
+    assert!(
+        Engine::start_experimental_spsc(
+            cfg(1),
+            SpscOpts {
+                producers: 257,
+                slots: 256
+            }
+        )
+        .is_err(),
+        "257 lanes > 256"
+    );
+    assert!(
+        Engine::start_experimental_spsc(
+            cfg(1),
+            SpscOpts {
+                producers: 1,
+                slots: 300
+            }
+        )
+        .is_err(),
+        "300 slots interdits"
+    );
+    assert!(Engine::start_experimental_spsc(
+        cfg(1),
+        SpscOpts {
+            producers: 0,
+            slots: 256
+        }
+    )
+    .is_err());
+    assert!(
+        Engine::start_experimental_spsc(
+            cfg(4),
+            SpscOpts {
+                producers: 128,
+                slots: 1024
+            }
+        )
+        .is_err(),
+        "512 lanes"
+    );
     let (b, cmd) = Engine::spsc_plan_bytes(128, 1, 256).unwrap();
     eprintln!("Cmd={cmd} octets ; 128 lanes x 256 slots = {b} octets");
     let (b2, _) = Engine::spsc_plan_bytes(16, 16, 1024).unwrap();
     eprintln!("256 lanes x 1024 slots = {b2} octets");
     assert!(b2 <= 32 * 1024 * 1024);
     std::env::set_var("SOLID_ENGINE_REACTOR_DIRECT", "1");
-    let r = Engine::start_experimental_spsc(cfg(1), SpscOpts { producers: 1, slots: 256 });
+    let r = Engine::start_experimental_spsc(
+        cfg(1),
+        SpscOpts {
+            producers: 1,
+            slots: 256,
+        },
+    );
     std::env::remove_var("SOLID_ENGINE_REACTOR_DIRECT");
     assert!(r.is_err(), "mode direct exclu de SPSC");
 }

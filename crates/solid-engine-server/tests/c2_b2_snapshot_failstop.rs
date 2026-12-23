@@ -28,20 +28,44 @@ fn cfg(dir: &Path, mode: Durability) -> Config {
 }
 
 fn push(c: &mut C, id: u128, payload: usize) -> bool {
-    let r = PushRequest { job_id: id, channel_id: 1, priority: 0, max_attempts: 0, delay_ms: 0, partition_key: vec![], payload: vec![9; payload] };
+    let r = PushRequest {
+        job_id: id,
+        channel_id: 1,
+        priority: 0,
+        max_attempts: 0,
+        delay_ms: 0,
+        partition_key: vec![],
+        payload: vec![9; payload],
+    };
     matches!(c.call(&Request::PushJob(r)), Ok(Response::Push(_)))
 }
 
 fn live_set(dir: &Path, mode: Durability, ids: &BTreeSet<u128>) -> BTreeSet<u128> {
     let srv = Server::start(cfg(dir, mode)).expect("redémarrage");
     let mut c: C = Client::connect_tcp(srv.tcp_addr().unwrap()).unwrap();
-    let live = ids.iter().copied().filter(|i| matches!(c.call(&Request::GetJob { job_id: *i }), Ok(Response::Job(_)))).collect();
+    let live = ids
+        .iter()
+        .copied()
+        .filter(|i| {
+            matches!(
+                c.call(&Request::GetJob { job_id: *i }),
+                Ok(Response::Job(_))
+            )
+        })
+        .collect();
     srv.shutdown();
     live
 }
 
 fn snaps(dir: &Path) -> Vec<String> {
-    let mut v: Vec<String> = std::fs::read_dir(dir.join("data/shard-0")).map(|d| d.filter_map(|e| e.ok()).map(|e| e.file_name().to_string_lossy().to_string()).filter(|n| n.ends_with(".snap")).collect()).unwrap_or_default();
+    let mut v: Vec<String> = std::fs::read_dir(dir.join("data/shard-0"))
+        .map(|d| {
+            d.filter_map(|e| e.ok())
+                .map(|e| e.file_name().to_string_lossy().to_string())
+                .filter(|n| n.ends_with(".snap"))
+                .collect()
+        })
+        .unwrap_or_default();
     v.sort();
     v
 }
@@ -56,7 +80,8 @@ struct Case {
 
 fn run(case: &Case, mode: Durability) -> Vec<String> {
     let tag = format!("{} {:?}", case.name, mode);
-    let dir: PathBuf = std::env::temp_dir().join(format!("se-b2-{}-{}", std::process::id(), now_ms()));
+    let dir: PathBuf =
+        std::env::temp_dir().join(format!("se-b2-{}-{}", std::process::id(), now_ms()));
     let _ = std::fs::remove_dir_all(&dir);
     std::fs::create_dir_all(&dir).unwrap();
     INJECT_IO_ERROR.store(false, SeqCst);
@@ -65,14 +90,20 @@ fn run(case: &Case, mode: Durability) -> Vec<String> {
     let srv = Server::start(cfg(&dir, mode)).unwrap();
     let mut c: C = Client::connect_tcp(srv.tcp_addr().unwrap()).unwrap();
     for id in 1..=case.pre {
-        assert!(push(&mut c, id, case.payload), "{tag}: push {id} refusé avant injection");
+        assert!(
+            push(&mut c, id, case.payload),
+            "{tag}: push {id} refusé avant injection"
+        );
         pre_ids.insert(id);
     }
     let mut next = case.pre + 1;
     if case.wait_inflight {
         let end = Instant::now() + Duration::from_secs(20);
         while SNAPSHOTS_IN_FLIGHT.load(SeqCst) == 0 && Instant::now() < end {
-            assert!(push(&mut c, next, case.payload), "{tag}: push {next} refusé avant injection");
+            assert!(
+                push(&mut c, next, case.payload),
+                "{tag}: push {next} refusé avant injection"
+            );
             pre_ids.insert(next);
             next += 1;
         }
@@ -114,15 +145,25 @@ fn run(case: &Case, mode: Durability) -> Vec<String> {
         lost.len()
     );
     if !leaked.is_empty() {
-        fails.push(format!("{tag} : {} jobs jamais journalisés sont durables (snapshot ?) : {:?}", leaked.len(), &leaked[..leaked.len().min(5)]));
+        fails.push(format!(
+            "{tag} : {} jobs jamais journalisés sont durables (snapshot ?) : {:?}",
+            leaked.len(),
+            &leaked[..leaked.len().min(5)]
+        ));
     }
     // In balanced mode the ACK precedes the write: the writer lag at the time of injection is an expected outcome of the contract, not an anomaly.
     let strict = mode == Durability::Strict;
     if strict && !lost.is_empty() {
-        fails.push(format!("{tag} : {} jobs confirmés avant l'injection perdus : {:?}", lost.len(), &lost[..lost.len().min(5)]));
+        fails.push(format!(
+            "{tag} : {} jobs confirmés avant l'injection perdus : {:?}",
+            lost.len(),
+            &lost[..lost.len().min(5)]
+        ));
     }
     if l1 != l2 {
-        fails.push(format!("{tag} : états différents entre les deux redémarrages"));
+        fails.push(format!(
+            "{tag} : états différents entre les deux redémarrages"
+        ));
     }
     if strict && !probe_refused {
         fails.push(format!("{tag} : push confirmé après fail-stop"));
@@ -134,12 +175,39 @@ fn run(case: &Case, mode: Durability) -> Vec<String> {
 #[test]
 #[ignore]
 fn c2_b2_snapshot_after_wal_failure() {
-    println!("C2B2 SOLID_ENGINE_SNAPSHOT_WORKER = {:?}", std::env::var("SOLID_ENGINE_SNAPSHOT_WORKER").ok());
+    println!(
+        "C2B2 SOLID_ENGINE_SNAPSHOT_WORKER = {:?}",
+        std::env::var("SOLID_ENGINE_SNAPSHOT_WORKER").ok()
+    );
     let cases = [
-        Case { name: "B2.1 hors snapshot", payload: 32, pre: 30, wait_inflight: false, post: 100 },
-        Case { name: "B2.4 snapshot déjà publié", payload: 32, pre: 100, wait_inflight: false, post: 100 },
-        Case { name: "B2.2 en vol, peu de pushes", payload: 60_000, pre: 100, wait_inflight: true, post: 3 },
-        Case { name: "B2.3 en vol, rafale", payload: 60_000, pre: 100, wait_inflight: true, post: 150 },
+        Case {
+            name: "B2.1 hors snapshot",
+            payload: 32,
+            pre: 30,
+            wait_inflight: false,
+            post: 100,
+        },
+        Case {
+            name: "B2.4 snapshot déjà publié",
+            payload: 32,
+            pre: 100,
+            wait_inflight: false,
+            post: 100,
+        },
+        Case {
+            name: "B2.2 en vol, peu de pushes",
+            payload: 60_000,
+            pre: 100,
+            wait_inflight: true,
+            post: 3,
+        },
+        Case {
+            name: "B2.3 en vol, rafale",
+            payload: 60_000,
+            pre: 100,
+            wait_inflight: true,
+            post: 150,
+        },
     ];
     let mut fails = vec![];
     for mode in [Durability::Strict, Durability::Balanced] {

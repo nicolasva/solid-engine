@@ -44,16 +44,31 @@ fn shard(f: impl FnOnce(&mut Config)) -> Shard {
 }
 
 fn preq(id: u128, max_attempts: u32) -> PushRequest {
-    PushRequest { job_id: id, channel_id: 1, priority: 0, max_attempts, delay_ms: 0, partition_key: vec![], payload: vec![7; 32] }
+    PushRequest {
+        job_id: id,
+        channel_id: 1,
+        priority: 0,
+        max_attempts,
+        delay_ms: 0,
+        partition_key: vec![],
+        payload: vec![7; 32],
+    }
 }
 
 fn rsv(j: &ClaimedJob) -> Reservation {
-    Reservation { job_id: j.job_id, reservation_id: j.reservation_id, fencing_token: j.fencing_token }
+    Reservation {
+        job_id: j.job_id,
+        reservation_id: j.reservation_id,
+        fencing_token: j.fencing_token,
+    }
 }
 
 fn drain(s: &mut Shard) -> (Vec<u8>, u64) {
     let recs: Vec<Record> = s.take_log();
-    (recs.iter().map(|r| r.record_type()).collect(), recs.iter().map(|r| r.wire_len()).sum())
+    (
+        recs.iter().map(|r| r.record_type()).collect(),
+        recs.iter().map(|r| r.wire_len()).sum(),
+    )
 }
 
 fn runs(types: &[u8]) -> String {
@@ -64,7 +79,10 @@ fn runs(types: &[u8]) -> String {
             _ => out.push((t, 1)),
         }
     }
-    out.iter().map(|(t, n)| format!("{}×{n}", name(*t))).collect::<Vec<_>>().join(" ")
+    out.iter()
+        .map(|(t, n)| format!("{}×{n}", name(*t)))
+        .collect::<Vec<_>>()
+        .join(" ")
 }
 
 #[derive(Clone, Copy)]
@@ -78,7 +96,14 @@ enum End {
 }
 
 /// Drives a job to its terminal state; returns (types, bytes, final states, claims).
-fn life(s: &mut Shard, id: u128, max: u32, end: End, extends: u32, now: &mut u64) -> (Vec<u8>, u64) {
+fn life(
+    s: &mut Shard,
+    id: u128,
+    max: u32,
+    end: End,
+    extends: u32,
+    now: &mut u64,
+) -> (Vec<u8>, u64) {
     let (mut types, mut bytes) = (vec![], 0u64);
     s.push(preq(id, max), *now).unwrap();
     loop {
@@ -94,7 +119,9 @@ fn life(s: &mut Shard, id: u128, max: u32, end: End, extends: u32, now: &mut u64
         match end {
             End::Ack => s.ack(rsv(&c), *now).unwrap(),
             End::Fail => s.nack(rsv(&c), NackKind::Fail, *now).unwrap(),
-            End::NackRetry => s.nack(rsv(&c), NackKind::Retry { delay_ms: Some(0) }, *now).unwrap(),
+            End::NackRetry => s
+                .nack(rsv(&c), NackKind::Retry { delay_ms: Some(0) }, *now)
+                .unwrap(),
             End::Expire => {
                 *now += 301;
                 s.get(id, *now).unwrap();
@@ -122,13 +149,28 @@ fn row(tag: &str, what: &str, types: &[u8], bytes: u64, model: u64) {
 fn c2_t10_shard_level() {
     let mut now = 0u64;
     // T10-A : max_attempts=1.
-    for (lab, end) in [("expiration", End::Expire), ("nack retry", End::NackRetry), ("nack fail", End::Fail), ("ack", End::Ack)] {
+    for (lab, end) in [
+        ("expiration", End::Expire),
+        ("nack retry", End::NackRetry),
+        ("nack fail", End::Fail),
+        ("ack", End::Ack),
+    ] {
         let mut s = shard(|_| {});
         let (t, b) = life(&mut s, 1, 1, end, 0, &mut now);
-        row("T10-A", &format!("max_attempts=1, fin par {lab}"), &t, b, PUSH + CLAIM + TERM);
+        row(
+            "T10-A",
+            &format!("max_attempts=1, fin par {lab}"),
+            &t,
+            b,
+            PUSH + CLAIM + TERM,
+        );
     }
     // T10-B: max_attempts=5, three ways to consume the attempts.
-    for (lab, end) in [("expirations", End::Expire), ("nack retry", End::NackRetry), ("ack à la 1ʳᵉ tentative", End::Ack)] {
+    for (lab, end) in [
+        ("expirations", End::Expire),
+        ("nack retry", End::NackRetry),
+        ("ack à la 1ʳᵉ tentative", End::Ack),
+    ] {
         let mut s = shard(|c| c.jobs.retry.base_delay_ms = 10);
         let (t, b) = life(&mut s, 1, 5, end, 0, &mut now);
         let model = match end {
@@ -138,12 +180,19 @@ fn c2_t10_shard_level() {
         row("T10-B", &format!("max_attempts=5, {lab}"), &t, b, model);
     }
     // T10-C: growth with max_attempts.
-    println!("C2T10 T10-C   coût d'un job qui épuise ses tentatives (nack retry) ; formule 112·N + 87 :");
+    println!(
+        "C2T10 T10-C   coût d'un job qui épuise ses tentatives (nack retry) ; formule 112·N + 87 :"
+    );
     for n in [1u32, 2, 5, 10, 50, 100, 1000, 10_000] {
         let mut s = shard(|c| c.jobs.retry.base_delay_ms = 1);
         let (t, b) = life(&mut s, 1, n, End::NackRetry, 0, &mut now);
         let model = PUSH + n as u64 * CLAIM + (n as u64 - 1) * RETRY + TERM;
-        println!("C2T10 T10-C   N={n:<6} records={:<6} octets={b:<9} 112·N+87={:<9} écart={}", t.len(), 112 * n as u64 + 87, b as i64 - model as i64);
+        println!(
+            "C2T10 T10-C   N={n:<6} records={:<6} octets={b:<9} 112·N+87={:<9} écart={}",
+            t.len(),
+            112 * n as u64 + 87,
+            b as i64 - model as i64
+        );
     }
     println!("C2T10 T10-C   max_attempts=u32::MAX : coût théorique = 112×4294967295+87 = {} o (≈ {:.0} GiB) par job, non exécuté", 112u64 * u32::MAX as u64 + 87, (112u64 * u32::MAX as u64) as f64 / (1u64 << 30) as f64);
 
@@ -212,7 +261,11 @@ fn c2_t10_shard_level() {
         model += m;
         if b != m {
             bad += 1;
-            println!("C2T10 T10-E   écart job {id}: {} vs {m} ; ordre [{}]", b, runs(&t));
+            println!(
+                "C2T10 T10-E   écart job {id}: {} vs {m} ; ordre [{}]",
+                b,
+                runs(&t)
+            );
         }
     }
     println!(
@@ -252,8 +305,13 @@ impl Env {
 fn walk(root: &Path, shards: usize) -> ([u64; 8], u64) {
     let (mut n, mut fb) = ([0u64; 8], 0u64);
     for sh in 0..shards {
-        let Ok(rd) = std::fs::read_dir(root.join("data").join(format!("shard-{sh}"))) else { continue };
-        for e in rd.flatten().filter(|e| e.file_name().to_string_lossy().starts_with("wal-")) {
+        let Ok(rd) = std::fs::read_dir(root.join("data").join(format!("shard-{sh}"))) else {
+            continue;
+        };
+        for e in rd
+            .flatten()
+            .filter(|e| e.file_name().to_string_lossy().starts_with("wal-"))
+        {
             let d = std::fs::read(e.path()).unwrap();
             fb += d.len() as u64;
             let mut off = 8usize;
@@ -281,19 +339,41 @@ fn c2_t10_four_shards() {
     let total = 4 * per_thread;
     let mut c0 = Client::connect_tcp(addr).unwrap();
     for lo in [1u128, 201] {
-        assert!(matches!(c0.call(&Request::PushBatch((lo..lo + 200).map(|i| preq(i, 3)).collect())), Ok(Response::PushBatch(_))));
+        assert!(matches!(
+            c0.call(&Request::PushBatch(
+                (lo..lo + 200).map(|i| preq(i, 3)).collect()
+            )),
+            Ok(Response::PushBatch(_))
+        ));
     }
 
     let stop = Arc::new(AtomicBool::new(false));
-    let (claims, nacks, exts, acks, errs) =
-        (Arc::new(AtomicU64::new(0)), Arc::new(AtomicU64::new(0)), Arc::new(AtomicU64::new(0)), Arc::new(AtomicU64::new(0)), Arc::new(AtomicU64::new(0)));
+    let (claims, nacks, exts, acks, errs) = (
+        Arc::new(AtomicU64::new(0)),
+        Arc::new(AtomicU64::new(0)),
+        Arc::new(AtomicU64::new(0)),
+        Arc::new(AtomicU64::new(0)),
+        Arc::new(AtomicU64::new(0)),
+    );
     let mut hs = vec![];
     for _ in 0..4 {
-        let (stop, claims, nacks, exts, acks, errs) = (stop.clone(), claims.clone(), nacks.clone(), exts.clone(), acks.clone(), errs.clone());
+        let (stop, claims, nacks, exts, acks, errs) = (
+            stop.clone(),
+            claims.clone(),
+            nacks.clone(),
+            exts.clone(),
+            acks.clone(),
+            errs.clone(),
+        );
         hs.push(std::thread::spawn(move || {
             let mut c: C = Client::connect_tcp(addr).unwrap();
             while !stop.load(Ordering::Relaxed) {
-                let jobs = match c.call(&Request::ClaimBatch { channel_id: 1, lease_ms: 400, max: 16, wait_ms: 0 }) {
+                let jobs = match c.call(&Request::ClaimBatch {
+                    channel_id: 1,
+                    lease_ms: 400,
+                    max: 16,
+                    wait_ms: 0,
+                }) {
                     Ok(Response::ClaimBatch(v)) => v,
                     _ => vec![],
                 };
@@ -305,13 +385,47 @@ fn c2_t10_four_shards() {
                     let r = rsv(&j);
                     let mut ok = true;
                     match j.job_id % 4 {
-                        0 => ok &= matches!(c.call(&Request::AckJob(r)), Ok(Response::Ack)) && { acks.fetch_add(1, Ordering::Relaxed); true },
-                        1 => ok &= matches!(c.call(&Request::NackJob { reservation: r, kind: NackKind::Retry { delay_ms: Some(0) } }), Ok(Response::Nack)) && { nacks.fetch_add(1, Ordering::Relaxed); true },
+                        0 => {
+                            ok &= matches!(c.call(&Request::AckJob(r)), Ok(Response::Ack)) && {
+                                acks.fetch_add(1, Ordering::Relaxed);
+                                true
+                            }
+                        }
+                        1 => {
+                            ok &= matches!(
+                                c.call(&Request::NackJob {
+                                    reservation: r,
+                                    kind: NackKind::Retry { delay_ms: Some(0) }
+                                }),
+                                Ok(Response::Nack)
+                            ) && {
+                                nacks.fetch_add(1, Ordering::Relaxed);
+                                true
+                            }
+                        }
                         2 => {
                             for _ in 0..2 {
-                                ok &= matches!(c.call(&Request::ExtendLease { reservation: r, lease_ms: 400 }), Ok(Response::ExtendLease { .. })) && { exts.fetch_add(1, Ordering::Relaxed); true };
+                                ok &= matches!(
+                                    c.call(&Request::ExtendLease {
+                                        reservation: r,
+                                        lease_ms: 400
+                                    }),
+                                    Ok(Response::ExtendLease { .. })
+                                ) && {
+                                    exts.fetch_add(1, Ordering::Relaxed);
+                                    true
+                                };
                             }
-                            ok &= matches!(c.call(&Request::NackJob { reservation: r, kind: NackKind::Retry { delay_ms: Some(0) } }), Ok(Response::Nack)) && { nacks.fetch_add(1, Ordering::Relaxed); true };
+                            ok &= matches!(
+                                c.call(&Request::NackJob {
+                                    reservation: r,
+                                    kind: NackKind::Retry { delay_ms: Some(0) }
+                                }),
+                                Ok(Response::Nack)
+                            ) && {
+                                nacks.fetch_add(1, Ordering::Relaxed);
+                                true
+                            };
                         }
                         _ => {} // left to expire
                     }
@@ -384,6 +498,9 @@ fn c2_t10_four_shards() {
     drop(c);
     srv.shutdown();
     let (n2, _) = walk(&env.root, 4);
-    println!("C2T10 T10-F   après redémarrage : Completed={comp2} Dead={dead2} ; octets WAL ajoutés={}", bytes_of(&n2) as i64 - b as i64);
+    println!(
+        "C2T10 T10-F   après redémarrage : Completed={comp2} Dead={dead2} ; octets WAL ajoutés={}",
+        bytes_of(&n2) as i64 - b as i64
+    );
     let _ = std::fs::remove_dir_all(&env.root);
 }

@@ -10,7 +10,10 @@ use std::net::TcpStream;
 use std::time::Instant;
 
 fn env_usize(k: &str, d: usize) -> usize {
-    std::env::var(k).ok().and_then(|v| v.parse().ok()).unwrap_or(d)
+    std::env::var(k)
+        .ok()
+        .and_then(|v| v.parse().ok())
+        .unwrap_or(d)
 }
 
 fn cfg(dir: &std::path::Path, mode: Durability, shards: usize) -> Config {
@@ -25,13 +28,26 @@ fn cfg(dir: &std::path::Path, mode: Durability, shards: usize) -> Config {
 }
 
 fn pr(i: usize) -> PushRequest {
-    PushRequest { job_id: 0, channel_id: 1, priority: 0, max_attempts: 3, delay_ms: 0, partition_key: vec![], payload: (i as u64).to_le_bytes().to_vec() }
+    PushRequest {
+        job_id: 0,
+        channel_id: 1,
+        priority: 0,
+        max_attempts: 3,
+        delay_ms: 0,
+        partition_key: vec![],
+        payload: (i as u64).to_le_bytes().to_vec(),
+    }
 }
 
 fn rss_kb() -> u64 {
     std::fs::read_to_string("/proc/self/status")
         .ok()
-        .and_then(|s| s.lines().find_map(|l| l.strip_prefix("VmRSS:").map(|r| r.trim().trim_end_matches("kB").trim().parse().unwrap_or(0))))
+        .and_then(|s| {
+            s.lines().find_map(|l| {
+                l.strip_prefix("VmRSS:")
+                    .map(|r| r.trim().trim_end_matches("kB").trim().parse().unwrap_or(0))
+            })
+        })
         .unwrap_or(0)
 }
 
@@ -45,10 +61,21 @@ fn pct(v: &mut [u64], p: f64) -> u64 {
 }
 
 fn report(phase: &str, jobs: usize, el: f64, mut lat: Vec<u64>) {
-    println!("AB {phase} jobs_per_s={:.0} p50_us={} p99_us={} calls={} elapsed_s={:.3}", jobs as f64 / el, pct(&mut lat, 0.5), pct(&mut lat, 0.99), lat.len(), el);
+    println!(
+        "AB {phase} jobs_per_s={:.0} p50_us={} p99_us={} calls={} elapsed_s={:.3}",
+        jobs as f64 / el,
+        pct(&mut lat, 0.5),
+        pct(&mut lat, 0.99),
+        lat.len(),
+        el
+    );
 }
 
-fn run_phase<T: Send + 'static>(clients: usize, addr: std::net::SocketAddr, f: impl Fn(usize, &mut Client<TcpStream>, &mut Vec<u64>) -> T + Send + Sync + 'static) -> (f64, Vec<u64>, Vec<T>) {
+fn run_phase<T: Send + 'static>(
+    clients: usize,
+    addr: std::net::SocketAddr,
+    f: impl Fn(usize, &mut Client<TcpStream>, &mut Vec<u64>) -> T + Send + Sync + 'static,
+) -> (f64, Vec<u64>, Vec<T>) {
     let f = std::sync::Arc::new(f);
     let barrier = std::sync::Arc::new(std::sync::Barrier::new(clients + 1));
     let hs: Vec<_> = (0..clients)
@@ -82,12 +109,19 @@ fn c21_ab() {
         "strict" => Durability::Strict,
         _ => Durability::Memory,
     };
-    let (shards, clients, jobs) = (env_usize("AB_SHARDS", 4), env_usize("AB_CLIENTS", 8), env_usize("AB_JOBS", 100_000));
+    let (shards, clients, jobs) = (
+        env_usize("AB_SHARDS", 4),
+        env_usize("AB_CLIENTS", 8),
+        env_usize("AB_JOBS", 100_000),
+    );
     let d = std::env::temp_dir().join(format!("c21ab-{}-{}", std::process::id(), now_ms()));
     std::fs::create_dir_all(&d).unwrap();
     let s = Server::start(cfg(&d, mode, shards)).unwrap();
     let addr = s.tcp_addr().unwrap();
-    println!("AB env mode={mode:?} shards={shards} clients={clients} jobs={jobs} os={}", std::env::consts::OS);
+    println!(
+        "AB env mode={mode:?} shards={shards} clients={clients} jobs={jobs} os={}",
+        std::env::consts::OS
+    );
     let per = jobs / clients;
 
     let (el, lat, _) = run_phase(clients, addr, move |_, c, lat| {
@@ -107,7 +141,9 @@ fn c21_ab() {
             let batch: Vec<_> = (0..100).map(|i| pr(b * 100 + i)).collect();
             let t = Instant::now();
             match c.call(&Request::PushBatch(batch)).unwrap() {
-                Response::PushBatch(rs) => assert!(rs.iter().all(|r| r.as_ref().is_ok_and(|o| !o.duplicate))),
+                Response::PushBatch(rs) => {
+                    assert!(rs.iter().all(|r| r.as_ref().is_ok_and(|o| !o.duplicate)))
+                }
                 r => panic!("{r:?}"),
             }
             lat.push(t.elapsed().as_micros() as u64);
@@ -120,13 +156,29 @@ fn c21_ab() {
         let mut got: Vec<Vec<Reservation>> = vec![];
         loop {
             let t = Instant::now();
-            match c.call(&Request::ClaimBatch { channel_id: 1, lease_ms: 600_000, max: 100, wait_ms: 0 }).unwrap() {
+            match c
+                .call(&Request::ClaimBatch {
+                    channel_id: 1,
+                    lease_ms: 600_000,
+                    max: 100,
+                    wait_ms: 0,
+                })
+                .unwrap()
+            {
                 Response::ClaimBatch(js) => {
                     lat.push(t.elapsed().as_micros() as u64);
                     if js.is_empty() {
                         break;
                     }
-                    got.push(js.iter().map(|j| Reservation { job_id: j.job_id, reservation_id: j.reservation_id, fencing_token: j.fencing_token }).collect());
+                    got.push(
+                        js.iter()
+                            .map(|j| Reservation {
+                                job_id: j.job_id,
+                                reservation_id: j.reservation_id,
+                                fencing_token: j.fencing_token,
+                            })
+                            .collect(),
+                    );
                 }
                 r => panic!("{r:?}"),
             }
@@ -173,7 +225,10 @@ fn c21_ab() {
             v.push(t.elapsed().as_micros() as u64);
             s.shutdown();
         }
-        println!("AB restart_start_us_all={v:?} median_us={}", pct(&mut v.clone(), 0.5));
+        println!(
+            "AB restart_start_us_all={v:?} median_us={}",
+            pct(&mut v.clone(), 0.5)
+        );
     }
     let _ = std::fs::remove_dir_all(&d);
 }

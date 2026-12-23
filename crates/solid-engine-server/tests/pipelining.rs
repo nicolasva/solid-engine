@@ -11,7 +11,11 @@ use std::time::Duration;
 const MODES: [Durability; 3] = [Durability::Memory, Durability::Balanced, Durability::Strict];
 
 fn start(mode: Durability, max_connections: usize) -> (Server, String) {
-    let dir = std::env::temp_dir().join(format!("solid-engine-pipe-{}-{}", std::process::id(), now_ms()));
+    let dir = std::env::temp_dir().join(format!(
+        "solid-engine-pipe-{}-{}",
+        std::process::id(),
+        now_ms()
+    ));
     let mut cfg = Config::default();
     cfg.server.tcp_addr = Some("127.0.0.1:0".into());
     cfg.limits.max_connections = max_connections;
@@ -54,7 +58,11 @@ fn responses_arrive_out_of_order_and_match_their_request_id() {
         let mut s = connect(&addr);
         // A pending claim on an empty queue responds after 400 ms, after all the writes.
         const SLOW: u64 = 1000;
-        let slow = Request::ClaimNextJob { channel_id: 9, lease_ms: 1000, wait_ms: 400 };
+        let slow = Request::ClaimNextJob {
+            channel_id: 9,
+            lease_ms: 1000,
+            wait_ms: 400,
+        };
         write_frame(&mut s, &slow.to_frame(SLOW)).unwrap();
         for i in 1..=255u64 {
             write_frame(&mut s, &push(i as u128, 1).to_frame(i)).unwrap();
@@ -72,7 +80,11 @@ fn responses_arrive_out_of_order_and_match_their_request_id() {
         let unique: HashSet<_> = order.iter().copied().collect();
         assert_eq!(unique.len(), 256, "{mode:?}: réponse perdue ou dupliquée");
         assert!(unique.contains(&SLOW) && (1..=255).all(|i| unique.contains(&i)));
-        assert_eq!(*order.last().unwrap(), SLOW, "{mode:?}: la réponse lente doit arriver en dernier");
+        assert_eq!(
+            *order.last().unwrap(),
+            SLOW,
+            "{mode:?}: la réponse lente doit arriver en dernier"
+        );
         assert_ne!(order[0], 1000, "{mode:?}");
         server.shutdown();
     }
@@ -86,7 +98,11 @@ fn abrupt_disconnects_with_256_in_flight_leak_nothing() {
         for round in 0..24u64 {
             let mut s = connect(&addr);
             for i in 0..256u64 {
-                write_frame(&mut s, &push(((round + 1) as u128) << 32 | i as u128, 1).to_frame(i)).unwrap();
+                write_frame(
+                    &mut s,
+                    &push(((round + 1) as u128) << 32 | i as u128, 1).to_frame(i),
+                )
+                .unwrap();
             }
             // Cut at different stages: right away, or after a few responses.
             for _ in 0..(round % 4) * 20 {
@@ -100,7 +116,10 @@ fn abrupt_disconnects_with_256_in_flight_leak_nothing() {
         let deadline = std::time::Instant::now() + Duration::from_secs(5);
         let mut held: Vec<TcpStream> = Vec::new();
         while held.len() < 4 {
-            assert!(std::time::Instant::now() < deadline, "{mode:?}: connexions non libérées");
+            assert!(
+                std::time::Instant::now() < deadline,
+                "{mode:?}: connexions non libérées"
+            );
             let mut s = connect(&addr);
             write_frame(&mut s, &Request::Ping.to_frame(1)).unwrap();
             match read_frame(&mut s, 1 << 20) {
@@ -112,7 +131,14 @@ fn abrupt_disconnects_with_256_in_flight_leak_nothing() {
         drop(held);
         std::thread::sleep(Duration::from_millis(100));
         let mut c = Client::connect_tcp(&addr).unwrap_or_else(|_| panic!("{mode:?}"));
-        let Response::Stats(st) = c.call(&Request::GetQueueStats { channel_id: Some(1) }).unwrap() else { panic!() };
+        let Response::Stats(st) = c
+            .call(&Request::GetQueueStats {
+                channel_id: Some(1),
+            })
+            .unwrap()
+        else {
+            panic!()
+        };
         assert!(st.ready <= 24 * 256, "{mode:?}: {st:?}");
         server.shutdown();
     }

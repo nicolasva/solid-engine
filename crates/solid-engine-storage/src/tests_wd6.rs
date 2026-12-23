@@ -2,9 +2,9 @@
 //! Oracle: `StorageError::ConfigIncompatible` vs `Corrupt`, directory bytes before/after a refusal (no write,
 //! no truncation, no incarnation), then successful recovery under a compatible configuration.
 use super::*;
-use solid_engine_core::*;
 use solid_engine_core::config::Config;
 use solid_engine_core::shard::Shard;
+use solid_engine_core::*;
 use solid_wal::record::HEADER_LEN as RECORD_HEADER_LEN;
 use solid_wal::segment::{list_numbered as list, MAGIC as SEGMENT_MAGIC};
 use std::collections::BTreeMap;
@@ -23,7 +23,11 @@ struct Dir(PathBuf);
 
 impl Dir {
     fn new(tag: &str) -> Self {
-        let p = std::env::temp_dir().join(format!("solid-engine-wd6-{tag}-{}-{}", std::process::id(), now_ms()));
+        let p = std::env::temp_dir().join(format!(
+            "solid-engine-wd6-{tag}-{}-{}",
+            std::process::id(),
+            now_ms()
+        ));
         let _ = fs::remove_dir_all(&p);
         fs::create_dir_all(&p).unwrap();
         Self(p)
@@ -35,7 +39,12 @@ impl Dir {
             .unwrap()
             .map(|e| e.unwrap())
             .filter(|e| e.file_name() != "LOCK")
-            .map(|e| (e.file_name().to_string_lossy().into_owned(), fs::read(e.path()).unwrap()))
+            .map(|e| {
+                (
+                    e.file_name().to_string_lossy().into_owned(),
+                    fs::read(e.path()).unwrap(),
+                )
+            })
             .collect()
     }
 }
@@ -65,7 +74,10 @@ fn expected_payload(id: u128, len: usize) -> Vec<u8> {
 /// Is the expected payload present, byte for byte, in the snapshot image of the recovered state?
 fn has_payload(shard: &Shard, id: u128, len: usize) -> bool {
     let want = expected_payload(id, len);
-    shard.encode_snapshot().windows(len).any(|w| w == want.as_slice())
+    shard
+        .encode_snapshot()
+        .windows(len)
+        .any(|w| w == want.as_slice())
 }
 
 fn persist(shard: &mut Shard, wal: &mut Wal) {
@@ -74,7 +86,11 @@ fn persist(shard: &mut Shard, wal: &mut Wal) {
 }
 
 fn rsv(c: &ClaimedJob) -> Reservation {
-    Reservation { job_id: c.job_id, reservation_id: c.reservation_id, fencing_token: c.fencing_token }
+    Reservation {
+        job_id: c.job_id,
+        reservation_id: c.reservation_id,
+        fencing_token: c.fencing_token,
+    }
 }
 
 fn is_incompat<T>(r: &std::result::Result<T, StorageError>) -> bool {
@@ -86,11 +102,26 @@ fn refuse_then_recover(d: &Dir, small: Arc<Config>, big: Arc<Config>, ids: &[(u1
     let auth = solid_engine_core::incarnation::DirAuthority::acquire(&d.0).unwrap();
     let before = d.image();
     for durable in [false, true] {
-        let r = if durable { recover_shard_durable(&auth, &d.0, 0, small.clone()) } else { recover_shard(&d.0, 0, small.clone()) };
-        assert!(is_incompat(&r), "durable={durable} : ConfigIncompatible attendu, obtenu {:?}", r.as_ref().err());
+        let r = if durable {
+            recover_shard_durable(&auth, &d.0, 0, small.clone())
+        } else {
+            recover_shard(&d.0, 0, small.clone())
+        };
+        assert!(
+            is_incompat(&r),
+            "durable={durable} : ConfigIncompatible attendu, obtenu {:?}",
+            r.as_ref().err()
+        );
         let msg = r.err().unwrap().to_string();
-        assert!(msg.contains("not corrupt") && msg.contains("limits.max_payload_bytes"), "{msg}");
-        assert_eq!(d.image(), before, "durable={durable} : le refus a modifié le répertoire");
+        assert!(
+            msg.contains("not corrupt") && msg.contains("limits.max_payload_bytes"),
+            "{msg}"
+        );
+        assert_eq!(
+            d.image(),
+            before,
+            "durable={durable} : le refus a modifié le répertoire"
+        );
     }
     let (mut shard, mut wal) = recover_shard(&d.0, 0, big).unwrap();
     shard.set_incarnation(1);
@@ -119,7 +150,8 @@ fn w2_snapshot_only_and_snapshot_plus_wal_suffix() {
         let big = cfg_with(64 * 1024);
         let (mut s, mut w) = recover_shard(&d.0, 0, big.clone()).unwrap();
         s.set_incarnation(1);
-        s.push(req(1, if suffix_big { 100 } else { BIG }, 0), now_ms()).unwrap();
+        s.push(req(1, if suffix_big { 100 } else { BIG }, 0), now_ms())
+            .unwrap();
         persist(&mut s, &mut w);
         w.snapshot(&s.encode_snapshot()).unwrap();
         if suffix_big {
@@ -127,7 +159,11 @@ fn w2_snapshot_only_and_snapshot_plus_wal_suffix() {
             persist(&mut s, &mut w);
         }
         drop((s, w));
-        let ids: Vec<(u128, usize)> = if suffix_big { vec![(1, 100), (2, BIG)] } else { vec![(1, BIG)] };
+        let ids: Vec<(u128, usize)> = if suffix_big {
+            vec![(1, 100), (2, BIG)]
+        } else {
+            vec![(1, BIG)]
+        };
         refuse_then_recover(&d, cfg_with(4 * 1024), big, &ids);
     }
 }
@@ -163,7 +199,10 @@ fn w3_terminal_big_jobs_do_not_block_compatible_recovery() {
         let (mut s, _w) = recover_shard(&d.0, 0, small).unwrap_or_else(|e| panic!("{how} : {e}"));
         s.set_incarnation(1);
         assert!(has_payload(&s, 2, 10), "{how}");
-        assert!(!has_payload(&s, 1, BIG), "{how} : un job terminal ne retient pas son payload");
+        assert!(
+            !has_payload(&s, 1, BIG),
+            "{how} : un job terminal ne retient pas son payload"
+        );
     }
 }
 
@@ -226,7 +265,15 @@ fn w6_real_corruption_stays_corrupt_and_huge_length_is_bounded() {
         }
         fs::write(&seg, &data).unwrap();
         let r = recover_shard(&d.0, 0, cfg_with(4 * 1024));
-        assert!(matches!(r, Err(StorageError::Corrupt(_))), "{mutation} : {:?}", r.err());
-        assert_eq!(fs::read(&seg).unwrap(), data, "{mutation} : segment modifié");
+        assert!(
+            matches!(r, Err(StorageError::Corrupt(_))),
+            "{mutation} : {:?}",
+            r.err()
+        );
+        assert_eq!(
+            fs::read(&seg).unwrap(),
+            data,
+            "{mutation} : segment modifié"
+        );
     }
 }

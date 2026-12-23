@@ -10,7 +10,11 @@ use std::process::{Child, Command, Stdio};
 use std::time::{Duration, Instant};
 
 fn temp_dir(tag: &str) -> PathBuf {
-    let p = std::env::temp_dir().join(format!("se-audit-{tag}-{}-{}", std::process::id(), now_ms()));
+    let p = std::env::temp_dir().join(format!(
+        "se-audit-{tag}-{}-{}",
+        std::process::id(),
+        now_ms()
+    ));
     let _ = std::fs::remove_dir_all(&p);
     std::fs::create_dir_all(&p).unwrap();
     p
@@ -126,9 +130,17 @@ fn audit(durability: &str, every: u64, single_flight: bool, run_ms: u64) -> Repo
         std::thread::spawn(move || {
             let mut done = Vec::new();
             loop {
-                match c.call(&Request::ClaimNextJob { channel_id: 1, lease_ms: 600_000, wait_ms: 0 }) {
+                match c.call(&Request::ClaimNextJob {
+                    channel_id: 1,
+                    lease_ms: 600_000,
+                    wait_ms: 0,
+                }) {
                     Ok(Response::Claim(Some(j))) => {
-                        let r = Reservation { job_id: j.job_id, reservation_id: j.reservation_id, fencing_token: j.fencing_token };
+                        let r = Reservation {
+                            job_id: j.job_id,
+                            reservation_id: j.reservation_id,
+                            fencing_token: j.fencing_token,
+                        };
                         match c.call(&Request::AckJob(r)) {
                             Ok(Response::Ack) => done.push(j.job_id),
                             _ => break,
@@ -157,7 +169,10 @@ fn audit(durability: &str, every: u64, single_flight: bool, run_ms: u64) -> Repo
         acked_push += ids.len();
         let mut first_lost: Option<usize> = None;
         for (pos, id) in ids.iter().enumerate() {
-            if !matches!(c.call(&Request::GetJob { job_id: *id }).unwrap(), Response::Job(_)) {
+            if !matches!(
+                c.call(&Request::GetJob { job_id: *id }).unwrap(),
+                Response::Job(_)
+            ) {
                 lost_push += 1;
                 lost_on_disk += usize::from(on_disk.contains(&(*id as u32)));
                 first_lost.get_or_insert(pos);
@@ -173,7 +188,14 @@ fn audit(durability: &str, every: u64, single_flight: bool, run_ms: u64) -> Repo
         let done = matches!(c.call(&Request::GetJob { job_id: *id }).unwrap(), Response::Job(v) if v.state == JobState::Completed);
         lost_ack += usize::from(!done);
     }
-    let Response::Stats(s) = c.call(&Request::GetQueueStats { channel_id: Some(1) }).unwrap() else { panic!() };
+    let Response::Stats(s) = c
+        .call(&Request::GetQueueStats {
+            channel_id: Some(1),
+        })
+        .unwrap()
+    else {
+        panic!()
+    };
     let recovered = (s.ready + s.claimed + s.completed) as usize;
     daemon.sigkill();
     let _ = std::fs::remove_dir_all(&dir);

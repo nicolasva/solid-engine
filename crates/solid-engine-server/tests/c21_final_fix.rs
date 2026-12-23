@@ -54,11 +54,20 @@ fn read_inc(d: &Path, s: usize) -> Option<u32> {
 }
 
 fn gen_valid(d: &Path, shards: usize) -> bool {
-    std::fs::read(gen_path(d)).is_ok_and(|b| solid_engine_storage::engine_gen::decode(shards as u32, &b).is_ok())
+    std::fs::read(gen_path(d))
+        .is_ok_and(|b| solid_engine_storage::engine_gen::decode(shards as u32, &b).is_ok())
 }
 
 fn pr(id: u128) -> PushRequest {
-    PushRequest { job_id: id, channel_id: 1, priority: 0, max_attempts: 5, delay_ms: 0, partition_key: vec![], payload: vec![1] }
+    PushRequest {
+        job_id: id,
+        channel_id: 1,
+        priority: 0,
+        max_attempts: 5,
+        delay_ms: 0,
+        partition_key: vec![],
+        payload: vec![1],
+    }
 }
 
 /// Initializes a directory (startup + 1 explicit push per shard + clean shutdown).
@@ -96,7 +105,10 @@ fn c21f_engine_gen_matrix() {
     // (1) first init then normal reopen
     let d = dir("m1");
     make(&d, 1);
-    assert!(gen_valid(&d, 1) && read_inc(&d, 0) == Some(1), "première init : ENGINE_GEN valide, INCARNATION=1");
+    assert!(
+        gen_valid(&d, 1) && read_inc(&d, 0) == Some(1),
+        "première init : ENGINE_GEN valide, INCARNATION=1"
+    );
     start(&d, 1).unwrap().shutdown();
     assert_eq!(read_inc(&d, 0), Some(2), "réouverture normale");
     assert!(gen_valid(&d, 1));
@@ -107,7 +119,10 @@ fn c21f_engine_gen_matrix() {
     std::env::set_var(MIGRATE, "1");
     refused(start(&d, 1), "m2.MIGRATE=1");
     std::env::remove_var(MIGRATE);
-    assert!(!inc_path(&d, 0).exists(), "aucune réinitialisation silencieuse");
+    assert!(
+        !inc_path(&d, 0).exists(),
+        "aucune réinitialisation silencieuse"
+    );
     assert!(gen_valid(&d, 1), "ENGINE_GEN conservé");
 
     // (3) ENGINE_GEN corrupted: refusal (even with MIGRATE=1), bytes preserved
@@ -136,16 +151,25 @@ fn c21f_engine_gen_matrix() {
     let after: Vec<_> = (0..3).map(|s| read_inc(&d, s).unwrap()).collect();
     out("m4", "inc(avant, après)", (&before, &after));
     assert!(gen_valid(&d, 3));
-    assert!(before.iter().zip(&after).all(|(b, a)| a > b), "incarnations jamais diminuées ni réinitialisées");
+    assert!(
+        before.iter().zip(&after).all(|(b, a)| a > b),
+        "incarnations jamais diminuées ni réinitialisées"
+    );
 
     // (5) partial multishard migration: ENGINE_GEN absent, one INCARNATION missing
     let d = dir("m5");
     make(&d, 3);
     std::fs::remove_file(gen_path(&d)).unwrap();
     std::fs::remove_file(inc_path(&d, 1)).unwrap();
-    let before: Vec<_> = [0usize, 2].iter().map(|s| read_inc(&d, *s).unwrap()).collect();
+    let before: Vec<_> = [0usize, 2]
+        .iter()
+        .map(|s| read_inc(&d, *s).unwrap())
+        .collect();
     refused(start(&d, 3), "m5.sans_env");
-    assert!(!gen_path(&d).exists() && !inc_path(&d, 1).exists(), "refus sans écriture");
+    assert!(
+        !gen_path(&d).exists() && !inc_path(&d, 1).exists(),
+        "refus sans écriture"
+    );
     std::env::set_var(MIGRATE, "1");
     let r = start(&d, 3);
     std::env::remove_var(MIGRATE);
@@ -157,11 +181,24 @@ fn c21f_engine_gen_matrix() {
             panic!("G3 : migration d'un shard historique sans INCARNATION acceptée via MIGRATE=1");
         }
         Err(e) => {
-            out("m5", "reprise", format!("refus {}", e.chars().take(100).collect::<String>()));
+            out(
+                "m5",
+                "reprise",
+                format!("refus {}", e.chars().take(100).collect::<String>()),
+            );
             assert!(!gen_path(&d).exists(), "pas d'ENGINE_GEN après un refus");
-            assert!(!inc_path(&d, 1).exists(), "INCARNATION du shard 1 non fabriqué");
-            let after: Vec<_> = [0usize, 2].iter().map(|s| read_inc(&d, *s).unwrap()).collect();
-            assert!(before.iter().zip(&after).all(|(b, a)| a >= b), "présents jamais diminués");
+            assert!(
+                !inc_path(&d, 1).exists(),
+                "INCARNATION du shard 1 non fabriqué"
+            );
+            let after: Vec<_> = [0usize, 2]
+                .iter()
+                .map(|s| read_inc(&d, *s).unwrap())
+                .collect();
+            assert!(
+                before.iter().zip(&after).all(|(b, a)| a >= b),
+                "présents jamais diminués"
+            );
         }
     }
 
@@ -187,10 +224,19 @@ fn c21f_engine_gen_matrix() {
     std::env::set_var(MIGRATE, "1");
     let r = start(&d, 1);
     std::env::remove_var(MIGRATE);
-    out("m7", "MIGRATE=1", r.as_ref().map(|_| "accepté").map_err(|e| e.chars().take(80).collect::<String>()));
+    out(
+        "m7",
+        "MIGRATE=1",
+        r.as_ref()
+            .map(|_| "accepté")
+            .map_err(|e| e.chars().take(80).collect::<String>()),
+    );
     if let Ok(s) = r {
         s.shutdown();
-        assert!(gen_valid(&d, 1) && read_inc(&d, 0).is_some(), "ENGINE_GEN publié avec la migration");
+        assert!(
+            gen_valid(&d, 1) && read_inc(&d, 0).is_some(),
+            "ENGINE_GEN publié avec la migration"
+        );
         // reusing the setting: no destructive effect
         std::env::set_var(MIGRATE, "1");
         std::fs::remove_file(inc_path(&d, 0)).unwrap();
@@ -210,7 +256,11 @@ fn c21f_engine_gen_sync_failure_closes_before_admission() {
         std::env::remove_var("SOLID_ENGINE_TEST_GEN_FAULT");
         let e = refused(r, &format!("sf.{point}"));
         assert!(e.contains("injected ENGINE_GEN fault"), "{e}");
-        out(&format!("sf.{point}"), "(gen_file, inc)", (gen_path(&d).exists(), read_inc(&d, 0)));
+        out(
+            &format!("sf.{point}"),
+            "(gen_file, inc)",
+            (gen_path(&d).exists(), read_inc(&d, 0)),
+        );
         // resume: without MIGRATE, valid INCARNATION + ENGINE_GEN absent => refusal; if the rename took place, valid ENGINE_GEN => open
         let r2 = start(&d, 1);
         match (point, r2) {
@@ -233,8 +283,13 @@ fn spawn(d: &Path, shards: usize, port: u16, envs: &[(&str, &str)]) -> std::proc
     let f = d.join("cfg.toml");
     std::fs::write(&f, toml).unwrap();
     let mut cmd = std::process::Command::new(env!("CARGO_BIN_EXE_solid-engine-server"));
-    cmd.args(["--config", f.to_str().unwrap()])
-        .stderr(std::fs::OpenOptions::new().create(true).append(true).open(d.join("stderr.log")).unwrap());
+    cmd.args(["--config", f.to_str().unwrap()]).stderr(
+        std::fs::OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(d.join("stderr.log"))
+            .unwrap(),
+    );
     for (k, v) in envs {
         cmd.env(k, v);
     }
@@ -242,7 +297,11 @@ fn spawn(d: &Path, shards: usize, port: u16, envs: &[(&str, &str)]) -> std::proc
 }
 
 fn free_port() -> u16 {
-    std::net::TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap().port()
+    std::net::TcpListener::bind("127.0.0.1:0")
+        .unwrap()
+        .local_addr()
+        .unwrap()
+        .port()
 }
 
 /// Waits for the process to exit; false if it is listening (the process is then killed).
@@ -273,19 +332,52 @@ fn c21f_engine_gen_crash_during_first_init() {
         let d = dir(&format!("cr-{point}"));
         std::fs::create_dir_all(data(&d)).unwrap();
         let port = free_port();
-        let ch = spawn(&d, 2, port, &[("SOLID_ENGINE_TEST_GEN_FAULT", &format!("{point}:crash"))]);
-        assert!(exits_without_listening(ch, port), "{point}: crash attendu avant toute écoute");
+        let ch = spawn(
+            &d,
+            2,
+            port,
+            &[("SOLID_ENGINE_TEST_GEN_FAULT", &format!("{point}:crash"))],
+        );
+        assert!(
+            exits_without_listening(ch, port),
+            "{point}: crash attendu avant toute écoute"
+        );
         let incs: Vec<_> = (0..2).map(|s| read_inc(&d, s)).collect();
-        out(&format!("cr.{point}"), "(INCARNATION, ENGINE_GEN_valide)", (&incs, gen_valid(&d, 2)));
-        assert!(incs.iter().all(|i| *i == Some(1)), "INCARNATION publiés avant ENGINE_GEN");
+        out(
+            &format!("cr.{point}"),
+            "(INCARNATION, ENGINE_GEN_valide)",
+            (&incs, gen_valid(&d, 2)),
+        );
+        assert!(
+            incs.iter().all(|i| *i == Some(1)),
+            "INCARNATION publiés avant ENGINE_GEN"
+        );
         // resume without setting
         let plain = start(&d, 2);
         let reopened = plain.is_ok();
-        out(&format!("cr.{point}"), "reprise_sans_MIGRATE", if reopened { "ouvert".into() } else { plain.as_ref().err().cloned().unwrap_or_default().chars().take(90).collect::<String>() });
+        out(
+            &format!("cr.{point}"),
+            "reprise_sans_MIGRATE",
+            if reopened {
+                "ouvert".into()
+            } else {
+                plain
+                    .as_ref()
+                    .err()
+                    .cloned()
+                    .unwrap_or_default()
+                    .chars()
+                    .take(90)
+                    .collect::<String>()
+            },
+        );
         if let Ok(s) = plain {
             s.shutdown();
             assert!(gen_valid(&d, 2));
-            assert!(matches!(point, "sync_dir" | "after_sync_dir"), "{point}: ouverture sans reprise manuelle uniquement si ENGINE_GEN est déjà publié");
+            assert!(
+                matches!(point, "sync_dir" | "after_sync_dir"),
+                "{point}: ouverture sans reprise manuelle uniquement si ENGINE_GEN est déjà publié"
+            );
         } else {
             assert!(matches!(point, "write" | "sync_file" | "rename"), "{point}");
             assert!(!gen_valid(&d, 2));
@@ -310,11 +402,22 @@ fn c21f_crash_during_incarnation_publication_multishard() {
         let d = dir(&format!("ci-{point}"));
         std::fs::create_dir_all(data(&d)).unwrap();
         let port = free_port();
-        let ch = spawn(&d, 3, port, &[("SOLID_ENGINE_TEST_INC_FAULT", &format!("{point}:crash"))]);
-        assert!(exits_without_listening(ch, port), "{point}: crash attendu avant toute écoute");
+        let ch = spawn(
+            &d,
+            3,
+            port,
+            &[("SOLID_ENGINE_TEST_INC_FAULT", &format!("{point}:crash"))],
+        );
+        assert!(
+            exits_without_listening(ch, port),
+            "{point}: crash attendu avant toute écoute"
+        );
         let present = (0..3).filter(|s| read_inc(&d, *s).is_some()).count();
         out(&format!("ci.{point}"), "INCARNATION_presents", present);
-        assert!(!gen_path(&d).exists(), "ENGINE_GEN jamais publié avant les INCARNATION");
+        assert!(
+            !gen_path(&d).exists(),
+            "ENGINE_GEN jamais publié avant les INCARNATION"
+        );
         let plain = start(&d, 3);
         match (present, plain) {
             (0, Ok(s)) => s.shutdown(),
@@ -338,29 +441,52 @@ fn c21f_crash_during_incarnation_publication_multishard() {
 #[test]
 fn c21f_recover_shard_is_not_operational_until_incarnation_set() {
     let d = dir("rs");
-    let (mut shard, mut wal) = solid_engine_storage::recover_shard(&d, 0, Arc::new(Config::default())).unwrap();
+    let (mut shard, mut wal) =
+        solid_engine_storage::recover_shard(&d, 0, Arc::new(Config::default())).unwrap();
     assert_eq!(shard.incarnation(), 0);
     // pure reconstruction and pushes allowed
     shard.push(pr(7), now_ms()).unwrap();
     let log_before = shard.take_log();
     wal.append(&log_before).unwrap();
-    let probe = Reservation { job_id: 7, reservation_id: 1, fencing_token: 1 };
+    let probe = Reservation {
+        job_id: 7,
+        reservation_id: 1,
+        fencing_token: 1,
+    };
     let refus = |e: EngineError| (e.code, e.message.to_string());
     let c = shard.claim(1, 60_000, now_ms()).map(|_| ()).unwrap_err();
-    assert_eq!(refus(c), (ErrorCode::Internal, "shard_not_operational".into()));
+    assert_eq!(
+        refus(c),
+        (ErrorCode::Internal, "shard_not_operational".into())
+    );
     assert!(shard.ack(probe, now_ms()).is_err());
     assert!(shard.nack(probe, NackKind::Fail, now_ms()).is_err());
     assert!(shard.extend_lease(probe, 1000, now_ms()).is_err());
-    assert!(shard.take_log().is_empty(), "aucun enregistrement WAL pour une opération refusée");
+    assert!(
+        shard.take_log().is_empty(),
+        "aucun enregistrement WAL pour une opération refusée"
+    );
     let stats = shard.stats(None, now_ms());
     out("rs", "claims_apres_refus", stats.claims);
     assert_eq!(stats.claims, 0);
     assert!(!d.join("INCARNATION").exists());
     // explicit transition: legitimate current reservation
     shard.set_incarnation(1);
-    let t = shard.claim(1, 60_000, now_ms()).unwrap().expect("claim après admission");
+    let t = shard
+        .claim(1, 60_000, now_ms())
+        .unwrap()
+        .expect("claim après admission");
     assert_eq!(t.fencing_token >> 32, 1);
-    shard.ack(Reservation { job_id: t.job_id, reservation_id: t.reservation_id, fencing_token: t.fencing_token }, now_ms()).unwrap();
+    shard
+        .ack(
+            Reservation {
+                job_id: t.job_id,
+                reservation_id: t.reservation_id,
+                fencing_token: t.fencing_token,
+            },
+            now_ms(),
+        )
+        .unwrap();
 }
 
 /// multishard generate_id via TCP (local or remote direct path depending on the mode): concurrent
@@ -374,7 +500,15 @@ fn c21f_auto_ids_multishard_tcp() {
         .map(|_| {
             std::thread::spawn(move || {
                 let mut c = Client::connect_tcp(addr).unwrap();
-                let mk = || PushRequest { job_id: 0, channel_id: 1, priority: 0, max_attempts: 3, delay_ms: 0, partition_key: vec![], payload: vec![1] };
+                let mk = || PushRequest {
+                    job_id: 0,
+                    channel_id: 1,
+                    priority: 0,
+                    max_attempts: 3,
+                    delay_ms: 0,
+                    partition_key: vec![],
+                    payload: vec![1],
+                };
                 let mut ids = Vec::new();
                 for _ in 0..500 {
                     match c.call(&Request::PushJob(mk())).unwrap() {
@@ -385,7 +519,10 @@ fn c21f_auto_ids_multishard_tcp() {
                         r => panic!("{r:?}"),
                     }
                 }
-                match c.call(&Request::PushBatch((0..100).map(|_| mk()).collect())).unwrap() {
+                match c
+                    .call(&Request::PushBatch((0..100).map(|_| mk()).collect()))
+                    .unwrap()
+                {
                     Response::PushBatch(rs) => {
                         for r in rs {
                             let o = r.unwrap();

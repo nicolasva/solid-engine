@@ -22,12 +22,18 @@ fn dir(tag: &str) -> std::path::PathBuf {
     std::env::temp_dir().join(format!("g3c-w5-{tag}-{}-{}", std::process::id(), now_ms()))
 }
 fn key_for(shard: usize, shards: usize) -> Vec<u8> {
-    (0u32..).map(|i| i.to_le_bytes().to_vec()).find(|k| shard_for(CH, k, shards) == shard).unwrap()
+    (0u32..)
+        .map(|i| i.to_le_bytes().to_vec())
+        .find(|k| shard_for(CH, k, shards) == shard)
+        .unwrap()
 }
 fn wait_blocked() {
     let end = Instant::now() + Duration::from_secs(5);
     while SYNC_BLOCKED.load(SeqCst) & 1 == 0 {
-        assert!(Instant::now() < end, "writer non bloqué au fsync (activation non démontrée : anomalie de témoin)");
+        assert!(
+            Instant::now() < end,
+            "writer non bloqué au fsync (activation non démontrée : anomalie de témoin)"
+        );
         std::thread::sleep(Duration::from_millis(1));
     }
 }
@@ -47,14 +53,33 @@ fn wal_files(dir: &std::path::Path) -> Vec<std::path::PathBuf> {
     out
 }
 fn wal_has_claim(d: &std::path::Path, j: &ClaimedJob) -> usize {
-    let payload = solid_engine_core::record::Record::Claim { job_id: j.job_id, reservation_id: j.reservation_id, fencing_token: j.fencing_token, lease_deadline: j.lease_deadline }.encode_payload();
-    wal_files(d).iter().filter(|f| std::fs::read(f).is_ok_and(|b| b.windows(payload.len()).any(|w| w == payload.as_slice()))).count()
+    let payload = solid_engine_core::record::Record::Claim {
+        job_id: j.job_id,
+        reservation_id: j.reservation_id,
+        fencing_token: j.fencing_token,
+        lease_deadline: j.lease_deadline,
+    }
+    .encode_payload();
+    wal_files(d)
+        .iter()
+        .filter(|f| {
+            std::fs::read(f)
+                .is_ok_and(|b| b.windows(payload.len()).any(|w| w == payload.as_slice()))
+        })
+        .count()
 }
 fn ev(kind: u8, id: u128, t0: u64, st: u8) -> Vec<h::Event> {
-    h::events().into_iter().filter(|e| e.kind == kind && e.id == id && e.seq > t0 && e.stage == st).collect()
+    h::events()
+        .into_iter()
+        .filter(|e| e.kind == kind && e.id == id && e.seq > t0 && e.stage == st)
+        .collect()
 }
 fn rsv(j: &ClaimedJob) -> Reservation {
-    Reservation { job_id: j.job_id, reservation_id: j.reservation_id, fencing_token: j.fencing_token }
+    Reservation {
+        job_id: j.job_id,
+        reservation_id: j.reservation_id,
+        fencing_token: j.fencing_token,
+    }
 }
 fn is_err(r: &Response) -> bool {
     matches!(r, Response::Error(_))
@@ -63,7 +88,11 @@ fn unknown(r: &Response) -> bool {
     matches!(r, Response::Error(e) if e.message.contains("outcome unknown"))
 }
 fn claim() -> Request {
-    Request::ClaimNextJob { channel_id: CH, lease_ms: 60_000, wait_ms: 0 }
+    Request::ClaimNextJob {
+        channel_id: CH,
+        lease_ms: 60_000,
+        wait_ms: 0,
+    }
 }
 fn stop(server: solid_engine_server::Server) -> bool {
     let (tx, rx) = std::sync::mpsc::channel();
@@ -99,7 +128,11 @@ fn scenario(mode: Durability, death: Death, pipelined: u64) -> Vec<String> {
     let k1 = key_for(1, 2);
     let total = 1 + pipelined;
     for i in 0..total {
-        assert!(matches!(cn.call(100 + i, &Request::PushJob(c::pr(7001 + i as u128, CH, &k0))).0, Response::Push(_)));
+        assert!(matches!(
+            cn.call(100 + i, &Request::PushJob(c::pr(7001 + i as u128, CH, &k0)))
+                .0,
+            Response::Push(_)
+        ));
     }
     std::thread::sleep(Duration::from_millis(100));
     match death {
@@ -111,13 +144,18 @@ fn scenario(mode: Durability, death: Death, pipelined: u64) -> Vec<String> {
     wait_blocked();
     // AD4: no response before the fsync of shard 0 is released.
     if cn.recv(SILENCE).is_some() {
-        violations.push(format!("{tag}: réponse reçue avant la libération du fsync (AD4)"));
+        violations.push(format!(
+            "{tag}: réponse reçue avant la libération du fsync (AD4)"
+        ));
     }
     for i in 0..pipelined {
         cn.send(3 + i, &claim());
     }
     std::thread::sleep(Duration::from_millis(150));
-    let lane_pub = h::events().iter().filter(|e| e.kind == c::K_CLAIM && e.stage == c::STAGE_PUB_LANE).count();
+    let lane_pub = h::events()
+        .iter()
+        .filter(|e| e.kind == c::K_CLAIM && e.stage == c::STAGE_PUB_LANE)
+        .count();
     let t_rel = h::tick();
     HOLD_SYNC.store(0, SeqCst);
 
@@ -144,10 +182,15 @@ fn scenario(mode: Durability, death: Death, pipelined: u64) -> Vec<String> {
         Death::SyncBefore => levelc::fired(0, Op::Sync),
     };
     if !fired {
-        violations.push(format!("{tag}: contrôle positif en échec : la faute n'a pas été consommée (writer non mort)"));
+        violations.push(format!(
+            "{tag}: contrôle positif en échec : la faute n'a pas été consommée (writer non mort)"
+        ));
     }
     if first.len() != total as usize {
-        violations.push(format!("{tag}: {} réponse(s) sur {total} (silence)", first.len()));
+        violations.push(format!(
+            "{tag}: {} réponse(s) sur {total} (silence)",
+            first.len()
+        ));
     }
     let mut known: Vec<ClaimedJob> = Vec::new();
     let mut summary = Vec::new();
@@ -155,10 +198,16 @@ fn scenario(mode: Durability, death: Death, pipelined: u64) -> Vec<String> {
         match first.get(&rid) {
             Some((Response::Claim(Some(j)), t)) => {
                 known.push(j.clone());
-                summary.push(format!("rid{rid}=Known(job={},fencing={})@{t}", j.job_id, j.fencing_token));
+                summary.push(format!(
+                    "rid{rid}=Known(job={},fencing={})@{t}",
+                    j.job_id, j.fencing_token
+                ));
                 // The step events of a Claim are indexed by (kind, channel): only the victim rid2 is unambiguous.
                 if rid == 2 {
-                    let (auth, app) = (ev(c::K_CLAIM, CH as u128, t_victim, c::STAGE_AUTH), ev(c::K_CLAIM, CH as u128, t_victim, c::STAGE_APPLY));
+                    let (auth, app) = (
+                        ev(c::K_CLAIM, CH as u128, t_victim, c::STAGE_AUTH),
+                        ev(c::K_CLAIM, CH as u128, t_victim, c::STAGE_APPLY),
+                    );
                     if let (Some(a), Some(p)) = (auth.first(), app.first()) {
                         if !(p.seq < a.seq && a.seq < *t) {
                             violations.push(format!("{tag}: rid{rid} ordre application < autorisation < réception violé"));
@@ -172,7 +221,10 @@ fn scenario(mode: Durability, death: Death, pipelined: u64) -> Vec<String> {
                 }
             }
             Some((r, t)) if unknown(r) => summary.push(format!("rid{rid}=Unknown@{t}")),
-            Some((r, t)) => summary.push(format!("rid{rid}=Autre({:?})@{t}", format!("{r:?}").chars().take(60).collect::<String>())),
+            Some((r, t)) => summary.push(format!(
+                "rid{rid}=Autre({:?})@{t}",
+                format!("{r:?}").chars().take(60).collect::<String>()
+            )),
             None => summary.push(format!("rid{rid}=Silence")),
         }
     }
@@ -180,12 +232,20 @@ fn scenario(mode: Durability, death: Death, pipelined: u64) -> Vec<String> {
     match death {
         Death::AfterSyncOk => {
             if !matches!(first.get(&2), Some((Response::Claim(Some(_)), _))) {
-                violations.push(format!("{tag}: la requête de la preuve durable (rid2) n'est pas Known : {:?}", first.get(&2).map(|x| format!("{:?}", x.0).chars().take(80).collect::<String>())));
+                violations.push(format!(
+                    "{tag}: la requête de la preuve durable (rid2) n'est pas Known : {:?}",
+                    first
+                        .get(&2)
+                        .map(|x| format!("{:?}", x.0).chars().take(80).collect::<String>())
+                ));
             }
         }
         Death::SyncBefore => {
             if !known.is_empty() {
-                violations.push(format!("{tag}: faux succès : {} réservation(s) rendue(s) sans preuve durable", known.len()));
+                violations.push(format!(
+                    "{tag}: faux succès : {} réservation(s) rendue(s) sans preuve durable",
+                    known.len()
+                ));
             }
             if !first.values().all(|(r, _)| unknown(r) || is_err(r)) {
                 violations.push(format!("{tag}: réponse non erreur sans preuve durable"));
@@ -202,7 +262,9 @@ fn scenario(mode: Durability, death: Death, pipelined: u64) -> Vec<String> {
     // Admissions refused after the death on shard 0; shard 1 healthy (isolation).
     let (late0, _, _) = cn.call(900, &Request::PushJob(c::pr(9000, CH, &k0)));
     if !is_err(&late0) {
-        violations.push(format!("{tag}: admission acceptée sur le shard 0 après la mort du writer : {late0:?}"));
+        violations.push(format!(
+            "{tag}: admission acceptée sur le shard 0 après la mort du writer : {late0:?}"
+        ));
     }
     let (ok1, _, _) = cn.call(901, &Request::PushJob(c::pr(9001, CH, &k1)));
     if !matches!(ok1, Response::Push(_)) {
@@ -219,28 +281,49 @@ fn scenario(mode: Durability, death: Death, pipelined: u64) -> Vec<String> {
         known.iter().filter(|j| wal_has_claim(&d, j) == 1).count()
     );
     if c::spsc_on() && lane_pub == 0 {
-        violations.push(format!("{tag}: aucune publication par lane observée (SPSC non emprunté : anomalie de témoin)"));
+        violations.push(format!(
+            "{tag}: aucune publication par lane observée (SPSC non emprunté : anomalie de témoin)"
+        ));
     }
 
     // AD5: after restart, old reservations mutate nothing; state re-read.
     let server = c::start(2, mode, Some(&d));
     let mut cn = c::Conn::new(&server);
     for j in &known {
-        let view = |cn: &mut c::Conn, rid| match cn.call(rid, &Request::GetJob { job_id: j.job_id }).0 {
-            Response::Job(v) => (v.state, v.attempts),
-            other => panic!("{other:?}"),
-        };
+        let view =
+            |cn: &mut c::Conn, rid| match cn.call(rid, &Request::GetJob { job_id: j.job_id }).0 {
+                Response::Job(v) => (v.state, v.attempts),
+                other => panic!("{other:?}"),
+            };
         let before = view(&mut cn, 1000);
         if before.1 < 1 {
-            violations.push(format!("{tag}: Known job={} non journalisé après redémarrage ({before:?})", j.job_id));
+            violations.push(format!(
+                "{tag}: Known job={} non journalisé après redémarrage ({before:?})",
+                j.job_id
+            ));
         }
-        for (rid, r) in [(1001, Request::AckJob(rsv(j))), (1002, Request::NackJob { reservation: rsv(j), kind: NackKind::Retry { delay_ms: None } })] {
+        for (rid, r) in [
+            (1001, Request::AckJob(rsv(j))),
+            (
+                1002,
+                Request::NackJob {
+                    reservation: rsv(j),
+                    kind: NackKind::Retry { delay_ms: None },
+                },
+            ),
+        ] {
             if !is_err(&cn.call(rid, &r).0) {
-                violations.push(format!("{tag}: ancienne réservation du job {} acceptée après redémarrage (AD5)", j.job_id));
+                violations.push(format!(
+                    "{tag}: ancienne réservation du job {} acceptée après redémarrage (AD5)",
+                    j.job_id
+                ));
             }
         }
         if view(&mut cn, 1003) != before {
-            violations.push(format!("{tag}: l'ancienne réservation du job {} a muté l'état (AD5)", j.job_id));
+            violations.push(format!(
+                "{tag}: l'ancienne réservation du job {} a muté l'état (AD5)",
+                j.job_id
+            ));
         }
     }
     // Restitution: no job remains locked by an unknown reservation; every non-Known job is claimable again.
@@ -248,8 +331,14 @@ fn scenario(mode: Durability, death: Death, pipelined: u64) -> Vec<String> {
     for _ in 0..total {
         if let Response::Claim(Some(j2)) = cn.call(1100 + reclaimable, &claim()).0 {
             reclaimable += 1;
-            if known.iter().any(|k| k.job_id == j2.job_id && j2.fencing_token <= k.fencing_token) {
-                violations.push(format!("{tag}: fencing non croissant pour le job {}", j2.job_id));
+            if known
+                .iter()
+                .any(|k| k.job_id == j2.job_id && j2.fencing_token <= k.fencing_token)
+            {
+                violations.push(format!(
+                    "{tag}: fencing non croissant pour le job {}",
+                    j2.job_id
+                ));
             }
         } else {
             break;
@@ -267,7 +356,12 @@ fn g3c_w5_writer_death_and_late_response() {
     let _g = c::serial();
     let mut all = Vec::new();
     for mode in [Durability::Strict, Durability::Balanced] {
-        for (death, pipelined) in [(Death::AfterSyncOk, 0), (Death::AfterSyncOk, 5), (Death::SyncBefore, 0), (Death::SyncBefore, 5)] {
+        for (death, pipelined) in [
+            (Death::AfterSyncOk, 0),
+            (Death::AfterSyncOk, 5),
+            (Death::SyncBefore, 0),
+            (Death::SyncBefore, 5),
+        ] {
             all.extend(scenario(mode, death, pipelined));
         }
     }

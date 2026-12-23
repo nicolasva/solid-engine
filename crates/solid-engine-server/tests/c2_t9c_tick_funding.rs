@@ -24,15 +24,30 @@ fn shard(id: usize) -> Shard {
 }
 
 fn preq(id: u128, max_attempts: u32) -> PushRequest {
-    PushRequest { job_id: id, channel_id: 1, priority: 0, max_attempts, delay_ms: 0, partition_key: vec![], payload: vec![7; 32] }
+    PushRequest {
+        job_id: id,
+        channel_id: 1,
+        priority: 0,
+        max_attempts,
+        delay_ms: 0,
+        partition_key: vec![],
+        payload: vec![7; 32],
+    }
 }
 
 fn rsv(j: &ClaimedJob) -> Reservation {
-    Reservation { job_id: j.job_id, reservation_id: j.reservation_id, fencing_token: j.fencing_token }
+    Reservation {
+        job_id: j.job_id,
+        reservation_id: j.reservation_id,
+        fencing_token: j.fencing_token,
+    }
 }
 
 fn drain(s: &mut Shard) -> Vec<(u8, u128, u64)> {
-    s.take_log().iter().map(|r: &Record| (r.record_type(), r.job_id(), r.wire_len())).collect()
+    s.take_log()
+        .iter()
+        .map(|r: &Record| (r.record_type(), r.job_id(), r.wire_len()))
+        .collect()
 }
 
 /// D7 accounting fed by the records actually observed.
@@ -92,7 +107,12 @@ impl Led {
 }
 
 /// Prepares shards with claimed jobs; free capacity is then zero (L = used).
-fn setup(shards: usize, per: u128, maxes: &dyn Fn(usize, u128) -> u32, lease: u32) -> (Vec<Shard>, Led, Vec<(usize, ClaimedJob)>) {
+fn setup(
+    shards: usize,
+    per: u128,
+    maxes: &dyn Fn(usize, u128) -> u32,
+    lease: u32,
+) -> (Vec<Shard>, Led, Vec<(usize, ClaimedJob)>) {
     let mut ss: Vec<Shard> = (0..shards).map(shard).collect();
     let mut led = Led::default();
     let mut claimed = vec![];
@@ -147,7 +167,13 @@ fn c2_t9c1_retry_at_zero_free() {
     let jobs: std::collections::HashSet<_> = recs.iter().map(|r| r.1).collect();
     println!("C2T9c1 libre=0 (U=L={}, O={o0}) : tick -> {} records [{}], jobs distincts={}, octets={} ; après : P+O={} (≤ L), O={}, violations={}, non financés={}, doubles={}", led.l, recs.len(), summary(&recs), jobs.len(), recs.iter().map(|r| r.2).sum::<u64>(), led.used(), led.o, led.violations, led.unfunded, led.double);
     assert!(recs.len() == 10 && recs.iter().all(|r| r.0 == RETRY && r.2 == 52) && jobs.len() == 10);
-    assert!(led.violations == 0 && led.unfunded == 0 && led.double == 0 && led.used() == u0 && led.o == 0);
+    assert!(
+        led.violations == 0
+            && led.unfunded == 0
+            && led.double == 0
+            && led.used() == u0
+            && led.o == 0
+    );
 }
 
 #[test]
@@ -185,9 +211,14 @@ fn c2_t9c3_four_shards_mixed() {
     for (si, s) in ss.iter_mut().enumerate() {
         let recs = replay(si, s, &mut led);
         // shard 3's push writes a Push (63+32=95), to be funded by admission, not by a credit
-        let (own, extra): (Vec<&Rec>, Vec<&Rec>) = recs.iter().partition(|r| r.0 == RETRY || r.0 == DEAD);
+        let (own, extra): (Vec<&Rec>, Vec<&Rec>) =
+            recs.iter().partition(|r| r.0 == RETRY || r.0 == DEAD);
         total += own.len();
-        println!("C2T9c3 shard {si} : {} transitions autonomes, autres records={}", own.len(), extra.len());
+        println!(
+            "C2T9c3 shard {si} : {} transitions autonomes, autres records={}",
+            own.len(),
+            extra.len()
+        );
         if si == 3 {
             // removes the Push from the model: written outside the credit
             led.double -= extra.len() as u64;
@@ -195,7 +226,14 @@ fn c2_t9c3_four_shards_mixed() {
         }
     }
     println!("C2T9c3 4 shards, {n} leases : {total} transitions (1 par lease), crédits consommés={}, doubles={}, non financés={}, violations={}, U {} -> {} (L={})", led.consumed, led.double, led.unfunded, led.violations, u0, led.used(), led.l);
-    assert!(total as u64 == n && led.consumed == n && led.double == 0 && led.unfunded == 0 && led.violations == 0 && led.o == 0);
+    assert!(
+        total as u64 == n
+            && led.consumed == n
+            && led.double == 0
+            && led.unfunded == 0
+            && led.violations == 0
+            && led.o == 0
+    );
 }
 
 #[test]
@@ -226,12 +264,21 @@ fn c2_t9c4_second_tick_idempotent_and_late_client_ops() {
 fn c2_t9c5_client_terminal_ops_vs_credit() {
     // Observation for the Nack question: records produced by client operations on an active lease.
     let mut out = vec![];
-    for (name, max) in [("nack Retry", 5), ("nack Fail", 5), ("nack Retry, dernière tentative", 1), ("ack", 5), ("extend", 5), ("cancel Claimed", 5)] {
+    for (name, max) in [
+        ("nack Retry", 5),
+        ("nack Fail", 5),
+        ("nack Retry, dernière tentative", 1),
+        ("ack", 5),
+        ("extend", 5),
+        ("cancel Claimed", 5),
+    ] {
         let (mut ss, mut led, claimed) = setup(1, 1, &|_, _| max, 300);
         let c = rsv(&claimed[0].1);
         let u0 = led.used();
         match name {
-            "nack Retry" | "nack Retry, dernière tentative" => ss[0].nack(c, NackKind::Retry { delay_ms: None }, 10).unwrap(),
+            "nack Retry" | "nack Retry, dernière tentative" => ss[0]
+                .nack(c, NackKind::Retry { delay_ms: None }, 10)
+                .unwrap(),
             "nack Fail" => ss[0].nack(c, NackKind::Fail, 10).unwrap(),
             "ack" => ss[0].ack(c, 10).unwrap(),
             "extend" => {
@@ -249,13 +296,31 @@ fn c2_t9c5_client_terminal_ops_vs_credit() {
             // an extend writes 44 bytes without consuming the credit: new debit (D7), the 52 credit remains
             let recs = drain(&mut ss[0]);
             led.write(recs.iter().map(|r| r.2).sum());
-            out.push(format!("extend: {} rec, {} o = débit neuf, crédit conservé O={}", recs.len(), recs.iter().map(|r| r.2).sum::<u64>(), led.o));
+            out.push(format!(
+                "extend: {} rec, {} o = débit neuf, crédit conservé O={}",
+                recs.len(),
+                recs.iter().map(|r| r.2).sum::<u64>(),
+                led.o
+            ));
             assert!(recs.len() == 1 && recs[0].0 == 3 && recs[0].2 == 44 && led.o == 52);
             continue;
         }
         let recs = replay(0, &mut ss[0], &mut led);
-        out.push(format!("{name}: {} rec [{}], {} o, U {u0}->{}, violations={}, non financé={}", recs.len(), summary(&recs), recs.iter().map(|r| r.2).sum::<u64>(), led.used(), led.violations, led.unfunded + led.double));
-        assert!(recs.len() == 1 && recs[0].2 <= 52 && led.violations == 0 && led.unfunded + led.double == 0);
+        out.push(format!(
+            "{name}: {} rec [{}], {} o, U {u0}->{}, violations={}, non financé={}",
+            recs.len(),
+            summary(&recs),
+            recs.iter().map(|r| r.2).sum::<u64>(),
+            led.used(),
+            led.violations,
+            led.unfunded + led.double
+        ));
+        assert!(
+            recs.len() == 1
+                && recs[0].2 <= 52
+                && led.violations == 0
+                && led.unfunded + led.double == 0
+        );
     }
     for o in out {
         println!("C2T9c5 {o}");
@@ -266,7 +331,15 @@ fn c2_t9c5_client_terminal_ops_vs_credit() {
 fn c2_t9c6_scheduled_retry_activation_is_free() {
     // Retry with backoff: the Retry (52) is written at nack; activation of the scheduled job must write nothing.
     let (mut ss, mut led, claimed) = setup(1, 1, &|_, _| 5, 300);
-    ss[0].nack(rsv(&claimed[0].1), NackKind::Retry { delay_ms: Some(10_000) }, 10).unwrap();
+    ss[0]
+        .nack(
+            rsv(&claimed[0].1),
+            NackKind::Retry {
+                delay_ms: Some(10_000),
+            },
+            10,
+        )
+        .unwrap();
     let a = replay(0, &mut ss[0], &mut led);
     ss[0].tick(20_000);
     let b = replay(0, &mut ss[0], &mut led);

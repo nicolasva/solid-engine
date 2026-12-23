@@ -9,7 +9,10 @@ pub mod client;
 mod codec;
 mod message;
 
-pub use codec::{append_frame, read_frame, write_frame, write_pending_and_frame, Frame, ProtocolError, HEADER_LEN, MAGIC, VERSION};
+pub use codec::{
+    append_frame, read_frame, write_frame, write_pending_and_frame, Frame, ProtocolError,
+    HEADER_LEN, MAGIC, VERSION,
+};
 pub use message::{cap, Capabilities, CapabilityEntry, DispatchBody, Request, Response};
 
 pub mod msg {

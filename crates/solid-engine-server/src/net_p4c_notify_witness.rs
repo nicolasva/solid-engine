@@ -30,16 +30,26 @@ fn out_of(q: &Arc<OutQueue>) -> Out {
 fn until(f: impl Fn() -> bool) {
     let t = std::time::Instant::now();
     while !f() {
-        assert!(t.elapsed() < std::time::Duration::from_secs(5), "condition non atteinte");
+        assert!(
+            t.elapsed() < std::time::Duration::from_secs(5),
+            "condition non atteinte"
+        );
         std::thread::sleep(std::time::Duration::from_millis(1));
     }
 }
 
 /// Saturated budget: 3 reservations of NEED (free = LIMIT - 3 NEED < NEED), requester blocked.
-fn saturated() -> (Arc<OutQueue>, Out, Vec<Resv>, std::thread::JoinHandle<Option<Resv>>) {
+fn saturated() -> (
+    Arc<OutQueue>,
+    Out,
+    Vec<Resv>,
+    std::thread::JoinHandle<Option<Resv>>,
+) {
     let q = queue();
     let out = out_of(&q);
-    let held: Vec<Resv> = (0..3).map(|_| out.wait_reserve(NEED).expect("réservation")).collect();
+    let held: Vec<Resv> = (0..3)
+        .map(|_| out.wait_reserve(NEED).expect("réservation"))
+        .collect();
     assert!(q.bytes.load(SeqCst) + NEED > LIMIT);
     let (o2, q2) = (out.clone(), q.clone());
     let h = std::thread::spawn(move || {
@@ -61,7 +71,11 @@ fn restitution_suffisante_reveille_sans_timeout() {
     const { assert!(3 * NEED + OUT_SLACK < LIMIT) };
     drop(held.remove(0));
     let r = h.join().unwrap().expect("admis");
-    assert_eq!(q.stats.timeouts.load(SeqCst), 0, "le demandeur a attendu l'expiration du timeout");
+    assert_eq!(
+        q.stats.timeouts.load(SeqCst),
+        0,
+        "le demandeur a attendu l'expiration du timeout"
+    );
     assert_eq!(q.stats.notified.load(SeqCst), 1);
     assert!(q.bytes.load(SeqCst) <= LIMIT, "dépassement du budget");
     assert_eq!(q.need.load(SeqCst), 0, "besoin non effacé");
@@ -74,9 +88,16 @@ fn restitution_suffisante_reveille_sans_timeout() {
 fn fermeture_pendant_l_attente() {
     let (q, _out, held, h) = saturated();
     q.close();
-    assert!(h.join().unwrap().is_none(), "aucune progression après fermeture");
+    assert!(
+        h.join().unwrap().is_none(),
+        "aucune progression après fermeture"
+    );
     assert_eq!(q.need.load(SeqCst), 0);
-    assert_eq!(q.bytes.load(SeqCst), 3 * NEED, "le demandeur fermé n'a rien réservé");
+    assert_eq!(
+        q.bytes.load(SeqCst),
+        3 * NEED,
+        "le demandeur fermé n'a rien réservé"
+    );
     drop(held);
     assert_eq!(q.bytes.load(SeqCst), 0);
 }
@@ -93,7 +114,11 @@ fn restitution_par_done_reveille_aussi() {
     assert!(q.bytes.load(SeqCst) <= LIMIT);
     drop(r);
     drop(held);
-    assert_eq!(q.bytes.load(SeqCst), 0, "octets transférés restitués une seule fois par done");
+    assert_eq!(
+        q.bytes.load(SeqCst),
+        0,
+        "octets transférés restitués une seule fois par done"
+    );
 }
 
 #[test]
@@ -222,15 +247,42 @@ mod slow_client {
         let mut cfg = Config::default();
         cfg.engine.shards = 1;
         let engine = Engine::start(cfg).unwrap();
-        let claim = Request::ClaimNextJob { channel_id: 1, lease_ms: 60_000, wait_ms: 0 };
+        let claim = Request::ClaimNextJob {
+            channel_id: 1,
+            lease_ms: 60_000,
+            wait_ms: 0,
+        };
         let need = claim_reserve(engine.config(), &claim);
         let limit = out_bytes_limit();
         assert!(need > 0 && need < limit);
         p4c2_observe::reset();
         let (tx, rx) = channel();
-        let (go, failf, accepted) = (Arc::new(AtomicBool::new(false)), Arc::new(AtomicBool::new(fail)), Arc::new(AtomicUsize::new(0)));
-        let (e, w) = (engine.clone(), SlowWriter { go: go.clone(), fail: failf, accepted: accepted.clone() });
-        let h = std::thread::spawn(move || serve_connection(e, ChanReader { rx, buf: Vec::new(), pos: 0 }, w, None, None));
+        let (go, failf, accepted) = (
+            Arc::new(AtomicBool::new(false)),
+            Arc::new(AtomicBool::new(fail)),
+            Arc::new(AtomicUsize::new(0)),
+        );
+        let (e, w) = (
+            engine.clone(),
+            SlowWriter {
+                go: go.clone(),
+                fail: failf,
+                accepted: accepted.clone(),
+            },
+        );
+        let h = std::thread::spawn(move || {
+            serve_connection(
+                e,
+                ChanReader {
+                    rx,
+                    buf: Vec::new(),
+                    pos: 0,
+                },
+                w,
+                None,
+                None,
+            )
+        });
         let t = std::time::Instant::now();
         let q = loop {
             if let Some(q) = p4c2_observe::last() {
@@ -241,13 +293,34 @@ mod slow_client {
         };
         // Foreign occupation: free = need exactly, so any extra queued response prevents the Claim's admission.
         assert!(q.try_reserve(limit - need));
-        let held = Resv { q: q.clone(), n: limit - need };
-        let push = Request::PushJob(PushRequest { job_id: 1, channel_id: 1, priority: 0, max_attempts: 0, delay_ms: 0, partition_key: vec![], payload: vec![1] });
+        let held = Resv {
+            q: q.clone(),
+            n: limit - need,
+        };
+        let push = Request::PushJob(PushRequest {
+            job_id: 1,
+            channel_id: 1,
+            priority: 0,
+            max_attempts: 0,
+            delay_ms: 0,
+            partition_key: vec![],
+            payload: vec![1],
+        });
         tx.send(frame(&push, 1)).unwrap();
         until(|| accepted.load(SeqCst) == 1);
         let c1 = q.bytes.load(SeqCst) - (limit - need);
         assert!(c1 > 0, "la réponse partielle reste imputée");
-        let mut r = Rig { q, engine, tx: Some(tx), go, accepted, held: Some(held), need, h: Some(h), _serial: serial };
+        let mut r = Rig {
+            q,
+            engine,
+            tx: Some(tx),
+            go,
+            accepted,
+            held: Some(held),
+            need,
+            h: Some(h),
+            _serial: serial,
+        };
         r.tx.as_ref().unwrap().send(frame(&claim, 2)).unwrap();
         until(|| r.q.stats.blocked.load(SeqCst) >= 1);
         r.need = need;
@@ -272,12 +345,24 @@ mod slow_client {
         r.go.store(true, SeqCst);
         // End of the write: `done` returns the load (once), the predicate becomes true (free = need), the requester is notified.
         until(|| r.q.stats.notified.load(SeqCst) >= 1);
-        assert_eq!(r.q.stats.timeouts.load(SeqCst), timeouts_before, "réveil par notification, pas par expiration");
-        until(|| r.q.bytes.load(SeqCst) == held_n && r.accepted.load(SeqCst) > 1 && r.q.depth.load(SeqCst) == 0);
+        assert_eq!(
+            r.q.stats.timeouts.load(SeqCst),
+            timeouts_before,
+            "réveil par notification, pas par expiration"
+        );
+        until(|| {
+            r.q.bytes.load(SeqCst) == held_n
+                && r.accepted.load(SeqCst) > 1
+                && r.q.depth.load(SeqCst) == 0
+        });
         assert!(r.q.bytes.load(SeqCst) <= limit);
         assert_eq!(r.q.need.load(SeqCst), 0);
         drop(r.held.take());
-        assert_eq!(r.q.bytes.load(SeqCst), 0, "restitution unique : ni fuite ni double restitution");
+        assert_eq!(
+            r.q.bytes.load(SeqCst),
+            0,
+            "restitution unique : ni fuite ni double restitution"
+        );
         drop(r.tx.take());
         r.h.take().unwrap().join().unwrap();
         r.engine.shutdown();
@@ -294,17 +379,27 @@ mod slow_client {
         let h = r.h.take().unwrap();
         let t = std::time::Instant::now();
         while !h.is_finished() {
-            assert!(t.elapsed() < std::time::Duration::from_secs(5), "lecteur bloqué après échec du client");
+            assert!(
+                t.elapsed() < std::time::Duration::from_secs(5),
+                "lecteur bloqué après échec du client"
+            );
             std::thread::sleep(std::time::Duration::from_millis(1));
         }
         h.join().unwrap();
         until(|| r.q.bytes.load(SeqCst) <= held_n);
-        assert!(r.q.bytes.load(SeqCst) <= held_n, "restitution du lot en échec");
+        assert!(
+            r.q.bytes.load(SeqCst) <= held_n,
+            "restitution du lot en échec"
+        );
         assert_eq!(r.q.need.load(SeqCst), 0);
         drop(r.held.take());
         until(|| r.q.bytes.load(SeqCst) == 0);
         std::thread::sleep(std::time::Duration::from_millis(100));
-        assert_eq!(r.q.bytes.load(SeqCst), 0, "aucune double restitution (pas de débordement)");
+        assert_eq!(
+            r.q.bytes.load(SeqCst),
+            0,
+            "aucune double restitution (pas de débordement)"
+        );
         r.engine.shutdown();
     }
 }

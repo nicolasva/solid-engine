@@ -39,16 +39,40 @@ fn run(batch: bool) {
     let addr = server.tcp_addr().unwrap().to_string();
     let mut gone = TcpStream::connect(&addr).unwrap();
     if batch {
-        write_frame(&mut gone, &Request::ClaimBatch { channel_id: 1, lease_ms: 400, max: 4, wait_ms: 20_000 }.to_frame(1)).unwrap();
+        write_frame(
+            &mut gone,
+            &Request::ClaimBatch {
+                channel_id: 1,
+                lease_ms: 400,
+                max: 4,
+                wait_ms: 20_000,
+            }
+            .to_frame(1),
+        )
+        .unwrap();
     } else {
-        write_frame(&mut gone, &Request::ClaimNextJob { channel_id: 1, lease_ms: 400, wait_ms: 20_000 }.to_frame(1)).unwrap();
+        write_frame(
+            &mut gone,
+            &Request::ClaimNextJob {
+                channel_id: 1,
+                lease_ms: 400,
+                wait_ms: 20_000,
+            }
+            .to_frame(1),
+        )
+        .unwrap();
         write_frame(&mut gone, &Request::Ping.to_frame(2)).unwrap();
         gone.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
         let f = read_frame(&mut gone, 1 << 20).unwrap();
-        assert_eq!(Response::decode(f.msg_type, &f.body).unwrap(), Response::Pong, "barrière d'enregistrement");
+        assert_eq!(
+            Response::decode(f.msg_type, &f.body).unwrap(),
+            Response::Pong,
+            "barrière d'enregistrement"
+        );
     }
     gone.shutdown(std::net::Shutdown::Write).unwrap();
-    gone.set_read_timeout(Some(Duration::from_secs(10))).unwrap();
+    gone.set_read_timeout(Some(Duration::from_secs(10)))
+        .unwrap();
     let t0 = Instant::now();
     // Possible responses tolerated; the server EOF is the barrier.
     let mut eof = false;
@@ -60,7 +84,16 @@ fn run(batch: bool) {
     }
     let eof_ms = t0.elapsed().as_millis();
     let mut c = Client::connect_tcp(&addr).unwrap();
-    c.call(&Request::PushJob(PushRequest { job_id: 41, channel_id: 1, priority: 0, max_attempts: 0, delay_ms: 0, partition_key: vec![], payload: vec![1] })).unwrap();
+    c.call(&Request::PushJob(PushRequest {
+        job_id: 41,
+        channel_id: 1,
+        priority: 0,
+        max_attempts: 0,
+        delay_ms: 0,
+        partition_key: vec![],
+        payload: vec![1],
+    }))
+    .unwrap();
     let t = Instant::now();
     let mut ghost = false;
     while t.elapsed() < Duration::from_millis(300) {

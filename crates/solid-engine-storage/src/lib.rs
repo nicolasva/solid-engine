@@ -32,30 +32,37 @@ pub mod meta;
 mod recovery;
 pub(crate) mod testfault;
 
-pub use coordinator::{ExactValidator, Wal};
 #[cfg(feature = "wal-diagnostics")]
 pub use coordinator::{diag_encode_ns, diag_epoch, diag_write_ns, DIAG_ON, DIAG_SNAP};
-pub use recovery::{recover_shard, recover_shard_at, recover_shard_durable, recover_shard_durable_exact, recover_shard_exact_at};
+pub use coordinator::{ExactValidator, Wal};
+pub use recovery::{
+    recover_shard, recover_shard_at, recover_shard_durable, recover_shard_durable_exact,
+    recover_shard_exact_at,
+};
 pub use solid_snapshot::SnapshotJob;
 /// Snapshot phase diagnostics (E9-B6A), see `solid_wal::trace`.
 pub use solid_wal::trace as phase_trace;
 pub use solid_wal::{SegEvent, SegmentFact, WalRotations};
 
+/// Snapshot and segment-removal fault injection (`snapshot-fault-injection` feature, never in production).
+#[cfg(feature = "snapshot-fault-injection")]
+#[doc(hidden)]
+pub use solid_snapshot::publication::{
+    SNAPSHOT_DELAY_MS, SNAPSHOT_FAIL_AT, SNAPSHOT_HELD, SNAPSHOT_HOLD_AT,
+};
 /// Level C (C-1b) fault injection (`levelc-fault` feature, never in production), see `solid_wal::fault::levelc`.
 #[cfg(feature = "levelc-fault")]
 #[doc(hidden)]
 pub use solid_wal::fault::levelc;
+#[cfg(feature = "snapshot-fault-injection")]
+#[doc(hidden)]
+pub use solid_wal::fault::{
+    set_remove_fail_nth, DIR_SYNC_FAIL, EXPLICIT_BARRIER_FAIL, GLOBAL_REMOVE_FAIL,
+};
 /// WAL fault injection for the witnesses (`wal-fault-injection` feature, never in production).
 #[cfg(feature = "wal-fault-injection")]
 #[doc(hidden)]
 pub use solid_wal::fault::{HOLD_SYNC, INJECT_IO_ERROR, SYNC_BLOCKED};
-/// Snapshot and segment-removal fault injection (`snapshot-fault-injection` feature, never in production).
-#[cfg(feature = "snapshot-fault-injection")]
-#[doc(hidden)]
-pub use solid_snapshot::publication::{SNAPSHOT_DELAY_MS, SNAPSHOT_FAIL_AT, SNAPSHOT_HELD, SNAPSHOT_HOLD_AT};
-#[cfg(feature = "snapshot-fault-injection")]
-#[doc(hidden)]
-pub use solid_wal::fault::{set_remove_fail_nth, DIR_SYNC_FAIL, EXPLICIT_BARRIER_FAIL, GLOBAL_REMOVE_FAIL};
 
 const FORMAT_VERSION: u32 = 1;
 
@@ -105,7 +112,10 @@ fn diag_prepare_dir(dir: &Path) -> Result<(), StorageError> {
             "diagnostic mode requires an empty, disposable data directory",
         )));
     }
-    eprintln!("DIAGNOSTIC: durabilité non garantie (SOLID_ENGINE_DIAG_PUBLISH) ; répertoire jetable {}", dir.display());
+    eprintln!(
+        "DIAGNOSTIC: durabilité non garantie (SOLID_ENGINE_DIAG_PUBLISH) ; répertoire jetable {}",
+        dir.display()
+    );
     let f = File::create(dir.join(DIAG_MARKER))?;
     f.sync_all()?;
     sync_dir(dir)?;
@@ -154,7 +164,9 @@ pub fn lock_data_dir(dir: &Path, shard_count: usize) -> Result<DataDirLock, Stor
         }
         Err(e) => return Err(e.into()),
     }
-    Ok(DataDirLock { auth: Arc::new(auth) })
+    Ok(DataDirLock {
+        auth: Arc::new(auth),
+    })
 }
 
 #[cfg(test)]

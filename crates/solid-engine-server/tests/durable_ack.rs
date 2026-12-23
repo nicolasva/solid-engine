@@ -11,7 +11,11 @@ use std::sync::atomic::Ordering::SeqCst;
 use std::time::{Duration, Instant};
 
 fn start(mode: Durability, shards: usize, tag: &str) -> (Server, TcpStream) {
-    let dir = std::env::temp_dir().join(format!("solid-engine-ack-{tag}-{}-{}", std::process::id(), now_ms()));
+    let dir = std::env::temp_dir().join(format!(
+        "solid-engine-ack-{tag}-{}-{}",
+        std::process::id(),
+        now_ms()
+    ));
     let mut cfg = Config::default();
     cfg.engine.shards = shards;
     cfg.server.tcp_addr = Some("127.0.0.1:0".into());
@@ -48,7 +52,10 @@ fn recv(s: &mut TcpStream, wait: Duration) -> Option<(u64, Response)> {
 fn wait_blocked(shard: u16) {
     let deadline = Instant::now() + Duration::from_secs(5);
     while SYNC_BLOCKED.load(SeqCst) & (1 << shard) == 0 {
-        assert!(Instant::now() < deadline, "le writer du shard {shard} n'a pas atteint le fsync");
+        assert!(
+            Instant::now() < deadline,
+            "le writer du shard {shard} n'a pas atteint le fsync"
+        );
         std::thread::sleep(Duration::from_millis(1));
     }
 }
@@ -57,7 +64,10 @@ const SILENCE: Duration = Duration::from_millis(300);
 const PATIENCE: Duration = Duration::from_secs(5);
 
 fn key_for_shard(shard: usize, shards: usize) -> Vec<u8> {
-    (0u32..).map(|i| i.to_le_bytes().to_vec()).find(|k| shard_for(1, k, shards) == shard).unwrap()
+    (0u32..)
+        .map(|i| i.to_le_bytes().to_vec())
+        .find(|k| shard_for(1, k, shards) == shard)
+        .unwrap()
 }
 
 #[test]
@@ -70,7 +80,10 @@ fn success_is_never_sent_before_the_fsync_of_its_own_shard() {
             send(&mut s, i, &push(i as u128, b""));
         }
         wait_blocked(0);
-        assert!(recv(&mut s, SILENCE).is_none(), "réponse envoyée avant la fin du fsync");
+        assert!(
+            recv(&mut s, SILENCE).is_none(),
+            "réponse envoyée avant la fin du fsync"
+        );
         HOLD_SYNC.store(0, SeqCst);
         for _ in 0..20 {
             let (_, r) = recv(&mut s, PATIENCE).expect("réponse après fsync");
@@ -91,12 +104,18 @@ fn success_is_never_sent_before_the_fsync_of_its_own_shard() {
         HOLD_SYNC.store(0, SeqCst);
         for _ in 0..20 {
             let (_, r) = recv(&mut s, PATIENCE).expect("réponse après échec");
-            assert!(matches!(&r, Response::Error(e) if e.code == ErrorCode::Internal), "faux succès : {r:?}");
+            assert!(
+                matches!(&r, Response::Error(e) if e.code == ErrorCode::Internal),
+                "faux succès : {r:?}"
+            );
         }
         INJECT_IO_ERROR.store(false, SeqCst);
         send(&mut s, 99, &push(99, b""));
         let (_, r) = recv(&mut s, PATIENCE).unwrap();
-        assert!(matches!(r, Response::Error(_)), "le shard doit rester en échec : {r:?}");
+        assert!(
+            matches!(r, Response::Error(_)),
+            "le shard doit rester en échec : {r:?}"
+        );
         server.shutdown();
     }
 
@@ -111,7 +130,10 @@ fn success_is_never_sent_before_the_fsync_of_its_own_shard() {
         let (rid, r) = recv(&mut s, PATIENCE).expect("le shard 1 n'est pas bloqué");
         assert_eq!(rid, 2);
         assert!(matches!(r, Response::Push(_)));
-        assert!(recv(&mut s, SILENCE).is_none(), "réponse du shard 0 libérée par le fsync du shard 1");
+        assert!(
+            recv(&mut s, SILENCE).is_none(),
+            "réponse du shard 0 libérée par le fsync du shard 1"
+        );
         HOLD_SYNC.store(0, SeqCst);
         let (rid, r) = recv(&mut s, PATIENCE).expect("réponse du shard 0 après son fsync");
         assert_eq!(rid, 1);

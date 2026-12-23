@@ -24,7 +24,9 @@ fn arm(needs_cmd: bool) {
 }
 
 fn wait_panics(before: u64) {
-    wait("reactor B mort et mailbox drainée", 10, || mailbox_close_counters()[0] > before);
+    wait("reactor B mort et mailbox drainée", 10, || {
+        mailbox_close_counters()[0] > before
+    });
 }
 
 fn finish(e: Arc<Engine>, root: std::path::PathBuf) {
@@ -40,15 +42,34 @@ fn r1a_wake_accepted_then_drained_aborts_the_cycle_without_timeout() {
     let c0 = mailbox_close_counters();
     arm(true);
     let t = Instant::now();
-    assert!(e.push(req(1000, 0, big)).is_err(), "A refusé : demande un réveil vers B");
+    assert!(
+        e.push(req(1000, 0, big)).is_err(),
+        "A refusé : demande un réveil vers B"
+    );
     wait_panics(c0[0]);
     let c1 = mailbox_close_counters();
-    assert!(c1[1] > c0[1], "le PressureWake était dans la mailbox drainée");
+    assert!(
+        c1[1] > c0[1],
+        "le PressureWake était dans la mailbox drainée"
+    );
     let d = diag(&e);
-    assert_eq!((d.pressure_wake_sent, d.pressure_wake_applied), (1, 0), "réveil accepté, jamais exécuté");
-    wait("jeton du cycle abandonné libéré", 5, || diag(&e).pressure_token == 0);
+    assert_eq!(
+        (d.pressure_wake_sent, d.pressure_wake_applied),
+        (1, 0),
+        "réveil accepté, jamais exécuté"
+    );
+    wait("jeton du cycle abandonné libéré", 5, || {
+        diag(&e).pressure_token == 0
+    });
     let d = diag(&e);
-    assert_eq!((d.pressure_token_acquired, d.pressure_token_released, d.pressure_wanted_timeout), (1, 1, 0));
+    assert_eq!(
+        (
+            d.pressure_token_acquired,
+            d.pressure_token_released,
+            d.pressure_wanted_timeout
+        ),
+        (1, 1, 0)
+    );
     // Another healthy donor is selected and C is admitted, without waiting for a timeout.
     healthy_donor_serves_c_ex(&e, 2, false);
     assert!(t.elapsed() < Duration::from_secs(20));
@@ -71,11 +92,23 @@ fn r1a_p2_reactor_death_while_worker_publishes_keeps_the_ticket() {
     wait_panics(c0[0]);
     std::thread::sleep(Duration::from_millis(300));
     let d = diag(&e);
-    assert!(d.pressure_token != 0 && d.pressure_token_released == 0, "jeton conservé pendant l'écriture du worker");
-    wait("jeton libéré après le worker", 15, || diag(&e).pressure_token == 0);
+    assert!(
+        d.pressure_token != 0 && d.pressure_token_released == 0,
+        "jeton conservé pendant l'écriture du worker"
+    );
+    wait("jeton libéré après le worker", 15, || {
+        diag(&e).pressure_token == 0
+    });
     solid_engine_storage::SNAPSHOT_DELAY_MS.store(0, SeqCst);
     let d = diag(&e);
-    assert_eq!((d.pressure_token_acquired, d.pressure_token_released, d.pressure_wanted_timeout), (1, 1, 0));
+    assert_eq!(
+        (
+            d.pressure_token_acquired,
+            d.pressure_token_released,
+            d.pressure_wanted_timeout
+        ),
+        (1, 1, 0)
+    );
     healthy_donor_serves_c_ex(&e, 2, false);
     finish(e, root);
 }
@@ -86,7 +119,11 @@ fn r1a_panic_with_empty_mailbox_closes_the_shard() {
     let c0 = mailbox_close_counters();
     arm(false);
     wait_panics(c0[0]);
-    assert_eq!(mailbox_close_counters()[1], c0[1], "mailbox vide : rien à drainer");
+    assert_eq!(
+        mailbox_close_counters()[1],
+        c0[1],
+        "mailbox vide : rien à drainer"
+    );
     let t = Instant::now();
     let err = e.push(req(1, B, 8)).expect_err("B mort");
     assert!(t.elapsed() < Duration::from_secs(2) && format!("{err:?}").contains("ShuttingDown"));
@@ -108,7 +145,11 @@ fn r1a_panic_refuses_every_queued_command() {
     }
     let mut n = 0;
     while n < 50 {
-        assert!(rx.recv_timeout(Duration::from_secs(10)).expect("réponse manquante (commande orpheline)"), "refus attendu");
+        assert!(
+            rx.recv_timeout(Duration::from_secs(10))
+                .expect("réponse manquante (commande orpheline)"),
+            "refus attendu"
+        );
         n += 1;
     }
     finish(e, root);
@@ -140,7 +181,10 @@ fn r1a_mailbox_is_sealed_while_the_reactor_is_still_being_destroyed() {
     wait_panics(c0[0]);
     *fault::REACTOR_DROP_HOOK.lock().unwrap() = None;
     assert!(seen.load(SeqCst), "hook de destruction non appelé");
-    assert!(sealed.load(SeqCst), "mailbox encore ouverte pendant la destruction du reactor");
+    assert!(
+        sealed.load(SeqCst),
+        "mailbox encore ouverte pendant la destruction du reactor"
+    );
     finish(e, root);
 }
 
@@ -162,7 +206,9 @@ fn r1a_normal_shutdown_leaves_no_orphan_reply() {
     std::thread::sleep(Duration::from_millis(3));
     e.shutdown();
     h.join().unwrap();
-    wait("toutes les réponses reçues", 10, || got.load(SeqCst) == sent.load(SeqCst));
+    wait("toutes les réponses reçues", 10, || {
+        got.load(SeqCst) == sent.load(SeqCst)
+    });
     let _ = std::fs::remove_dir_all(&root);
     env_off();
 }

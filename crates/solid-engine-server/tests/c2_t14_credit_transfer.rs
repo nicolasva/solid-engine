@@ -78,15 +78,35 @@ struct M {
 
 impl M {
     fn new(l: u64, shards: usize, hard: u64, bug: Bug) -> M {
-        let mut m = M { l, hard, bug, res: vec![], sh: (0..shards).map(|_| Sh { next_seq: 1, ..Sh::default() }).collect() };
+        let mut m = M {
+            l,
+            hard,
+            bug,
+            res: vec![],
+            sh: (0..shards)
+                .map(|_| Sh {
+                    next_seq: 1,
+                    ..Sh::default()
+                })
+                .collect(),
+        };
         for s in &mut m.sh {
-            s.segs.push(Seg { first: 1, size: HDR, acct: HDR });
+            s.segs.push(Seg {
+                first: 1,
+                size: HDR,
+                acct: HDR,
+            });
         }
         m
     }
 
     fn used(&self) -> u64 {
-        let w: u64 = self.res.iter().filter(|r| !matches!(r.own, Own::Released | Own::Physical)).map(|r| r.bytes + r.allow).sum();
+        let w: u64 = self
+            .res
+            .iter()
+            .filter(|r| !matches!(r.own, Own::Released | Own::Physical))
+            .map(|r| r.bytes + r.allow)
+            .sum();
         let p: u64 = self.sh.iter().flat_map(|s| &s.segs).map(|g| g.acct).sum();
         w + p
     }
@@ -110,17 +130,30 @@ impl M {
         if self.sh[shard].failed {
             return Err(Err::ShardFailed);
         }
-        let allow = if self.bug == Bug::NoRotationFunding { 0 } else { HDR };
+        let allow = if self.bug == Bug::NoRotationFunding {
+            0
+        } else {
+            HDR
+        };
         if self.used() + bytes + allow > self.l {
             return Err(Err::Overloaded);
         }
-        self.res.push(Res { shard, bytes, allow, own: Own::Admitted, seq: 0, seg: 0 });
+        self.res.push(Res {
+            shard,
+            bytes,
+            allow,
+            own: Own::Admitted,
+            seq: 0,
+            seg: 0,
+        });
         Ok(self.res.len() - 1)
     }
 
     fn step(&mut self, id: usize, from: Own, to: Own) -> Result<(), Err> {
         if self.res[id].own != from {
-            return Err(Err::BadTransfer("propriétaire inattendu (double transfert ou crédit perdu)"));
+            return Err(Err::BadTransfer(
+                "propriétaire inattendu (double transfert ou crédit perdu)",
+            ));
         }
         self.res[id].own = to;
         Ok(())
@@ -158,7 +191,9 @@ impl M {
     }
 
     fn batch(&self, shard: usize) -> Vec<usize> {
-        let mut b: Vec<usize> = (0..self.res.len()).filter(|&i| self.res[i].shard == shard && self.res[i].own == Own::InWriter).collect();
+        let mut b: Vec<usize> = (0..self.res.len())
+            .filter(|&i| self.res[i].shard == shard && self.res[i].own == Own::InWriter)
+            .collect();
         b.sort_by_key(|&i| self.res[i].seq);
         b
     }
@@ -178,7 +213,11 @@ impl M {
         let len: u64 = b.iter().map(|&i| self.res[i].bytes).sum();
         let (last_size, first_seq) = (self.sh[shard].segs.last().unwrap().size, self.res[b[0]].seq);
         if last_size > HDR && last_size + len > self.hard {
-            self.sh[shard].segs.push(Seg { first: first_seq, size: HDR, acct: 0 });
+            self.sh[shard].segs.push(Seg {
+                first: first_seq,
+                size: HDR,
+                acct: 0,
+            });
             let first = &mut self.res[b[0]];
             let funded = first.allow.min(HDR);
             first.allow -= funded;
@@ -203,17 +242,25 @@ impl M {
                 for (k, &i) in b.iter().enumerate() {
                     if k < complete {
                         self.res[i].own = Own::Physical;
-                    self.res[i].allow = 0;
+                        self.res[i].allow = 0;
                         self.res[i].seg = seg;
                     } else {
-                        self.res[i].own = if self.bug == Bug::ReleaseOnPartial { Own::Released } else { Own::Frozen };
+                        self.res[i].own = if self.bug == Bug::ReleaseOnPartial {
+                            Own::Released
+                        } else {
+                            Own::Frozen
+                        };
                     }
                 }
                 self.sh[shard].wfail = true;
             }
             Write::Nothing => {
                 for &i in &b {
-                    self.res[i].own = if self.bug == Bug::ReleaseOnPartial { Own::Released } else { Own::Frozen };
+                    self.res[i].own = if self.bug == Bug::ReleaseOnPartial {
+                        Own::Released
+                    } else {
+                        Own::Frozen
+                    };
                 }
                 self.sh[shard].wfail = true;
             }
@@ -245,7 +292,10 @@ impl M {
     /// Recovery: incomplete records are absent from the WAL; partial bytes remain counted (conservative).
     fn reconcile(&mut self, shard: usize) {
         for r in self.res.iter_mut().filter(|r| r.shard == shard) {
-            if matches!(r.own, Own::Frozen | Own::Admitted | Own::InLog | Own::InFlight | Own::InWriter) {
+            if matches!(
+                r.own,
+                Own::Frozen | Own::Admitted | Own::InLog | Own::InFlight | Own::InWriter
+            ) {
                 r.own = Own::Released;
             }
         }
@@ -275,12 +325,21 @@ impl M {
             return Ok(false);
         }
         let g = self.sh[shard].segs.remove(0);
-        for r in self.res.iter_mut().filter(|r| r.shard == shard && r.own == Own::Physical && r.seg == g.first) {
+        for r in self
+            .res
+            .iter_mut()
+            .filter(|r| r.shard == shard && r.own == Own::Physical && r.seg == g.first)
+        {
             r.own = Own::Released;
         }
         // A segment removed before the snapshot makes the WAL unrecoverable: detected here.
-        if g.first > self.sh[shard].snap + 1 || self.sh[shard].segs[0].first > self.sh[shard].snap + 1 {
-            return Err(Err::Violation(format!("segment {} retiré avant snapshot durable (snap={})", g.first, self.sh[shard].snap)));
+        if g.first > self.sh[shard].snap + 1
+            || self.sh[shard].segs[0].first > self.sh[shard].snap + 1
+        {
+            return Err(Err::Violation(format!(
+                "segment {} retiré avant snapshot durable (snap={})",
+                g.first, self.sh[shard].snap
+            )));
         }
         Ok(true)
     }
@@ -289,7 +348,10 @@ impl M {
 struct Lcg(u64);
 impl Lcg {
     fn next(&mut self, n: u64) -> u64 {
-        self.0 = self.0.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+        self.0 = self
+            .0
+            .wrapping_mul(6364136223846793005)
+            .wrapping_add(1442695040888963407);
         (self.0 >> 33) % n
     }
 }
@@ -333,7 +395,10 @@ fn drive(bug: Bug, faults: bool, steps: usize, seed: u64) -> Result<M, Err> {
             6 | 7 => {
                 let n = m.batch(sh).len();
                 let out = match (faults, rng.next(30)) {
-                    (true, 0) if n > 0 => Write::Partial { complete: rng.next(n as u64) as usize, torn: 1 + rng.next(30) },
+                    (true, 0) if n > 0 => Write::Partial {
+                        complete: rng.next(n as u64) as usize,
+                        torn: 1 + rng.next(30),
+                    },
                     (true, 1) => Write::Nothing,
                     _ => Write::Full,
                 };
@@ -364,10 +429,13 @@ fn drive(bug: Bug, faults: bool, steps: usize, seed: u64) -> Result<M, Err> {
 fn t14_1_nominal_lifecycle_unique_owner_and_dominance() {
     let mut worst = (0u64, 0u64);
     for seed in 1..=20 {
-        let mut m = drive(Bug::None, false, 20_000, seed).unwrap_or_else(|e| panic!("seed {seed} : {e:?}"));
+        let mut m =
+            drive(Bug::None, false, 20_000, seed).unwrap_or_else(|e| panic!("seed {seed} : {e:?}"));
         // Quiescence: everything is written; U = P + reserves, and P = physical exactly.
         for sh in 0..3 {
-            let open: Vec<usize> = (0..m.res.len()).filter(|&i| m.res[i].shard == sh && m.res[i].own == Own::Admitted).collect();
+            let open: Vec<usize> = (0..m.res.len())
+                .filter(|&i| m.res[i].shard == sh && m.res[i].own == Own::Admitted)
+                .collect();
             for id in open {
                 m.commit(id).unwrap();
             }
@@ -375,7 +443,11 @@ fn t14_1_nominal_lifecycle_unique_owner_and_dominance() {
             m.send(sh, true);
             m.write(sh, Write::Full);
         }
-        assert_eq!(m.used(), m.phys(), "seed {seed} : à la quiescence U doit valoir exactement la taille physique");
+        assert_eq!(
+            m.used(),
+            m.phys(),
+            "seed {seed} : à la quiescence U doit valoir exactement la taille physique"
+        );
         worst = (worst.0.max(m.used()), m.l);
     }
     println!("T14-1 20 graines x 20000 pas, 3 shards, rotation dure à 700 o : 0 violation ; à la quiescence U = physique exactement ; U max={} / L={}", worst.0, worst.1);
@@ -396,7 +468,13 @@ fn t14_3_partial_write_deterministic() {
     ids.iter().for_each(|&i| m.commit(i).unwrap());
     m.take_log(0);
     m.send(0, true);
-    m.write(0, Write::Partial { complete: 1, torn: 40 });
+    m.write(
+        0,
+        Write::Partial {
+            complete: 1,
+            torn: 40,
+        },
+    );
     let frozen = m.res.iter().filter(|r| r.own == Own::Frozen).count();
     println!("T14-3 écriture partielle : 1 record complet + 40 o torn ; gelés={frozen} ; U={} physique={}", m.used(), m.phys());
     assert_eq!(frozen, 3);
@@ -407,7 +485,11 @@ fn t14_3_partial_write_deterministic() {
     assert_eq!(m.admit(0, 44), Err(Err::ShardFailed));
     let before = m.used();
     m.reconcile(0);
-    println!("T14-3 reconcile : U {before} -> {} (physique={})", m.used(), m.phys());
+    println!(
+        "T14-3 reconcile : U {before} -> {} (physique={})",
+        m.used(),
+        m.phys()
+    );
     m.check().unwrap();
     assert_eq!(m.res.iter().filter(|r| r.own == Own::Frozen).count(), 0);
 }
@@ -417,25 +499,53 @@ fn t14_4_double_transfer_and_lost_credit_are_detected() {
     let mut m = M::new(1_000, 1, 10_000, Bug::None);
     let id = m.admit(0, 95).unwrap();
     m.commit(id).unwrap();
-    assert!(matches!(m.commit(id), Err(Err::BadTransfer(_))), "double commit");
+    assert!(
+        matches!(m.commit(id), Err(Err::BadTransfer(_))),
+        "double commit"
+    );
     m.cancel(id).unwrap_err();
     let id2 = m.admit(0, 60).unwrap();
     m.cancel(id2).unwrap();
-    assert!(matches!(m.cancel(id2), Err(Err::BadTransfer(_))), "double libération");
+    assert!(
+        matches!(m.cancel(id2), Err(Err::BadTransfer(_))),
+        "double libération"
+    );
     println!("T14-4 double commit, annulation après commit, double libération : tous refusés");
 }
 
 #[test]
 fn t14_5_negative_controls_each_bug_is_detected() {
     let cases = [
-        (Bug::ReleaseOnPartial, true, "libération sur écriture partielle"),
-        (Bug::ReleaseOnSyncFail, true, "libération des octets Physical sur échec de sync"),
-        (Bug::NoRotationFunding, false, "rotation sans financement de l'en-tête de 8 o"),
-        (Bug::EarlySegmentRemoval, false, "segment retiré avant snapshot durable"),
+        (
+            Bug::ReleaseOnPartial,
+            true,
+            "libération sur écriture partielle",
+        ),
+        (
+            Bug::ReleaseOnSyncFail,
+            true,
+            "libération des octets Physical sur échec de sync",
+        ),
+        (
+            Bug::NoRotationFunding,
+            false,
+            "rotation sans financement de l'en-tête de 8 o",
+        ),
+        (
+            Bug::EarlySegmentRemoval,
+            false,
+            "segment retiré avant snapshot durable",
+        ),
     ];
     for (bug, faults, label) in cases {
-        let found = (1..=40).find_map(|seed| drive(bug, faults, 20_000, seed).err().map(|e| (seed, e)));
-        println!("T14-5 {label} : {:?}", found.as_ref().map(|(s, e)| format!("détecté (graine {s}) : {e:?}")));
+        let found =
+            (1..=40).find_map(|seed| drive(bug, faults, 20_000, seed).err().map(|e| (seed, e)));
+        println!(
+            "T14-5 {label} : {:?}",
+            found
+                .as_ref()
+                .map(|(s, e)| format!("détecté (graine {s}) : {e:?}"))
+        );
         assert!(found.is_some(), "{label} : non détecté par le modèle");
     }
 }

@@ -22,11 +22,22 @@ const SET: [(&str, &str); 6] = [
 ];
 
 fn pk_for(shard: usize) -> Vec<u8> {
-    (0..=255u8).map(|n| vec![n]).find(|k| shard_for(1, k, SHARDS) == shard).unwrap()
+    (0..=255u8)
+        .map(|n| vec![n])
+        .find(|k| shard_for(1, k, SHARDS) == shard)
+        .unwrap()
 }
 
 fn req(id: u128, shard: usize, payload: usize) -> PushRequest {
-    PushRequest { job_id: id, channel_id: 1, priority: 0, max_attempts: 0, delay_ms: 0, partition_key: pk_for(shard), payload: vec![1; payload] }
+    PushRequest {
+        job_id: id,
+        channel_id: 1,
+        priority: 0,
+        max_attempts: 0,
+        delay_ms: 0,
+        partition_key: pk_for(shard),
+        payload: vec![1; payload],
+    }
 }
 
 fn start(root: &std::path::Path, cap: u64) -> Arc<Engine> {
@@ -53,7 +64,14 @@ fn wait(what: &str, secs: u64, mut f: impl FnMut() -> bool) {
 }
 
 fn settle(e: &Engine) {
-    let key = |d: &Diag| (d.used, d.released_bytes, d.pending_sync_bytes, d.capacity_snapshots_completed);
+    let key = |d: &Diag| {
+        (
+            d.used,
+            d.released_bytes,
+            d.pending_sync_bytes,
+            d.capacity_snapshots_completed,
+        )
+    };
     let (mut last, mut stable) = (key(&diag(e)), 0);
     let t = Instant::now();
     while stable < 5 {
@@ -99,10 +117,28 @@ fn failed_inflight_then_new_refusal_on_another_shard() {
     SNAPSHOT_FAIL_AT.store(0, SeqCst);
     wait("jeton libéré", 5, || diag(&e).pressure_token == 0);
     let d1 = diag(&e);
-    println!("échec : foreign {} acquis {} libéré {} failed {} snapshots {} libéré_octets {} rejetés {}", d1.pressure_foreign_requests, d1.pressure_token_acquired, d1.pressure_token_released, d1.pressure_failed, d1.capacity_snapshots_completed, d1.released_bytes, d1.pressure_token_release_rejected);
-    assert_eq!((d1.pressure_token_acquired, d1.pressure_token_released), (1, 1));
-    assert_eq!((d1.pressure_failed, d1.capacity_snapshots_completed), (1, 0));
-    assert_eq!(d1.released_bytes, d0.released_bytes, "aucune restitution après un snapshot échoué");
+    println!(
+        "échec : foreign {} acquis {} libéré {} failed {} snapshots {} libéré_octets {} rejetés {}",
+        d1.pressure_foreign_requests,
+        d1.pressure_token_acquired,
+        d1.pressure_token_released,
+        d1.pressure_failed,
+        d1.capacity_snapshots_completed,
+        d1.released_bytes,
+        d1.pressure_token_release_rejected
+    );
+    assert_eq!(
+        (d1.pressure_token_acquired, d1.pressure_token_released),
+        (1, 1)
+    );
+    assert_eq!(
+        (d1.pressure_failed, d1.capacity_snapshots_completed),
+        (1, 0)
+    );
+    assert_eq!(
+        d1.released_bytes, d0.released_bytes,
+        "aucune restitution après un snapshot échoué"
+    );
     assert!(d1.pressure_foreign_requests >= 1);
     let epoch1 = d1.pressure_token_acquired; // a single cycle so far
     assert_eq!(epoch1, 1);
@@ -110,7 +146,10 @@ fn failed_inflight_then_new_refusal_on_another_shard() {
     // The old epoch releases nothing on an already-free token.
     let old = token_value(1, 1);
     assert!(!ctl.release_token(old));
-    assert_eq!(diag(&e).pressure_token_release_rejected, d1.pressure_token_release_rejected + 1);
+    assert_eq!(
+        diag(&e).pressure_token_release_rejected,
+        d1.pressure_token_release_rejected + 1
+    );
 
     // F1: a failed snapshot is fatal for B (fail-stop: its Push calls return `Internal`). B keeps 30 jobs, hence the largest
     // `reclaimable` (not reduced); A receives less but enough: A must be chosen as donor of the second cycle.
@@ -128,8 +167,14 @@ fn failed_inflight_then_new_refusal_on_another_shard() {
     let mut idc = 5000u128;
     let mut held = 0;
     while held == 0 {
-        assert!(t.elapsed().as_secs() < 10, "nouveau cycle jamais démarré (Cooldown de B non échu ?)");
-        assert!(e.push(req(idc, 2, big)).is_err(), "C refusé tant que B n'a rien restitué");
+        assert!(
+            t.elapsed().as_secs() < 10,
+            "nouveau cycle jamais démarré (Cooldown de B non échu ?)"
+        );
+        assert!(
+            e.push(req(idc, 2, big)).is_err(),
+            "C refusé tant que B n'a rien restitué"
+        );
         idc += 1;
         held = diag(&e).pressure_token;
         std::thread::sleep(Duration::from_millis(5));
@@ -137,9 +182,16 @@ fn failed_inflight_then_new_refusal_on_another_shard() {
     let tok = diag(&e).pressure_token;
     let epoch2 = tok & ((1u64 << 48) - 1);
     println!("nouveau cycle : jeton {tok:#x} epoch {epoch2}");
-    assert_eq!(tok >> 48, 1, "donneur A (indice 0, stocké +1) : B est en échec définitif");
+    assert_eq!(
+        tok >> 48,
+        1,
+        "donneur A (indice 0, stocké +1) : B est en échec définitif"
+    );
     assert!(epoch2 > 1, "nouvel epoch");
-    assert!(!ctl.release_token(old), "l'ancien epoch ne libère pas le nouveau jeton");
+    assert!(
+        !ctl.release_token(old),
+        "l'ancien epoch ne libère pas le nouveau jeton"
+    );
     assert_eq!(diag(&e).pressure_token, tok);
 
     // 3. Wake-up restored: the controller sends the wake-up (T1) and C progresses after a real recovery.
@@ -160,11 +212,24 @@ fn failed_inflight_then_new_refusal_on_another_shard() {
     println!("final : acquis {} libéré {} rejetés {} failed {} snapshots {} libéré_octets {} stale {} double {}", d.pressure_token_acquired, d.pressure_token_released, d.pressure_token_release_rejected, d.pressure_failed, d.capacity_snapshots_completed, d.released_bytes, d.stale_proof, d.double_release_rejected);
     assert!(d.capacity_snapshots_completed >= 1 && d.released_bytes > d1.released_bytes);
     assert_eq!(d.pressure_failed, 1);
-    assert_eq!((d.pressure_wanted_timeout, d.pressure_donor_terminal), (0, 0), "aucun cycle improductif");
+    assert_eq!(
+        (d.pressure_wanted_timeout, d.pressure_donor_terminal),
+        (0, 0),
+        "aucun cycle improductif"
+    );
     assert_eq!(d.pressure_token, 0);
-    assert_eq!(d.pressure_token_acquired, d.pressure_token_released, "acquisitions = libérations");
-    assert_eq!(d.pressure_token_acquired, 2, "deux cycles seulement : B (échoué) puis A");
-    assert_eq!((d.stale_proof, d.double_release_rejected, d.release_rejected), (0, 0, 0));
+    assert_eq!(
+        d.pressure_token_acquired, d.pressure_token_released,
+        "acquisitions = libérations"
+    );
+    assert_eq!(
+        d.pressure_token_acquired, 2,
+        "deux cycles seulement : B (échoué) puis A"
+    );
+    assert_eq!(
+        (d.stale_proof, d.double_release_rejected, d.release_rejected),
+        (0, 0, 0)
+    );
     e.shutdown();
     let _ = std::fs::remove_dir_all(&root);
     for (k, _) in SET {

@@ -11,7 +11,11 @@ static N: AtomicU64 = AtomicU64::new(0);
 struct Dir(PathBuf);
 impl Dir {
     fn new() -> Dir {
-        let p = std::env::temp_dir().join(format!("c24c1-{}-{}", std::process::id(), N.fetch_add(1, Ordering::SeqCst)));
+        let p = std::env::temp_dir().join(format!(
+            "c24c1-{}-{}",
+            std::process::id(),
+            N.fetch_add(1, Ordering::SeqCst)
+        ));
         let _ = fs::remove_dir_all(&p);
         Dir(p)
     }
@@ -75,14 +79,20 @@ fn historical_homonyms_get_distinct_identities_and_survive_restart() {
         assert_ne!(a.channel(), b.channel());
         // distinct from a Legacy of comparable numeric value
         assert_ne!(a.channel(), ChannelRef::legacy(1));
-        assert_eq!(reg.resolve_or_create("q222").unwrap(), Resolved::Existing(a.channel()));
+        assert_eq!(
+            reg.resolve_or_create("q222").unwrap(),
+            Resolved::Existing(a.channel())
+        );
         assert_eq!(meta_text(&d), meta::exact_content(SHARDS));
     }
     let reg = open(&d).unwrap();
     assert_eq!(reg.len(), 2);
     assert_eq!(reg.lookup("q222"), Some(ChannelRef::exact(1).unwrap()));
     assert_eq!(reg.lookup("q270"), Some(ChannelRef::exact(2).unwrap()));
-    assert_eq!(reg.name_of(ChannelRef::exact(2).unwrap()).as_deref(), Some("q270"));
+    assert_eq!(
+        reg.name_of(ChannelRef::exact(2).unwrap()).as_deref(),
+        Some("q270")
+    );
     assert_eq!(reg.name_of(ChannelRef::legacy(2)), None);
     assert_eq!(id_of(reg.resolve_or_create("q300").unwrap()), 3);
 }
@@ -91,19 +101,37 @@ fn historical_homonyms_get_distinct_identities_and_survive_restart() {
 fn concurrent_creation_same_name_yields_one_identity() {
     let d = Dir::new();
     let reg = Arc::new(open(&d).unwrap());
-    let hs: Vec<_> = (0..8).map(|_| { let r = reg.clone(); std::thread::spawn(move || r.resolve_or_create("same").unwrap()) }).collect();
+    let hs: Vec<_> = (0..8)
+        .map(|_| {
+            let r = reg.clone();
+            std::thread::spawn(move || r.resolve_or_create("same").unwrap())
+        })
+        .collect();
     let rs: Vec<Resolved> = hs.into_iter().map(|h| h.join().unwrap()).collect();
-    assert_eq!(rs.iter().filter(|r| matches!(r, Resolved::Created(_))).count(), 1);
+    assert_eq!(
+        rs.iter()
+            .filter(|r| matches!(r, Resolved::Created(_)))
+            .count(),
+        1
+    );
     assert!(rs.iter().all(|r| id_of(*r) == 1));
     assert_eq!(reg.len(), 1);
-    assert_eq!(chan_bytes(&d).len(), HEADER_LEN + encode_record(1, "same").len());
+    assert_eq!(
+        chan_bytes(&d).len(),
+        HEADER_LEN + encode_record(1, "same").len()
+    );
 }
 
 #[test]
 fn concurrent_creation_different_names_yields_contiguous_unique_ids() {
     let d = Dir::new();
     let reg = Arc::new(open(&d).unwrap());
-    let hs: Vec<_> = (0..16).map(|i| { let r = reg.clone(); std::thread::spawn(move || id_of(r.resolve_or_create(&format!("n{i}")).unwrap())) }).collect();
+    let hs: Vec<_> = (0..16)
+        .map(|i| {
+            let r = reg.clone();
+            std::thread::spawn(move || id_of(r.resolve_or_create(&format!("n{i}")).unwrap()))
+        })
+        .collect();
     let mut ids: Vec<u32> = hs.into_iter().map(|h| h.join().unwrap()).collect();
     ids.sort();
     assert_eq!(ids, (1..=16).collect::<Vec<_>>());
@@ -121,7 +149,10 @@ fn invalid_names_are_refused_before_any_write() {
     let d = Dir::new();
     let reg = open(&d).unwrap();
     for n in ["", "a\u{200D}b", "a\nb", "a\u{2028}", &"a".repeat(256)] {
-        assert!(matches!(reg.resolve_or_create(n), Err(ChannelError::Name(_))), "{n:?}");
+        assert!(
+            matches!(reg.resolve_or_create(n), Err(ChannelError::Name(_))),
+            "{n:?}"
+        );
     }
     assert!(!d.path().join(FILE).exists());
     assert_eq!(meta_text(&d), meta::legacy_content(SHARDS));
@@ -133,7 +164,10 @@ fn invalid_names_are_refused_before_any_write() {
     assert_eq!(id_of(reg.resolve_or_create("q").unwrap()), 5);
     // a published name resolves without revalidation or writing
     let before = chan_bytes(&d);
-    assert!(matches!(reg.resolve_or_create("é").unwrap(), Resolved::Existing(_)));
+    assert!(matches!(
+        reg.resolve_or_create("é").unwrap(),
+        Resolved::Existing(_)
+    ));
     assert_eq!(chan_bytes(&d), before);
 }
 
@@ -146,9 +180,15 @@ fn quota_is_checked_before_assignment_and_never_shrinks_existing_identities() {
             reg.resolve_or_create(n).unwrap();
         }
         let before = chan_bytes(&d);
-        assert!(matches!(reg.resolve_or_create("d"), Err(ChannelError::QuotaExhausted { quota: 3 })));
+        assert!(matches!(
+            reg.resolve_or_create("d"),
+            Err(ChannelError::QuotaExhausted { quota: 3 })
+        ));
         assert_eq!(chan_bytes(&d), before);
-        assert!(matches!(reg.resolve_or_create("a").unwrap(), Resolved::Existing(_)));
+        assert!(matches!(
+            reg.resolve_or_create("a").unwrap(),
+            Resolved::Existing(_)
+        ));
     }
     let reg = open_q(&d, 2).unwrap(); // quota lowered: nothing is deleted
     assert_eq!(reg.len(), 3);
@@ -162,9 +202,18 @@ fn id_space_exhaustion_is_explicit_without_wraparound() {
     reg.writer.lock().unwrap().next = EXACT_MAX - 1;
     assert_eq!(id_of(reg.resolve_or_create("a").unwrap()), EXACT_MAX - 1);
     assert_eq!(id_of(reg.resolve_or_create("b").unwrap()), EXACT_MAX);
-    assert!(matches!(reg.resolve_or_create("c"), Err(ChannelError::IdSpaceExhausted)));
-    assert!(matches!(reg.resolve_or_create("d"), Err(ChannelError::IdSpaceExhausted)));
-    assert_eq!(reg.lookup("a"), Some(ChannelRef::exact(EXACT_MAX - 1).unwrap()));
+    assert!(matches!(
+        reg.resolve_or_create("c"),
+        Err(ChannelError::IdSpaceExhausted)
+    ));
+    assert!(matches!(
+        reg.resolve_or_create("d"),
+        Err(ChannelError::IdSpaceExhausted)
+    ));
+    assert_eq!(
+        reg.lookup("a"),
+        Some(ChannelRef::exact(EXACT_MAX - 1).unwrap())
+    );
     assert_eq!(reg.lookup("c"), None);
 }
 
@@ -214,10 +263,22 @@ fn faults_at_every_persistence_boundary() {
             let err = reg.resolve_or_create("victim");
             arm(None);
             assert!(err.is_err(), "{point}");
-            assert!(reg.lookup("victim").is_none(), "{point}: jamais publiée avant la preuve de persistance");
+            assert!(
+                reg.lookup("victim").is_none(),
+                "{point}: jamais publiée avant la preuve de persistance"
+            );
             // closed: no reuse of an uncertain assignment in this process
-            assert!(matches!(reg.resolve_or_create("other"), Err(ChannelError::Closed(_))), "{point}");
-            assert!(matches!(reg.resolve_or_create("victim"), Err(ChannelError::Closed(_))), "{point}");
+            assert!(
+                matches!(reg.resolve_or_create("other"), Err(ChannelError::Closed(_))),
+                "{point}"
+            );
+            assert!(
+                matches!(
+                    reg.resolve_or_create("victim"),
+                    Err(ChannelError::Closed(_))
+                ),
+                "{point}"
+            );
         }
         // restart: state determined by what is durable only
         let meta_marked = meta_text(&d) == meta::exact_content(SHARDS);
@@ -226,19 +287,30 @@ fn faults_at_every_persistence_boundary() {
             Ok(r) => r,
             Err(e) => {
                 // Marker persisted without CHANNELS: definitive fail-closed refusal, never an invented mapping or attestation.
-                assert!(meta_marked && !have_file && !durable, "{point}: refus inattendu {e}");
+                assert!(
+                    meta_marked && !have_file && !durable,
+                    "{point}: refus inattendu {e}"
+                );
                 assert!(e.to_string().contains("absent"), "{point}");
                 assert!(open(&d).is_err(), "{point}: refus stable");
                 continue;
             }
         };
         match (reg.lookup("victim"), durable) {
-            (Some(r), true) => assert_eq!(r, ChannelRef::exact(1).unwrap(), "{point}: identité durable conservée"),
+            (Some(r), true) => assert_eq!(
+                r,
+                ChannelRef::exact(1).unwrap(),
+                "{point}: identité durable conservée"
+            ),
             (None, false) => {}
             other => panic!("{point}: {other:?}"),
         }
         let next = id_of(reg.resolve_or_create("fresh").unwrap());
-        assert_eq!(next, if durable { 2 } else { 1 }, "{point}: aucune réutilisation de l'id d'une identité durable, aucun trou");
+        assert_eq!(
+            next,
+            if durable { 2 } else { 1 },
+            "{point}: aucune réutilisation de l'id d'une identité durable, aucun trou"
+        );
     }
 }
 
@@ -253,13 +325,28 @@ fn torn_tail_at_every_cut_keeps_evidence_and_confirmed_identities() {
             reg.resolve_or_create("second").unwrap();
         }
         let good = chan_bytes(&d);
-        let mut f = OpenOptions::new().append(true).open(d.path().join(FILE)).unwrap();
+        let mut f = OpenOptions::new()
+            .append(true)
+            .open(d.path().join(FILE))
+            .unwrap();
         f.write_all(&full[..cut]).unwrap();
         drop(f);
         let reg = open(&d).unwrap_or_else(|e| panic!("cut {cut}: {e}"));
         assert_eq!(reg.len(), 2, "cut {cut}");
-        assert_eq!(chan_bytes(&d), good, "cut {cut}: queue supprimée, enregistrements confirmés intacts");
-        let ev: Vec<_> = fs::read_dir(d.path()).unwrap().filter_map(|e| e.ok()).filter(|e| e.file_name().to_string_lossy().starts_with("CHANNELS.evidence-")).collect();
+        assert_eq!(
+            chan_bytes(&d),
+            good,
+            "cut {cut}: queue supprimée, enregistrements confirmés intacts"
+        );
+        let ev: Vec<_> = fs::read_dir(d.path())
+            .unwrap()
+            .filter_map(|e| e.ok())
+            .filter(|e| {
+                e.file_name()
+                    .to_string_lossy()
+                    .starts_with("CHANNELS.evidence-")
+            })
+            .collect();
         assert_eq!(ev.len(), 1, "cut {cut}: preuve conservée");
         assert_eq!(fs::read(ev[0].path()).unwrap().len(), good.len() + cut);
         assert_eq!(id_of(reg.resolve_or_create("third-name").unwrap()), 3);
@@ -289,13 +376,31 @@ fn any_single_byte_corruption_is_refused() {
 fn missing_duplicate_and_reordered_records_are_refused() {
     let hdr = encode_header();
     let rec = |id, n: &str| encode_record(id, n);
-    let join = |parts: &[Vec<u8>]| { let mut v = hdr.to_vec(); for p in parts { v.extend(p); } v };
+    let join = |parts: &[Vec<u8>]| {
+        let mut v = hdr.to_vec();
+        for p in parts {
+            v.extend(p);
+        }
+        v
+    };
     assert!(parse(&join(&[rec(1, "a"), rec(2, "b")])).is_ok());
-    assert!(parse(&join(&[rec(1, "a"), rec(3, "c")])).is_err(), "enregistrement 2 manquant");
+    assert!(
+        parse(&join(&[rec(1, "a"), rec(3, "c")])).is_err(),
+        "enregistrement 2 manquant"
+    );
     assert!(parse(&join(&[rec(2, "b")])).is_err(), "id 1 manquant");
-    assert!(parse(&join(&[rec(1, "a"), rec(2, "a")])).is_err(), "nom attribué deux fois");
-    assert!(parse(&join(&[rec(1, "a"), rec(1, "b")])).is_err(), "id dupliqué");
-    assert!(parse(&join(&[rec(1, "a\u{200D}")])).is_err(), "nom interdit");
+    assert!(
+        parse(&join(&[rec(1, "a"), rec(2, "a")])).is_err(),
+        "nom attribué deux fois"
+    );
+    assert!(
+        parse(&join(&[rec(1, "a"), rec(1, "b")])).is_err(),
+        "id dupliqué"
+    );
+    assert!(
+        parse(&join(&[rec(1, "a\u{200D}")])).is_err(),
+        "nom interdit"
+    );
     assert!(parse(&join(&[rec(0, "a")])).is_err());
 }
 
@@ -317,7 +422,11 @@ fn missing_or_orphan_registry_is_refused_not_reconstructed() {
         reg.resolve_or_create("a").unwrap();
     }
     fs::write(d2.path().join("META"), meta::legacy_content(SHARDS)).unwrap();
-    assert!(open(&d2).err().expect("refus").to_string().contains("ambigu"));
+    assert!(open(&d2)
+        .err()
+        .expect("refus")
+        .to_string()
+        .contains("ambigu"));
     // corrupted file: kept as is
     let d3 = Dir::new();
     {
@@ -336,15 +445,27 @@ fn missing_or_orphan_registry_is_refused_not_reconstructed() {
 fn meta_marker_is_strict_idempotent_and_never_removed() {
     let d = Dir::new();
     let lock = lock_data_dir(d.path(), SHARDS).unwrap();
-    assert_eq!(meta::read_state(d.path(), SHARDS).unwrap(), meta::MetaState::Legacy);
+    assert_eq!(
+        meta::read_state(d.path(), SHARDS).unwrap(),
+        meta::MetaState::Legacy
+    );
     meta::install_exact_marker(d.path(), SHARDS).unwrap();
     meta::install_exact_marker(d.path(), SHARDS).unwrap();
-    assert_eq!(meta_text(&d), "format=1\nshards=2\nrequires=channels-exact-1\n");
+    assert_eq!(
+        meta_text(&d),
+        "format=1\nshards=2\nrequires=channels-exact-1\n"
+    );
     assert!(!d.path().join(meta::TMP).exists());
     drop(lock);
     // the engine accepts its marker and refuses any other content (incomplete, unknown, wrong shard count)
     assert!(lock_data_dir(d.path(), SHARDS).is_ok());
-    for bad in ["format=1\nshards=2\nrequires=channels-exact-2\n", "format=1\nshards=2\nrequires=\n", "format=1\nshards=2\nrequires=channels-exact-1", "format=2\nshards=2\n", "format=1\nshards=3\nrequires=channels-exact-1\n"] {
+    for bad in [
+        "format=1\nshards=2\nrequires=channels-exact-2\n",
+        "format=1\nshards=2\nrequires=\n",
+        "format=1\nshards=2\nrequires=channels-exact-1",
+        "format=2\nshards=2\n",
+        "format=1\nshards=3\nrequires=channels-exact-1\n",
+    ] {
         fs::write(d.path().join("META"), bad).unwrap();
         assert!(lock_data_dir(d.path(), SHARDS).is_err(), "{bad:?}");
         assert!(meta::read_state(d.path(), SHARDS).is_err(), "{bad:?}");
@@ -368,10 +489,20 @@ fn d85_record_sync_runs_once_and_before_publication() {
     let reg = Arc::new(open(&d).unwrap());
     let seen = Arc::new(std::sync::Mutex::new(Vec::new()));
     let (r2, s2) = (reg.clone(), seen.clone());
-    crate::testfault::set_sync_hook(Some(Box::new(move || s2.lock().unwrap().push(r2.lookup("alpha")))));
+    crate::testfault::set_sync_hook(Some(Box::new(move || {
+        s2.lock().unwrap().push(r2.lookup("alpha"))
+    })));
     let r = reg.resolve_or_create("alpha").unwrap();
-    assert_eq!(crate::testfault::sync_calls(), 1, "exactement une sync pour l'attribution");
-    assert_eq!(*seen.lock().unwrap(), vec![None], "rien de publié au moment de la sync");
+    assert_eq!(
+        crate::testfault::sync_calls(),
+        1,
+        "exactement une sync pour l'attribution"
+    );
+    assert_eq!(
+        *seen.lock().unwrap(),
+        vec![None],
+        "rien de publié au moment de la sync"
+    );
     assert_eq!(reg.lookup("alpha"), Some(r.channel()));
     // an already assigned name syncs nothing
     reg.resolve_or_create("alpha").unwrap();
@@ -399,8 +530,15 @@ fn d85_blocked_sync_blocks_confirmation_and_publication() {
     });
     entered_rx.recv().unwrap();
     std::thread::sleep(std::time::Duration::from_millis(150));
-    assert!(!done.load(Ordering::SeqCst), "pas de confirmation pendant la sync");
-    assert_eq!(reg.lookup("beta"), None, "pas de publication pendant la sync");
+    assert!(
+        !done.load(Ordering::SeqCst),
+        "pas de confirmation pendant la sync"
+    );
+    assert_eq!(
+        reg.lookup("beta"),
+        None,
+        "pas de publication pendant la sync"
+    );
     release_tx.send(()).unwrap();
     let r = t.join().unwrap().unwrap();
     assert_eq!(reg.lookup("beta"), Some(r.channel()));
@@ -415,7 +553,10 @@ fn d85_failed_sync_prevents_publication_and_closes_creation() {
     arm(None);
     assert_eq!(crate::testfault::sync_calls(), 1);
     assert_eq!(reg.lookup("gamma"), None);
-    assert!(matches!(reg.resolve_or_create("gamma"), Err(ChannelError::Closed(_))));
+    assert!(matches!(
+        reg.resolve_or_create("gamma"),
+        Err(ChannelError::Closed(_))
+    ));
     assert_eq!(reg.lookup("gamma"), None);
 }
 
@@ -439,18 +580,33 @@ fn published_counter_is_a_contiguous_prefix_after_persistence_errors() {
             arm(None);
             assert!(reg.is_published(exact(1)), "{point}");
             for id in [2, 3, 100, 1 << 30] {
-                assert!(!reg.is_published(exact(id)), "{point}: id {id} jamais publié, fût-il durable");
+                assert!(
+                    !reg.is_published(exact(id)),
+                    "{point}: id {id} jamais publié, fût-il durable"
+                );
             }
-            assert!(!reg.is_published(ChannelRef::legacy(1)), "{point}: Legacy n'est jamais une identité Exact publiée");
-            assert!(matches!(reg.resolve_or_create("c"), Err(ChannelError::Closed(_))), "{point}: pas de création après incertitude");
-            assert!(!reg.is_published(exact(2)), "{point}: la création refusée ne franchit aucun trou");
+            assert!(
+                !reg.is_published(ChannelRef::legacy(1)),
+                "{point}: Legacy n'est jamais une identité Exact publiée"
+            );
+            assert!(
+                matches!(reg.resolve_or_create("c"), Err(ChannelError::Closed(_))),
+                "{point}: pas de création après incertitude"
+            );
+            assert!(
+                !reg.is_published(exact(2)),
+                "{point}: la création refusée ne franchit aucun trou"
+            );
             assert_eq!(reg.name_of(exact(1)).as_deref(), Some("a"));
         }
         let reg = open(&d).unwrap();
         let count = if durable_after { 2 } else { 1 };
         for id in 1..=count {
             assert!(reg.is_published(exact(id)), "{point}: id {id}");
-            assert!(reg.name_of(exact(id)).is_some(), "{point}: tout id publié porte un mapping");
+            assert!(
+                reg.name_of(exact(id)).is_some(),
+                "{point}: tout id publié porte un mapping"
+            );
         }
         assert!(!reg.is_published(exact(count + 1)), "{point}");
     }
@@ -497,10 +653,16 @@ fn published_implies_mapping_readable_under_concurrent_creation() {
                     for id in 1..=seen + 2 {
                         let published = r.is_published(exact(id));
                         if published {
-                            assert!(r.name_of(exact(id)).is_some(), "id {id} publié sans mapping");
+                            assert!(
+                                r.name_of(exact(id)).is_some(),
+                                "id {id} publié sans mapping"
+                            );
                             seen = seen.max(id);
                         } else {
-                            assert!(!r.is_published(exact(id + 1)) || r.is_published(exact(id)), "préfixe rompu");
+                            assert!(
+                                !r.is_published(exact(id + 1)) || r.is_published(exact(id)),
+                                "préfixe rompu"
+                            );
                             break;
                         }
                     }

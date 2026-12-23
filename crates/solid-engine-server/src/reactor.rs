@@ -6,7 +6,9 @@
 
 use crate::engine::Engine;
 use solid_engine_core::*;
-use solid_engine_protocol::{msg, read_frame, write_frame, Frame, ProtocolError, Request, Response, HEADER_LEN};
+use solid_engine_protocol::{
+    msg, read_frame, write_frame, Frame, ProtocolError, Request, Response, HEADER_LEN,
+};
 use std::cell::Cell;
 use std::collections::HashMap;
 use std::io::{ErrorKind, Read, Write};
@@ -52,7 +54,10 @@ extern "C" {
 }
 
 pub fn reactor_count() -> usize {
-    std::env::var("SOLID_ENGINE_REACTORS").ok().and_then(|v| v.parse().ok()).unwrap_or(0)
+    std::env::var("SOLID_ENGINE_REACTORS")
+        .ok()
+        .and_then(|v| v.parse().ok())
+        .unwrap_or(0)
 }
 
 struct Shared {
@@ -100,11 +105,21 @@ struct Prof {
 impl Prof {
     fn new() -> Self {
         let path = std::env::var("SOLID_ENGINE_REACTOR_STATS").unwrap_or_default();
-        Self { on: !path.is_empty(), path, ns: Default::default(), n: Default::default(), last: Cell::new(std::time::Instant::now()) }
+        Self {
+            on: !path.is_empty(),
+            path,
+            ns: Default::default(),
+            n: Default::default(),
+            last: Cell::new(std::time::Instant::now()),
+        }
     }
 
     fn now(&self) -> u64 {
-        if self.on { crate::stats::thread_cpu_ns() } else { 0 }
+        if self.on {
+            crate::stats::thread_cpu_ns()
+        } else {
+            0
+        }
     }
 
     fn add(&self, i: usize, t0: u64) {
@@ -122,7 +137,12 @@ impl Prof {
     fn publish(&self) {
         if self.on && self.last.get().elapsed() >= std::time::Duration::from_millis(500) {
             self.last.set(std::time::Instant::now());
-            let all: Vec<String> = self.ns.iter().chain(self.n.iter()).map(|c| c.get().to_string()).collect();
+            let all: Vec<String> = self
+                .ns
+                .iter()
+                .chain(self.n.iter())
+                .map(|c| c.get().to_string())
+                .collect();
             let _ = std::fs::write(&self.path, all.join(" "));
         }
     }
@@ -131,7 +151,9 @@ impl Prof {
 /// Credit addition without silent fallback: maximum representable capacity `u64::MAX`, saturating (like the portable path).
 /// The counter is a storage bound; U never exceeds the committed credits (`min(unproven, rwant − consumed)`).
 fn add_saturating(a: &AtomicU64, n: u64) {
-    let _ = a.try_update(Ordering::AcqRel, Ordering::Acquire, |v| Some(v.saturating_add(n)));
+    let _ = a.try_update(Ordering::AcqRel, Ordering::Acquire, |v| {
+        Some(v.saturating_add(n))
+    });
 }
 
 /// Settlement of the credits of a completed remote reservation (ledger B = A + E + C + U + T): `rwant` committed credits, `consumed`
@@ -248,7 +270,11 @@ struct DropSpy(usize);
 #[cfg(feature = "snapshot-fault-injection")]
 impl Drop for DropSpy {
     fn drop(&mut self) {
-        if let Some(h) = crate::engine::fault::REACTOR_DROP_HOOK.lock().unwrap_or_else(|e| e.into_inner()).as_ref() {
+        if let Some(h) = crate::engine::fault::REACTOR_DROP_HOOK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .as_ref()
+        {
             h(self.0);
         }
     }
@@ -321,8 +347,16 @@ pub fn start(
         let ep = unsafe { epoll_create1(0x80000) };
         let efd = unsafe { eventfd(0, 0x800 | 0x80000) };
         assert!(ep >= 0 && efd >= 0, "epoll/eventfd indisponibles");
-        let shared = Arc::new(Shared { efd, responses: Mutex::new(Vec::new()), new_conns: Mutex::new(Vec::new()), dead: AtomicBool::new(false) });
-        let mut ev = EpollEvent { events: EPOLLIN, data: WAKE_ID };
+        let shared = Arc::new(Shared {
+            efd,
+            responses: Mutex::new(Vec::new()),
+            new_conns: Mutex::new(Vec::new()),
+            dead: AtomicBool::new(false),
+        });
+        let mut ev = EpollEvent {
+            events: EPOLLIN,
+            data: WAKE_ID,
+        };
         unsafe { epoll_ctl(ep, CTL_ADD, efd, &mut ev) };
         let hungry = Arc::new(AtomicBool::new(false));
         if crate::engine::direct_enabled() && engine.shard_count() > 1 {
@@ -346,7 +380,10 @@ pub fn start(
             hungry,
             #[cfg(feature = "snapshot-fault-injection")]
             _drop_spy: DropSpy(index),
-            drain_us: std::env::var("SOLID_ENGINE_REACTOR_DRAIN_US").ok().and_then(|v| v.parse().ok()).unwrap_or(0),
+            drain_us: std::env::var("SOLID_ENGINE_REACTOR_DRAIN_US")
+                .ok()
+                .and_then(|v| v.parse().ok())
+                .unwrap_or(0),
         };
         let (ready_tx, ready_rx) = std::sync::mpsc::channel();
         threads.push(
@@ -359,8 +396,13 @@ pub fn start(
                 .unwrap(),
         );
         // The engine is only "operational" on return: mailbox opened by the armed reactor (atomic startup for the caller).
-        ready_rx.recv().expect("reactor terminated before opening its mailbox");
-        handles.push(Handle { shared, next_id: Arc::new(AtomicU64::new(0)) });
+        ready_rx
+            .recv()
+            .expect("reactor terminated before opening its mailbox");
+        handles.push(Handle {
+            shared,
+            next_id: Arc::new(AtomicU64::new(0)),
+        });
     }
     (handles, threads)
 }
@@ -368,10 +410,18 @@ pub fn start(
 impl Handle {
     /// `needs_auth`: the connection must authenticate (AUTH) before any other command.
     /// Returns the stream if the reactor is definitively shut down (the lock closes the race with `ReactorGone`).
-    pub fn add(&self, stream: impl Into<Stream>, needs_auth: bool) -> std::result::Result<(), Stream> {
+    pub fn add(
+        &self,
+        stream: impl Into<Stream>,
+        needs_auth: bool,
+    ) -> std::result::Result<(), Stream> {
         let stream: Stream = stream.into();
         let id = self.next_id.fetch_add(1, Ordering::Relaxed) + 1;
-        let mut q = self.shared.new_conns.lock().unwrap_or_else(|e| e.into_inner());
+        let mut q = self
+            .shared
+            .new_conns
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
         if self.shared.dead.load(Ordering::SeqCst) {
             return Err(stream);
         }
@@ -384,7 +434,12 @@ impl Handle {
 
 /// Distributes a connection to the first live reactor starting from `*next`; `false` if all are shut down
 /// (the stream is then closed and the caller returns the connection capacity).
-pub fn place(handles: &[Handle], next: &mut usize, stream: impl Into<Stream>, needs_auth: bool) -> bool {
+pub fn place(
+    handles: &[Handle],
+    next: &mut usize,
+    stream: impl Into<Stream>,
+    needs_auth: bool,
+) -> bool {
     let mut stream = stream.into();
     for k in 0..handles.len() {
         match handles[(*next + k) % handles.len()].add(stream, needs_auth) {
@@ -408,7 +463,11 @@ struct ReactorGone {
 impl Drop for ReactorGone {
     fn drop(&mut self) {
         let orphans = {
-            let mut q = self.shared.new_conns.lock().unwrap_or_else(|e| e.into_inner());
+            let mut q = self
+                .shared
+                .new_conns
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
             self.shared.dead.store(true, Ordering::SeqCst);
             std::mem::take(&mut *q)
         };
@@ -452,7 +511,10 @@ fn run_guarded(mut r: Reactor, index: usize, ready: std::sync::mpsc::Sender<()>)
     REACTOR_INDEX.with(|c| c.set(index));
     // Experimental SPSC (disabled by default): this thread becomes the exclusive producer of its lanes.
     r.engine.install_lane_producers(index);
-    let _gone = ReactorGone { shared: r.shared.clone(), live: r.live.clone() };
+    let _gone = ReactorGone {
+        shared: r.shared.clone(),
+        live: r.live.clone(),
+    };
     let Some(mailbox) = r.direct.as_ref().map(|d| d.borrow().mailbox.clone()) else {
         let _ = ready.send(());
         return r.run();
@@ -480,14 +542,18 @@ fn run_guarded(mut r: Reactor, index: usize, ready: std::sync::mpsc::Sender<()>)
         // Closing admissions first (the mailbox is already sealed by `SealOnDrop`, idempotent).
         mailbox.seal();
         if let Some(d) = r.direct.take() {
-            let Direct { pending, durable, .. } = d.into_inner();
+            let Direct {
+                pending, durable, ..
+            } = d.into_inner();
             writer = crate::engine::recover_failed_reactor_shard(pending, durable);
         }
     }
     // Same order as the reference: the reactor is destroyed (connections, destruction hook) before the mailbox is closed,
     // thread still armed: any `Reply` destroyed here is recovered by the disarming that follows.
     drop(r);
-    crate::engine::disarm_thread_recovery("reactor stopped; outcome unknown (command accepted before reactor end, effect not proven)");
+    crate::engine::disarm_thread_recovery(
+        "reactor stopped; outcome unknown (command accepted before reactor end, effect not proven)",
+    );
     engine.abandon_mailbox(index, &mailbox, panicked);
     // Joining the writer last: the responsibilities entrusted to the writer (`Orphans`) are finalized outside the unwind, without
     // delaying the refusal of queued commands or the withdrawal of the donor.
@@ -506,13 +572,17 @@ impl Reactor {
             #[cfg(feature = "snapshot-fault-injection")]
             if self.direct.is_none() {
                 let idx = REACTOR_INDEX.with(|c| c.get());
-                if crate::engine::fault::REACTOR_NONDIRECT_PANIC.compare_exchange(idx, usize::MAX, Ordering::SeqCst, Ordering::SeqCst).is_ok() {
+                if crate::engine::fault::REACTOR_NONDIRECT_PANIC
+                    .compare_exchange(idx, usize::MAX, Ordering::SeqCst, Ordering::SeqCst)
+                    .is_ok()
+                {
                     panic!("P4-c2 injected non-direct reactor panic (reactor {idx})");
                 }
             }
             let t = self.prof.now();
             let timeout = self.direct_timeout_ms();
-            let n = unsafe { epoll_wait(self.ep, events.as_mut_ptr(), events.len() as i32, timeout) };
+            let n =
+                unsafe { epoll_wait(self.ep, events.as_mut_ptr(), events.len() as i32, timeout) };
             self.prof.add(0, t);
             if n < 0 {
                 continue;
@@ -611,7 +681,12 @@ impl Reactor {
                 if !d.pending.is_empty() || !self.shared.responses.lock().unwrap().is_empty() {
                     return 0;
                 }
-                let wake = d.waiters.iter().map(|w| w.deadline).chain(d.shard.next_deadline().filter(|_| d.failed.is_none())).min();
+                let wake = d
+                    .waiters
+                    .iter()
+                    .map(|w| w.deadline)
+                    .chain(d.shard.next_deadline().filter(|_| d.failed.is_none()))
+                    .min();
                 wake.map_or(100, |t| t.saturating_sub(now_ms()).min(100) as i32)
             }
             None => 100,
@@ -625,21 +700,41 @@ impl Reactor {
             use std::sync::atomic::Ordering::SeqCst;
             let (idx, ready) = {
                 let d = self.direct.as_ref().unwrap().borrow();
-                (d.index, !REACTOR_PANIC_NEEDS_CMD.load(SeqCst) || !d.mailbox.is_empty())
+                (
+                    d.index,
+                    !REACTOR_PANIC_NEEDS_CMD.load(SeqCst) || !d.mailbox.is_empty(),
+                )
             };
-            if ready && REACTOR_PANIC_SHARD.compare_exchange(idx, usize::MAX, SeqCst, SeqCst).is_ok() {
+            if ready
+                && REACTOR_PANIC_SHARD
+                    .compare_exchange(idx, usize::MAX, SeqCst, SeqCst)
+                    .is_ok()
+            {
                 panic!("R1-A injected reactor panic (shard {idx})");
             }
         }
         let mut d = self.direct.as_ref().unwrap().borrow_mut();
         let index = d.index;
-        let Direct { shard, durable, failed, pending, waiters, mailbox, .. } = &mut *d;
+        let Direct {
+            shard,
+            durable,
+            failed,
+            pending,
+            waiters,
+            mailbox,
+            ..
+        } = &mut *d;
         let now = now_ms();
         crate::engine::apply_mailbox(mailbox, shard, pending, failed, now);
         #[cfg(feature = "snapshot-fault-injection")]
         if !pending.is_empty()
             && crate::engine::fault::REACTOR_PANIC_AFTER_APPLY
-                .compare_exchange(index, usize::MAX, std::sync::atomic::Ordering::SeqCst, std::sync::atomic::Ordering::SeqCst)
+                .compare_exchange(
+                    index,
+                    usize::MAX,
+                    std::sync::atomic::Ordering::SeqCst,
+                    std::sync::atomic::Ordering::SeqCst,
+                )
                 .is_ok()
         {
             panic!("C-2.3 injected reactor panic after apply (shard {index}, pending non-empty)");
@@ -655,7 +750,11 @@ impl Reactor {
             let (on, last) = m.get();
             if on && last.elapsed() >= crate::stats::mem_stats_interval() {
                 m.set((on, std::time::Instant::now()));
-                eprintln!("mem_report thread={:?} {:?}", std::thread::current().name(), shard.mem_report());
+                eprintln!(
+                    "mem_report thread={:?} {:?}",
+                    std::thread::current().name(),
+                    shard.mem_report()
+                );
                 eprintln!("mem_process {}", crate::stats::process_memory());
             }
         });
@@ -709,7 +808,10 @@ impl Reactor {
             ClaimStep::Empty => Ok(None),
             ClaimStep::OverBudget => {
                 crate::engine::note_claim_refusal();
-                Err(EngineError::new(ErrorCode::PayloadTooLarge, "claim_response_too_large"))
+                Err(EngineError::new(
+                    ErrorCode::PayloadTooLarge,
+                    "claim_response_too_large",
+                ))
             }
         }
     }
@@ -729,13 +831,23 @@ impl Reactor {
             let outcome = if let Some(e) = failed {
                 Some(Response::Error(e.clone()))
             } else if shutting {
-                Some(Response::Error(EngineError::new(ErrorCode::ShuttingDown, "server shutting down")))
+                Some(Response::Error(EngineError::new(
+                    ErrorCode::ShuttingDown,
+                    "server shutting down",
+                )))
             } else {
                 match w.lease_ms {
                     Some(lease) => match self.waiter_claim(shard, w.channel_id, lease, now, w.ty) {
-                        Ok(Some(job)) if w.ty == solid_engine_protocol::msg::CLAIM_BATCH => Some(Response::ClaimBatch(vec![job])),
+                        Ok(Some(job)) if w.ty == solid_engine_protocol::msg::CLAIM_BATCH => {
+                            Some(Response::ClaimBatch(vec![job]))
+                        }
                         Ok(Some(job)) => Some(Response::Claim(Some(job))),
-                        Ok(None) if now >= w.deadline && w.ty == solid_engine_protocol::msg::CLAIM_BATCH => Some(Response::ClaimBatch(Vec::new())),
+                        Ok(None)
+                            if now >= w.deadline
+                                && w.ty == solid_engine_protocol::msg::CLAIM_BATCH =>
+                        {
+                            Some(Response::ClaimBatch(Vec::new()))
+                        }
                         Ok(None) if now >= w.deadline => Some(Response::Claim(None)),
                         Ok(None) => None,
                         Err(e) => Some(Response::Error(e)),
@@ -766,7 +878,10 @@ impl Reactor {
     fn adopt(&mut self) {
         let fresh = std::mem::take(&mut *self.shared.new_conns.lock().unwrap());
         for (id, stream, needs_auth) in fresh {
-            let mut ev = EpollEvent { events: EPOLLIN | EPOLLRDHUP, data: id };
+            let mut ev = EpollEvent {
+                events: EPOLLIN | EPOLLRDHUP,
+                data: id,
+            };
             if unsafe { epoll_ctl(self.ep, CTL_ADD, stream.as_raw_fd(), &mut ev) } != 0 {
                 self.live.fetch_sub(1, Ordering::SeqCst);
                 continue;
@@ -801,7 +916,11 @@ impl Reactor {
             c.gate.cancel();
             if c.out_pos < c.out.len() {
                 // Bytes already accepted by the socket (`out_pos`) distinguish partial abandonment from abandonment before writing.
-                let kind = if c.out_pos > 0 { &crate::net::OUT_ABANDONED_PARTIAL } else { &crate::net::OUT_ABANDONED_ZERO };
+                let kind = if c.out_pos > 0 {
+                    &crate::net::OUT_ABANDONED_PARTIAL
+                } else {
+                    &crate::net::OUT_ABANDONED_ZERO
+                };
                 crate::net::out_abandon(kind, 1);
             }
             unsafe { epoll_ctl(self.ep, CTL_DEL, c.stream.as_raw_fd(), std::ptr::null_mut()) };
@@ -816,7 +935,9 @@ impl Reactor {
     }
 
     fn peer_closed(&mut self, id: u64) {
-        let Some(c) = self.conns.get_mut(&id) else { return };
+        let Some(c) = self.conns.get_mut(&id) else {
+            return;
+        };
         c.closing = true;
         c.pos = c.inbuf.len();
         // Closure observed: immediate internal cancellation request, without waiting for `inflight == 0` (C3, D440).
@@ -830,7 +951,9 @@ impl Reactor {
     }
 
     fn on_readable(&mut self, id: u64) {
-        let Some(c) = self.conns.get_mut(&id) else { return };
+        let Some(c) = self.conns.get_mut(&id) else {
+            return;
+        };
         if c.closing || c.inflight >= MAX_IN_FLIGHT {
             return;
         }
@@ -855,7 +978,9 @@ impl Reactor {
 
     /// Decodes complete frames as long as the in-flight request window is not full.
     fn process_input(&mut self, id: u64) {
-        let Some(mut c) = self.conns.remove(&id) else { return };
+        let Some(mut c) = self.conns.remove(&id) else {
+            return;
+        };
         c.parked = 0;
         while !c.closing && c.inflight < MAX_IN_FLIGHT {
             let avail = &c.inbuf[c.pos..];
@@ -884,7 +1009,13 @@ impl Reactor {
             self.prof.cnt(4, 1);
             // P4-c: a large-response request is only admitted if its output capacity is reservable; otherwise it stays
             // in `inbuf` (not consumed) and reading is paused until writing frees room.
-            if matches!(frame.msg_type, msg::CLAIM_NEXT_JOB | msg::CLAIM_BATCH | msg::CLAIM_NEXT_JOB_EXACT | msg::CLAIM_BATCH_EXACT) {
+            if matches!(
+                frame.msg_type,
+                msg::CLAIM_NEXT_JOB
+                    | msg::CLAIM_BATCH
+                    | msg::CLAIM_NEXT_JOB_EXACT
+                    | msg::CLAIM_BATCH_EXACT
+            ) {
                 if let Ok(req) = Request::decode(frame.msg_type, &frame.body) {
                     let need = crate::net::claim_reserve(self.engine.config(), &req);
                     if need > c.out_room() {
@@ -896,9 +1027,17 @@ impl Reactor {
                         c.out_reserved += need;
                     }
                     #[cfg(feature = "snapshot-fault-injection")]
-                    crate::net::wd6_probe::record(c.resv.iter().find(|(r, _)| *r == frame.request_id).map_or(0, |(_, n)| *n), c.out_reserved);
+                    crate::net::wd6_probe::record(
+                        c.resv
+                            .iter()
+                            .find(|(r, _)| *r == frame.request_id)
+                            .map_or(0, |(_, n)| *n),
+                        c.out_reserved,
+                    );
                     #[cfg(feature = "snapshot-fault-injection")]
-                    crate::net::wd6_probe::record_cover(c.out_reserved as i64 - c.resv.iter().map(|(_, n)| *n as i64).sum::<i64>());
+                    crate::net::wd6_probe::record_cover(
+                        c.out_reserved as i64 - c.resv.iter().map(|(_, n)| *n as i64).sum::<i64>(),
+                    );
                 }
             }
             c.pos += total;
@@ -952,15 +1091,28 @@ impl Reactor {
         }
         if let Ok(Request::GetCapabilities) = &decoded {
             // Pure read, answered without going through a shard; this path has no Subscribe/Dispatch.
-            let resp = crate::net::capabilities_response(engine.config(), self.max_body, false, engine.instance(), engine.channel_registry().is_some());
+            let resp = crate::net::capabilities_response(
+                engine.config(),
+                self.max_body,
+                false,
+                engine.instance(),
+                engine.channel_registry().is_some(),
+            );
             c.put_resp(&resp.to_frame(ty, rid));
             return;
         }
         if let (Some(_), Ok(req)) = (&self.direct, &decoded) {
             match req {
-                Request::Subscribe { channel_id, lease_ms, credits } => {
+                Request::Subscribe {
+                    channel_id,
+                    lease_ms,
+                    credits,
+                } => {
                     let resp = if c.sub.is_some() {
-                        Response::Error(EngineError::new(ErrorCode::BadRequest, "already subscribed"))
+                        Response::Error(EngineError::new(
+                            ErrorCode::BadRequest,
+                            "already subscribed",
+                        ))
                     } else {
                         c.sub = Some(Sub {
                             channel_id: *channel_id,
@@ -998,18 +1150,41 @@ impl Reactor {
         }
         let t = self.prof.now();
         // Exact frames are not served by the shard's direct read: they go through `net::handle` (publication validation, routing).
-        if let (Some(d), Ok(req), false) = (&self.direct, &decoded, self.multi || matches!(&decoded, Ok(r) if is_exact_request(r))) {
+        if let (Some(d), Ok(req), false) = (
+            &self.direct,
+            &decoded,
+            self.multi || matches!(&decoded, Ok(r) if is_exact_request(r)),
+        ) {
             let mut d = d.borrow_mut();
-            let Direct { shard, pending, next_id, failed, waiters, .. } = &mut *d;
+            let Direct {
+                shard,
+                pending,
+                next_id,
+                failed,
+                waiters,
+                ..
+            } = &mut *d;
             let now = now_ms();
             let resp = match req.clone() {
-                ref r if failed.is_some() && is_mutation(r) => Response::Error(failed.clone().unwrap()),
+                ref r if failed.is_some() && is_mutation(r) => {
+                    Response::Error(failed.clone().unwrap())
+                }
                 Request::Ping => Response::Pong,
                 Request::Auth(_) => Response::Authed,
-                Request::GetCapabilities => crate::net::capabilities_response(engine.config(), self.max_body, false, engine.instance(), engine.channel_registry().is_some()),
+                Request::GetCapabilities => crate::net::capabilities_response(
+                    engine.config(),
+                    self.max_body,
+                    false,
+                    engine.instance(),
+                    engine.channel_registry().is_some(),
+                ),
                 Request::PushJob(p) => {
                     if p.job_id == 0 {
-                        to_response(shard.push_auto(p, now, auto_ids(&mut *next_id)).map(Response::Push))
+                        to_response(
+                            shard
+                                .push_auto(p, now, auto_ids(&mut *next_id))
+                                .map(Response::Push),
+                        )
                     } else {
                         to_response(shard.push(p, now).map(Response::Push))
                     }
@@ -1018,16 +1193,31 @@ impl Reactor {
                     Some(e) => Response::Error(e),
                     None => Response::PushBatch(
                         ps.into_iter()
-                            .map(|p| if p.job_id == 0 { shard.push_auto(p, now, auto_ids(&mut *next_id)) } else { shard.push(p, now) })
+                            .map(|p| {
+                                if p.job_id == 0 {
+                                    shard.push_auto(p, now, auto_ids(&mut *next_id))
+                                } else {
+                                    shard.push(p, now)
+                                }
+                            })
                             .collect(),
                     ),
                 },
                 Request::AckJob(r) => to_response(shard.ack(r, now).map(|_| Response::Ack)),
-                Request::NackJob { reservation, kind } => to_response(shard.nack(reservation, kind, now).map(|_| Response::Nack)),
-                Request::ExtendLease { reservation, lease_ms } => {
-                    to_response(shard.extend_lease(reservation, lease_ms, now).map(|lease_deadline| Response::ExtendLease { lease_deadline }))
+                Request::NackJob { reservation, kind } => {
+                    to_response(shard.nack(reservation, kind, now).map(|_| Response::Nack))
                 }
-                Request::CancelJob { job_id } => to_response(shard.cancel(job_id, now).map(|_| Response::Cancel)),
+                Request::ExtendLease {
+                    reservation,
+                    lease_ms,
+                } => to_response(
+                    shard
+                        .extend_lease(reservation, lease_ms, now)
+                        .map(|lease_deadline| Response::ExtendLease { lease_deadline }),
+                ),
+                Request::CancelJob { job_id } => {
+                    to_response(shard.cancel(job_id, now).map(|_| Response::Cancel))
+                }
                 Request::GetJob { job_id } => match failed {
                     Some(e) => Response::Error(e.clone()),
                     None => to_response(shard.get(job_id, now).map(Response::Job)),
@@ -1036,48 +1226,83 @@ impl Reactor {
                     Some(e) => Response::Error(e.clone()),
                     None => Response::Stats(shard.stats(channel_id, now)),
                 },
-                Request::ClaimNextJob { channel_id, lease_ms, wait_ms } => match shard.claim(channel_id, lease_ms, now) {
+                Request::ClaimNextJob {
+                    channel_id,
+                    lease_ms,
+                    wait_ms,
+                } => match shard.claim(channel_id, lease_ms, now) {
                     Ok(None) if wait_ms > 0 => {
                         c.inflight += 1;
                         let deadline = now + wait_ms as u64;
-                        waiters.push(Waiter { conn: id, ty, rid, channel_id, lease_ms: Some(lease_ms), deadline });
+                        waiters.push(Waiter {
+                            conn: id,
+                            ty,
+                            rid,
+                            channel_id,
+                            lease_ms: Some(lease_ms),
+                            deadline,
+                        });
                         self.prof.add(3, t);
                         return;
                     }
                     other => to_response(other.map(Response::Claim)),
                 },
-                Request::WaitForJob { channel_id, timeout_ms } => {
+                Request::WaitForJob {
+                    channel_id,
+                    timeout_ms,
+                } => {
                     let available = shard.stats(Some(channel_id), now).ready > 0;
                     if !available && timeout_ms > 0 {
                         c.inflight += 1;
-                        waiters.push(Waiter { conn: id, ty, rid, channel_id, lease_ms: None, deadline: now + timeout_ms as u64 });
+                        waiters.push(Waiter {
+                            conn: id,
+                            ty,
+                            rid,
+                            channel_id,
+                            lease_ms: None,
+                            deadline: now + timeout_ms as u64,
+                        });
                         self.prof.add(3, t);
                         return;
                     }
                     Response::Wait { available }
                 }
-                Request::ClaimBatch { channel_id, lease_ms, max, wait_ms } => {
+                Request::ClaimBatch {
+                    channel_id,
+                    lease_ms,
+                    max,
+                    wait_ms,
+                } => {
                     let max = max.min(crate::net::MAX_BATCH) as usize;
                     let mut jobs = Vec::with_capacity(max.min(64));
                     let mut error = None;
-                    let mut left = shard.claim_response_max_bytes().saturating_sub(solid_engine_core::CLAIM_BODY_HEADER_BYTES);
+                    let mut left = shard
+                        .claim_response_max_bytes()
+                        .saturating_sub(solid_engine_core::CLAIM_BODY_HEADER_BYTES);
                     while jobs.len() < max {
-                        let step = shard.claim_budgeted(channel_id, lease_ms, now, left, |c, p| ClaimedJob {
-                            job_id: c.job_id,
-                            reservation_id: c.reservation_id,
-                            fencing_token: c.fencing_token,
-                            lease_deadline: c.lease_deadline,
-                            attempts: c.attempts,
-                            payload: p.to_vec(),
+                        let step = shard.claim_budgeted(channel_id, lease_ms, now, left, |c, p| {
+                            ClaimedJob {
+                                job_id: c.job_id,
+                                reservation_id: c.reservation_id,
+                                fencing_token: c.fencing_token,
+                                lease_deadline: c.lease_deadline,
+                                attempts: c.attempts,
+                                payload: p.to_vec(),
+                            }
                         });
                         match step {
                             Ok(ClaimStep::Claimed(job)) => {
-                                left = left.saturating_sub(claimed_job_cost(job.payload.len()).unwrap_or(usize::MAX));
+                                left = left.saturating_sub(
+                                    claimed_job_cost(job.payload.len()).unwrap_or(usize::MAX),
+                                );
                                 jobs.push(job)
                             }
                             Ok(ClaimStep::Empty) => break,
                             Ok(ClaimStep::OverBudget) => {
-                                error = Some(EngineError::new(ErrorCode::PayloadTooLarge, "claim_response_too_large"));
+                                error = Some(EngineError::new(
+                                    ErrorCode::PayloadTooLarge,
+                                    "claim_response_too_large",
+                                ));
                                 break;
                             }
                             Err(e) => {
@@ -1091,7 +1316,14 @@ impl Reactor {
                         _ if jobs.is_empty() && max > 0 && wait_ms > 0 => {
                             c.inflight += 1;
                             let deadline = now + wait_ms as u64;
-                            waiters.push(Waiter { conn: id, ty, rid, channel_id, lease_ms: Some(lease_ms), deadline });
+                            waiters.push(Waiter {
+                                conn: id,
+                                ty,
+                                rid,
+                                channel_id,
+                                lease_ms: Some(lease_ms),
+                                deadline,
+                            });
                             self.prof.add(3, t);
                             return;
                         }
@@ -1100,10 +1332,15 @@ impl Reactor {
                 }
                 Request::AckBatch(rs) => match crate::net::ack_batch_too_large(rs.len()) {
                     Some(e) => Response::Error(e),
-                    None => Response::AckBatch(rs.into_iter().map(|r| shard.ack(r, now).err()).collect()),
+                    None => Response::AckBatch(
+                        rs.into_iter().map(|r| shard.ack(r, now).err()).collect(),
+                    ),
                 },
                 Request::Subscribe { .. } | Request::Credit { .. } => {
-                    Response::Error(EngineError::new(ErrorCode::BadRequest, "subscriptions are not supported by the epoll reactor"))
+                    Response::Error(EngineError::new(
+                        ErrorCode::BadRequest,
+                        "subscriptions are not supported by the epoll reactor",
+                    ))
                 }
                 // Unreachable (ruled out by the guard above); explicit refusal rather than implicit handling.
                 Request::ResolveChannel { .. }
@@ -1116,7 +1353,10 @@ impl Reactor {
                 | Request::CancelJobExact { .. }
                 | Request::SubscribeExact { .. }
                 | Request::BindExactInstance { .. }
-                | Request::GetQueueStatsExact { .. } => Response::Error(EngineError::new(ErrorCode::BadRequest, "exact frames are not served by the direct shard path")),
+                | Request::GetQueueStatsExact { .. } => Response::Error(EngineError::new(
+                    ErrorCode::BadRequest,
+                    "exact frames are not served by the direct shard path",
+                )),
             };
             c.inflight += 1;
             let shared = self.shared.clone();
@@ -1140,14 +1380,18 @@ impl Reactor {
                 let mut slot = Some(p);
                 let mut collided = false;
                 let served = shard == self.index()
-                    && self.run_local(c, id, ty, rid, |sh, now| match sh.push_marked(slot.take().unwrap(), auto, now) {
-                        Ok(solid_engine_core::shard::AutoPush::Collision(req)) => {
-                            slot = Some(req);
-                            collided = true;
-                            None
+                    && self.run_local(c, id, ty, rid, |sh, now| {
+                        match sh.push_marked(slot.take().unwrap(), auto, now) {
+                            Ok(solid_engine_core::shard::AutoPush::Collision(req)) => {
+                                slot = Some(req);
+                                collided = true;
+                                None
+                            }
+                            Ok(solid_engine_core::shard::AutoPush::Done(o)) => {
+                                Some(to_response(Ok(Response::Push(o))))
+                            }
+                            Err(e) => Some(to_response(Err::<Response, _>(e))),
                         }
-                        Ok(solid_engine_core::shard::AutoPush::Done(o)) => Some(to_response(Ok(Response::Push(o)))),
-                        Err(e) => Some(to_response(Err::<Response, _>(e))),
                     });
                 if !served {
                     // Automatic identifier collision: no effect, the identifier is regenerated (asynchronous path).
@@ -1159,30 +1403,53 @@ impl Reactor {
                 }
                 c.last_push_shard = Some(shard);
             }
-            Ok(Request::AckBatch(rs)) if self.direct.is_some() => self.ack_batch(c, id, ty, rid, rs),
+            Ok(Request::AckBatch(rs)) if self.direct.is_some() => {
+                self.ack_batch(c, id, ty, rid, rs)
+            }
             Ok(Request::AckJob(r)) if self.owns(&r) => {
-                {
-                self.run_local(c, id, ty, rid, |sh, now| Some(to_response(sh.ack(r, now).map(|_| Response::Ack))));
-            }
-            }
-            Ok(Request::NackJob { reservation, kind }) if self.owns(&reservation) => {
-                self.run_local(c, id, ty, rid, |sh, now| Some(to_response(sh.nack(reservation, kind, now).map(|_| Response::Nack))));
-            }
-            Ok(Request::ExtendLease { reservation, lease_ms }) if self.owns(&reservation) => {
                 self.run_local(c, id, ty, rid, |sh, now| {
-                    Some(to_response(sh.extend_lease(reservation, lease_ms, now).map(|lease_deadline| Response::ExtendLease { lease_deadline })))
+                    Some(to_response(sh.ack(r, now).map(|_| Response::Ack)))
                 });
             }
-            Ok(Request::PushJob(p)) => c.last_push_shard = Some(submit!(|d| engine.push_async(p, d), Response::Push)),
+            Ok(Request::NackJob { reservation, kind }) if self.owns(&reservation) => {
+                self.run_local(c, id, ty, rid, |sh, now| {
+                    Some(to_response(
+                        sh.nack(reservation, kind, now).map(|_| Response::Nack),
+                    ))
+                });
+            }
+            Ok(Request::ExtendLease {
+                reservation,
+                lease_ms,
+            }) if self.owns(&reservation) => {
+                self.run_local(c, id, ty, rid, |sh, now| {
+                    Some(to_response(
+                        sh.extend_lease(reservation, lease_ms, now)
+                            .map(|lease_deadline| Response::ExtendLease { lease_deadline }),
+                    ))
+                });
+            }
+            Ok(Request::PushJob(p)) => {
+                c.last_push_shard = Some(submit!(|d| engine.push_async(p, d), Response::Push))
+            }
             Ok(Request::AckJob(r)) => submit!(|d| engine.ack_async(r, d), |_| Response::Ack),
             Ok(Request::NackJob { reservation, kind }) => {
-                submit!(|d| engine.nack_async(reservation, kind, d), |_| Response::Nack)
+                submit!(|d| engine.nack_async(reservation, kind, d), |_| {
+                    Response::Nack
+                })
             }
-            Ok(Request::ExtendLease { reservation, lease_ms }) => submit!(
+            Ok(Request::ExtendLease {
+                reservation,
+                lease_ms,
+            }) => submit!(
                 |d| engine.extend_lease_async(reservation, lease_ms, d),
                 |lease_deadline| Response::ExtendLease { lease_deadline }
             ),
-            Ok(Request::ClaimNextJob { channel_id, lease_ms, wait_ms }) => {
+            Ok(Request::ClaimNextJob {
+                channel_id,
+                lease_ms,
+                wait_ms,
+            }) => {
                 // D2: the following sweep steps start from other threads (MPSC); earlier publications are covered first.
                 if let Err(e) = engine.lane_fence() {
                     c.put_resp(&to_response(Err(e)).to_frame(ty, rid));
@@ -1192,11 +1459,16 @@ impl Reactor {
                 c.claims = c.claims.wrapping_add(1);
                 // A local job is served without changing thread; one round in 8 sweeps the other shards first.
                 // Local shard failed: the sweep of the other shards goes through the asynchronous path.
-                if self.direct.as_ref().is_some_and(|d| d.borrow().failed.is_none())
+                if self
+                    .direct
+                    .as_ref()
+                    .is_some_and(|d| d.borrow().failed.is_none())
                     && c.claims % 8 != 0
-                    && self.run_local(c, id, ty, rid, |sh, now| match sh.claim(channel_id, lease_ms, now) {
-                        Ok(None) => None,
-                        other => Some(to_response(other.map(Response::Claim))),
+                    && self.run_local(c, id, ty, rid, |sh, now| {
+                        match sh.claim(channel_id, lease_ms, now) {
+                            Ok(None) => None,
+                            other => Some(to_response(other.map(Response::Claim))),
+                        }
                     })
                 {
                     self.prof.add(3, t);
@@ -1205,14 +1477,20 @@ impl Reactor {
                 c.inflight += 1;
                 let (e, shared) = (engine.clone(), shared.clone());
                 let gate = c.gate.clone();
-                let hint = c.last_push_shard.filter(|_| self.affinity && c.claims % 8 != 0);
+                let hint = c
+                    .last_push_shard
+                    .filter(|_| self.affinity && c.claims % 8 != 0);
                 let done = move |result: Result<Option<_>>| match result {
                     Ok(None) if wait_ms > 0 => {
                         e.spawn_claim_wait(channel_id, lease_ms, wait_ms, gate, move |r| {
-                            shared.respond(id, to_response(r.map(Response::Claim)).to_frame(ty, rid));
+                            shared
+                                .respond(id, to_response(r.map(Response::Claim)).to_frame(ty, rid));
                         });
                     }
-                    other => shared.respond(id, to_response(other.map(Response::Claim)).to_frame(ty, rid)),
+                    other => shared.respond(
+                        id,
+                        to_response(other.map(Response::Claim)).to_frame(ty, rid),
+                    ),
                 };
                 match hint {
                     Some(start) => engine.try_claim_async_from(channel_id, lease_ms, start, done),
@@ -1220,22 +1498,57 @@ impl Reactor {
                 }
             }
             // D458: reservation waits outside the reactor, under the connection's cancellation gate and the bounded capacity.
-            Ok(Request::ClaimBatch { channel_id, lease_ms, max, wait_ms }) if wait_ms > 0 && max > 0 => {
+            Ok(Request::ClaimBatch {
+                channel_id,
+                lease_ms,
+                max,
+                wait_ms,
+            }) if wait_ms > 0 && max > 0 => {
                 let max = max.min(crate::net::MAX_BATCH) as usize;
-                self.gated_wait(c, id, ty, rid, move |e, g| e.claim_batch_wait_gated(channel_id, lease_ms, max, wait_ms, Some(g)).map(Response::ClaimBatch));
+                self.gated_wait(c, id, ty, rid, move |e, g| {
+                    e.claim_batch_wait_gated(channel_id, lease_ms, max, wait_ms, Some(g))
+                        .map(Response::ClaimBatch)
+                });
             }
-            Ok(Request::ClaimBatchExact { channel, lease_ms, max, wait_ms }) if wait_ms > 0 && max > 0 => {
+            Ok(Request::ClaimBatchExact {
+                channel,
+                lease_ms,
+                max,
+                wait_ms,
+            }) if wait_ms > 0 && max > 0 => {
                 let max = max.min(crate::net::MAX_BATCH) as usize;
-                self.gated_wait(c, id, ty, rid, move |e, g| e.claim_batch_wait_ref_gated(channel, lease_ms, max, wait_ms, Some(g)).map(Response::ClaimBatch));
+                self.gated_wait(c, id, ty, rid, move |e, g| {
+                    e.claim_batch_wait_ref_gated(channel, lease_ms, max, wait_ms, Some(g))
+                        .map(Response::ClaimBatch)
+                });
             }
-            Ok(Request::ClaimNextJobExact { channel, lease_ms, wait_ms }) if wait_ms > 0 => {
-                self.gated_wait(c, id, ty, rid, move |e, g| e.claim_ref_gated(channel, lease_ms, wait_ms, Some(g)).map(Response::Claim));
+            Ok(Request::ClaimNextJobExact {
+                channel,
+                lease_ms,
+                wait_ms,
+            }) if wait_ms > 0 => {
+                self.gated_wait(c, id, ty, rid, move |e, g| {
+                    e.claim_ref_gated(channel, lease_ms, wait_ms, Some(g))
+                        .map(Response::Claim)
+                });
             }
-            Ok(Request::WaitForJob { channel_id, timeout_ms }) if timeout_ms > 0 => {
-                self.gated_wait(c, id, ty, rid, move |e, g| e.wait_for_job_gated(channel_id, timeout_ms, Some(g)).map(|a| Response::Wait { available: a }));
+            Ok(Request::WaitForJob {
+                channel_id,
+                timeout_ms,
+            }) if timeout_ms > 0 => {
+                self.gated_wait(c, id, ty, rid, move |e, g| {
+                    e.wait_for_job_gated(channel_id, timeout_ms, Some(g))
+                        .map(|a| Response::Wait { available: a })
+                });
             }
             // Pure requests, without engine access: served in place, without thread or capacity.
-            Ok(req @ (Request::Ping | Request::Auth(_) | Request::Subscribe { .. } | Request::SubscribeExact { .. } | Request::Credit { .. })) => {
+            Ok(
+                req @ (Request::Ping
+                | Request::Auth(_)
+                | Request::Subscribe { .. }
+                | Request::SubscribeExact { .. }
+                | Request::Credit { .. }),
+            ) => {
                 c.put_resp(&to_response(crate::net::handle(engine, req)).to_frame(ty, rid));
             }
             Ok(req) => {
@@ -1247,15 +1560,27 @@ impl Reactor {
         self.prof.add(3, t);
     }
 
-    fn gated_wait(&self, c: &mut Conn, id: u64, ty: u8, rid: u64, work: impl FnOnce(&Engine, Arc<crate::engine::CancelGate>) -> Result<Response> + Send + 'static) {
+    fn gated_wait(
+        &self,
+        c: &mut Conn,
+        id: u64,
+        ty: u8,
+        rid: u64,
+        work: impl FnOnce(&Engine, Arc<crate::engine::CancelGate>) -> Result<Response> + Send + 'static,
+    ) {
         // D2: the temporary thread cannot write to the lanes; earlier publications are covered before the `spawn`.
         if let Err(e) = self.engine.lane_fence() {
-            self.shared.respond(id, to_response(Err(e)).to_frame(ty, rid));
+            self.shared
+                .respond(id, to_response(Err(e)).to_frame(ty, rid));
             return;
         }
         c.inflight += 1;
         let (e, shared, gate) = (self.engine.clone(), self.shared.clone(), c.gate.clone());
-        e.spawn_wait(&gate.clone(), move |e| work(e, gate), move |r| shared.respond(id, to_response(r).to_frame(ty, rid)));
+        e.spawn_wait(
+            &gate.clone(),
+            move |e| work(e, gate),
+            move |r| shared.respond(id, to_response(r).to_frame(ty, rid)),
+        );
     }
 
     /// Grouped ACKs in multi-shard mode: those of the local shard are applied in place, the others go out
@@ -1267,7 +1592,8 @@ impl Reactor {
         }
         let n = rs.len();
         let me = self.index();
-        let (mut results, mut local, mut remote_idx, mut remote) = (vec![None; n], Vec::new(), Vec::new(), Vec::new());
+        let (mut results, mut local, mut remote_idx, mut remote) =
+            (vec![None; n], Vec::new(), Vec::new(), Vec::new());
         {
             let mut d = self.direct.as_ref().unwrap().borrow_mut();
             let now = now_ms();
@@ -1344,7 +1670,11 @@ impl Reactor {
     }
 
     fn owns(&self, r: &Reservation) -> bool {
-        self.direct.is_some() && self.engine.reservation_shard(r).is_ok_and(|s| s == self.index())
+        self.direct.is_some()
+            && self
+                .engine
+                .reservation_shard(r)
+                .is_ok_and(|s| s == self.index())
     }
 
     /// Runs `f` on the local shard; the response goes out at flush (after fsync in strict).
@@ -1379,7 +1709,9 @@ impl Reactor {
 
     /// Writes what is ready, closes if necessary and adjusts the epoll interest.
     fn service(&mut self, id: u64) {
-        let Some(c) = self.conns.get_mut(&id) else { return };
+        let Some(c) = self.conns.get_mut(&id) else {
+            return;
+        };
         let mut dead = false;
         while c.out_pos < c.out.len() {
             let t = self.prof.now();
@@ -1426,7 +1758,10 @@ impl Reactor {
         }
         if want != c.interest {
             c.interest = want;
-            let mut ev = EpollEvent { events: want, data: id };
+            let mut ev = EpollEvent {
+                events: want,
+                data: id,
+            };
             let t = self.prof.now();
             unsafe { epoll_ctl(self.ep, CTL_MOD, c.stream.as_raw_fd(), &mut ev) };
             self.prof.add(6, t);
@@ -1482,12 +1817,22 @@ fn retire_waiters(waiters: &mut Vec<Waiter>, conn: u64) -> usize {
     before - waiters.len()
 }
 
-fn direct_shard(engine: &Arc<Engine>, reactors: usize, index: usize, shared: &Shared) -> Option<std::cell::RefCell<Direct>> {
+fn direct_shard(
+    engine: &Arc<Engine>,
+    reactors: usize,
+    index: usize,
+    shared: &Shared,
+) -> Option<std::cell::RefCell<Direct>> {
     if !crate::engine::direct_enabled() {
         return None;
     }
-    assert!(reactors == engine.shard_count(), "REACTOR_DIRECT : un réacteur par shard");
-    let (shard, durable, mailbox) = engine.take_direct(index).expect("shard direct indisponible");
+    assert!(
+        reactors == engine.shard_count(),
+        "REACTOR_DIRECT : un réacteur par shard"
+    );
+    let (shard, durable, mailbox) = engine
+        .take_direct(index)
+        .expect("shard direct indisponible");
     mailbox.set_wake_fd(shared.efd);
     // AD-5/AS-1: (index+1) on 28 bits, shard incarnation on 40 bits (32 used), local counter on 60 bits.
     let next_id = ((index as u128 + 1) << 100) | ((shard.incarnation() as u128) << 60);
@@ -1510,7 +1855,13 @@ thread_local! {
 
 /// Sends an already-encoded `Dispatch` frame; it goes out after durability.
 /// Returns the bytes committed for this frame: the reactor adds them to `Conn.out_reserved` and the response releases them on arrival.
-fn queue_frame(body: solid_engine_protocol::DispatchBody, conn: u64, rid: u64, pending: &mut crate::engine::Pending, shared: &Arc<Shared>) -> usize {
+fn queue_frame(
+    body: solid_engine_protocol::DispatchBody,
+    conn: u64,
+    rid: u64,
+    pending: &mut crate::engine::Pending,
+    shared: &Arc<Shared>,
+) -> usize {
     let frame = body.into_frame(rid);
     let cost = crate::net::frame_cost(&frame);
     let shared = shared.clone();
@@ -1541,12 +1892,15 @@ fn dispatch_subs(
     *rr = (*rr + 1) % len.max(1);
     for k in 0..len {
         let id = subs[(*rr + k) % len];
-        let Some(c) = conns.get_mut(&id) else { continue };
+        let Some(c) = conns.get_mut(&id) else {
+            continue;
+        };
         let Some(sub) = &c.sub else { continue };
         if c.closing {
             continue;
         }
-        let (st, channel_id, lease_ms, rid) = (sub.st.clone(), sub.channel_id, sub.lease_ms, sub.rid);
+        let (st, channel_id, lease_ms, rid) =
+            (sub.st.clone(), sub.channel_id, sub.lease_ms, sub.rid);
         let gate = c.gate.clone();
         let credits = st.credits.load(Ordering::Acquire);
         if credits == 0 {
@@ -1559,20 +1913,31 @@ fn dispatch_subs(
             continue;
         }
         // P4-c: output capacity conditions the commitment of business reservations (credit is only a logical authorization).
-        let per_job = solid_engine_core::claimed_job_cost(engine.config().limits.max_payload_bytes).unwrap_or(usize::MAX).saturating_add(DISPATCH_FRAME_BYTES);
+        let per_job = solid_engine_core::claimed_job_cost(engine.config().limits.max_payload_bytes)
+            .unwrap_or(usize::MAX)
+            .saturating_add(DISPATCH_FRAME_BYTES);
         if c.out_room() < per_job.saturating_add(DISPATCH_FRAME_BYTES * 2) {
             continue;
         }
-        let want = (credits.min(DISPATCH_MAX) as usize).min(c.out_room() / per_job.max(1)).max(1);
+        let want = (credits.min(DISPATCH_MAX) as usize)
+            .min(c.out_room() / per_job.max(1))
+            .max(1);
         let mut got = 0u64;
         let mut body = solid_engine_protocol::DispatchBody::new();
         let cap = shard.claim_response_max_bytes();
         while (got as usize) < want {
-            match shard.claim_budgeted(channel_id, lease_ms, now, cap.saturating_sub(body.len()), |m, p| body.push(m, p)) {
+            match shard.claim_budgeted(
+                channel_id,
+                lease_ms,
+                now,
+                cap.saturating_sub(body.len()),
+                |m, p| body.push(m, p),
+            ) {
                 Ok(ClaimStep::Claimed(())) => got += 1,
                 // The next job does not fit in the current frame: close it then retry on an empty frame.
                 Ok(ClaimStep::OverBudget) if !body.is_empty() => {
-                    c.out_reserved += queue_frame(std::mem::take(&mut body), id, rid, pending, shared);
+                    c.out_reserved +=
+                        queue_frame(std::mem::take(&mut body), id, rid, pending, shared);
                     continue;
                 }
                 // Queue head too large: nothing is reserved; the refusal is counted (diagnostic).
@@ -1597,12 +1962,16 @@ fn dispatch_subs(
             continue;
         }
         let gen = engine.notify_ticks();
-        let retry = !st.remote_empty.load(Ordering::Acquire) || st.remote_gen.load(Ordering::Acquire) != gen || now >= st.retry_at.load(Ordering::Acquire);
+        let retry = !st.remote_empty.load(Ordering::Acquire)
+            || st.remote_gen.load(Ordering::Acquire) != gen
+            || now >= st.retry_at.load(Ordering::Acquire);
         if !retry {
             continue;
         }
         // Remote reservations are bounded by the remaining room: load = rwant × maximum size of a job.
-        let rwant = left.min(DISPATCH_MAX).min((c.out_room() / per_job.max(1)) as u64);
+        let rwant = left
+            .min(DISPATCH_MAX)
+            .min((c.out_room() / per_job.max(1)) as u64);
         if rwant == 0 {
             continue;
         }
@@ -1614,43 +1983,59 @@ fn dispatch_subs(
         hungry.store(true, Ordering::Release);
         st.credits.fetch_sub(rwant, Ordering::AcqRel);
         let (shared, st) = (shared.clone(), st.clone());
-        engine.claim_many_async_gated(channel_id, lease_ms, rwant as usize, index, Some(gate), move |res, unproven| {
-            let (jobs, error) = match res {
-                Ok(jobs) => (jobs, None),
-                Err(e) => (Vec::new(), Some(e)),
-            };
-            // Ledger B = A + E + C + U: only demonstrated non-consumption is returned. Credits whose effect is not
-            // proven (U) stay committed for the duration of the subscription and are never reassigned (D420, D421).
-            let consumed = jobs.len() as u64;
-            settle_credits(&st, rwant, consumed, unproven);
-            st.remote_empty.store(jobs.is_empty(), Ordering::Release);
-            let delay = if error.is_some() { 1000 } else { REMOTE_RETRY_MS };
-            st.retry_at.store(now_ms() + delay, Ordering::Release);
-            if let Some(e) = error {
-                shared.respond(id, Response::Error(e).to_frame(msg::DISPATCH, rid));
-            }
-            // The frame loads sum to `rres`: the first ones release their cost, the last one the remainder (or release only).
-            let mut chunk = Vec::new();
-            let mut bytes = 0usize;
-            let mut left_charge = rres;
-            let mut jobs = jobs.into_iter().peekable();
-            while let Some(job) = jobs.next() {
-                bytes += job.payload.len() + 64;
-                chunk.push(job);
-                if bytes >= DISPATCH_MAX_BYTES || jobs.peek().is_none() {
-                    let frame = Response::Dispatch(std::mem::take(&mut chunk)).to_frame(msg::DISPATCH, rid);
-                    let charge = if jobs.peek().is_none() { left_charge } else { crate::net::frame_cost(&frame).min(left_charge) };
-                    left_charge -= charge;
-                    shared.respond_charged(id, Some(frame), charge);
-                    bytes = 0;
+        engine.claim_many_async_gated(
+            channel_id,
+            lease_ms,
+            rwant as usize,
+            index,
+            Some(gate),
+            move |res, unproven| {
+                let (jobs, error) = match res {
+                    Ok(jobs) => (jobs, None),
+                    Err(e) => (Vec::new(), Some(e)),
+                };
+                // Ledger B = A + E + C + U: only demonstrated non-consumption is returned. Credits whose effect is not
+                // proven (U) stay committed for the duration of the subscription and are never reassigned (D420, D421).
+                let consumed = jobs.len() as u64;
+                settle_credits(&st, rwant, consumed, unproven);
+                st.remote_empty.store(jobs.is_empty(), Ordering::Release);
+                let delay = if error.is_some() {
+                    1000
+                } else {
+                    REMOTE_RETRY_MS
+                };
+                st.retry_at.store(now_ms() + delay, Ordering::Release);
+                if let Some(e) = error {
+                    shared.respond(id, Response::Error(e).to_frame(msg::DISPATCH, rid));
                 }
-            }
-            if left_charge > 0 && chunk.is_empty() && bytes == 0 && rres == left_charge {
-                shared.respond_charged(id, None, left_charge);
-            }
-            st.remote_busy.store(false, Ordering::Release);
-            shared.wake();
-        });
+                // The frame loads sum to `rres`: the first ones release their cost, the last one the remainder (or release only).
+                let mut chunk = Vec::new();
+                let mut bytes = 0usize;
+                let mut left_charge = rres;
+                let mut jobs = jobs.into_iter().peekable();
+                while let Some(job) = jobs.next() {
+                    bytes += job.payload.len() + 64;
+                    chunk.push(job);
+                    if bytes >= DISPATCH_MAX_BYTES || jobs.peek().is_none() {
+                        let frame = Response::Dispatch(std::mem::take(&mut chunk))
+                            .to_frame(msg::DISPATCH, rid);
+                        let charge = if jobs.peek().is_none() {
+                            left_charge
+                        } else {
+                            crate::net::frame_cost(&frame).min(left_charge)
+                        };
+                        left_charge -= charge;
+                        shared.respond_charged(id, Some(frame), charge);
+                        bytes = 0;
+                    }
+                }
+                if left_charge > 0 && chunk.is_empty() && bytes == 0 && rres == left_charge {
+                    shared.respond_charged(id, None, left_charge);
+                }
+                st.remote_busy.store(false, Ordering::Release);
+                shared.wake();
+            },
+        );
     }
 }
 
@@ -1697,30 +2082,65 @@ fn to_response(r: Result<Response>) -> Response {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use solid_engine_core::{NackKind, PushRequest, Reservation};
     use solid_engine_core::config::Config;
     use solid_engine_core::shard::Shard;
+    use solid_engine_core::{NackKind, PushRequest, Reservation};
 
     // Any request that can reach `Shard::{push,claim,ack,nack,extend_lease,cancel}` must be refused after a fail-stop.
     #[test]
     fn is_mutation_covers_every_shard_mutating_request() {
-        let res = Reservation { job_id: 1, reservation_id: 1, fencing_token: 1 };
-        let push = PushRequest { job_id: 1, channel_id: 1, priority: 0, max_attempts: 1, delay_ms: 0, partition_key: vec![], payload: vec![] };
+        let res = Reservation {
+            job_id: 1,
+            reservation_id: 1,
+            fencing_token: 1,
+        };
+        let push = PushRequest {
+            job_id: 1,
+            channel_id: 1,
+            priority: 0,
+            max_attempts: 1,
+            delay_ms: 0,
+            partition_key: vec![],
+            payload: vec![],
+        };
         let mutating = [
             Request::PushJob(push.clone()),
             Request::PushBatch(vec![push]),
-            Request::ClaimNextJob { channel_id: 1, lease_ms: 1, wait_ms: 0 },
-            Request::ClaimBatch { channel_id: 1, lease_ms: 1, max: 1, wait_ms: 0 },
+            Request::ClaimNextJob {
+                channel_id: 1,
+                lease_ms: 1,
+                wait_ms: 0,
+            },
+            Request::ClaimBatch {
+                channel_id: 1,
+                lease_ms: 1,
+                max: 1,
+                wait_ms: 0,
+            },
             Request::AckJob(res),
             Request::AckBatch(vec![res]),
-            Request::NackJob { reservation: res, kind: NackKind::Fail },
-            Request::ExtendLease { reservation: res, lease_ms: 1 },
+            Request::NackJob {
+                reservation: res,
+                kind: NackKind::Fail,
+            },
+            Request::ExtendLease {
+                reservation: res,
+                lease_ms: 1,
+            },
             Request::CancelJob { job_id: 1 },
         ];
         for r in &mutating {
             assert!(is_mutation(r), "{r:?} doit être gardé après fail-stop");
         }
-        for r in [Request::Ping, Request::GetJob { job_id: 1 }, Request::GetQueueStats { channel_id: None }, Request::WaitForJob { channel_id: 1, timeout_ms: 0 }] {
+        for r in [
+            Request::Ping,
+            Request::GetJob { job_id: 1 },
+            Request::GetQueueStats { channel_id: None },
+            Request::WaitForJob {
+                channel_id: 1,
+                timeout_ms: 0,
+            },
+        ] {
             assert!(!is_mutation(&r), "{r:?} est en lecture seule");
         }
     }
@@ -1751,7 +2171,12 @@ mod tests {
             let (s1, _, mb1) = e.take_direct(1).unwrap();
             mb0.open();
             mb1.open();
-            let shared = Arc::new(Shared { efd: unsafe { eventfd(0, 0) }, responses: Mutex::new(Vec::new()), new_conns: Mutex::new(Vec::new()), dead: AtomicBool::new(false) });
+            let shared = Arc::new(Shared {
+                efd: unsafe { eventfd(0, 0) },
+                responses: Mutex::new(Vec::new()),
+                new_conns: Mutex::new(Vec::new()),
+                dead: AtomicBool::new(false),
+            });
             let (a, peer) = UnixStream::pair().unwrap();
             let st = Arc::new(SubState {
                 credits: AtomicU64::new(credits),
@@ -1775,17 +2200,44 @@ mod tests {
                 gate: crate::engine::CancelGate::new(),
                 authed: true,
                 bound: false,
-                sub: Some(Sub { channel_id: 1, lease_ms: 60_000, rid: 7, st: st.clone() }),
+                sub: Some(Sub {
+                    channel_id: 1,
+                    lease_ms: 60_000,
+                    rid: 7,
+                    st: st.clone(),
+                }),
                 resv: Vec::new(),
                 out_reserved: 0,
                 parked: 0,
             };
-            Self { e, s0, s1, mb1, shared, conns: HashMap::from([(1, conn)]), subs: vec![1], st, rr: 0, hungry: Arc::new(AtomicBool::new(false)), _peer: peer }
+            Self {
+                e,
+                s0,
+                s1,
+                mb1,
+                shared,
+                conns: HashMap::from([(1, conn)]),
+                subs: vec![1],
+                st,
+                rr: 0,
+                hungry: Arc::new(AtomicBool::new(false)),
+                _peer: peer,
+            }
         }
 
         fn dispatch(&mut self) {
             let mut pending: crate::engine::Pending = Vec::new();
-            dispatch_subs(&mut self.conns, &mut self.subs, &mut self.rr, &self.hungry, (&self.shared, &self.e, true, 0), &mut self.s0, &mut pending, &None, now_ms());
+            dispatch_subs(
+                &mut self.conns,
+                &mut self.subs,
+                &mut self.rr,
+                &self.hungry,
+                (&self.shared, &self.e, true, 0),
+                &mut self.s0,
+                &mut pending,
+                &None,
+                now_ms(),
+            );
             for p in pending {
                 p(None);
             }
@@ -1813,7 +2265,15 @@ mod tests {
 
         fn push_s1(&mut self, n: u128) {
             for k in 0..n {
-                let p = PushRequest { job_id: 1000 + k + 1, channel_id: 1, priority: 0, max_attempts: 3, delay_ms: 0, partition_key: vec![], payload: vec![1] };
+                let p = PushRequest {
+                    job_id: 1000 + k + 1,
+                    channel_id: 1,
+                    priority: 0,
+                    max_attempts: 3,
+                    delay_ms: 0,
+                    partition_key: vec![],
+                    payload: vec![1],
+                };
                 self.s1.push(p, now_ms()).unwrap();
             }
         }
@@ -1837,10 +2297,18 @@ mod tests {
             self.e.claim_many_async(1, 1000, 1, 0, |_, _| {});
             self.dispatch();
             let (errors, ids) = self.drain();
-            assert_eq!((errors, ids), (vec![ErrorCode::Overloaded], vec![]), "trame d'erreur DISPATCH attendue, sans job");
+            assert_eq!(
+                (errors, ids),
+                (vec![ErrorCode::Overloaded], vec![]),
+                "trame d'erreur DISPATCH attendue, sans job"
+            );
             let c = &self.conns[&1];
             assert!(c.sub.is_some() && !c.closing, "l'abonnement doit survivre");
-            assert_eq!(self.st.credits.load(Ordering::SeqCst), 10, "crédits restitués");
+            assert_eq!(
+                self.st.credits.load(Ordering::SeqCst),
+                10,
+                "crédits restitués"
+            );
             assert!(!self.st.remote_busy.load(Ordering::SeqCst));
             self.serve_s1();
         }
@@ -1853,13 +2321,20 @@ mod tests {
         r.push_s1(3);
         r.dispatch();
         r.serve_s1();
-        assert_eq!(r.drain(), (vec![], vec![]), "pas de nouvelle tentative avant l'événement ou l'échéance");
+        assert_eq!(
+            r.drain(),
+            (vec![], vec![]),
+            "pas de nouvelle tentative avant l'événement ou l'échéance"
+        );
         r.e.notify_ready();
         r.dispatch();
         r.serve_s1();
         let (errors, mut ids) = r.drain();
         ids.sort();
-        println!("B reprise sur événement : erreurs={errors:?} jobs={ids:?} crédits={}", r.st.credits.load(Ordering::SeqCst));
+        println!(
+            "B reprise sur événement : erreurs={errors:?} jobs={ids:?} crédits={}",
+            r.st.credits.load(Ordering::SeqCst)
+        );
         assert_eq!((errors, ids), (vec![], vec![1001, 1002, 1003]));
         assert_eq!(r.st.credits.load(Ordering::SeqCst), 7);
         r.dispatch();
@@ -1876,14 +2351,26 @@ mod tests {
         r.dispatch();
         r.serve_s1_unknown();
         let (errors, ids) = r.drain();
-        let (a, u) = (r.st.credits.load(Ordering::SeqCst), r.st.unproven.load(Ordering::SeqCst));
-        let reserved = (1001..=1003u128).filter(|id| r.s1.get(*id, now_ms()).unwrap().attempts > 0).count() as u64;
+        let (a, u) = (
+            r.st.credits.load(Ordering::SeqCst),
+            r.st.unproven.load(Ordering::SeqCst),
+        );
+        let reserved = (1001..=1003u128)
+            .filter(|id| r.s1.get(*id, now_ms()).unwrap().attempts > 0)
+            .count() as u64;
         println!("C2-LEDGER erreurs={errors:?} livrés={} A={a} U={u} réservations_réelles={reserved} (ancienne formule : A=10)", ids.len());
         assert_eq!(errors, vec![ErrorCode::Internal]);
         assert!(ids.is_empty());
         assert_eq!(reserved, 3, "les réservations existent malgré l'erreur");
-        assert_eq!(a + u + ids.len() as u64, 10, "B = A + E + C + U (E = 0 en fin de balayage)");
-        assert!(a + reserved <= 10 - u + reserved && a <= 10 - reserved, "crédits restitués {a} + réservations {reserved} ne peuvent excéder 10");
+        assert_eq!(
+            a + u + ids.len() as u64,
+            10,
+            "B = A + E + C + U (E = 0 en fin de balayage)"
+        );
+        assert!(
+            a + reserved <= 10 - u + reserved && a <= 10 - reserved,
+            "crédits restitués {a} + réservations {reserved} ne peuvent excéder 10"
+        );
         assert!(!r.st.remote_busy.load(Ordering::SeqCst));
     }
 
@@ -1895,7 +2382,11 @@ mod tests {
         r.push_s1(3);
         r.dispatch();
         let old = r.st.clone();
-        assert_eq!(old.credits.load(Ordering::SeqCst), 0, "E = 10 engagés avant la fermeture");
+        assert_eq!(
+            old.credits.load(Ordering::SeqCst),
+            0,
+            "E = 10 engagés avant la fermeture"
+        );
         r.conns.remove(&1);
         r.subs.clear();
         let fresh = Arc::new(SubState {
@@ -1907,11 +2398,36 @@ mod tests {
             retry_at: AtomicU64::new(0),
         });
         r.serve_s1_unknown();
-        let reserved = (1001..=1003u128).filter(|id| r.s1.get(*id, now_ms()).unwrap().attempts > 0).count();
-        println!("C2-CLOSE ancien A={} U={} ; nouveau A={} U={} ; réservations survivantes={reserved}", old.credits.load(Ordering::SeqCst), old.unproven.load(Ordering::SeqCst), fresh.credits.load(Ordering::SeqCst), fresh.unproven.load(Ordering::SeqCst));
-        assert_eq!((old.credits.load(Ordering::SeqCst), old.unproven.load(Ordering::SeqCst)), (0, 10), "aucune restitution sans preuve");
-        assert_eq!((fresh.credits.load(Ordering::SeqCst), fresh.unproven.load(Ordering::SeqCst)), (10, 0), "nouvel abonnement intact");
-        assert_eq!(reserved, 3, "les réservations restent portées par le shard (état Claimed, lease)");
+        let reserved = (1001..=1003u128)
+            .filter(|id| r.s1.get(*id, now_ms()).unwrap().attempts > 0)
+            .count();
+        println!(
+            "C2-CLOSE ancien A={} U={} ; nouveau A={} U={} ; réservations survivantes={reserved}",
+            old.credits.load(Ordering::SeqCst),
+            old.unproven.load(Ordering::SeqCst),
+            fresh.credits.load(Ordering::SeqCst),
+            fresh.unproven.load(Ordering::SeqCst)
+        );
+        assert_eq!(
+            (
+                old.credits.load(Ordering::SeqCst),
+                old.unproven.load(Ordering::SeqCst)
+            ),
+            (0, 10),
+            "aucune restitution sans preuve"
+        );
+        assert_eq!(
+            (
+                fresh.credits.load(Ordering::SeqCst),
+                fresh.unproven.load(Ordering::SeqCst)
+            ),
+            (10, 0),
+            "nouvel abonnement intact"
+        );
+        assert_eq!(
+            reserved, 3,
+            "les réservations restent portées par le shard (état Claimed, lease)"
+        );
     }
 
     /// D486 / D571: old subscription closed, late indeterminate completion, NEW independent subscription, then final destruction of
@@ -1944,7 +2460,12 @@ mod tests {
                 gate: crate::engine::CancelGate::new(),
                 authed: true,
                 bound: false,
-                sub: Some(Sub { channel_id: 1, lease_ms: 60_000, rid: 8, st: fresh.clone() }),
+                sub: Some(Sub {
+                    channel_id: 1,
+                    lease_ms: 60_000,
+                    rid: 8,
+                    st: fresh.clone(),
+                }),
                 resv: Vec::new(),
                 out_reserved: 0,
                 parked: 0,
@@ -1953,28 +2474,76 @@ mod tests {
         r.subs.push(2);
         r._peer = peer;
         r.serve_s1_unknown();
-        assert_eq!((old.credits.load(Ordering::SeqCst), old.unproven.load(Ordering::SeqCst)), (0, 10), "complétion tardive : crédits de l'ancien non restitués");
-        assert!(weak.strong_count() >= 1, "l'ancien état est vivant tant qu'une référence existe");
+        assert_eq!(
+            (
+                old.credits.load(Ordering::SeqCst),
+                old.unproven.load(Ordering::SeqCst)
+            ),
+            (0, 10),
+            "complétion tardive : crédits de l'ancien non restitués"
+        );
+        assert!(
+            weak.strong_count() >= 1,
+            "l'ancien état est vivant tant qu'une référence existe"
+        );
         drop(old);
         assert!(weak.upgrade().is_none(), "destruction finale de l'ancien état : plus aucune référence (callback, connexion, abonnement)");
         r.drain();
-        let reserved = (1001..=1003u128).filter(|id| r.s1.get(*id, now_ms()).unwrap().attempts > 0).count();
-        assert_eq!(reserved, 3, "les réservations survivent à la destruction de l'ancien état");
-        r.s1.push(PushRequest { job_id: 1004, channel_id: 1, priority: 0, max_attempts: 3, delay_ms: 0, partition_key: vec![], payload: vec![1] }, now_ms()).unwrap();
+        let reserved = (1001..=1003u128)
+            .filter(|id| r.s1.get(*id, now_ms()).unwrap().attempts > 0)
+            .count();
+        assert_eq!(
+            reserved, 3,
+            "les réservations survivent à la destruction de l'ancien état"
+        );
+        r.s1.push(
+            PushRequest {
+                job_id: 1004,
+                channel_id: 1,
+                priority: 0,
+                max_attempts: 3,
+                delay_ms: 0,
+                partition_key: vec![],
+                payload: vec![1],
+            },
+            now_ms(),
+        )
+        .unwrap();
         r.dispatch();
         r.serve_s1();
         let (errors, ids) = r.drain();
         println!("D486 réservations_survivantes={reserved} nouvel_abonnement_livre={ids:?} A_nouveau={} U_nouveau={}", fresh.credits.load(Ordering::SeqCst), fresh.unproven.load(Ordering::SeqCst));
-        assert_eq!((errors, ids), (vec![], vec![1004]), "seul le nouvel abonnement sert, sans redélivrer les jobs Claimed de l'ancien");
-        assert_eq!((fresh.credits.load(Ordering::SeqCst), fresh.unproven.load(Ordering::SeqCst)), (9, 0), "nouvel abonnement non contaminé");
+        assert_eq!(
+            (errors, ids),
+            (vec![], vec![1004]),
+            "seul le nouvel abonnement sert, sans redélivrer les jobs Claimed de l'ancien"
+        );
+        assert_eq!(
+            (
+                fresh.credits.load(Ordering::SeqCst),
+                fresh.unproven.load(Ordering::SeqCst)
+            ),
+            (9, 0),
+            "nouvel abonnement non contaminé"
+        );
     }
 
     #[test]
     fn retire_waiters_returns_each_inflight_once_and_keeps_others_c3() {
-        let w = |conn, rid| Waiter { conn, ty: 1, rid, channel_id: 1, lease_ms: Some(1), deadline: 9 };
+        let w = |conn, rid| Waiter {
+            conn,
+            ty: 1,
+            rid,
+            channel_id: 1,
+            lease_ms: Some(1),
+            deadline: 9,
+        };
         let mut v = vec![w(1, 10), w(2, 11), w(1, 12), w(3, 13)];
         assert_eq!(retire_waiters(&mut v, 1), 2);
-        assert_eq!(v.iter().map(|x| (x.conn, x.rid)).collect::<Vec<_>>(), vec![(2, 11), (3, 13)]);
+        assert_eq!(
+            v.iter().map(|x| (x.conn, x.rid)).collect::<Vec<_>>(),
+            vec![(2, 11), (3, 13)]
+        );
         assert_eq!(retire_waiters(&mut v, 1), 0, "pas de seconde restitution");
     }
 
@@ -2029,11 +2598,17 @@ mod tests {
                     }
                 }
                 _ => {
-                    let Some(rwant) = outstanding.pop() else { continue };
+                    let Some(rwant) = outstanding.pop() else {
+                        continue;
+                    };
                     let consumed = next() % (rwant + 1);
                     let slack = rwant - consumed;
                     let guarded = next() % 8 == 0;
-                    let unproven_in = if guarded { slack + 1 + next() % 300 } else { next() % (slack + 1) };
+                    let unproven_in = if guarded {
+                        slack + 1 + next() % 300
+                    } else {
+                        next() % (slack + 1)
+                    };
                     let u_eff = (unproven_in as u128).min(slack as u128);
                     guard_events += (unproven_in as u128 > slack as u128) as u32;
                     let returned = rwant as u128 - consumed as u128 - u_eff;
@@ -2046,11 +2621,21 @@ mod tests {
                     trunc_events += (t_a + t_u > 0) as u32;
                 }
             }
-            let (a, u) = (st.credits.load(Ordering::SeqCst) as u128, st.unproven.load(Ordering::SeqCst) as u128);
-            assert_eq!(b, a + e + c + u + t, "B = A + E + C + U + T rompu (B={b} A={a} E={e} C={c} U={u} T={t})");
+            let (a, u) = (
+                st.credits.load(Ordering::SeqCst) as u128,
+                st.unproven.load(Ordering::SeqCst) as u128,
+            );
+            assert_eq!(
+                b,
+                a + e + c + u + t,
+                "B = A + E + C + U + T rompu (B={b} A={a} E={e} C={c} U={u} T={t})"
+            );
         }
         println!("C25D-LEDGER pas=50000 B={b} T={t} refusés_à_l_octroi={refused} troncatures={trunc_events} octrois_saturés={refused_events} garde_R3_exercée={guard_events}");
-        assert!(trunc_events > 0 && refused_events > 0 && guard_events > 0, "les trois frontières doivent être activées");
+        assert!(
+            trunc_events > 0 && refused_events > 0 && guard_events > 0,
+            "les trois frontières doivent être activées"
+        );
     }
 
     /// D552: targeted witness of the R3 guard on the settlement function: an out-of-precondition `unproven` is bounded to `rwant − consumed`,
@@ -2059,10 +2644,22 @@ mod tests {
     fn settle_credits_clamps_excessive_unproven_without_underflow_c25d() {
         let st = fresh_state(0);
         settle_credits(&st, 10, 3, 1_000_000);
-        assert_eq!((st.credits.load(Ordering::SeqCst), st.unproven.load(Ordering::SeqCst)), (0, 7));
+        assert_eq!(
+            (
+                st.credits.load(Ordering::SeqCst),
+                st.unproven.load(Ordering::SeqCst)
+            ),
+            (0, 7)
+        );
         let st = fresh_state(0);
         settle_credits(&st, 10, 3, 2);
-        assert_eq!((st.credits.load(Ordering::SeqCst), st.unproven.load(Ordering::SeqCst)), (5, 2));
+        assert_eq!(
+            (
+                st.credits.load(Ordering::SeqCst),
+                st.unproven.load(Ordering::SeqCst)
+            ),
+            (5, 2)
+        );
     }
 
     /// D566: saturation of U. An indeterminate debt never converts into available credit: even when U saturates, the committed
@@ -2072,10 +2669,24 @@ mod tests {
         let st = fresh_state(0);
         st.unproven.store(u64::MAX - 5, Ordering::SeqCst);
         settle_credits(&st, 256, 0, 256);
-        assert_eq!(st.unproven.load(Ordering::SeqCst), u64::MAX, "U sature, jamais de wrap");
-        assert_eq!(st.credits.load(Ordering::SeqCst), 0, "aucun des 256 crédits engagés n'est restitué à A");
+        assert_eq!(
+            st.unproven.load(Ordering::SeqCst),
+            u64::MAX,
+            "U sature, jamais de wrap"
+        );
+        assert_eq!(
+            st.credits.load(Ordering::SeqCst),
+            0,
+            "aucun des 256 crédits engagés n'est restitué à A"
+        );
         settle_credits(&st, 256, 256, 0);
-        assert_eq!((st.credits.load(Ordering::SeqCst), st.unproven.load(Ordering::SeqCst)), (0, u64::MAX));
+        assert_eq!(
+            (
+                st.credits.load(Ordering::SeqCst),
+                st.unproven.load(Ordering::SeqCst)
+            ),
+            (0, u64::MAX)
+        );
     }
 
     #[test]
@@ -2099,23 +2710,39 @@ mod tests {
         r.dispatch();
         let engaged_a = r.st.credits.load(Ordering::SeqCst);
         // P4-c: the remote commitment is bounded by the output room (limit / maximum cost of a job), at most DISPATCH_MAX.
-        let per_job = solid_engine_core::claimed_job_cost(r.e.config().limits.max_payload_bytes).unwrap() + DISPATCH_FRAME_BYTES;
+        let per_job = solid_engine_core::claimed_job_cost(r.e.config().limits.max_payload_bytes)
+            .unwrap()
+            + DISPATCH_FRAME_BYTES;
         let engaged = (DISPATCH_MAX as usize).min(crate::net::out_bytes_limit() / per_job) as u64;
         assert!(engaged > 3 && engaged <= DISPATCH_MAX);
-        assert_eq!(engaged_a, b0 - engaged, "engagement borné par la capacité de sortie avant la réponse du shard distant");
+        assert_eq!(
+            engaged_a,
+            b0 - engaged,
+            "engagement borné par la capacité de sortie avant la réponse du shard distant"
+        );
         add_saturating(&r.st.credits, 1000);
         let accepted_add = r.st.credits.load(Ordering::SeqCst) - engaged_a;
-        assert_eq!(accepted_add, u64::MAX - engaged_a, "ajout accepté jusqu'à la borne : {accepted_add} sur 1000 demandés");
+        assert_eq!(
+            accepted_add,
+            u64::MAX - engaged_a,
+            "ajout accepté jusqu'à la borne : {accepted_add} sur 1000 demandés"
+        );
         r.serve_s1();
         let (errors, ids) = r.drain();
-        let reserved = (1001..=1003u128).filter(|id| r.s1.get(*id, now_ms()).unwrap().attempts > 0).count() as u128;
+        let reserved = (1001..=1003u128)
+            .filter(|id| r.s1.get(*id, now_ms()).unwrap().attempts > 0)
+            .count() as u128;
         let a = r.st.credits.load(Ordering::SeqCst);
         let true_value = b0 as u128 + 1000 - ids.len() as u128;
         let truncated = true_value - a as u128;
         println!("C2-SAT B0={b0} engagés={engaged} demandés=1000 acceptés={accepted_add} consommés={} A={a} U={} tronqués={truncated} réservations={reserved}", ids.len(), r.st.unproven.load(Ordering::SeqCst));
         assert_eq!((errors, ids.len(), reserved), (vec![], 3, 3));
         assert_eq!(a, u64::MAX, "saturation, jamais de wrap");
-        assert_eq!(truncated, (b0 as u128 + 1000 - 3) - u64::MAX as u128, "troncature entièrement imputable à la borne de stockage");
+        assert_eq!(
+            truncated,
+            (b0 as u128 + 1000 - 3) - u64::MAX as u128,
+            "troncature entièrement imputable à la borne de stockage"
+        );
         assert_eq!(r.st.unproven.load(Ordering::SeqCst), 0);
     }
 
@@ -2134,7 +2761,10 @@ mod tests {
         let engaged = b0 - r.st.credits.load(Ordering::SeqCst);
         let per_job: u64 = 1_048_576 + 48 + (20 + 4 + 4);
         assert_eq!(engaged, (33_554_432u64 / per_job).min(256));
-        assert_eq!(engaged, 31, "littéral : 33 554 432 / 1 048 652 = 31 (arrondi par défaut)");
+        assert_eq!(
+            engaged, 31,
+            "littéral : 33 554 432 / 1 048 652 = 31 (arrondi par défaut)"
+        );
     }
 
     /// Indeterminate-effect variant: U is a BOUND on the unproven credits (real reservations ≤ U ≤ committed), not an exact count;
@@ -2147,8 +2777,13 @@ mod tests {
         add_saturating(&r.st.credits, 1000);
         r.serve_s1_unknown();
         let _ = r.drain();
-        let (a, u) = (r.st.credits.load(Ordering::SeqCst), r.st.unproven.load(Ordering::SeqCst));
-        let reserved = (1001..=1003u128).filter(|id| r.s1.get(*id, now_ms()).unwrap().attempts > 0).count() as u64;
+        let (a, u) = (
+            r.st.credits.load(Ordering::SeqCst),
+            r.st.unproven.load(Ordering::SeqCst),
+        );
+        let reserved = (1001..=1003u128)
+            .filter(|id| r.s1.get(*id, now_ms()).unwrap().attempts > 0)
+            .count() as u64;
         println!("C2-SAT-UNK A={a} U={u} réservations={reserved}");
         assert_eq!(a, u64::MAX);
         assert!(reserved <= u && u <= 256, "réservations réelles ({reserved}) <= U ({u}) <= engagés (256), indépendamment de la saturation de A");
@@ -2176,9 +2811,16 @@ mod tests {
             r.serve_s1();
             got = r.drain().1;
         }
-        println!("B reprise sur échéance : {} jobs après {} ms", got.len(), t0.elapsed().as_millis());
+        println!(
+            "B reprise sur échéance : {} jobs après {} ms",
+            got.len(),
+            t0.elapsed().as_millis()
+        );
         got.sort();
         assert_eq!(got, vec![1001, 1002, 1003]);
-        assert!(t0.elapsed() < std::time::Duration::from_millis(1500), "reprise bornée par le backoff de 1000 ms");
+        assert!(
+            t0.elapsed() < std::time::Duration::from_millis(1500),
+            "reprise bornée par le backoff de 1000 ms"
+        );
     }
 }

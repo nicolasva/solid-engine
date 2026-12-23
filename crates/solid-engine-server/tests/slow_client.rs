@@ -70,17 +70,23 @@ fn client_that_stops_reading_gets_every_response_once_it_resumes() {
         let id = f.request_id;
         assert!(!seen[id as usize], "réponse en double pour {id}");
         seen[id as usize] = true;
-        let Response::Push(o) = Response::decode(f.msg_type, &f.body).unwrap() else { panic!("réponse inattendue") };
-        assert_eq!(o.job_id, id as u128, "réponse associée à la mauvaise requête");
+        let Response::Push(o) = Response::decode(f.msg_type, &f.body).unwrap() else {
+            panic!("réponse inattendue")
+        };
+        assert_eq!(
+            o.job_id, id as u128,
+            "réponse associée à la mauvaise requête"
+        );
     }
     let drain = start.elapsed();
     assert!(seen[1..].iter().all(|s| *s));
     drop(sender.join().unwrap());
     let peak = solid_engine_server::net::out_queue_peak();
-    assert!(peak <= 8192 + 1024, "file writer non bornée : pic de {peak} réponses");
-    println!(
-        "slow_client: peak_queue={peak}"
+    assert!(
+        peak <= 8192 + 1024,
+        "file writer non bornée : pic de {peak} réponses"
     );
+    println!("slow_client: peak_queue={peak}");
     println!(
         "slow_client: rss_start={}MB rss_stalled={}MB (+{}MB) first={:?} drain={:?} cpu_ms={}",
         rss0 / 1024,
@@ -128,15 +134,21 @@ fn disconnect_while_responses_pile_up_releases_the_connection() {
         // The server stops reading when the response queue is full: the write blocks until closure.
         let sender = std::thread::spawn(move || {
             for i in 1..=N {
-                if write_frame(&mut w, &Request::PushJob(PushRequest {
-                    job_id: i as u128,
-                    channel_id: 1,
-                    priority: 0,
-                    max_attempts: 0,
-                    delay_ms: 0,
-                    partition_key: vec![],
-                    payload: vec![0u8; 16],
-                }).to_frame(i)).is_err() {
+                if write_frame(
+                    &mut w,
+                    &Request::PushJob(PushRequest {
+                        job_id: i as u128,
+                        channel_id: 1,
+                        priority: 0,
+                        max_attempts: 0,
+                        delay_ms: 0,
+                        partition_key: vec![],
+                        payload: vec![0u8; 16],
+                    })
+                    .to_frame(i),
+                )
+                .is_err()
+                {
                     return;
                 }
             }
@@ -169,15 +181,24 @@ fn disconnect_while_responses_pile_up_releases_the_connection() {
         write_frame(&mut s, &push(10_000_000 + cycle).to_frame(7)).unwrap();
         let f = read_frame(&mut s, 1 << 20).unwrap();
         assert_eq!(f.request_id, 7);
-        assert!(matches!(Response::decode(f.msg_type, &f.body).unwrap(), Response::Push(_)));
+        assert!(matches!(
+            Response::decode(f.msg_type, &f.body).unwrap(),
+            Response::Push(_)
+        ));
     }
     // The connections of the last iteration have just been closed: let the server free them.
     let deadline = std::time::Instant::now() + Duration::from_secs(10);
     while threads() > threads0 + 2 && std::time::Instant::now() < deadline {
         std::thread::sleep(Duration::from_millis(100));
     }
-    assert!(threads() <= threads0 + 2, "threads de connexion non libérés");
-    assert!(solid_engine_server::net::out_queue_peak() <= 8192 + 1024, "file writer non bornée");
+    assert!(
+        threads() <= threads0 + 2,
+        "threads de connexion non libérés"
+    );
+    assert!(
+        solid_engine_server::net::out_queue_peak() <= 8192 + 1024,
+        "file writer non bornée"
+    );
     server.shutdown();
 }
 
@@ -186,7 +207,10 @@ fn dump_state(port: u16) {
     for f in ["/proc/net/tcp", "/proc/net/tcp6"] {
         for l in std::fs::read_to_string(f).unwrap_or_default().lines() {
             if l.contains(&hex) {
-                println!("  {f}: {}", l.split_whitespace().take(9).collect::<Vec<_>>().join(" "));
+                println!(
+                    "  {f}: {}",
+                    l.split_whitespace().take(9).collect::<Vec<_>>().join(" ")
+                );
             }
         }
     }
@@ -195,7 +219,14 @@ fn dump_state(port: u16) {
         let comm = std::fs::read_to_string(p.join("comm")).unwrap_or_default();
         let wchan = std::fs::read_to_string(p.join("wchan")).unwrap_or_default();
         let st = std::fs::read_to_string(p.join("stat")).unwrap_or_default();
-        let state = st.rsplit(')').next().unwrap_or("").split_whitespace().next().unwrap_or("?").to_string();
+        let state = st
+            .rsplit(')')
+            .next()
+            .unwrap_or("")
+            .split_whitespace()
+            .next()
+            .unwrap_or("?")
+            .to_string();
         println!("  thread {} state={state} wchan={wchan}", comm.trim());
     }
 }
@@ -220,8 +251,13 @@ fn stall_probe() {
             let mut w = BufWriter::new(stream);
             for id in 1..=N {
                 let req = Request::PushJob(PushRequest {
-                    job_id: id as u128, channel_id: 1, priority: 0, max_attempts: 0,
-                    delay_ms: 0, partition_key: vec![], payload: vec![0u8; 16],
+                    job_id: id as u128,
+                    channel_id: 1,
+                    priority: 0,
+                    max_attempts: 0,
+                    delay_ms: 0,
+                    partition_key: vec![],
+                    payload: vec![0u8; 16],
                 });
                 write_frame(&mut w, &req.to_frame(id)).unwrap();
             }
@@ -253,13 +289,18 @@ fn stall_probe() {
         for i in 0..N {
             read_frame(&mut reader, 1 << 20).unwrap();
             let g = prev.elapsed();
-            if g > maxgap { (maxgap, at) = (g, i); }
+            if g > maxgap {
+                (maxgap, at) = (g, i);
+            }
             prev = Instant::now();
             count.store(i + 1, Relaxed);
         }
         done.store(true, Relaxed);
         mon.join().unwrap();
-        println!("cycle {cycle}: drain={:?} max_gap={maxgap:?} at={at}", start.elapsed());
+        println!(
+            "cycle {cycle}: drain={:?} max_gap={maxgap:?} at={at}",
+            start.elapsed()
+        );
         drop(sender.join().unwrap());
         server.shutdown();
     }

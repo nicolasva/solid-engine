@@ -31,8 +31,15 @@ fn threads() -> usize {
 }
 #[cfg(target_os = "macos")]
 fn threads() -> usize {
-    let out = std::process::Command::new("ps").args(["-M", "-p", &std::process::id().to_string()]).output().unwrap();
-    String::from_utf8_lossy(&out.stdout).lines().skip(1).filter(|l| !l.trim().is_empty()).count()
+    let out = std::process::Command::new("ps")
+        .args(["-M", "-p", &std::process::id().to_string()])
+        .output()
+        .unwrap();
+    String::from_utf8_lossy(&out.stdout)
+        .lines()
+        .skip(1)
+        .filter(|l| !l.trim().is_empty())
+        .count()
 }
 
 #[test]
@@ -49,7 +56,9 @@ fn spawn_failure_stops_started_shards_before_releasing_the_lock() {
             let w = format!("{dur:?} échec@{fail_at} ({fail_at} spawn(s) réussi(s))");
             if dur != Durability::Memory {
                 // storage established (ENGINE_GEN published): a normal reopening must then be possible
-                Engine::start(cfg(&r, 4, dur)).expect("précondition : démarrage sain").shutdown();
+                Engine::start(cfg(&r, 4, dur))
+                    .expect("précondition : démarrage sain")
+                    .shutdown();
             }
             let before = threads();
             set_spawn_fail_at(Some(fail_at));
@@ -61,13 +70,20 @@ fn spawn_failure_stops_started_shards_before_releasing_the_lock() {
             println!("SPAWN {w} : erreur={:?} ; threads avant={before} après={after} (base {base}) ; verrou acquérable={free}", err.as_ref().map(|e| e.to_string()));
             match &err {
                 None => violations.push(format!("{w} : démarrage accepté malgré l'échec injecté")),
-                Some(e) if !e.to_string().contains("injected shard thread spawn failure") => {
+                Some(e)
+                    if !e
+                        .to_string()
+                        .contains("injected shard thread spawn failure") =>
+                {
                     violations.push(format!("{w} : erreur inattendue {err:?}"));
                 }
                 Some(_) => {}
             }
             if after != base {
-                violations.push(format!("{w} : {} thread(s) vivant(s) après l'échec", after as i64 - base as i64));
+                violations.push(format!(
+                    "{w} : {} thread(s) vivant(s) après l'échec",
+                    after as i64 - base as i64
+                ));
             }
             if free && after > base && dur != Durability::Memory {
                 violations.push(format!("{w} : verrou acquérable alors que des threads de shard vivent (violation d'exclusivité)"));
@@ -85,7 +101,10 @@ fn spawn_failure_stops_started_shards_before_releasing_the_lock() {
                 }
                 e.shutdown();
                 if threads() != base {
-                    violations.push(format!("{w} : threads résiduels après shutdown ({} vs {base})", threads()));
+                    violations.push(format!(
+                        "{w} : threads résiduels après shutdown ({} vs {base})",
+                        threads()
+                    ));
                 }
             } else if dur != Durability::Memory {
                 violations.push(format!("{w} : réouverture après extinction refusée"));

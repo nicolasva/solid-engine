@@ -7,8 +7,9 @@
 use solid_engine_core::config::{Config, Durability};
 use solid_engine_core::*;
 use solid_engine_server::engine::{
-    fault, mailbox_close_counters, CALLBACK_FROM_DROP, CALLBACK_WHILE_PANICKING, ORPHANS_LOST, REPLY_DROPPED_UNOWNED, REPLY_RECOVERED,
-    REPLY_TRANSFERRED, REPLY_TRANSFER_FAILED, WRITER_CALLBACK_PANICS,
+    fault, mailbox_close_counters, CALLBACK_FROM_DROP, CALLBACK_WHILE_PANICKING, ORPHANS_LOST,
+    REPLY_DROPPED_UNOWNED, REPLY_RECOVERED, REPLY_TRANSFERRED, REPLY_TRANSFER_FAILED,
+    WRITER_CALLBACK_PANICS,
 };
 use solid_engine_server::Engine;
 use std::path::PathBuf;
@@ -38,7 +39,15 @@ fn kind(r: std::result::Result<PushOutcome, EngineError>) -> K {
 }
 
 fn req(id: u128) -> PushRequest {
-    PushRequest { job_id: id, channel_id: 1, priority: 0, max_attempts: 0, delay_ms: 0, partition_key: vec![], payload: vec![1; 32] }
+    PushRequest {
+        job_id: id,
+        channel_id: 1,
+        priority: 0,
+        max_attempts: 0,
+        delay_ms: 0,
+        partition_key: vec![],
+        payload: vec![1; 32],
+    }
 }
 
 fn rig(tag: &str) -> (Arc<Engine>, PathBuf) {
@@ -59,7 +68,10 @@ fn rig(tag: &str) -> (Arc<Engine>, PathBuf) {
 }
 
 fn ids_for(shard: usize, count: usize, from: u128) -> Vec<u128> {
-    (from..).filter(|id| shard_for(1, &id.to_le_bytes(), 2) == shard).take(count).collect()
+    (from..)
+        .filter(|id| shard_for(1, &id.to_le_bytes(), 2) == shard)
+        .take(count)
+        .collect()
 }
 
 fn submit(e: &Engine, log: &Log, id: u128) {
@@ -68,13 +80,20 @@ fn submit(e: &Engine, log: &Log, id: u128) {
 }
 
 fn responses(log: &Log, id: u128) -> Vec<K> {
-    log.lock().unwrap().iter().filter(|(j, _)| *j == id).map(|(_, k)| k.clone()).collect()
+    log.lock()
+        .unwrap()
+        .iter()
+        .filter(|(j, _)| *j == id)
+        .map(|(_, k)| k.clone())
+        .collect()
 }
 
 /// Waits for a response per identity, then leaves time for a possible second response (double finalization) to show up.
 fn wait_all(log: &Log, ids: &[u128]) {
     let t = Instant::now();
-    while t.elapsed() < Duration::from_secs(20) && !ids.iter().all(|i| !responses(log, *i).is_empty()) {
+    while t.elapsed() < Duration::from_secs(20)
+        && !ids.iter().all(|i| !responses(log, *i).is_empty())
+    {
         std::thread::sleep(Duration::from_millis(2));
     }
     std::thread::sleep(Duration::from_millis(400));
@@ -84,7 +103,12 @@ fn once(log: &Log, ids: &[u128]) -> Vec<K> {
     ids.iter()
         .map(|i| {
             let v = responses(log, *i);
-            assert_eq!(v.len(), 1, "identité {i} : {} réponse(s) au lieu d'une ({v:?})", v.len());
+            assert_eq!(
+                v.len(),
+                1,
+                "identité {i} : {} réponse(s) au lieu d'une ({v:?})",
+                v.len()
+            );
             v[0].clone()
         })
         .collect()
@@ -95,7 +119,10 @@ fn warm(e: &Engine, log: &Log, ids: &[u128]) {
         submit(e, log, *id);
     }
     wait_all(log, ids);
-    assert!(once(log, ids).iter().all(|k| *k == K::Ok), "échauffement : Ok attendu");
+    assert!(
+        once(log, ids).iter().all(|k| *k == K::Ok),
+        "échauffement : Ok attendu"
+    );
 }
 
 fn arm_reactor(shard: usize, needs_cmd: bool) {
@@ -140,13 +167,35 @@ fn o() -> O {
 fn clean(b: O, tag: &str) {
     let a = o();
     // Observable activation (C2.5-d, D546): a witness with transferred=0 does not qualify the recovery.
-    println!("ACT {tag} transferred={} recovered={} unowned={} transfer_failed={}", a.transferred - b.transferred, a.recovered - b.recovered, a.unowned - b.unowned, a.transfer_failed - b.transfer_failed);
+    println!(
+        "ACT {tag} transferred={} recovered={} unowned={} transfer_failed={}",
+        a.transferred - b.transferred,
+        a.recovered - b.recovered,
+        a.unowned - b.unowned,
+        a.transfer_failed - b.transfer_failed
+    );
     assert_eq!(a.from_drop - b.from_drop, 0, "{tag}: callback depuis Drop");
-    assert_eq!(a.while_panicking - b.while_panicking, 0, "{tag}: callback pendant unwind");
+    assert_eq!(
+        a.while_panicking - b.while_panicking,
+        0,
+        "{tag}: callback pendant unwind"
+    );
     assert_eq!(a.orphans_lost - b.orphans_lost, 0, "{tag}: Orphans perdu");
-    assert_eq!(a.unowned - b.unowned, 0, "{tag}: Reply détruite sans propriétaire");
-    assert_eq!(a.transfer_failed - b.transfer_failed, 0, "{tag}: transfert en échec");
-    assert_eq!(a.transferred - b.transferred, a.recovered - b.recovered, "{tag}: transferts != récupérations (responsabilité non finalisée)");
+    assert_eq!(
+        a.unowned - b.unowned,
+        0,
+        "{tag}: Reply détruite sans propriétaire"
+    );
+    assert_eq!(
+        a.transfer_failed - b.transfer_failed,
+        0,
+        "{tag}: transfert en échec"
+    );
+    assert_eq!(
+        a.transferred - b.transferred,
+        a.recovered - b.recovered,
+        "{tag}: transferts != récupérations (responsabilité non finalisée)"
+    );
 }
 
 fn stop(e: Arc<Engine>, root: PathBuf) {
@@ -156,7 +205,10 @@ fn stop(e: Arc<Engine>, root: PathBuf) {
         drop(e);
         let _ = tx.send(());
     });
-    assert!(rx.recv_timeout(Duration::from_secs(30)).is_ok(), "arrêt bloqué");
+    assert!(
+        rx.recv_timeout(Duration::from_secs(30)).is_ok(),
+        "arrêt bloqué"
+    );
     std::thread::sleep(Duration::from_millis(300));
     let _ = std::fs::remove_dir_all(&root);
     std::env::remove_var("SOLID_ENGINE_REACTOR_DIRECT");
@@ -187,9 +239,19 @@ fn w1_panic_with_direct_pending() {
     }
     wait_all(&log, &ids);
     let k = once(&log, &ids);
-    assert_eq!(k[0], K::Unknown, "commande extraite (pending) : Unknown, jamais NotExec ni Ok");
-    assert!(k.iter().all(|x| matches!(x, K::NotExec | K::Unknown)), "{k:?}");
-    assert!(once(&log, &w).iter().all(|x| *x == K::Ok), "Known conservé, sans seconde finalisation");
+    assert_eq!(
+        k[0],
+        K::Unknown,
+        "commande extraite (pending) : Unknown, jamais NotExec ni Ok"
+    );
+    assert!(
+        k.iter().all(|x| matches!(x, K::NotExec | K::Unknown)),
+        "{k:?}"
+    );
+    assert!(
+        once(&log, &w).iter().all(|x| *x == K::Ok),
+        "Known conservé, sans seconde finalisation"
+    );
     healthy_shard_serves(&e);
     stop(e, root);
     clean(b, "w1");
@@ -216,9 +278,16 @@ fn w2_panic_in_the_middle_of_an_apply_batch() {
     wait_reactor_dead(c0);
     wait_all(&log, &ids);
     let k = once(&log, &ids);
-    assert!(k.iter().all(|x| *x == K::Unknown), "toutes admises (extraites) : Unknown ; aucun Ok, aucun NotExec : {k:?}");
+    assert!(
+        k.iter().all(|x| *x == K::Unknown),
+        "toutes admises (extraites) : Unknown ; aucun Ok, aucun NotExec : {k:?}"
+    );
     let a = o();
-    assert_eq!((a.transferred - b.transferred, a.recovered - b.recovered), (4, 4), "4 Reply détruites par l'unwind, 4 récupérées");
+    assert_eq!(
+        (a.transferred - b.transferred, a.recovered - b.recovered),
+        (4, 4),
+        "4 Reply détruites par l'unwind, 4 récupérées"
+    );
     assert!(once(&log, &w).iter().all(|x| *x == K::Ok));
     healthy_shard_serves(&e);
     stop(e, root);
@@ -251,9 +320,18 @@ fn w3_concurrent_producers_during_close() {
     wait_reactor_dead(c0);
     wait_all(&log, &all);
     let k = once(&log, &all);
-    let bad: Vec<_> = k.iter().filter(|x| matches!(x, K::Refused(m) if !m.contains("mailbox is full"))).collect();
+    let bad: Vec<_> = k
+        .iter()
+        .filter(|x| matches!(x, K::Refused(m) if !m.contains("mailbox is full")))
+        .collect();
     assert!(bad.is_empty(), "refus inattendus : {bad:?}");
-    println!("W3 Ok={} Unknown={} NotExec={} Refused={}", k.iter().filter(|x| **x == K::Ok).count(), k.iter().filter(|x| **x == K::Unknown).count(), k.iter().filter(|x| **x == K::NotExec).count(), k.iter().filter(|x| matches!(x, K::Refused(_))).count());
+    println!(
+        "W3 Ok={} Unknown={} NotExec={} Refused={}",
+        k.iter().filter(|x| **x == K::Ok).count(),
+        k.iter().filter(|x| **x == K::Unknown).count(),
+        k.iter().filter(|x| **x == K::NotExec).count(),
+        k.iter().filter(|x| matches!(x, K::Refused(_))).count()
+    );
     healthy_shard_serves(&e);
     stop(e, root);
     clean(b, "w3");
@@ -273,8 +351,15 @@ fn w4_writer_already_dead_then_reactor_panic() {
     let first = ids_for(0, 1, 3000);
     submit(&e, &log, first[0]);
     wait_all(&log, &first);
-    assert!(fault::SEND_ERROR_RECOVERED.load(SeqCst) > se0, "activation : chemin SendError réellement parcouru");
-    assert_ne!(once(&log, &first)[0], K::Ok, "writer mort : aucun succès confirmé");
+    assert!(
+        fault::SEND_ERROR_RECOVERED.load(SeqCst) > se0,
+        "activation : chemin SendError réellement parcouru"
+    );
+    assert_ne!(
+        once(&log, &first)[0],
+        K::Ok,
+        "writer mort : aucun succès confirmé"
+    );
     let c0 = mailbox_close_counters()[0];
     arm_reactor(0, true);
     let ids = ids_for(0, 3, 3100);
@@ -302,7 +387,10 @@ fn w5_writer_alive_during_reactor_panic() {
     let first = ids_for(0, 1, 4000);
     submit(&e, &log, first[0]);
     std::thread::sleep(Duration::from_millis(150));
-    assert!(responses(&log, first[0]).is_empty(), "activation : lot retenu par le writer");
+    assert!(
+        responses(&log, first[0]).is_empty(),
+        "activation : lot retenu par le writer"
+    );
     let c0 = mailbox_close_counters()[0];
     arm_reactor(0, true);
     let second = ids_for(0, 2, 4100);
@@ -311,8 +399,15 @@ fn w5_writer_alive_during_reactor_panic() {
     }
     wait_reactor_dead(c0);
     wait_all(&log, &[first[0], second[0], second[1]]);
-    assert_eq!(once(&log, &first)[0], K::Ok, "lot déjà écrit et synchronisé par le writer vivant : Known conservé");
-    assert!(once(&log, &second).iter().all(|x| *x != K::Ok), "commandes jamais écrites : jamais Ok");
+    assert_eq!(
+        once(&log, &first)[0],
+        K::Ok,
+        "lot déjà écrit et synchronisé par le writer vivant : Known conservé"
+    );
+    assert!(
+        once(&log, &second).iter().all(|x| *x != K::Ok),
+        "commandes jamais écrites : jamais Ok"
+    );
     healthy_shard_serves(&e);
     stop(e, root);
     clean(b, "w5");
@@ -332,12 +427,21 @@ fn w10_writer_is_extinguished_before_recovery_completes_and_keeps_its_responsibi
     let a = ids_for(0, 1, 5000);
     submit(&e, &log, a[0]);
     std::thread::sleep(Duration::from_millis(150));
-    assert!(responses(&log, a[0]).is_empty(), "activation : lot A retenu par le writer");
+    assert!(
+        responses(&log, a[0]).is_empty(),
+        "activation : lot A retenu par le writer"
+    );
     let bb = ids_for(0, 1, 5100);
     submit(&e, &log, bb[0]);
     std::thread::sleep(Duration::from_millis(100));
-    assert!(responses(&log, bb[0]).is_empty(), "activation : lot B en file derrière le writer");
-    let (wf0, sr0) = (fault::WRITER_FINALIZED.load(SeqCst), solid_engine_server::engine::SHARD_RECOVERED.load(SeqCst));
+    assert!(
+        responses(&log, bb[0]).is_empty(),
+        "activation : lot B en file derrière le writer"
+    );
+    let (wf0, sr0) = (
+        fault::WRITER_FINALIZED.load(SeqCst),
+        solid_engine_server::engine::SHARD_RECOVERED.load(SeqCst),
+    );
     let c0 = mailbox_close_counters()[0];
     arm_reactor(0, true);
     let t = ids_for(0, 1, 5200);
@@ -345,7 +449,10 @@ fn w10_writer_is_extinguished_before_recovery_completes_and_keeps_its_responsibi
     wait_reactor_dead(c0);
     let start = Instant::now();
     while solid_engine_server::engine::SHARD_RECOVERED.load(SeqCst) <= sr0 {
-        assert!(start.elapsed() < Duration::from_secs(15), "récupération jamais terminée");
+        assert!(
+            start.elapsed() < Duration::from_secs(15),
+            "récupération jamais terminée"
+        );
         std::thread::sleep(Duration::from_millis(2));
     }
     assert!(
@@ -370,7 +477,10 @@ fn w6_normal_shutdown_with_pending_responsibilities() {
     let log: Log = Default::default();
     let b = o();
     fault::WRITER_COMMIT_DELAY_MS.store(400, SeqCst);
-    let ids: Vec<u128> = ids_for(0, 5, 5000).into_iter().chain(ids_for(1, 5, 5000)).collect();
+    let ids: Vec<u128> = ids_for(0, 5, 5000)
+        .into_iter()
+        .chain(ids_for(1, 5, 5000))
+        .collect();
     for id in &ids {
         submit(&e, &log, *id);
     }
@@ -378,8 +488,13 @@ fn w6_normal_shutdown_with_pending_responsibilities() {
     stop(e, root);
     wait_all(&log, &ids);
     let k = once(&log, &ids);
-    assert!(k.iter().all(|x| matches!(x, K::Ok | K::Unknown | K::NotExec | K::Refused(_))));
-    assert!(!k.iter().any(|x| *x == K::Unknown), "arrêt normal : aucune responsabilité perdue ni rendue incertaine : {k:?}");
+    assert!(k
+        .iter()
+        .all(|x| matches!(x, K::Ok | K::Unknown | K::NotExec | K::Refused(_))));
+    assert!(
+        !k.iter().any(|x| *x == K::Unknown),
+        "arrêt normal : aucune responsabilité perdue ni rendue incertaine : {k:?}"
+    );
     clean(b, "w6");
 }
 
@@ -416,8 +531,15 @@ fn w7_panicking_and_reentrant_callbacks_during_recovery() {
     wait_all(&log, &all);
     let k = once(&log, &all);
     assert!(k[..5].iter().all(|x| *x == K::Unknown), "{k:?}");
-    assert_eq!(k[5], K::NotExec, "commande soumise depuis un callback de récupération : refus explicite");
-    assert!(o().cb_panics > b.cb_panics, "activation : le callback en panic a été exécuté et isolé");
+    assert_eq!(
+        k[5],
+        K::NotExec,
+        "commande soumise depuis un callback de récupération : refus explicite"
+    );
+    assert!(
+        o().cb_panics > b.cb_panics,
+        "activation : le callback en panic a été exécuté et isolé"
+    );
     healthy_shard_serves(&e);
     stop(e, root);
     clean(b, "w7");
@@ -434,7 +556,11 @@ fn w8_authorized_response_not_yet_transmitted() {
     let first = ids_for(0, 1, 7000);
     submit(&e, &log, first[0]);
     wait_all(&log, &first);
-    assert_eq!(once(&log, &first)[0], K::Ok, "sync réussi avant la panique du writer : Known (jamais Unknown)");
+    assert_eq!(
+        once(&log, &first)[0],
+        K::Ok,
+        "sync réussi avant la panique du writer : Known (jamais Unknown)"
+    );
     let c0 = mailbox_close_counters()[0];
     arm_reactor(0, true);
     let more = ids_for(0, 2, 7100);
@@ -444,7 +570,11 @@ fn w8_authorized_response_not_yet_transmitted() {
     wait_reactor_dead(c0);
     wait_all(&log, &more);
     assert!(once(&log, &more).iter().all(|x| *x != K::Ok));
-    assert_eq!(responses(&log, first[0]).len(), 1, "aucune seconde finalisation");
+    assert_eq!(
+        responses(&log, first[0]).len(),
+        1,
+        "aucune seconde finalisation"
+    );
     healthy_shard_serves(&e);
     stop(e, root);
     clean(b, "w8");
@@ -455,7 +585,9 @@ fn w8_authorized_response_not_yet_transmitted() {
 #[inline(never)]
 fn run_from_drop_of(needle: &str) -> (bool, bool) {
     let bt = std::backtrace::Backtrace::force_capture().to_string();
-    let from_drop = bt.lines().any(|l| l.contains(needle) && (l.contains("ops::drop::Drop>::drop") || l.contains("drop_in_place")));
+    let from_drop = bt.lines().any(|l| {
+        l.contains(needle) && (l.contains("ops::drop::Drop>::drop") || l.contains("drop_in_place"))
+    });
     (from_drop, std::thread::panicking())
 }
 
@@ -474,7 +606,11 @@ fn w9_no_callback_runs_from_reply_drop_or_during_unwind() {
     // Positive control of the method: a callback executed from a Drop is indeed recognized.
     let seen = Arc::new(Mutex::new(None));
     drop(DropProbe(seen.clone()));
-    assert_eq!(*seen.lock().unwrap(), Some((true, false)), "la méthode d'observation doit reconnaître un callback depuis Drop");
+    assert_eq!(
+        *seen.lock().unwrap(),
+        Some((true, false)),
+        "la méthode d'observation doit reconnaître un callback depuis Drop"
+    );
     // Scenario W-2: 4 Replies destroyed by the reactor unwind; each callback observes its own stack.
     let (e, root) = rig("w9");
     let obs: Arc<Mutex<Vec<(u128, bool, bool)>>> = Default::default();
@@ -499,7 +635,10 @@ fn w9_no_callback_runs_from_reply_drop_or_during_unwind() {
     assert!(once(&log, &ids).iter().all(|x| *x == K::Unknown));
     let ob = obs.lock().unwrap().clone();
     assert_eq!(ob.len(), 6, "une observation par identité");
-    assert!(ob.iter().all(|(_, d, u)| !d && !u), "callback exécuté depuis Reply::drop ou pendant un unwind : {ob:?}");
+    assert!(
+        ob.iter().all(|(_, d, u)| !d && !u),
+        "callback exécuté depuis Reply::drop ou pendant un unwind : {ob:?}"
+    );
     stop(e, root);
     clean(b, "w9");
 }
@@ -521,7 +660,10 @@ fn q_start_a_admitted_before_reactor_start_is_honoured_when_reactor_starts() {
     let log: Log = Default::default();
     let u0 = REPLY_DROPPED_UNOWNED.load(SeqCst);
     submit(&e, &log, 9001); // submitted; admitted (no synchronous response: no refusal)
-    assert!(responses(&log, 9001).is_empty(), "pas de refus synchrone : la commande est admise et la responsabilité transférée au moteur");
+    assert!(
+        responses(&log, 9001).is_empty(),
+        "pas de refus synchrone : la commande est admise et la responsabilité transférée au moteur"
+    );
     let live = Arc::new(AtomicUsize::new(0));
     let (h, t) = solid_engine_server::reactor::start(&e, &live, 1, None); // reactor started
     std::mem::forget((h, t, live));
@@ -544,9 +686,17 @@ fn q_start_b_admitted_never_started_then_engine_destroyed_characterization() {
     std::thread::sleep(Duration::from_millis(300));
     let fin = responses(&log, 9002);
     let un = REPLY_DROPPED_UNOWNED.load(SeqCst) - u0;
-    println!("QSTART_B admitted={admitted} finalisations={} unowned={un}", fin.len());
+    println!(
+        "QSTART_B admitted={admitted} finalisations={} unowned={un}",
+        fin.len()
+    );
     assert!(admitted);
-    assert_eq!(fin.len(), 1, "responsabilité admise détruite sans finalisation (finalisations={}, unowned={un})", fin.len());
+    assert_eq!(
+        fin.len(),
+        1,
+        "responsabilité admise détruite sans finalisation (finalisations={}, unowned={un})",
+        fin.len()
+    );
 }
 
 /// Q-OOM, child: injected `try_reserve(1)` failure (never a real OOM) during the destruction of `Reply` by the reactor unwind.
@@ -581,16 +731,43 @@ fn q_oom_fail_stop_in_supervised_subprocess() {
     use std::os::unix::process::ExitStatusExt;
     let _g = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
     let out = std::process::Command::new(std::env::current_exe().unwrap())
-        .args(["q_oom_child", "--ignored", "--exact", "--nocapture", "--test-threads=1"])
+        .args([
+            "q_oom_child",
+            "--ignored",
+            "--exact",
+            "--nocapture",
+            "--test-threads=1",
+        ])
         .env("C23F_OOM_CHILD", "1")
         .output()
         .unwrap();
-    let (so, se) = (String::from_utf8_lossy(&out.stdout), String::from_utf8_lossy(&out.stderr));
-    println!("QOOM status={:?} signal={:?}", out.status.code(), out.status.signal());
-    assert!(se.contains("Q-OOM injection active"), "activation de l'injection non observée : {se}");
-    assert_eq!(out.status.signal(), Some(6), "terminaison anormale attendue (SIGABRT) ; status={:?}", out.status);
-    assert!(!so.contains("SURVIVED"), "poursuite silencieuse après l'échec de réservation");
-    assert!(!so.contains("from_drop=true") && !so.contains("unwinding=true"), "callback depuis Drop ou pendant unwind : {so}");
+    let (so, se) = (
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr),
+    );
+    println!(
+        "QOOM status={:?} signal={:?}",
+        out.status.code(),
+        out.status.signal()
+    );
+    assert!(
+        se.contains("Q-OOM injection active"),
+        "activation de l'injection non observée : {se}"
+    );
+    assert_eq!(
+        out.status.signal(),
+        Some(6),
+        "terminaison anormale attendue (SIGABRT) ; status={:?}",
+        out.status
+    );
+    assert!(
+        !so.contains("SURVIVED"),
+        "poursuite silencieuse après l'échec de réservation"
+    );
+    assert!(
+        !so.contains("from_drop=true") && !so.contains("unwinding=true"),
+        "callback depuis Drop ou pendant unwind : {so}"
+    );
 }
 
 /// Negative control of Q-OOM: without injection, the same scenario does NOT end with an abort (the fail-stop does come from the injection).
@@ -599,7 +776,13 @@ fn q_oom_control_without_injection_does_not_abort() {
     use std::os::unix::process::ExitStatusExt;
     let _g = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
     let out = std::process::Command::new(std::env::current_exe().unwrap())
-        .args(["q_oom_child", "--ignored", "--exact", "--nocapture", "--test-threads=1"])
+        .args([
+            "q_oom_child",
+            "--ignored",
+            "--exact",
+            "--nocapture",
+            "--test-threads=1",
+        ])
         .env("C23F_OOM_CHILD", "1")
         .env("C23F_OOM_NOINJECT", "1")
         .output()
@@ -607,7 +790,12 @@ fn q_oom_control_without_injection_does_not_abort() {
     let so = String::from_utf8_lossy(&out.stdout);
     assert_eq!(out.status.signal(), None);
     assert!(so.contains("SURVIVED"));
-    assert!(so.matches("CB id=").count() >= 1 && !so.contains("from_drop=true") && !so.contains("unwinding=true"), "{so}");
+    assert!(
+        so.matches("CB id=").count() >= 1
+            && !so.contains("from_drop=true")
+            && !so.contains("unwinding=true"),
+        "{so}"
+    );
 }
 
 // ---- Q-START witnesses for the proposed diff (mailbox closed until `open` by the armed reactor) ----
@@ -627,13 +815,20 @@ fn qs_submit_before_start_is_refused_without_effect_then_normal_start() {
     let u0 = REPLY_DROPPED_UNOWNED.load(SeqCst);
     submit(&e, &log, 9101);
     let r = responses(&log, 9101);
-    assert!(matches!(r.as_slice(), [K::NotExec]) || matches!(r.as_slice(), [K::Refused(_)]), "refus synchrone attendu : {r:?}");
+    assert!(
+        matches!(r.as_slice(), [K::NotExec]) || matches!(r.as_slice(), [K::Refused(_)]),
+        "refus synchrone attendu : {r:?}"
+    );
     start_reactor_1(&e);
     submit(&e, &log, 9101); // same identity: if a residual effect existed, this would be a duplicate
     wait_all(&log, &[9101]);
     let all = responses(&log, 9101);
     assert_eq!(all.len(), 2, "{all:?}");
-    assert_eq!(all[1], K::Ok, "la commande refusée n'a produit aucun effet : {all:?}");
+    assert_eq!(
+        all[1],
+        K::Ok,
+        "la commande refusée n'a produit aucun effet : {all:?}"
+    );
     assert_eq!(REPLY_DROPPED_UNOWNED.load(SeqCst) - u0, 0);
 }
 
@@ -663,7 +858,11 @@ fn qs_concurrent_submission_with_start_one_response_per_identity() {
     let producers: Vec<_> = (0..4)
         .map(|p| {
             let (e, log, go) = (e.clone(), log.clone(), go.clone());
-            let mine: Vec<u128> = ids.iter().copied().filter(|i| (*i as usize) % 4 == p).collect();
+            let mine: Vec<u128> = ids
+                .iter()
+                .copied()
+                .filter(|i| (*i as usize) % 4 == p)
+                .collect();
             std::thread::spawn(move || {
                 go.wait();
                 for id in mine {
@@ -717,10 +916,21 @@ fn qs_start_failure_before_open_leaves_the_mailbox_closed() {
     fault::START_PANIC_BEFORE_OPEN.store(true, SeqCst);
     let e2 = e.clone();
     let t = std::thread::spawn(move || start_reactor_1(&e2));
-    assert!(t.join().is_err(), "le démarrage doit échouer, sans attente indéfinie");
-    assert!(!fault::START_PANIC_BEFORE_OPEN.load(SeqCst), "activation de l'injection");
+    assert!(
+        t.join().is_err(),
+        "le démarrage doit échouer, sans attente indéfinie"
+    );
+    assert!(
+        !fault::START_PANIC_BEFORE_OPEN.load(SeqCst),
+        "activation de l'injection"
+    );
     submit(&e, &log, 9301);
-    assert_eq!(responses(&log, 9301).len(), 1, "refus synchrone attendu : {:?}", responses(&log, 9301));
+    assert_eq!(
+        responses(&log, 9301).len(),
+        1,
+        "refus synchrone attendu : {:?}",
+        responses(&log, 9301)
+    );
     drop(e);
     std::thread::sleep(Duration::from_millis(200));
     assert_eq!(responses(&log, 9301).len(), 1);
@@ -733,21 +943,35 @@ fn qs_panic_after_open_before_ready_recovers_the_admitted_command() {
     let _g = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
     let e = mem_engine();
     let log: Log = Default::default();
-    let (u0, t0, r0) = (REPLY_DROPPED_UNOWNED.load(SeqCst), REPLY_TRANSFERRED.load(SeqCst), REPLY_RECOVERED.load(SeqCst));
+    let (u0, t0, r0) = (
+        REPLY_DROPPED_UNOWNED.load(SeqCst),
+        REPLY_TRANSFERRED.load(SeqCst),
+        REPLY_RECOVERED.load(SeqCst),
+    );
     fault::START_WINDOW_ADMITTED.store(false, SeqCst);
     fault::START_PANIC_AFTER_OPEN.store(true, SeqCst);
     let e2 = e.clone();
     let starter = std::thread::spawn(move || start_reactor_1(&e2));
     let id = submit_until_admitted(&e, &log, 9400);
     fault::START_WINDOW_ADMITTED.store(true, SeqCst);
-    assert!(starter.join().is_err(), "ready jamais envoyé : le démarrage échoue");
+    assert!(
+        starter.join().is_err(),
+        "ready jamais envoyé : le démarrage échoue"
+    );
     wait_all(&log, &[id]);
     // Never extracted from the mailbox (the panic precedes `run`): "not executed" refusal, not Unknown.
     assert_eq!(responses(&log, id), vec![K::NotExec]);
     submit(&e, &log, 9499);
-    assert_eq!(responses(&log, 9499).len(), 1, "mailbox définitivement fermée : refus synchrone");
+    assert_eq!(
+        responses(&log, 9499).len(),
+        1,
+        "mailbox définitivement fermée : refus synchrone"
+    );
     assert_eq!(REPLY_DROPPED_UNOWNED.load(SeqCst) - u0, 0);
-    assert_eq!(REPLY_TRANSFERRED.load(SeqCst) - t0, REPLY_RECOVERED.load(SeqCst) - r0);
+    assert_eq!(
+        REPLY_TRANSFERRED.load(SeqCst) - t0,
+        REPLY_RECOVERED.load(SeqCst) - r0
+    );
 }
 
 /// Submission concurrent with closure: one response per identity, no loss.
@@ -763,7 +987,11 @@ fn qs_concurrent_submission_with_close_one_response_per_identity() {
     let producers: Vec<_> = (0..4)
         .map(|p| {
             let (e, log, go) = (e.clone(), log.clone(), go.clone());
-            let mine: Vec<u128> = ids.iter().copied().filter(|i| (*i as usize) % 4 == p).collect();
+            let mine: Vec<u128> = ids
+                .iter()
+                .copied()
+                .filter(|i| (*i as usize) % 4 == p)
+                .collect();
             std::thread::spawn(move || {
                 go.wait();
                 for id in mine {

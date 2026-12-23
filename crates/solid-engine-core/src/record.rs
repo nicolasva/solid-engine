@@ -26,12 +26,33 @@ pub enum Record {
         scheduled_at: u64,
         payload: Vec<u8>,
     },
-    Claim { job_id: u128, reservation_id: u64, fencing_token: u64, lease_deadline: u64 },
-    Extend { job_id: u128, lease_deadline: u64 },
-    Ack { job_id: u128, at: u64 },
-    Retry { job_id: u128, at: u64, scheduled_at: u64 },
-    Dead { job_id: u128, at: u64 },
-    Cancel { job_id: u128, at: u64 },
+    Claim {
+        job_id: u128,
+        reservation_id: u64,
+        fencing_token: u64,
+        lease_deadline: u64,
+    },
+    Extend {
+        job_id: u128,
+        lease_deadline: u64,
+    },
+    Ack {
+        job_id: u128,
+        at: u64,
+    },
+    Retry {
+        job_id: u128,
+        at: u64,
+        scheduled_at: u64,
+    },
+    Dead {
+        job_id: u128,
+        at: u64,
+    },
+    Cancel {
+        job_id: u128,
+        at: u64,
+    },
 }
 
 pub const RECORD_VERSION: u8 = 1;
@@ -78,7 +99,15 @@ impl Record {
     pub fn encode_payload(&self) -> Vec<u8> {
         let mut w = Wr::default();
         match self {
-            Self::Push { channel_id, priority, max_attempts, created_at, scheduled_at, payload, .. } => {
+            Self::Push {
+                channel_id,
+                priority,
+                max_attempts,
+                created_at,
+                scheduled_at,
+                payload,
+                ..
+            } => {
                 w.u16(*channel_id);
                 w.u8(*priority);
                 w.u32(*max_attempts);
@@ -86,7 +115,15 @@ impl Record {
                 w.u64(*scheduled_at);
                 w.bytes(payload);
             }
-            Self::PushExact { channel, priority, max_attempts, created_at, scheduled_at, payload, .. } => {
+            Self::PushExact {
+                channel,
+                priority,
+                max_attempts,
+                created_at,
+                scheduled_at,
+                payload,
+                ..
+            } => {
                 w.u32(channel.to_wire());
                 w.u8(*priority);
                 w.u32(*max_attempts);
@@ -94,14 +131,21 @@ impl Record {
                 w.u64(*scheduled_at);
                 w.bytes(payload);
             }
-            Self::Claim { reservation_id, fencing_token, lease_deadline, .. } => {
+            Self::Claim {
+                reservation_id,
+                fencing_token,
+                lease_deadline,
+                ..
+            } => {
                 w.u64(*reservation_id);
                 w.u64(*fencing_token);
                 w.u64(*lease_deadline);
             }
             Self::Extend { lease_deadline, .. } => w.u64(*lease_deadline),
             Self::Ack { at, .. } | Self::Dead { at, .. } | Self::Cancel { at, .. } => w.u64(*at),
-            Self::Retry { at, scheduled_at, .. } => {
+            Self::Retry {
+                at, scheduled_at, ..
+            } => {
                 w.u64(*at);
                 w.u64(*scheduled_at);
             }
@@ -127,13 +171,30 @@ impl Record {
                 fencing_token: r.u64()?,
                 lease_deadline: r.u64()?,
             },
-            3 => Self::Extend { job_id, lease_deadline: r.u64()? },
-            4 => Self::Ack { job_id, at: r.u64()? },
-            5 => Self::Retry { job_id, at: r.u64()?, scheduled_at: r.u64()? },
-            6 => Self::Dead { job_id, at: r.u64()? },
-            7 => Self::Cancel { job_id, at: r.u64()? },
+            3 => Self::Extend {
+                job_id,
+                lease_deadline: r.u64()?,
+            },
+            4 => Self::Ack {
+                job_id,
+                at: r.u64()?,
+            },
+            5 => Self::Retry {
+                job_id,
+                at: r.u64()?,
+                scheduled_at: r.u64()?,
+            },
+            6 => Self::Dead {
+                job_id,
+                at: r.u64()?,
+            },
+            7 => Self::Cancel {
+                job_id,
+                at: r.u64()?,
+            },
             8 => {
-                let channel = ChannelRef::from_wire(r.u32()?).map_err(|e| format!("record type 8: {e}"))?;
+                let channel =
+                    ChannelRef::from_wire(r.u32()?).map_err(|e| format!("record type 8: {e}"))?;
                 if !channel.is_exact() {
                     return Err("record type 8 requires an Exact channel reference".into());
                 }

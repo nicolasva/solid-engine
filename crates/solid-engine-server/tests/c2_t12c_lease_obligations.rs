@@ -12,7 +12,15 @@ use std::path::{Path, PathBuf};
 type C = Client<std::net::TcpStream>;
 
 fn preq(id: u128, max_attempts: u32) -> PushRequest {
-    PushRequest { job_id: id, channel_id: 1, priority: 0, max_attempts, delay_ms: 0, partition_key: vec![], payload: vec![7; 32] }
+    PushRequest {
+        job_id: id,
+        channel_id: 1,
+        priority: 0,
+        max_attempts,
+        delay_ms: 0,
+        partition_key: vec![],
+        payload: vec![7; 32],
+    }
 }
 
 fn start(root: &Path, shards: usize) -> (Server, C) {
@@ -33,7 +41,10 @@ fn walk(root: &Path, shards: usize) -> ([u64; 8], u64) {
     let (mut n, mut bytes) = ([0u64; 8], 0u64);
     for sh in 0..shards {
         if let Ok(rd) = std::fs::read_dir(root.join("data").join(format!("shard-{sh}"))) {
-            for e in rd.flatten().filter(|e| e.file_name().to_string_lossy().starts_with("wal-")) {
+            for e in rd
+                .flatten()
+                .filter(|e| e.file_name().to_string_lossy().starts_with("wal-"))
+            {
                 let d = std::fs::read(e.path()).unwrap();
                 bytes += d.len() as u64;
                 let mut off = 8usize;
@@ -63,7 +74,15 @@ fn states(c: &mut C, jobs: u128) -> BTreeMap<String, u64> {
 fn claim_all(c: &mut C) -> u64 {
     let mut claimed = 0;
     loop {
-        match c.call(&Request::ClaimBatch { channel_id: 1, lease_ms: 3_600_000, max: 256, wait_ms: 0 }).unwrap() {
+        match c
+            .call(&Request::ClaimBatch {
+                channel_id: 1,
+                lease_ms: 3_600_000,
+                max: 256,
+                wait_ms: 0,
+            })
+            .unwrap()
+        {
             Response::ClaimBatch(v) if !v.is_empty() => claimed += v.len() as u64,
             _ => return claimed,
         }
@@ -71,15 +90,32 @@ fn claim_all(c: &mut C) -> u64 {
 }
 
 fn run(tag: &str, shards: usize, jobs: u128) {
-    let root: PathBuf = std::env::temp_dir().join(format!("se-c2t12c-{tag}-{}", std::process::id()));
+    let root: PathBuf =
+        std::env::temp_dir().join(format!("se-c2t12c-{tag}-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&root);
     let (mut srv, mut c) = start(&root, shards);
     let mut id = 1u128;
     while id <= jobs {
         let hi = (id + 255).min(jobs + 1);
         // max_attempts : 1 (10 %), 2 (10 %), 3 (80 %) : three cycles exhaust all jobs
-        let b: Vec<_> = (id..hi).map(|i| preq(i, if i % 10 == 0 { 1 } else if i % 10 == 5 { 2 } else { 3 })).collect();
-        assert!(matches!(c.call(&Request::PushBatch(b)), Ok(Response::PushBatch(_))));
+        let b: Vec<_> = (id..hi)
+            .map(|i| {
+                preq(
+                    i,
+                    if i % 10 == 0 {
+                        1
+                    } else if i % 10 == 5 {
+                        2
+                    } else {
+                        3
+                    },
+                )
+            })
+            .collect();
+        assert!(matches!(
+            c.call(&Request::PushBatch(b)),
+            Ok(Response::PushBatch(_))
+        ));
         id = hi;
     }
     let mut ok = true;
@@ -98,7 +134,8 @@ fn run(tag: &str, shards: usize, jobs: u128) {
         let phase_b = b2 - b1;
         let phase_b_records = dr * 52 + dd * 44;
         let st = states(&mut c2, jobs);
-        let ready = st.get("Ready").copied().unwrap_or(0) + st.get("Scheduled").copied().unwrap_or(0);
+        let ready =
+            st.get("Ready").copied().unwrap_or(0) + st.get("Scheduled").copied().unwrap_or(0);
         let claimed_after = st.get("Claimed").copied().unwrap_or(0);
         let o_after = 52 * claimed_after; // D7: no credit for a Ready job
         let o_prefund = 112 * ready; // counter-example: claim 60 + lease 52 prefunded per Ready job
@@ -115,7 +152,11 @@ fn run(tag: &str, shards: usize, jobs: u128) {
         s2.shutdown();
         let (s3, c3) = start(&root, shards);
         let (n3, b3) = walk(&root, shards);
-        println!("C2T12c {tag} cycle {cycle}: 2e redémarrage : +{} o, +{} records", b3 - b2, n3.iter().sum::<u64>() - n2.iter().sum::<u64>());
+        println!(
+            "C2T12c {tag} cycle {cycle}: 2e redémarrage : +{} o, +{} records",
+            b3 - b2,
+            n3.iter().sum::<u64>() - n2.iter().sum::<u64>()
+        );
         ok &= b3 == b2;
         srv = s3;
         c = c3;

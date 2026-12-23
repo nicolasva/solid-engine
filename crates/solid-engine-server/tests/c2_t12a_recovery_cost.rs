@@ -13,7 +13,15 @@ use std::time::Instant;
 type C = Client<std::net::TcpStream>;
 
 fn preq(id: u128, max_attempts: u32) -> PushRequest {
-    PushRequest { job_id: id, channel_id: 1, priority: 0, max_attempts, delay_ms: 0, partition_key: vec![], payload: vec![7; 32] }
+    PushRequest {
+        job_id: id,
+        channel_id: 1,
+        priority: 0,
+        max_attempts,
+        delay_ms: 0,
+        partition_key: vec![],
+        payload: vec![7; 32],
+    }
 }
 
 struct Env {
@@ -55,7 +63,10 @@ fn walk(root: &Path, shards: usize) -> W {
     for sh in 0..shards {
         let (mut fb, mut sg) = (0u64, 0u64);
         if let Ok(rd) = std::fs::read_dir(root.join("data").join(format!("shard-{sh}"))) {
-            for e in rd.flatten().filter(|e| e.file_name().to_string_lossy().starts_with("wal-")) {
+            for e in rd
+                .flatten()
+                .filter(|e| e.file_name().to_string_lossy().starts_with("wal-"))
+            {
                 let d = std::fs::read(e.path()).unwrap();
                 fb += d.len() as u64;
                 sg += 1;
@@ -79,13 +90,26 @@ fn fill(c: &mut C, jobs: u128) -> usize {
     let mut id = 1u128;
     while id <= jobs {
         let hi = (id + 255).min(jobs + 1);
-        let batch: Vec<_> = (id..hi).map(|i| preq(i, if i % 10 == 0 { 1 } else { 5 })).collect();
-        assert!(matches!(c.call(&Request::PushBatch(batch)), Ok(Response::PushBatch(_))));
+        let batch: Vec<_> = (id..hi)
+            .map(|i| preq(i, if i % 10 == 0 { 1 } else { 5 }))
+            .collect();
+        assert!(matches!(
+            c.call(&Request::PushBatch(batch)),
+            Ok(Response::PushBatch(_))
+        ));
         id = hi;
     }
     let mut claimed = 0;
     loop {
-        match c.call(&Request::ClaimBatch { channel_id: 1, lease_ms: 3_600_000, max: 256, wait_ms: 0 }).unwrap() {
+        match c
+            .call(&Request::ClaimBatch {
+                channel_id: 1,
+                lease_ms: 3_600_000,
+                max: 256,
+                wait_ms: 0,
+            })
+            .unwrap()
+        {
             Response::ClaimBatch(v) if !v.is_empty() => claimed += v.len(),
             _ => return claimed,
         }
@@ -119,7 +143,10 @@ fn run(tag: &str, shards: usize, jobs: u128, rotate: Option<(u64, u64)>) {
     let (dr, dd) = (a.n[5] - b.n[5], a.n[6] - b.n[6]);
     let added = a.file_bytes - b.file_bytes;
     let rec_bytes = dr * 52 + dd * 44;
-    let max_shard_added = (0..shards).map(|i| a.per_shard_bytes[i] - b.per_shard_bytes[i]).max().unwrap();
+    let max_shard_added = (0..shards)
+        .map(|i| a.per_shard_bytes[i] - b.per_shard_bytes[i])
+        .max()
+        .unwrap();
     println!(
         "C2T12a {tag:<4} phase B : Retry={dr} (attendu {retry_expected}) Dead={dd} (attendu {dead_expected}) octets_records={rec_bytes} octets_fichiers={added} (en-têtes de segments={}) segments créés={} ; max par shard={max_shard_added} ; démarrage={:?}",
         added - rec_bytes,

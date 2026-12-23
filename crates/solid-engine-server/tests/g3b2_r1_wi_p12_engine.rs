@@ -28,8 +28,15 @@ fn threads() -> usize {
 }
 #[cfg(target_os = "macos")]
 fn threads() -> usize {
-    let out = std::process::Command::new("ps").args(["-M", "-p", &std::process::id().to_string()]).output().unwrap();
-    String::from_utf8_lossy(&out.stdout).lines().skip(1).filter(|l| !l.trim().is_empty()).count()
+    let out = std::process::Command::new("ps")
+        .args(["-M", "-p", &std::process::id().to_string()])
+        .output()
+        .unwrap();
+    String::from_utf8_lossy(&out.stdout)
+        .lines()
+        .skip(1)
+        .filter(|l| !l.trim().is_empty())
+        .count()
 }
 
 fn lock_free(root: &Path, shards: usize) -> bool {
@@ -54,7 +61,9 @@ fn wi_p12_engine_authority_outlives_every_shard_thread() {
     let corrupt = solid_engine_storage::incarnation::encode(1, u32::MAX).to_vec();
     std::fs::write(&inc1, &corrupt).unwrap();
     let t0 = Instant::now();
-    let err = Engine::start(cfg(&r, 3)).err().expect("shard-1 corrompu : démarrage refusé");
+    let err = Engine::start(cfg(&r, 3))
+        .err()
+        .expect("shard-1 corrompu : démarrage refusé");
     println!("WI-P12 A échec partiel après {:?} : {err}", t0.elapsed());
     let after = threads();
     let free_now = lock_free(&r, 3);
@@ -63,19 +72,42 @@ fn wi_p12_engine_authority_outlives_every_shard_thread() {
         println!("WI-P12 A CLASSE=violation d'exclusivité : verrou acquis alors que {} thread(s) de shard vivent", after - base);
     }
     let _ = free_now;
-    assert_eq!(after, base, "A : aucun thread de shard ne doit survivre à l'échec du démarrage (verrou libéré ?)");
-    assert!(lock_free(&r, 3), "A : le verrou doit être acquérable après l'échec");
-    assert_eq!(std::fs::read(&inc1).unwrap(), corrupt, "A : le fichier n'est ni réparé ni supprimé");
+    assert_eq!(
+        after, base,
+        "A : aucun thread de shard ne doit survivre à l'échec du démarrage (verrou libéré ?)"
+    );
+    assert!(
+        lock_free(&r, 3),
+        "A : le verrou doit être acquérable après l'échec"
+    );
+    assert_eq!(
+        std::fs::read(&inc1).unwrap(),
+        corrupt,
+        "A : le fichier n'est ni réparé ni supprimé"
+    );
     let _ = std::fs::remove_dir_all(&r);
 
     // B. Normal shutdown and exclusion: a concurrent second start is refused while the first is alive.
     let r = root("normal");
     let e = Engine::start(cfg(&r, 2)).expect("démarrage");
     let running = threads();
-    assert!(running > base, "précondition : des threads de shard existent");
-    assert!(Engine::start(cfg(&r, 2)).is_err(), "B : démarrage concurrent refusé");
-    assert_eq!(threads(), running, "B : le démarrage refusé ne laisse aucun thread");
-    assert!(!lock_free(&r, 2), "B : verrou détenu pendant la vie de l'Engine");
+    assert!(
+        running > base,
+        "précondition : des threads de shard existent"
+    );
+    assert!(
+        Engine::start(cfg(&r, 2)).is_err(),
+        "B : démarrage concurrent refusé"
+    );
+    assert_eq!(
+        threads(),
+        running,
+        "B : le démarrage refusé ne laisse aucun thread"
+    );
+    assert!(
+        !lock_free(&r, 2),
+        "B : verrou détenu pendant la vie de l'Engine"
+    );
     e.shutdown();
     assert_eq!(threads(), base, "B : shutdown joint tous les threads");
     assert!(lock_free(&r, 2), "B : verrou libre après shutdown");
@@ -117,7 +149,9 @@ fn wait_for_threads(base: usize) {
 /// D1336: establishment failure of shard `bad` among `n` shards (several threads already created); same oracles as A.
 fn partial_failure(n: usize, bad: usize, base: usize) {
     let r = root(&format!("multi-{n}-{bad}"));
-    Engine::start(cfg(&r, n)).expect("précondition : démarrage sain").shutdown();
+    Engine::start(cfg(&r, n))
+        .expect("précondition : démarrage sain")
+        .shutdown();
     let f = r.join(format!("shard-{bad}")).join("INCARNATION");
     let corrupt = solid_engine_storage::incarnation::encode(bad as u16, u32::MAX).to_vec();
     std::fs::write(&f, &corrupt).unwrap();
@@ -125,8 +159,14 @@ fn partial_failure(n: usize, bad: usize, base: usize) {
     wait_for_threads(base);
     let (after, free) = (threads(), lock_free(&r, n));
     println!("WI-P12 multi n={n} bad={bad} : {err} ; threads={after} (base {base}) ; verrou acquérable={free}");
-    assert_eq!(after, base, "multi n={n} bad={bad} : aucun thread de shard ne doit survivre à l'échec");
-    assert!(free, "multi n={n} bad={bad} : verrou acquérable après l'échec");
+    assert_eq!(
+        after, base,
+        "multi n={n} bad={bad} : aucun thread de shard ne doit survivre à l'échec"
+    );
+    assert!(
+        free,
+        "multi n={n} bad={bad} : verrou acquérable après l'échec"
+    );
     assert_eq!(std::fs::read(&f).unwrap(), corrupt);
     let _ = std::fs::remove_dir_all(&r);
 }
@@ -141,11 +181,18 @@ fn wi_p12_engine_multi_thread_and_publication_failures() {
     // Second abort_start call: ENGINE_GEN publication failure while all shards are established (threads alive).
     let r = root("gen");
     std::fs::create_dir_all(r.join("ENGINE_GEN.tmp")).unwrap();
-    let err = Engine::start(cfg(&r, 3)).err().expect("publication d'ENGINE_GEN impossible : démarrage refusé");
+    let err = Engine::start(cfg(&r, 3))
+        .err()
+        .expect("publication d'ENGINE_GEN impossible : démarrage refusé");
     wait_for_threads(base);
     let (after, free) = (threads(), lock_free(&r, 3));
-    println!("WI-P12 publication : {err} ; threads={after} (base {base}) ; verrou acquérable={free}");
-    assert_eq!(after, base, "publication : aucun thread de shard ne doit survivre");
+    println!(
+        "WI-P12 publication : {err} ; threads={after} (base {base}) ; verrou acquérable={free}"
+    );
+    assert_eq!(
+        after, base,
+        "publication : aucun thread de shard ne doit survivre"
+    );
     assert!(free);
     let _ = std::fs::remove_dir_all(&r);
 }

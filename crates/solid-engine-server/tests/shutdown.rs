@@ -26,8 +26,21 @@ fn run_one(stop_after: Duration) -> Duration {
             payload: vec![1],
         });
         assert!(matches!(c.call(&req).unwrap(), Response::Push(_)));
-        let Response::Claim(Some(j)) = c.call(&Request::ClaimNextJob { channel_id: 1, lease_ms: 0, wait_ms: 0 }).unwrap() else { panic!() };
-        let r = Reservation { job_id: j.job_id, reservation_id: j.reservation_id, fencing_token: j.fencing_token };
+        let Response::Claim(Some(j)) = c
+            .call(&Request::ClaimNextJob {
+                channel_id: 1,
+                lease_ms: 0,
+                wait_ms: 0,
+            })
+            .unwrap()
+        else {
+            panic!()
+        };
+        let r = Reservation {
+            job_id: j.job_id,
+            reservation_id: j.reservation_id,
+            fencing_token: j.fencing_token,
+        };
         assert_eq!(c.call(&Request::AckJob(r)).unwrap(), Response::Ack);
     }
     drop(c);
@@ -40,7 +53,8 @@ fn run_one(stop_after: Duration) -> Duration {
         server.shutdown();
         let _ = tx.send(());
     });
-    rx.recv_timeout(Duration::from_secs(5)).expect("l'arrêt ne doit pas bloquer pendant une réduction");
+    rx.recv_timeout(Duration::from_secs(5))
+        .expect("l'arrêt ne doit pas bloquer pendant une réduction");
     t.elapsed()
 }
 

@@ -12,7 +12,10 @@ fn pct(v: &mut [u64], p: f64) -> u64 {
 
 #[test]
 fn c23_getcancel() {
-    let n: u128 = std::env::var("GC_JOBS").ok().and_then(|v| v.parse().ok()).unwrap_or(20_000);
+    let n: u128 = std::env::var("GC_JOBS")
+        .ok()
+        .and_then(|v| v.parse().ok())
+        .unwrap_or(20_000);
     for shards in [1usize, 2, 4, 8] {
         let mut c = Config::default();
         c.engine.shards = shards;
@@ -21,7 +24,16 @@ fn c23_getcancel() {
         let s = Server::start(c).unwrap();
         let e = s.engine();
         for i in 1..=n {
-            e.push(PushRequest { job_id: i, channel_id: 1, priority: 0, max_attempts: 3, delay_ms: 0, partition_key: vec![], payload: vec![1; 32] }).unwrap();
+            e.push(PushRequest {
+                job_id: i,
+                channel_id: 1,
+                priority: 0,
+                max_attempts: 3,
+                delay_ms: 0,
+                partition_key: vec![],
+                payload: vec![1; 32],
+            })
+            .unwrap();
         }
         for (op, cancel) in [("get", false), ("cancel", true)] {
             let mut lat = Vec::with_capacity(n as usize);
@@ -37,7 +49,12 @@ fn c23_getcancel() {
             }
             let el = t.elapsed().as_secs_f64();
             let (p50, p99) = (pct(&mut lat, 0.5), pct(&mut lat, 0.99));
-            println!("GC shards={shards} op={op} n={n} ops_s={:.0} p50_us={:.1} p99_us={:.1}", n as f64 / el, p50 as f64 / 1000.0, p99 as f64 / 1000.0);
+            println!(
+                "GC shards={shards} op={op} n={n} ops_s={:.0} p50_us={:.1} p99_us={:.1}",
+                n as f64 / el,
+                p50 as f64 / 1000.0,
+                p99 as f64 / 1000.0
+            );
         }
         s.shutdown();
     }

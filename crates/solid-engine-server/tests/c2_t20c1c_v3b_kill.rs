@@ -18,10 +18,21 @@ fn ev(k: &str) -> String {
     std::env::var(k).unwrap_or_default()
 }
 fn pk_for(shard: usize) -> Vec<u8> {
-    (0..=255u8).map(|n| vec![n]).find(|k| shard_for(1, k, 2) == shard).unwrap()
+    (0..=255u8)
+        .map(|n| vec![n])
+        .find(|k| shard_for(1, k, 2) == shard)
+        .unwrap()
 }
 fn req(id: u128, shard: usize, payload: usize) -> PushRequest {
-    PushRequest { job_id: id, channel_id: 1, priority: 0, max_attempts: 0, delay_ms: 0, partition_key: pk_for(shard), payload: vec![1; payload] }
+    PushRequest {
+        job_id: id,
+        channel_id: 1,
+        priority: 0,
+        max_attempts: 0,
+        delay_ms: 0,
+        partition_key: pk_for(shard),
+        payload: vec![1; payload],
+    }
 }
 fn start(root: &Path, cap: u64) -> Arc<Engine> {
     let mut cfg = Config::default();
@@ -46,10 +57,20 @@ fn setenv() {
     }
 }
 fn phys(root: &Path) -> u64 {
-    (0..2).map(|s| files(&root.join(format!("shard-{s}"))).iter().filter(|(n, _)| n.starts_with("wal-")).map(|(_, l)| *l).sum::<u64>()).sum()
+    (0..2)
+        .map(|s| {
+            files(&root.join(format!("shard-{s}")))
+                .iter()
+                .filter(|(n, _)| n.starts_with("wal-"))
+                .map(|(_, l)| *l)
+                .sum::<u64>()
+        })
+        .sum()
 }
 fn jobs(e: &Engine) -> u64 {
-    e.stats(Some(1)).map(|s| s.ready + s.claimed + s.scheduled).unwrap_or(0)
+    e.stats(Some(1))
+        .map(|s| s.ready + s.claimed + s.scheduled)
+        .unwrap_or(0)
 }
 fn wait(what: &str, secs: u64, mut f: impl FnMut() -> bool) {
     let t = Instant::now();
@@ -101,8 +122,12 @@ fn v3bk_run() {
                     let d = e.capacity_diag().unwrap();
                     d.pressure_token != 0 && d.pressure_wake_sent + d.pressure_wake_full >= 1
                 }),
-                "k3" | "k4" | "k5" => wait("snapshot de B à la frontière", 20, || SNAPSHOT_HELD.load(SeqCst)),
-                _ => wait("K6 crédits restitués", 20, || e.capacity_diag().unwrap().released_bytes > 0),
+                "k3" | "k4" | "k5" => wait("snapshot de B à la frontière", 20, || {
+                    SNAPSHOT_HELD.load(SeqCst)
+                }),
+                _ => wait("K6 crédits restitués", 20, || {
+                    e.capacity_diag().unwrap().released_bytes > 0
+                }),
             }
             if s == "k6" {
                 assert!(push.join().unwrap(), "le Push de A est refusé");
@@ -132,7 +157,12 @@ fn v3bk_run() {
                 d.release_rejected + d.double_release_rejected + d.illegal_transition, d.stale_proof
             );
             let mut id = 9_000_000u128;
-            let small = (0..4).filter(|_| { id += 1; e.push(req(id, 0, 32)).is_ok() }).count();
+            let small = (0..4)
+                .filter(|_| {
+                    id += 1;
+                    e.push(req(id, 0, 32)).is_ok()
+                })
+                .count();
             let big: usize = ev("V3BK_BIG").parse().unwrap();
             let t = Instant::now();
             let try_big = |id: &mut u128, secs: u64| {

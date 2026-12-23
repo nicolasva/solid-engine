@@ -21,11 +21,23 @@ const CLAIM_WIRE: u64 = 60;
 const ACK_WIRE: u64 = 44;
 
 fn preq(id: u128, payload: usize) -> PushRequest {
-    PushRequest { job_id: id, channel_id: 1, priority: 0, max_attempts: 10, delay_ms: 0, partition_key: vec![], payload: vec![7; payload] }
+    PushRequest {
+        job_id: id,
+        channel_id: 1,
+        priority: 0,
+        max_attempts: 10,
+        delay_ms: 0,
+        partition_key: vec![],
+        payload: vec![7; payload],
+    }
 }
 
 fn rsv(j: &ClaimedJob) -> Reservation {
-    Reservation { job_id: j.job_id, reservation_id: j.reservation_id, fencing_token: j.fencing_token }
+    Reservation {
+        job_id: j.job_id,
+        reservation_id: j.reservation_id,
+        fencing_token: j.fencing_token,
+    }
 }
 
 struct Env {
@@ -77,8 +89,13 @@ fn walk(root: &Path, shards: usize) -> Wal {
     let mut w = Wal::default();
     for sh in 0..shards {
         let dir = root.join("data").join(format!("shard-{sh}"));
-        let Ok(rd) = std::fs::read_dir(dir) else { continue };
-        let mut files: Vec<_> = rd.flatten().filter(|e| e.file_name().to_string_lossy().starts_with("wal-")).collect();
+        let Ok(rd) = std::fs::read_dir(dir) else {
+            continue;
+        };
+        let mut files: Vec<_> = rd
+            .flatten()
+            .filter(|e| e.file_name().to_string_lossy().starts_with("wal-"))
+            .collect();
         files.sort_by_key(|e| e.file_name());
         for e in files {
             let d = std::fs::read(e.path()).unwrap();
@@ -119,7 +136,10 @@ fn push_batch(c: &mut C, v: Vec<PushRequest>) -> Response {
 }
 
 fn present(c: &mut C, id: u128) -> bool {
-    matches!(c.call(&Request::GetJob { job_id: id }), Ok(Response::Job(_)))
+    matches!(
+        c.call(&Request::GetJob { job_id: id }),
+        Ok(Response::Job(_))
+    )
 }
 
 #[test]
@@ -130,19 +150,40 @@ fn c2_t8_batch_bytes() {
     let (srv, mut c) = env.start(None);
     let b = walk(&env.root, 1);
     c.call(&Request::PushJob(preq(1, 0))).unwrap();
-    show("T8-A push payload 0", push_wire(0), &b, &walk(&env.root, 1), 0);
+    show(
+        "T8-A push payload 0",
+        push_wire(0),
+        &b,
+        &walk(&env.root, 1),
+        0,
+    );
     let b = walk(&env.root, 1);
     let max = 1 << 20;
     let r = c.call(&Request::PushJob(preq(2, max))).unwrap();
-    show("T8-B push payload max (1 MiB)", push_wire(max), &b, &walk(&env.root, 1), 0);
+    show(
+        "T8-B push payload max (1 MiB)",
+        push_wire(max),
+        &b,
+        &walk(&env.root, 1),
+        0,
+    );
     println!("C2T8   T8-B réponse: {r:?}");
     let b = walk(&env.root, 1);
     let r = c.call(&Request::PushJob(preq(3, max + 1)));
-    println!("C2T8   T8-B payload max+1 : {:?} ; octets WAL ajoutés = {}", r.map(|x| format!("{x:?}")), walk(&env.root, 1).record_bytes - b.record_bytes);
+    println!(
+        "C2T8   T8-B payload max+1 : {:?} ; octets WAL ajoutés = {}",
+        r.map(|x| format!("{x:?}")),
+        walk(&env.root, 1).record_bytes - b.record_bytes
+    );
     drop(c);
     srv.shutdown();
     let (srv, mut c) = env.start(None);
-    println!("C2T8   T8-A/B après redémarrage : job1={} job2={} job3={}", present(&mut c, 1), present(&mut c, 2), present(&mut c, 3));
+    println!(
+        "C2T8   T8-A/B après redémarrage : job1={} job2={} job3={}",
+        present(&mut c, 1),
+        present(&mut c, 2),
+        present(&mut c, 3)
+    );
     drop(c);
     srv.shutdown();
 
@@ -151,22 +192,47 @@ fn c2_t8_batch_bytes() {
     let (srv, mut c) = env.start(None);
     let b = walk(&env.root, 1);
     let r = push_batch(&mut c, (1..=256).map(|i| preq(i, 16)).collect());
-    show("T8-C batch 256 pushs payload 16", 256 * push_wire(16), &b, &walk(&env.root, 1), 0);
-    println!("C2T8   T8-C résultats ok={}", if let Response::PushBatch(v) = r { v.iter().filter(|x| x.is_ok()).count() } else { 0 });
+    show(
+        "T8-C batch 256 pushs payload 16",
+        256 * push_wire(16),
+        &b,
+        &walk(&env.root, 1),
+        0,
+    );
+    println!(
+        "C2T8   T8-C résultats ok={}",
+        if let Response::PushBatch(v) = r {
+            v.iter().filter(|x| x.is_ok()).count()
+        } else {
+            0
+        }
+    );
     let b = walk(&env.root, 1);
     let r = push_batch(&mut c, (1000..1257).map(|i| preq(i, 16)).collect());
-    println!("C2T8   T8-C batch 257 : {:?} ; octets WAL ajoutés = {}", r, walk(&env.root, 1).record_bytes - b.record_bytes);
+    println!(
+        "C2T8   T8-C batch 257 : {:?} ; octets WAL ajoutés = {}",
+        r,
+        walk(&env.root, 1).record_bytes - b.record_bytes
+    );
     for (n, p) in [(4usize, 1usize << 20), (64, 64 << 10), (256, 64 << 10)] {
         let b = walk(&env.root, 1);
         let base = 10_000 + (n as u128) * 1000 + p as u128 % 977;
-        let r = c.call(&Request::PushBatch((0..n as u128).map(|i| preq(base + i, p)).collect()));
+        let r = c.call(&Request::PushBatch(
+            (0..n as u128).map(|i| preq(base + i, p)).collect(),
+        ));
         let outcome = match &r {
             Ok(Response::PushBatch(v)) => format!("ok={}", v.iter().filter(|x| x.is_ok()).count()),
             Ok(other) => format!("{other:?}"),
             Err(e) => format!("connexion: {e}"),
         };
         let added = walk(&env.root, 1);
-        show(&format!("T8-C batch {n}×{} KiB ({outcome})", p >> 10), n as u64 * push_wire(p), &b, &added, 0);
+        show(
+            &format!("T8-C batch {n}×{} KiB ({outcome})", p >> 10),
+            n as u64 * push_wire(p),
+            &b,
+            &added,
+            0,
+        );
         if r.is_err() {
             c = Client::connect_tcp(srv.tcp_addr().unwrap()).unwrap();
         }
@@ -186,7 +252,11 @@ fn c2_t8_batch_bytes() {
     }
     let active = |w: &Wal| w.max_seg;
     let b = walk(&env.root, 1);
-    println!("C2T8   T8-D segment actif avant batch = {} o ({} segments)", active(&b), b.segs);
+    println!(
+        "C2T8   T8-D segment actif avant batch = {} o ({} segments)",
+        active(&b),
+        b.segs
+    );
     // D1: batch that fits exactly in the remainder or exceeds it slightly.
     let rest = hard - active(&b);
     let n_fit = (rest / push_wire(500)) as u128;
@@ -194,22 +264,42 @@ fn c2_t8_batch_bytes() {
     let exp = (n_fit + 1) as u64 * push_wire(500);
     push_batch(&mut c, batch);
     let a = walk(&env.root, 1);
-    show(&format!("T8-D1 batch franchissant la frontière (restant={rest})"), exp, &b, &a, hard);
+    show(
+        &format!("T8-D1 batch franchissant la frontière (restant={rest})"),
+        exp,
+        &b,
+        &a,
+        hard,
+    );
     // D2: batch larger than the hard cap: written alone in an empty segment.
     let b = a;
     let batch: Vec<_> = (0..12u128).map(|i| preq(200_000 + i, 1000)).collect();
     push_batch(&mut c, batch);
     let a = walk(&env.root, 1);
-    show("T8-D2 batch de 12×1000 o (> plafond dur)", 12 * push_wire(1000), &b, &a, hard);
+    show(
+        "T8-D2 batch de 12×1000 o (> plafond dur)",
+        12 * push_wire(1000),
+        &b,
+        &a,
+        hard,
+    );
     // D3: a single push larger than the hard cap.
     let b = a;
     c.call(&Request::PushJob(preq(300_000, 20_000))).unwrap();
     let a = walk(&env.root, 1);
-    show("T8-D3 push unique 20 000 o (> plafond dur)", push_wire(20_000), &b, &a, hard);
+    show(
+        "T8-D3 push unique 20 000 o (> plafond dur)",
+        push_wire(20_000),
+        &b,
+        &a,
+        hard,
+    );
     drop(c);
     srv.shutdown();
     let (srv, mut c) = env.start(None);
-    let ok = [100_000u128, 100_000 + n_fit, 200_000, 200_011, 300_000].iter().all(|i| present(&mut c, *i));
+    let ok = [100_000u128, 100_000 + n_fit, 200_000, 200_011, 300_000]
+        .iter()
+        .all(|i| present(&mut c, *i));
     println!("C2T8   T8-D récupération après rotations : jobs présents = {ok}");
     drop(c);
     srv.shutdown();
@@ -238,7 +328,13 @@ fn c2_t8_batch_bytes() {
         h.join().unwrap();
     }
     let a = walk(&env.root, 4);
-    show("T8-E 8 clients × 20 batches × 100 sur 4 shards", 8 * 20 * 100 * push_wire(64), &b, &a, 0);
+    show(
+        "T8-E 8 clients × 20 batches × 100 sur 4 shards",
+        8 * 20 * 100 * push_wire(64),
+        &b,
+        &a,
+        0,
+    );
     drop(srv);
 
     // T8-F: partially invalid batch (duplicate, payload too large), payload cap 64 bytes.
@@ -246,18 +342,39 @@ fn c2_t8_batch_bytes() {
     let (srv, mut c) = env.start(Some(64));
     c.call(&Request::PushJob(preq(1, 8))).unwrap();
     let b = walk(&env.root, 1);
-    let r = push_batch(&mut c, vec![preq(2, 8), preq(1, 8), preq(3, 100), preq(4, 8), preq(2, 8)]);
+    let r = push_batch(
+        &mut c,
+        vec![preq(2, 8), preq(1, 8), preq(3, 100), preq(4, 8), preq(2, 8)],
+    );
     let a = walk(&env.root, 1);
-    show("T8-F batch [ok, doublon, trop gros, ok, doublon intra]", 2 * push_wire(8), &b, &a, 0);
+    show(
+        "T8-F batch [ok, doublon, trop gros, ok, doublon intra]",
+        2 * push_wire(8),
+        &b,
+        &a,
+        0,
+    );
     if let Response::PushBatch(v) = &r {
         for (i, x) in v.iter().enumerate() {
-            println!("C2T8   T8-F élément {i}: {}", match x { Ok(o) => format!("ok duplicate={}", o.duplicate), Err(e) => format!("{:?}", e.code) });
+            println!(
+                "C2T8   T8-F élément {i}: {}",
+                match x {
+                    Ok(o) => format!("ok duplicate={}", o.duplicate),
+                    Err(e) => format!("{:?}", e.code),
+                }
+            );
         }
     }
     drop(c);
     srv.shutdown();
     let (srv, mut c) = env.start(Some(64));
-    println!("C2T8   T8-F après redémarrage : 1={} 2={} 3={} 4={}", present(&mut c, 1), present(&mut c, 2), present(&mut c, 3), present(&mut c, 4));
+    println!(
+        "C2T8   T8-F après redémarrage : 1={} 2={} 3={} 4={}",
+        present(&mut c, 1),
+        present(&mut c, 2),
+        present(&mut c, 3),
+        present(&mut c, 4)
+    );
     drop(c);
     srv.shutdown();
 
@@ -267,11 +384,25 @@ fn c2_t8_batch_bytes() {
     push_batch(&mut c, (1..=250).map(|i| preq(i, 16)).collect());
     push_batch(&mut c, (251..=256).map(|i| preq(i, 16)).collect());
     let b = walk(&env.root, 1);
-    let cl = match c.call(&Request::ClaimBatch { channel_id: 1, lease_ms: 60_000, max: 256, wait_ms: 0 }).unwrap() {
+    let cl = match c
+        .call(&Request::ClaimBatch {
+            channel_id: 1,
+            lease_ms: 60_000,
+            max: 256,
+            wait_ms: 0,
+        })
+        .unwrap()
+    {
         Response::ClaimBatch(v) => v,
         x => panic!("{x:?}"),
     };
-    show(&format!("T8-G claim batch (reçus={})", cl.len()), cl.len() as u64 * CLAIM_WIRE, &b, &walk(&env.root, 1), 0);
+    show(
+        &format!("T8-G claim batch (reçus={})", cl.len()),
+        cl.len() as u64 * CLAIM_WIRE,
+        &b,
+        &walk(&env.root, 1),
+        0,
+    );
     let first: Vec<Reservation> = cl.iter().take(56).map(rsv).collect();
     c.call(&Request::AckBatch(first.clone())).unwrap();
     let b = walk(&env.root, 1);
@@ -280,9 +411,19 @@ fn c2_t8_batch_bytes() {
     let n_mix = mix.len();
     let r = c.call(&Request::AckBatch(mix)).unwrap();
     let valid = cl.len() - 56;
-    show(&format!("T8-G ack batch {n_mix} dont {valid} valides, 56 rejoués"), valid as u64 * ACK_WIRE, &b, &walk(&env.root, 1), 0);
+    show(
+        &format!("T8-G ack batch {n_mix} dont {valid} valides, 56 rejoués"),
+        valid as u64 * ACK_WIRE,
+        &b,
+        &walk(&env.root, 1),
+        0,
+    );
     if let Response::AckBatch(v) = r {
-        println!("C2T8   T8-G ack: acceptés={} refusés={}", v.iter().filter(|x| x.is_none()).count(), v.iter().filter(|x| x.is_some()).count());
+        println!(
+            "C2T8   T8-G ack: acceptés={} refusés={}",
+            v.iter().filter(|x| x.is_none()).count(),
+            v.iter().filter(|x| x.is_some()).count()
+        );
     }
     drop(c);
     srv.shutdown();
@@ -291,7 +432,15 @@ fn c2_t8_batch_bytes() {
     let env = Env::new("h", 1, 0, 0);
     let (srv, mut c) = env.start(None);
     push_batch(&mut c, (1..=200).map(|i| preq(i, 16)).collect());
-    let cl = match c.call(&Request::ClaimBatch { channel_id: 1, lease_ms: 400, max: 200, wait_ms: 0 }).unwrap() {
+    let cl = match c
+        .call(&Request::ClaimBatch {
+            channel_id: 1,
+            lease_ms: 400,
+            max: 200,
+            wait_ms: 0,
+        })
+        .unwrap()
+    {
         Response::ClaimBatch(v) => v.len(),
         x => panic!("{x:?}"),
     };
@@ -301,7 +450,10 @@ fn c2_t8_batch_bytes() {
     let mut sent = 0u64;
     let mut batchno = 1u128;
     while t0.elapsed() < Duration::from_millis(500) {
-        push_batch(&mut c, (0..50).map(|i| preq((batchno << 20) | i, 16)).collect());
+        push_batch(
+            &mut c,
+            (0..50).map(|i| preq((batchno << 20) | i, 16)).collect(),
+        );
         sent += 50;
         batchno += 1;
         std::thread::sleep(Duration::from_millis(15));
@@ -315,7 +467,12 @@ fn c2_t8_batch_bytes() {
     // An expiration record (type 5/6) between two pushes of the same batch (same id >> 20)?
     let mut inside = 0;
     for w in new.windows(3) {
-        if w[0].0 == 1 && w[2].0 == 1 && (w[1].0 == 5 || w[1].0 == 6) && (w[0].2 >> 20) == (w[2].2 >> 20) && (w[0].2 >> 20) != 0 {
+        if w[0].0 == 1
+            && w[2].0 == 1
+            && (w[1].0 == 5 || w[1].0 == 6)
+            && (w[0].2 >> 20) == (w[2].2 >> 20)
+            && (w[0].2 >> 20) != 0
+        {
             inside += 1;
         }
     }
@@ -330,6 +487,8 @@ fn c2_t8_batch_bytes() {
     drop(c);
     srv.shutdown();
     for n in ["ab", "c", "d", "e", "f", "g", "h"] {
-        let _ = std::fs::remove_dir_all(std::env::temp_dir().join(format!("se-c2t8-{n}-{}", std::process::id())));
+        let _ = std::fs::remove_dir_all(
+            std::env::temp_dir().join(format!("se-c2t8-{n}-{}", std::process::id())),
+        );
     }
 }

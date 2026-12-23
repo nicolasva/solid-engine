@@ -21,7 +21,15 @@ fn cfg() -> Arc<Config> {
 }
 
 fn req(ch: u16, tag: u8) -> PushRequest {
-    PushRequest { job_id: X, channel_id: ch, priority: 0, max_attempts: 2, delay_ms: 0, partition_key: b"k".to_vec(), payload: vec![tag; 5] }
+    PushRequest {
+        job_id: X,
+        channel_id: ch,
+        priority: 0,
+        max_attempts: 2,
+        delay_ms: 0,
+        partition_key: b"k".to_vec(),
+        payload: vec![tag; 5],
+    }
 }
 
 struct Run {
@@ -44,19 +52,31 @@ impl Run {
     }
     fn snap(&mut self, name: &'static str) {
         self.log.extend(self.live.take_log());
-        self.snaps.push((name, self.live.encode_snapshot(), self.log.len()));
+        self.snaps
+            .push((name, self.live.encode_snapshot(), self.log.len()));
     }
 }
 
 /// A (channel `ca`) -> claim -> ack -> [purge] -> B (channel `cb`) -> claim -> stale token of A refused -> ack B.
 fn scenario(ca: u16, cb: u16) -> Run {
-    let mut r = Run { live: Shard::new(0, cfg()), log: vec![], marks: vec![], snaps: vec![], purged_observed: false, stale_refused: false };
+    let mut r = Run {
+        live: Shard::new(0, cfg()),
+        log: vec![],
+        marks: vec![],
+        snaps: vec![],
+        purged_observed: false,
+        stale_refused: false,
+    };
     r.live.set_logging(true);
     r.live.set_incarnation(1);
     assert!(!r.live.push(req(ca, 0xA), 1000).unwrap().duplicate);
     r.mark(1000);
     let a = r.live.claim(ca, 150, 1001).unwrap().expect("A réservé");
-    let tok_a = Reservation { job_id: a.job_id, reservation_id: a.reservation_id, fencing_token: a.fencing_token };
+    let tok_a = Reservation {
+        job_id: a.job_id,
+        reservation_id: a.reservation_id,
+        fencing_token: a.fencing_token,
+    };
     r.mark(1001);
     r.live.ack(tok_a, 1002).unwrap();
     r.mark(1002);
@@ -65,11 +85,17 @@ fn scenario(ca: u16, cb: u16) -> Run {
     // As long as the trace is retained, a reuse is a duplicate (same channel) or a conflict (other channel): never a creation.
     let early = r.live.push(req(cb, 0xB), 1050);
     if ca == cb {
-        assert!(early.unwrap().duplicate, "trace retenue : doublon, pas une création");
+        assert!(
+            early.unwrap().duplicate,
+            "trace retenue : doublon, pas une création"
+        );
     } else {
         assert!(early.is_err(), "trace retenue : conflit d'id");
     }
-    assert!(r.live.take_log().is_empty(), "un doublon/conflit n'écrit aucun record");
+    assert!(
+        r.live.take_log().is_empty(),
+        "un doublon/conflit n'écrit aucun record"
+    );
     // Purge (not journaled) at the first tick past the deadline.
     r.live.tick(1202);
     r.purged_observed = r.live.get(X, 1202).is_err();
@@ -85,12 +111,24 @@ fn scenario(ca: u16, cb: u16) -> Run {
     assert_eq!(b.fencing_token, a.fencing_token);
     r.mark(1301);
     // Late mutation of A (legally attemptable by an old worker): refused, B unchanged.
-    r.stale_refused = r.live.ack(tok_a, 1302).is_err() && r.live.nack(tok_a, NackKind::Retry { delay_ms: None }, 1302).is_err();
+    r.stale_refused = r.live.ack(tok_a, 1302).is_err()
+        && r.live
+            .nack(tok_a, NackKind::Retry { delay_ms: None }, 1302)
+            .is_err();
     r.mark(1302);
     let v = r.live.get(X, 1302).unwrap();
     assert_eq!((v.channel_id, v.state), (cb, JobState::Claimed));
     r.snap("S2 B réservé");
-    r.live.ack(Reservation { job_id: b.job_id, reservation_id: b.reservation_id, fencing_token: b.fencing_token }, 1303).unwrap();
+    r.live
+        .ack(
+            Reservation {
+                job_id: b.job_id,
+                reservation_id: b.reservation_id,
+                fencing_token: b.fencing_token,
+            },
+            1303,
+        )
+        .unwrap();
     r.mark(1303);
     r.snap("S3 B terminé");
     r
@@ -102,21 +140,34 @@ fn views_equal(a: &Option<JobView>, b: &Option<JobView>) -> bool {
 
 fn check(ca: u16, cb: u16) {
     let mut r = scenario(ca, cb);
-    assert!(r.purged_observed, "la purge non journalisée doit être effectivement atteinte avant B");
-    assert!(r.stale_refused, "le jeton périmé de A doit être refusé côté vivant");
+    assert!(
+        r.purged_observed,
+        "la purge non journalisée doit être effectivement atteinte avant B"
+    );
+    assert!(
+        r.stale_refused,
+        "le jeton périmé de A doit être refusé côté vivant"
+    );
     let c = cfg();
     let end = r.marks.last().unwrap().2;
     let live_end = r.marks.last().unwrap().1;
     let created = r.live.get(X, end).unwrap();
-    assert_eq!(created.channel_id, cb, "l'état final vivant est bien celui de B");
+    assert_eq!(
+        created.channel_id, cb,
+        "l'état final vivant est bien celui de B"
+    );
 
     // 1. Full replay.
     let mut full = Shard::new(0, c.clone());
     for (i, rec) in r.log.iter().enumerate() {
-        full.apply(rec).unwrap_or_else(|e| panic!("rejeu refusé au record {i} ({rec:?}) : {e}"));
+        full.apply(rec)
+            .unwrap_or_else(|e| panic!("rejeu refusé au record {i} ({rec:?}) : {e}"));
     }
     full.tick(end);
-    assert!(views_equal(&full.get(X, end).ok(), &live_end), "rejeu complet : identité/état de B");
+    assert!(
+        views_equal(&full.get(X, end).ok(), &live_end),
+        "rejeu complet : identité/état de B"
+    );
 
     // 2. Crash after each operation (WAL prefix): after a tick at the operation's instant, the state is exactly the live one.
     //    Between the live purge and the creation of B, raw replay may keep A's trace (F-R1): the recovery tick purges it.
@@ -130,21 +181,35 @@ fn check(ca: u16, cb: u16) {
         if !views_equal(&raw, live_view) {
             tolerated += 1;
             let t = raw.expect("seule une trace terminale de A peut subsister côté rejeu");
-            assert!(matches!(t.state, JobState::Completed) && t.channel_id == ca, "écart toléré = trace de A, jamais B/autre chose : {t:?}");
+            assert!(
+                matches!(t.state, JobState::Completed) && t.channel_id == ca,
+                "écart toléré = trace de A, jamais B/autre chose : {t:?}"
+            );
         }
         p.tick(*at);
-        assert!(views_equal(&p.get(X, *at).ok(), live_view), "préfixe {len} à {at} : état différent après le tick de reprise");
+        assert!(
+            views_equal(&p.get(X, *at).ok(), live_view),
+            "préfixe {len} à {at} : état différent après le tick de reprise"
+        );
     }
-    assert!(tolerated <= 1, "au plus l'instant de purge diffère (trace de A conservée)");
+    assert!(
+        tolerated <= 1,
+        "au plus l'instant de purge diffère (trace de A conservée)"
+    );
 
     // 3. Snapshot (before and after the purge, with B, B finished) + suffix.
     for (name, blob, pos) in &r.snaps {
-        let mut s = Shard::from_snapshot(0, c.clone(), blob).unwrap_or_else(|e| panic!("{name}: snapshot illisible : {e}"));
+        let mut s = Shard::from_snapshot(0, c.clone(), blob)
+            .unwrap_or_else(|e| panic!("{name}: snapshot illisible : {e}"));
         for rec in &r.log[*pos..] {
-            s.apply(rec).unwrap_or_else(|e| panic!("{name}: suffixe refusé : {e}"));
+            s.apply(rec)
+                .unwrap_or_else(|e| panic!("{name}: suffixe refusé : {e}"));
         }
         s.tick(end);
-        assert!(views_equal(&s.get(X, end).ok(), &live_end), "{name}: snapshot + suffixe diffère du vivant");
+        assert!(
+            views_equal(&s.get(X, end).ok(), &live_end),
+            "{name}: snapshot + suffixe diffère du vivant"
+        );
     }
 }
 
@@ -169,7 +234,15 @@ fn fr1_artificial_push_before_retention_is_refused_without_mutation() {
         s.apply(rec).unwrap(); // Push A, Claim A, Ack A
     }
     let before = s.get(X, 1002).unwrap();
-    let forged = Record::Push { job_id: X, channel_id: 2, priority: 0, max_attempts: 2, created_at: 1050, scheduled_at: 1050, payload: vec![0xB; 5] };
+    let forged = Record::Push {
+        job_id: X,
+        channel_id: 2,
+        priority: 0,
+        max_attempts: 2,
+        created_at: 1050,
+        scheduled_at: 1050,
+        payload: vec![0xB; 5],
+    };
     let e = s.apply(&forged).unwrap_err();
     assert!(e.contains("replay_conflict"), "{e}");
     assert_eq!(s.get(X, 1002).unwrap(), before, "A inchangé");
@@ -187,8 +260,16 @@ fn fr1_artificial_late_record_of_a_hits_b_so_order_is_a_precondition() {
         s.apply(rec).unwrap();
     }
     assert_eq!(s.get(X, 1301).unwrap().state, JobState::Claimed);
-    s.apply(&Record::Ack { job_id: X, at: 1301 }).unwrap(); // "Ack of A" replayed out of order
-    assert_eq!(s.get(X, 1301).unwrap().state, JobState::Completed, "agit sur B : d'où la précondition d'ordre");
+    s.apply(&Record::Ack {
+        job_id: X,
+        at: 1301,
+    })
+    .unwrap(); // "Ack of A" replayed out of order
+    assert_eq!(
+        s.get(X, 1301).unwrap().state,
+        JobState::Completed,
+        "agit sur B : d'où la précondition d'ordre"
+    );
 }
 
 /// ARTIFICIAL (not reachable: the live engine refuses an active job of another channel via `id_conflict`). A second Push with the same id, same
@@ -196,12 +277,24 @@ fn fr1_artificial_late_record_of_a_hits_b_so_order_is_a_precondition() {
 #[test]
 fn fr1_artificial_push_of_other_channel_on_active_job_is_refused() {
     let mut s = Shard::new(0, cfg());
-    let push = |ch: u16| Record::Push { job_id: X, channel_id: ch, priority: 0, max_attempts: 2, created_at: 1000, scheduled_at: 1000, payload: vec![0xA; 5] };
+    let push = |ch: u16| Record::Push {
+        job_id: X,
+        channel_id: ch,
+        priority: 0,
+        max_attempts: 2,
+        created_at: 1000,
+        scheduled_at: 1000,
+        payload: vec![0xA; 5],
+    };
     s.apply(&push(1)).unwrap();
     assert!(s.apply(&push(1)).is_ok(), "répétition identique : acceptée");
     let e = s.apply(&push(2)).unwrap_err();
     assert!(e.contains("replay_conflict"), "{e}");
-    assert_eq!(s.get(X, 1001).unwrap().channel_id, 1, "l'identité du job actif est inchangée");
+    assert_eq!(
+        s.get(X, 1001).unwrap().channel_id,
+        1,
+        "l'identité du job actif est inchangée"
+    );
 }
 
 /// REAL (reachable: `now` comes from `SystemTime`, with no monotonicity guard). Finding F-R2 (commit 6f93622: replay REFUSED this Push).
@@ -214,7 +307,15 @@ fn fr2_wall_clock_regression_after_purge_now_replays() {
     live.set_incarnation(1);
     live.push(req(1, 0xA), 1000).unwrap();
     let a = live.claim(1, 150, 1001).unwrap().unwrap();
-    live.ack(Reservation { job_id: a.job_id, reservation_id: a.reservation_id, fencing_token: a.fencing_token }, 1002).unwrap();
+    live.ack(
+        Reservation {
+            job_id: a.job_id,
+            reservation_id: a.reservation_id,
+            fencing_token: a.fencing_token,
+        },
+        1002,
+    )
+    .unwrap();
     live.tick(1200); // A's trace purged (deadline 1102)
     assert!(live.get(X, 1200).is_err());
     let out = live.push(req(2, 0xB), 1050).unwrap(); // the clock went back 150 ms
@@ -222,7 +323,9 @@ fn fr2_wall_clock_regression_after_purge_now_replays() {
     let log = live.take_log();
     let mut replay = Shard::new(0, cfg());
     for r in &log {
-        replay.apply(r).unwrap_or_else(|e| panic!("le rejeu doit accepter : {e}"));
+        replay
+            .apply(r)
+            .unwrap_or_else(|e| panic!("le rejeu doit accepter : {e}"));
     }
     assert_eq!(replay.get(X, 1200).unwrap().channel_id, 2);
 }

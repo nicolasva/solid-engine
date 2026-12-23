@@ -10,15 +10,26 @@ use std::net::TcpStream;
 use std::time::Instant;
 
 fn env_usize(k: &str, d: usize) -> usize {
-    std::env::var(k).ok().and_then(|v| v.parse().ok()).unwrap_or(d)
+    std::env::var(k)
+        .ok()
+        .and_then(|v| v.parse().ok())
+        .unwrap_or(d)
 }
 
 fn pct(v: &mut [u64], p: f64) -> u64 {
     v.sort_unstable();
-    if v.is_empty() { 0 } else { v[((v.len() - 1) as f64 * p) as usize] }
+    if v.is_empty() {
+        0
+    } else {
+        v[((v.len() - 1) as f64 * p) as usize]
+    }
 }
 
-fn run(clients: usize, addr: std::net::SocketAddr, f: impl Fn(usize, &mut Client<TcpStream>, &mut Vec<u64>) -> usize + Send + Sync + 'static) -> (f64, Vec<u64>, usize) {
+fn run(
+    clients: usize,
+    addr: std::net::SocketAddr,
+    f: impl Fn(usize, &mut Client<TcpStream>, &mut Vec<u64>) -> usize + Send + Sync + 'static,
+) -> (f64, Vec<u64>, usize) {
     let f = std::sync::Arc::new(f);
     let barrier = std::sync::Arc::new(std::sync::Barrier::new(clients + 1));
     let hs: Vec<_> = (0..clients)
@@ -44,13 +55,28 @@ fn run(clients: usize, addr: std::net::SocketAddr, f: impl Fn(usize, &mut Client
     (t0.elapsed().as_secs_f64(), all, tot)
 }
 
-fn phase(name: &str, addr: std::net::SocketAddr, clients: usize, jobs: usize, payload: usize, max: u32) {
+fn phase(
+    name: &str,
+    addr: std::net::SocketAddr,
+    clients: usize,
+    jobs: usize,
+    payload: usize,
+    max: u32,
+) {
     let per = jobs / clients;
     run(clients, addr, move |_, c, _| {
         let bs = if payload > 1024 { 16 } else { 100 };
         for _ in 0..per / bs {
             let batch: Vec<_> = (0..bs)
-                .map(|_| PushRequest { job_id: 0, channel_id: 1, priority: 0, max_attempts: 3, delay_ms: 0, partition_key: vec![], payload: vec![7u8; payload] })
+                .map(|_| PushRequest {
+                    job_id: 0,
+                    channel_id: 1,
+                    priority: 0,
+                    max_attempts: 3,
+                    delay_ms: 0,
+                    partition_key: vec![],
+                    payload: vec![7u8; payload],
+                })
                 .collect();
             match c.call(&Request::PushBatch(batch)).unwrap() {
                 Response::PushBatch(_) => {}
@@ -63,7 +89,15 @@ fn phase(name: &str, addr: std::net::SocketAddr, clients: usize, jobs: usize, pa
         let mut n = 0;
         loop {
             let t = Instant::now();
-            match c.call(&Request::ClaimBatch { channel_id: 1, lease_ms: 600_000, max, wait_ms: 0 }).unwrap() {
+            match c
+                .call(&Request::ClaimBatch {
+                    channel_id: 1,
+                    lease_ms: 600_000,
+                    max,
+                    wait_ms: 0,
+                })
+                .unwrap()
+            {
                 Response::ClaimBatch(js) => {
                     lat.push(t.elapsed().as_micros() as u64);
                     if js.is_empty() {
@@ -76,7 +110,15 @@ fn phase(name: &str, addr: std::net::SocketAddr, clients: usize, jobs: usize, pa
         }
         n
     });
-    println!("AB {name} jobs_per_s={:.0} p50_us={} p99_us={} calls={} jobs={} elapsed_s={:.3}", total as f64 / el, pct(&mut lat, 0.5), pct(&mut lat, 0.99), lat.len(), total, el);
+    println!(
+        "AB {name} jobs_per_s={:.0} p50_us={} p99_us={} calls={} jobs={} elapsed_s={:.3}",
+        total as f64 / el,
+        pct(&mut lat, 0.5),
+        pct(&mut lat, 0.99),
+        lat.len(),
+        total,
+        el
+    );
 }
 
 #[test]
@@ -86,7 +128,11 @@ fn c22_perf() {
         "strict" => Durability::Strict,
         _ => Durability::Memory,
     };
-    let (shards, clients, jobs) = (env_usize("AB_SHARDS", 4), env_usize("AB_CLIENTS", 8), env_usize("AB_JOBS", 100_000));
+    let (shards, clients, jobs) = (
+        env_usize("AB_SHARDS", 4),
+        env_usize("AB_CLIENTS", 8),
+        env_usize("AB_JOBS", 100_000),
+    );
     let big = env_usize("AB_BIG_JOBS", 4000);
     let d = std::env::temp_dir().join(format!("c22perf-{}-{}", std::process::id(), now_ms()));
     std::fs::create_dir_all(&d).unwrap();
@@ -99,7 +145,10 @@ fn c22_perf() {
     }
     let s = Server::start(cf).unwrap();
     let addr = s.tcp_addr().unwrap();
-    println!("AB env mode={mode:?} shards={shards} clients={clients} jobs={jobs} big={big} os={}", std::env::consts::OS);
+    println!(
+        "AB env mode={mode:?} shards={shards} clients={clients} jobs={jobs} big={big} os={}",
+        std::env::consts::OS
+    );
     phase("claim_batch256_small", addr, clients, jobs, 8, 256);
     phase("claim_batch100_64k", addr, clients, big, 65536, 100);
     s.shutdown();

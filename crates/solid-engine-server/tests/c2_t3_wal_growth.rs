@@ -19,7 +19,10 @@ use std::time::{Duration, Instant};
 const SHARDS: usize = 4;
 
 fn envn(k: &str, d: u64) -> u64 {
-    std::env::var(k).ok().and_then(|v| v.parse().ok()).unwrap_or(d)
+    std::env::var(k)
+        .ok()
+        .and_then(|v| v.parse().ok())
+        .unwrap_or(d)
 }
 
 fn config(root: &Path) -> Config {
@@ -46,7 +49,9 @@ struct Snap {
 fn disk(root: &Path) -> Snap {
     let mut s = Snap::default();
     for sh in 0..SHARDS {
-        let Ok(rd) = std::fs::read_dir(root.join("data").join(format!("shard-{sh}"))) else { continue };
+        let Ok(rd) = std::fs::read_dir(root.join("data").join(format!("shard-{sh}"))) else {
+            continue;
+        };
         for e in rd.flatten() {
             let n = e.file_name().to_string_lossy().into_owned();
             let len = e.metadata().map(|m| m.len()).unwrap_or(0);
@@ -64,8 +69,15 @@ fn disk(root: &Path) -> Snap {
 }
 
 fn rss_mb() -> u64 {
-    let out = std::process::Command::new("ps").args(["-o", "rss=", "-p", &std::process::id().to_string()]).output().unwrap();
-    String::from_utf8_lossy(&out.stdout).trim().parse::<u64>().unwrap_or(0) / 1024
+    let out = std::process::Command::new("ps")
+        .args(["-o", "rss=", "-p", &std::process::id().to_string()])
+        .output()
+        .unwrap();
+    String::from_utf8_lossy(&out.stdout)
+        .trim()
+        .parse::<u64>()
+        .unwrap_or(0)
+        / 1024
 }
 
 struct Counters {
@@ -74,7 +86,13 @@ struct Counters {
     errors: AtomicU64,
 }
 
-fn client_loop(addr: std::net::SocketAddr, idx: u64, per_s: u64, stop: Arc<AtomicBool>, c: Arc<Counters>) -> Vec<u128> {
+fn client_loop(
+    addr: std::net::SocketAddr,
+    idx: u64,
+    per_s: u64,
+    stop: Arc<AtomicBool>,
+    c: Arc<Counters>,
+) -> Vec<u128> {
     let mut cl = Client::connect_tcp(addr).unwrap();
     let mut acked = Vec::new();
     let mut n: u128 = 0;
@@ -83,7 +101,15 @@ fn client_loop(addr: std::net::SocketAddr, idx: u64, per_s: u64, stop: Arc<Atomi
     while !stop.load(SeqCst) {
         n += 1;
         let id = ((idx as u128 + 1) << 40) | n;
-        let p = PushRequest { job_id: id, channel_id: 1, priority: 0, max_attempts: 0, delay_ms: 0, partition_key: vec![], payload: vec![9; 32] };
+        let p = PushRequest {
+            job_id: id,
+            channel_id: 1,
+            priority: 0,
+            max_attempts: 0,
+            delay_ms: 0,
+            partition_key: vec![],
+            payload: vec![9; 32],
+        };
         match cl.call(&Request::PushJob(p)) {
             Ok(Response::Push(_)) => {
                 c.pushed.fetch_add(1, SeqCst);
@@ -93,9 +119,17 @@ fn client_loop(addr: std::net::SocketAddr, idx: u64, per_s: u64, stop: Arc<Atomi
                 break;
             }
         }
-        match cl.call(&Request::ClaimNextJob { channel_id: 1, lease_ms: 60_000, wait_ms: 0 }) {
+        match cl.call(&Request::ClaimNextJob {
+            channel_id: 1,
+            lease_ms: 60_000,
+            wait_ms: 0,
+        }) {
             Ok(Response::Claim(Some(j))) => {
-                let r = Reservation { job_id: j.job_id, reservation_id: j.reservation_id, fencing_token: j.fencing_token };
+                let r = Reservation {
+                    job_id: j.job_id,
+                    reservation_id: j.reservation_id,
+                    fencing_token: j.fencing_token,
+                };
                 match cl.call(&Request::AckJob(r)) {
                     Ok(Response::Ack) => {
                         c.acked.fetch_add(1, SeqCst);
@@ -126,16 +160,31 @@ fn client_loop(addr: std::net::SocketAddr, idx: u64, per_s: u64, stop: Arc<Atomi
 fn c2_t3_wal_growth_under_delayed_snapshot() {
     let worker = std::env::var("SOLID_ENGINE_SNAPSHOT_WORKER").unwrap_or_default();
     std::env::set_var("SOLID_ENGINE_SNAPSHOT_RETAIN_GENERATIONS", "2");
-    std::env::set_var("SOLID_ENGINE_WAL_ROTATE_BYTES", envn("C2T3_ROTATE", 1 << 20).to_string());
-    std::env::set_var("SOLID_ENGINE_WAL_SEGMENT_HARD_BYTES", (envn("C2T3_ROTATE", 1 << 20) * 2).to_string());
-    let (rate, clients, delay_s, warm_s, after_s) =
-        (envn("C2T3_RATE", 2000), envn("C2T3_CLIENTS", 8), envn("C2T3_DELAY_S", 60), envn("C2T3_WARM_S", 10), envn("C2T3_AFTER_S", 30));
+    std::env::set_var(
+        "SOLID_ENGINE_WAL_ROTATE_BYTES",
+        envn("C2T3_ROTATE", 1 << 20).to_string(),
+    );
+    std::env::set_var(
+        "SOLID_ENGINE_WAL_SEGMENT_HARD_BYTES",
+        (envn("C2T3_ROTATE", 1 << 20) * 2).to_string(),
+    );
+    let (rate, clients, delay_s, warm_s, after_s) = (
+        envn("C2T3_RATE", 2000),
+        envn("C2T3_CLIENTS", 8),
+        envn("C2T3_DELAY_S", 60),
+        envn("C2T3_WARM_S", 10),
+        envn("C2T3_AFTER_S", 30),
+    );
     let root = std::env::temp_dir().join(format!("se-c2t3-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&root);
     let server = Server::start(config(&root)).unwrap();
     let addr = server.tcp_addr().unwrap();
     let stop = Arc::new(AtomicBool::new(false));
-    let ctr = Arc::new(Counters { pushed: AtomicU64::new(0), acked: AtomicU64::new(0), errors: AtomicU64::new(0) });
+    let ctr = Arc::new(Counters {
+        pushed: AtomicU64::new(0),
+        acked: AtomicU64::new(0),
+        errors: AtomicU64::new(0),
+    });
     let hs: Vec<_> = (0..clients)
         .map(|i| {
             let (s, c) = (stop.clone(), ctr.clone());
@@ -143,7 +192,11 @@ fn c2_t3_wal_growth_under_delayed_snapshot() {
         })
         .collect();
 
-    println!("C2T3 worker={worker} rate={rate}/s clients={clients} delay={delay_s}s rotate={} snap={}", envn("C2T3_ROTATE", 1 << 20), envn("C2T3_SNAP", 300));
+    println!(
+        "C2T3 worker={worker} rate={rate}/s clients={clients} delay={delay_s}s rotate={} snap={}",
+        envn("C2T3_ROTATE", 1 << 20),
+        envn("C2T3_SNAP", 300)
+    );
     println!("C2T3 t(s) phase wal_total_KiB wal_par_shard_KiB segs tmp_KiB snaps backlog acked errors ops_5s rss_MiB");
     let total = warm_s + delay_s + after_s;
     let t0 = Instant::now();
@@ -175,7 +228,10 @@ fn c2_t3_wal_growth_under_delayed_snapshot() {
                 wal_end_delay = w;
             }
         }
-        if delayed_at.is_some_and(|x| tsec > x + delay_s) && recovered_at.is_none() && w < (wal_end_delay / 2).max(1) {
+        if delayed_at.is_some_and(|x| tsec > x + delay_s)
+            && recovered_at.is_none()
+            && w < (wal_end_delay / 2).max(1)
+        {
             recovered_at = Some(tsec - (delayed_at.unwrap() + delay_s));
         }
         last_wal = w;
@@ -187,11 +243,17 @@ fn c2_t3_wal_growth_under_delayed_snapshot() {
                 Some(x) if tsec <= x + delay_s => "delay",
                 _ => "after",
             };
-            let backlog: Vec<String> = (0..SHARDS).map(|i| SNAP_BACKLOG_NOW[i].load(SeqCst).to_string()).collect();
+            let backlog: Vec<String> = (0..SHARDS)
+                .map(|i| SNAP_BACKLOG_NOW[i].load(SeqCst).to_string())
+                .collect();
             println!(
                 "C2T3 {tsec:>3} {phase:<5} {:>7} {} {} {:>5} {} {} {} {} {:>6} {}",
                 w / 1024,
-                d.wal.iter().map(|b| (b / 1024).to_string()).collect::<Vec<_>>().join("/"),
+                d.wal
+                    .iter()
+                    .map(|b| (b / 1024).to_string())
+                    .collect::<Vec<_>>()
+                    .join("/"),
                 d.segs.iter().sum::<u64>(),
                 d.tmp / 1024,
                 d.snaps,
@@ -221,16 +283,36 @@ fn c2_t3_wal_growth_under_delayed_snapshot() {
     for h in hs {
         confirmed.extend(h.join().unwrap());
     }
-    println!("C2T3 charge arrêtée : pushs={} ack_confirmés={} erreurs={}", ctr.pushed.load(SeqCst), confirmed.len(), ctr.errors.load(SeqCst));
+    println!(
+        "C2T3 charge arrêtée : pushs={} ack_confirmés={} erreurs={}",
+        ctr.pushed.load(SeqCst),
+        confirmed.len(),
+        ctr.errors.load(SeqCst)
+    );
 
     // Drain: claim and acknowledge everything that remains.
     let mut cl = Client::connect_tcp(addr).unwrap();
     let td = Instant::now();
     let mut drained = 0u64;
     loop {
-        match cl.call(&Request::ClaimBatch { channel_id: 1, lease_ms: 60_000, max: 250, wait_ms: 0 }).unwrap() {
+        match cl
+            .call(&Request::ClaimBatch {
+                channel_id: 1,
+                lease_ms: 60_000,
+                max: 250,
+                wait_ms: 0,
+            })
+            .unwrap()
+        {
             Response::ClaimBatch(v) if !v.is_empty() => {
-                let rs: Vec<Reservation> = v.iter().map(|j| Reservation { job_id: j.job_id, reservation_id: j.reservation_id, fencing_token: j.fencing_token }).collect();
+                let rs: Vec<Reservation> = v
+                    .iter()
+                    .map(|j| Reservation {
+                        job_id: j.job_id,
+                        reservation_id: j.reservation_id,
+                        fencing_token: j.fencing_token,
+                    })
+                    .collect();
                 match cl.call(&Request::AckBatch(rs)).unwrap() {
                     Response::AckBatch(r) => {
                         for (j, e) in v.iter().zip(r) {
@@ -250,7 +332,12 @@ fn c2_t3_wal_growth_under_delayed_snapshot() {
     drop(cl);
     std::thread::sleep(Duration::from_secs(3));
     let d = disk(&root);
-    println!("C2T3 WAL après drainage : {} KiB, {} segments, {} snapshots", d.wal.iter().sum::<u64>() / 1024, d.segs.iter().sum::<u64>(), d.snaps);
+    println!(
+        "C2T3 WAL après drainage : {} KiB, {} segments, {} snapshots",
+        d.wal.iter().sum::<u64>() / 1024,
+        d.segs.iter().sum::<u64>(),
+        d.snaps
+    );
     server.shutdown();
 
     // Restart: every confirmed ACK must be Completed.
@@ -265,7 +352,10 @@ fn c2_t3_wal_growth_under_delayed_snapshot() {
             _ => bad += 1,
         }
     }
-    println!("C2T3 REDÉMARRAGE {start_ms} ms : ACK confirmés={} Completed={ok} divergents={bad}", confirmed.len());
+    println!(
+        "C2T3 REDÉMARRAGE {start_ms} ms : ACK confirmés={} Completed={ok} divergents={bad}",
+        confirmed.len()
+    );
     assert_eq!(bad, 0);
     assert_eq!(ctr.errors.load(SeqCst), 0);
     drop(cl);

@@ -8,14 +8,22 @@ use std::process::{Command, Stdio};
 use std::time::{Duration, Instant};
 
 fn envn(k: &str, d: u64) -> u64 {
-    std::env::var(k).ok().and_then(|v| v.parse().ok()).unwrap_or(d)
+    std::env::var(k)
+        .ok()
+        .and_then(|v| v.parse().ok())
+        .unwrap_or(d)
 }
 
 /// CPU time from `ps -o time=`: `M:SS.cc` (macOS), `HH:MM:SS` or `D-HH:MM:SS` (Linux).
 fn cpu_secs(t: &str) -> f64 {
     let t = t.trim().replace(',', ".");
-    let (days, rest) = t.split_once('-').map_or((0.0, t.as_str()), |(d, r)| (d.parse().unwrap_or(0.0), r));
-    days * 86400.0 + rest.split(':').fold(0.0, |acc, p| acc * 60.0 + p.parse().unwrap_or(0.0))
+    let (days, rest) = t
+        .split_once('-')
+        .map_or((0.0, t.as_str()), |(d, r)| (d.parse().unwrap_or(0.0), r));
+    days * 86400.0
+        + rest
+            .split(':')
+            .fold(0.0, |acc, p| acc * 60.0 + p.parse().unwrap_or(0.0))
 }
 
 fn push(id: u128) -> Request {
@@ -61,7 +69,8 @@ fn e2_bench() {
     }
     let mut child = cmd.spawn().unwrap();
     let err = child.stderr.take().unwrap();
-    let out_path = std::env::var("C35_OUT").unwrap_or_else(|_| dir.join("raw.log").display().to_string());
+    let out_path =
+        std::env::var("C35_OUT").unwrap_or_else(|_| dir.join("raw.log").display().to_string());
     let ops_path = format!("{out_path}.ops");
     let ops_on = std::env::var_os("C35_OPS").is_some();
     let reader = std::thread::spawn(move || {
@@ -135,7 +144,8 @@ fn e2_bench() {
             let (mut passes, mut pass_ns) = (0u64, 0u128);
             let period = Duration::from_micros(1_000_000 / proc_hz);
             let mut next = Instant::now();
-            let mut comms: std::collections::HashMap<String, String> = std::collections::HashMap::new();
+            let mut comms: std::collections::HashMap<String, String> =
+                std::collections::HashMap::new();
             while !proc_flag.load(std::sync::atomic::Ordering::Relaxed) {
                 let t = Instant::now();
                 let ts = wall_ns();
@@ -144,16 +154,36 @@ fn e2_bench() {
                         let tid = e.file_name().to_string_lossy().to_string();
                         let comm = comms
                             .entry(tid.clone())
-                            .or_insert_with(|| std::fs::read_to_string(e.path().join("comm")).unwrap_or_default().trim().to_string())
+                            .or_insert_with(|| {
+                                std::fs::read_to_string(e.path().join("comm"))
+                                    .unwrap_or_default()
+                                    .trim()
+                                    .to_string()
+                            })
                             .clone();
-                        if !(comm.starts_with("shard-") || comm.starts_with("solid-engine-") || comm.starts_with("se-")) {
+                        if !(comm.starts_with("shard-")
+                            || comm.starts_with("solid-engine-")
+                            || comm.starts_with("se-"))
+                        {
                             continue;
                         }
-                        let ss = std::fs::read_to_string(e.path().join("schedstat")).unwrap_or_default();
-                        let stt = std::fs::read_to_string(e.path().join("status")).unwrap_or_default();
-                        let ctx = |k: &str| stt.lines().find_map(|l| l.strip_prefix(k)).map(|v| v.trim().to_string()).unwrap_or_default();
-                        let stat = std::fs::read_to_string(e.path().join("stat")).unwrap_or_default();
-                        let f: Vec<&str> = stat.rsplit_once(')').map_or("", |x| x.1).split_whitespace().collect();
+                        let ss =
+                            std::fs::read_to_string(e.path().join("schedstat")).unwrap_or_default();
+                        let stt =
+                            std::fs::read_to_string(e.path().join("status")).unwrap_or_default();
+                        let ctx = |k: &str| {
+                            stt.lines()
+                                .find_map(|l| l.strip_prefix(k))
+                                .map(|v| v.trim().to_string())
+                                .unwrap_or_default()
+                        };
+                        let stat =
+                            std::fs::read_to_string(e.path().join("stat")).unwrap_or_default();
+                        let f: Vec<&str> = stat
+                            .rsplit_once(')')
+                            .map_or("", |x| x.1)
+                            .split_whitespace()
+                            .collect();
                         lines.push(format!(
                             "{ts} {tid} {comm} {} {} {} {} {}",
                             ss.trim(),
@@ -171,7 +201,10 @@ fn e2_bench() {
                     std::thread::sleep(d);
                 }
             }
-            lines.push(format!("#pass n={passes} avg_us={:.1}", pass_ns as f64 / passes.max(1) as f64 / 1000.0));
+            lines.push(format!(
+                "#pass n={passes} avg_us={:.1}",
+                pass_ns as f64 / passes.max(1) as f64 / 1000.0
+            ));
             lines
         })
     });
@@ -180,8 +213,16 @@ fn e2_bench() {
     let rss_thread = std::thread::spawn(move || {
         let mut max_kb = 0u64;
         while !rss_flag.load(std::sync::atomic::Ordering::Relaxed) {
-            if let Ok(o) = Command::new("ps").args(["-o", "rss=", "-p", &pid.to_string()]).output() {
-                max_kb = max_kb.max(String::from_utf8_lossy(&o.stdout).trim().parse().unwrap_or(0));
+            if let Ok(o) = Command::new("ps")
+                .args(["-o", "rss=", "-p", &pid.to_string()])
+                .output()
+            {
+                max_kb = max_kb.max(
+                    String::from_utf8_lossy(&o.stdout)
+                        .trim()
+                        .parse()
+                        .unwrap_or(0),
+                );
             }
             std::thread::sleep(Duration::from_millis(200));
         }
@@ -210,10 +251,18 @@ fn e2_bench() {
         }
     }
     lat.sort_unstable();
-    let pct = |p: f64| lat.get(((lat.len() as f64 * p) as usize).min(lat.len().saturating_sub(1))).copied().unwrap_or(0);
+    let pct = |p: f64| {
+        lat.get(((lat.len() as f64 * p) as usize).min(lat.len().saturating_sub(1)))
+            .copied()
+            .unwrap_or(0)
+    };
     let el = t0.elapsed().as_secs_f64();
     std::thread::sleep(Duration::from_millis(300));
-    let cpu = Command::new("ps").args(["-o", "time=", "-p", &child.id().to_string()]).output().map(|o| String::from_utf8_lossy(&o.stdout).trim().to_string()).unwrap_or_default();
+    let cpu = Command::new("ps")
+        .args(["-o", "time=", "-p", &child.id().to_string()])
+        .output()
+        .map(|o| String::from_utf8_lossy(&o.stdout).trim().to_string())
+        .unwrap_or_default();
     let cpu_s = cpu_secs(&cpu);
     child.kill().unwrap();
     child.wait().unwrap();
@@ -260,6 +309,7 @@ fn e2_bench() {
 
 /// E8-B : wall clock shared with the server (`wal_epoch` = UNIX ns of the diagnostic epoch).
 fn wall_ns() -> u64 {
-    std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_nanos() as u64)
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |d| d.as_nanos() as u64)
 }
-

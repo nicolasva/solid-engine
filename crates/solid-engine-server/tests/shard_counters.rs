@@ -4,7 +4,9 @@ use solid_engine_core::config::{Config, Durability};
 use solid_engine_core::*;
 use solid_engine_protocol::client::Client;
 use solid_engine_protocol::{Request, Response};
-use solid_engine_server::engine::{pending_wal_bytes, BYTES_SENT, BYTES_WRITTEN, LAG_SENT, LAG_WRITTEN};
+use solid_engine_server::engine::{
+    pending_wal_bytes, BYTES_SENT, BYTES_WRITTEN, LAG_SENT, LAG_WRITTEN,
+};
 use solid_engine_server::Server;
 use std::sync::atomic::Ordering::Relaxed;
 use std::time::{Duration, Instant};
@@ -24,7 +26,11 @@ fn counters_follow_their_shard_beyond_16() {
     let server = Server::start(cfg).unwrap();
     let mut c = Client::connect_tcp(server.tcp_addr().unwrap()).unwrap();
 
-    let snapshot = || -> Vec<(u64, u64)> { (0..SHARDS).map(|s| (BYTES_SENT[s].load(Relaxed), LAG_SENT[s].load(Relaxed))).collect() };
+    let snapshot = || -> Vec<(u64, u64)> {
+        (0..SHARDS)
+            .map(|s| (BYTES_SENT[s].load(Relaxed), LAG_SENT[s].load(Relaxed)))
+            .collect()
+    };
     let before = snapshot();
     // 10 jobs on shard 16, 20 on shard 31, 5 on shard 15; none elsewhere.
     let plan = [(15usize, 5usize), (16, 10), (31, 20)];
@@ -74,8 +80,16 @@ fn counters_follow_their_shard_beyond_16() {
     assert_eq!(delta(31).0, unit * 20);
     for s in [15, 16, 31] {
         assert_eq!(pending_wal_bytes(s), 0, "shard {s}");
-        assert_eq!(BYTES_WRITTEN[s].load(Relaxed), BYTES_SENT[s].load(Relaxed), "shard {s}");
-        assert_eq!(LAG_WRITTEN[s].load(Relaxed), LAG_SENT[s].load(Relaxed), "shard {s}");
+        assert_eq!(
+            BYTES_WRITTEN[s].load(Relaxed),
+            BYTES_SENT[s].load(Relaxed),
+            "shard {s}"
+        );
+        assert_eq!(
+            LAG_WRITTEN[s].load(Relaxed),
+            LAG_SENT[s].load(Relaxed),
+            "shard {s}"
+        );
     }
     drop(c);
     server.shutdown();

@@ -13,7 +13,8 @@ struct Dir(PathBuf);
 
 impl Dir {
     fn new(tag: &str) -> Self {
-        let p = std::env::temp_dir().join(format!("se-p1-{tag}-{}-{}", std::process::id(), now_ms()));
+        let p =
+            std::env::temp_dir().join(format!("se-p1-{tag}-{}-{}", std::process::id(), now_ms()));
         let _ = std::fs::remove_dir_all(&p);
         std::fs::create_dir_all(&p).unwrap();
         Self(p)
@@ -104,7 +105,11 @@ fn p1a_covered_segments_are_removed_without_any_new_record() {
     assert!(before.len() > 3, "{before:?}");
     assert_eq!(files(&d.0, "snap-").len(), 1);
     let (n, last) = ready(&d.0);
-    assert_eq!((n, last), (30, 30), "aucun record écrit par la récupération");
+    assert_eq!(
+        (n, last),
+        (30, 30),
+        "aucun record écrit par la récupération"
+    );
     let after = files(&d.0, "wal-");
     assert!(after.len() < before.len(), "{before:?} -> {after:?}");
     assert_eq!(files(&d.0, "snap-").len(), 1, "le snapshot est conservé");
@@ -143,7 +148,11 @@ fn p1e_rejected_snapshot_removes_nothing() {
     data[mid] ^= 0xff;
     std::fs::write(&snap, data).unwrap();
     assert_eq!(ready(&d.0), (30, 30), "repli sur le WAL complet");
-    assert_eq!(files(&d.0, "wal-"), before, "snapshot écarté : aucune suppression");
+    assert_eq!(
+        files(&d.0, "wal-"),
+        before,
+        "snapshot écarté : aucune suppression"
+    );
 }
 
 #[test]
@@ -173,9 +182,15 @@ fn p1b_failure_during_unlinks_is_recovered_exactly_and_completed_later() {
     assert_eq!(ready(&d.0), (30, 30));
     set_remove_fail_nth(0);
     let partial = files(&d.0, "wal-");
-    assert!(partial.len() < before.len() && partial.len() > 2, "{before:?} -> {partial:?}");
+    assert!(
+        partial.len() < before.len() && partial.len() > 2,
+        "{before:?} -> {partial:?}"
+    );
     assert_eq!(ready(&d.0), (30, 30));
-    assert!(files(&d.0, "wal-").len() < partial.len(), "le redémarrage suivant achève le nettoyage");
+    assert!(
+        files(&d.0, "wal-").len() < partial.len(),
+        "le redémarrage suivant achève le nettoyage"
+    );
 }
 
 #[cfg(feature = "snapshot-fault-injection")]
@@ -189,7 +204,11 @@ fn p1c_dir_sync_failure_after_unlinks_does_not_break_recovery() {
     assert_eq!(r, (30, 30));
     let after = files(&d.0, "wal-");
     assert_eq!(ready(&d.0), (30, 30));
-    assert_eq!(files(&d.0, "wal-"), after, "aucune suppression supplémentaire ni restauration");
+    assert_eq!(
+        files(&d.0, "wal-"),
+        after,
+        "aucune suppression supplémentaire ni restauration"
+    );
 }
 
 const RETAIN: &str = "SOLID_ENGINE_SNAPSHOT_RETAIN_GENERATIONS";
@@ -232,7 +251,11 @@ fn p1_two_generations_never_remove_retained_segments() {
     assert_eq!(files(&d.0, "wal-"), segs);
     for _ in 0..2 {
         assert_eq!(ready(&d.0), (30, 30));
-        assert_eq!(files(&d.0, "wal-"), segs, "rétention à deux générations : aucun segment supprimé");
+        assert_eq!(
+            files(&d.0, "wal-"),
+            segs,
+            "rétention à deux générations : aucun segment supprimé"
+        );
         assert_eq!(files(&d.0, "snap-").len(), 2);
     }
     // A single valid generation remains (S2 lost, or S1 lost): still no deletion.

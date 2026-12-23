@@ -18,7 +18,10 @@ impl Default for Cell {
     fn default() -> Self {
         LIVE.fetch_add(1, SeqCst);
         std::thread::yield_now(); // widens the race window
-        Cell { magic: MAGIC, n: AtomicU64::new(0) }
+        Cell {
+            magic: MAGIC,
+            n: AtomicU64::new(0),
+        }
     }
 }
 
@@ -50,7 +53,10 @@ fn same_slot_race_publishes_one_instance() {
             .collect();
         hs.into_iter().map(|h| h.join().unwrap()).collect()
     });
-    assert!(addrs.iter().all(|a| *a == addrs[0]), "plusieurs instances publiées");
+    assert!(
+        addrs.iter().all(|a| *a == addrs[0]),
+        "plusieurs instances publiées"
+    );
     assert_eq!(table.get(7).n.load(SeqCst), THREADS as u64 * 1000);
     // The losing allocations were released: only one instance is still alive.
     assert_eq!(LIVE.load(SeqCst) - live0, 1);
@@ -79,7 +85,11 @@ fn distinct_slots_get_one_instance_each() {
         }
     });
     for i in 0..64 {
-        assert_eq!(table.peek(i).unwrap().n.load(SeqCst), THREADS as u64, "entrée {i}");
+        assert_eq!(
+            table.peek(i).unwrap().n.load(SeqCst),
+            THREADS as u64,
+            "entrée {i}"
+        );
     }
     assert_eq!(LIVE.load(SeqCst) - live0, 64);
     drop(table);

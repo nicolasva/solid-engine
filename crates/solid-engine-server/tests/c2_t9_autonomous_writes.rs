@@ -37,17 +37,32 @@ fn shard(f: impl FnOnce(&mut Config)) -> Shard {
 }
 
 fn preq(id: u128, max_attempts: u32) -> PushRequest {
-    PushRequest { job_id: id, channel_id: 1, priority: 0, max_attempts, delay_ms: 0, partition_key: vec![], payload: vec![7; 32] }
+    PushRequest {
+        job_id: id,
+        channel_id: 1,
+        priority: 0,
+        max_attempts,
+        delay_ms: 0,
+        partition_key: vec![],
+        payload: vec![7; 32],
+    }
 }
 
 fn rsv(j: &ClaimedJob) -> Reservation {
-    Reservation { job_id: j.job_id, reservation_id: j.reservation_id, fencing_token: j.fencing_token }
+    Reservation {
+        job_id: j.job_id,
+        reservation_id: j.reservation_id,
+        fencing_token: j.fencing_token,
+    }
 }
 
 /// Drains the shard's journal: (types in order, WAL bytes = Σ wire_len).
 fn drain(s: &mut Shard) -> (Vec<u8>, u64) {
     let recs: Vec<Record> = s.take_log();
-    (recs.iter().map(|r| r.record_type()).collect(), recs.iter().map(|r| r.wire_len()).sum())
+    (
+        recs.iter().map(|r| r.record_type()).collect(),
+        recs.iter().map(|r| r.wire_len()).sum(),
+    )
 }
 
 /// Summary "Retry×10 Claim×5", keeping the order of the runs.
@@ -59,11 +74,18 @@ fn runs(types: &[u8]) -> String {
             _ => out.push((t, 1)),
         }
     }
-    out.iter().map(|(t, n)| format!("{}×{n}", name(*t))).collect::<Vec<_>>().join(" ")
+    out.iter()
+        .map(|(t, n)| format!("{}×{n}", name(*t)))
+        .collect::<Vec<_>>()
+        .join(" ")
 }
 
 fn line(tag: &str, what: &str, types: &[u8], bytes: u64) {
-    println!("C2T9 {tag:<6} {what:<58} records={:<3} octets={bytes:<6} ordre=[{}]", types.len(), runs(types));
+    println!(
+        "C2T9 {tag:<6} {what:<58} records={:<3} octets={bytes:<6} ordre=[{}]",
+        types.len(),
+        runs(types)
+    );
 }
 
 fn fixture(n: u128, lease_ms: u32, max_attempts: u32) -> Shard {
@@ -85,7 +107,12 @@ fn c2_t9_shard_level() {
     let mut s = fixture(10, 300, 0);
     let v = s.get(1, 301).unwrap();
     let (t, b) = drain(&mut s);
-    line("T9-A", "10 leases échues puis get(job 1) : état renvoyé par la lecture", &t, b);
+    line(
+        "T9-A",
+        "10 leases échues puis get(job 1) : état renvoyé par la lecture",
+        &t,
+        b,
+    );
     println!("C2T9 T9-A   état du job lu = {:?} (attempts={}), expiration écrite AVANT que la lecture ne réponde : {}", v.state, v.attempts, !t.is_empty());
 
     // T9-B: reading statistics after the deadline.
@@ -93,7 +120,10 @@ fn c2_t9_shard_level() {
     let st = s.stats(None, 301);
     let (t, b) = drain(&mut s);
     line("T9-B", "10 leases échues puis stats()", &t, b);
-    println!("C2T9 T9-B   stats après tick : claimed={} scheduled={} ready={}", st.claimed, st.scheduled, st.ready);
+    println!(
+        "C2T9 T9-B   stats après tick : claimed={} scheduled={} ready={}",
+        st.claimed, st.scheduled, st.ready
+    );
 
     // Read without deadline: 0 bytes.
     let mut s = fixture(10, 300, 0);
@@ -116,7 +146,10 @@ fn c2_t9_shard_level() {
     let r = s.ack(rsv(&c), 301);
     let (t, b) = drain(&mut s);
     line("T9-A3", "ack d'une lease échue (refusé ?)", &t, b);
-    println!("C2T9 T9-A3  résultat de l'ack = {:?}", r.as_ref().err().map(|e| e.code));
+    println!(
+        "C2T9 T9-A3  résultat de l'ack = {:?}",
+        r.as_ref().err().map(|e| e.code)
+    );
 
     // T9-D: batch sequence with expired leases (ClaimMany = claim loop; AckBatch = ack loop).
     let mut s = shard(|_| {});
@@ -135,7 +168,12 @@ fn c2_t9_shard_level() {
         s.claim(1, 60_000, 301).unwrap().unwrap();
     }
     let (t, b) = drain(&mut s);
-    line("T9-D1", "ClaimMany(5) avec 10 leases échues + 10 jobs Ready", &t, b);
+    line(
+        "T9-D1",
+        "ClaimMany(5) avec 10 leases échues + 10 jobs Ready",
+        &t,
+        b,
+    );
 
     let mut s = shard(|_| {});
     for i in 1..=10u128 {
@@ -143,19 +181,36 @@ fn c2_t9_shard_level() {
     }
     let mut cl = vec![];
     for i in 0..10 {
-        cl.push(s.claim(1, if i < 5 { 300 } else { 60_000 }, 0).unwrap().unwrap());
+        cl.push(
+            s.claim(1, if i < 5 { 300 } else { 60_000 }, 0)
+                .unwrap()
+                .unwrap(),
+        );
     }
     drain(&mut s);
-    let results: Vec<_> = cl.iter().map(|c| s.ack(rsv(c), 301).err().map(|e| e.code)).collect();
+    let results: Vec<_> = cl
+        .iter()
+        .map(|c| s.ack(rsv(c), 301).err().map(|e| e.code))
+        .collect();
     let (t, b) = drain(&mut s);
-    line("T9-D2", "AckBatch(10) : 5 réservations échues + 5 valides", &t, b);
+    line(
+        "T9-D2",
+        "AckBatch(10) : 5 réservations échues + 5 valides",
+        &t,
+        b,
+    );
     println!("C2T9 T9-D2  résultats par élément = {:?}", results);
 
     // Dead instead of Retry when max_attempts is reached.
     let mut s = fixture(5, 300, 1);
     s.get(1, 301).unwrap();
     let (t, b) = drain(&mut s);
-    line("T9-V", "5 leases échues avec max_attempts=1 (Dead attendu)", &t, b);
+    line(
+        "T9-V",
+        "5 leases échues avec max_attempts=1 (Dead attendu)",
+        &t,
+        b,
+    );
 
     // Full lifecycle: max_attempts=5, all leases expire (information for T10).
     let mut s = shard(|c| c.jobs.retry.base_delay_ms = 10);
@@ -185,7 +240,12 @@ fn c2_t9_shard_level() {
         }
         now += 100_000;
     }
-    line("T9-L", "cycle de vie max_attempts=5, toutes les leases échues", &types, bytes);
+    line(
+        "T9-L",
+        "cycle de vie max_attempts=5, toutes les leases échues",
+        &types,
+        bytes,
+    );
     println!("C2T9 T9-L   coût total = {bytes} o = push 95 + 5×claim 60 + 4×retry 52 + dead 44 ; cycle nominal (ack) = 199 o");
 }
 
@@ -220,8 +280,13 @@ impl Env {
 fn walk(root: &Path, shards: usize) -> (Vec<(u8, u128)>, u64, u64, u64) {
     let (mut recs, mut rb, mut fb, mut segs) = (vec![], 0, 0, 0);
     for sh in 0..shards {
-        let Ok(rd) = std::fs::read_dir(root.join("data").join(format!("shard-{sh}"))) else { continue };
-        let mut files: Vec<_> = rd.flatten().filter(|e| e.file_name().to_string_lossy().starts_with("wal-")).collect();
+        let Ok(rd) = std::fs::read_dir(root.join("data").join(format!("shard-{sh}"))) else {
+            continue;
+        };
+        let mut files: Vec<_> = rd
+            .flatten()
+            .filter(|e| e.file_name().to_string_lossy().starts_with("wal-"))
+            .collect();
         files.sort_by_key(|e| e.file_name());
         for e in files {
             let d = std::fs::read(e.path()).unwrap();
@@ -230,7 +295,10 @@ fn walk(root: &Path, shards: usize) -> (Vec<(u8, u128)>, u64, u64, u64) {
             let mut off = 8usize;
             while off + 36 <= d.len() {
                 let len = u32::from_le_bytes(d[off..off + 4].try_into().unwrap()) as usize;
-                recs.push((d[off + 5], u128::from_le_bytes(d[off + 16..off + 32].try_into().unwrap())));
+                recs.push((
+                    d[off + 5],
+                    u128::from_le_bytes(d[off + 16..off + 32].try_into().unwrap()),
+                ));
                 rb += 36 + len as u64;
                 off += 36 + len;
             }
@@ -244,7 +312,15 @@ fn count(v: &[(u8, u128)], t: u8) -> usize {
 }
 
 fn claim(c: &mut C, lease_ms: u32, max: u32) -> usize {
-    match c.call(&Request::ClaimBatch { channel_id: 1, lease_ms, max, wait_ms: 0 }).unwrap() {
+    match c
+        .call(&Request::ClaimBatch {
+            channel_id: 1,
+            lease_ms,
+            max,
+            wait_ms: 0,
+        })
+        .unwrap()
+    {
         Response::ClaimBatch(v) => v.len(),
         x => panic!("{x:?}"),
     }
@@ -263,7 +339,8 @@ fn c2_t9_server_level() {
     // T9-C: no client command after the claim; is the expiration written by the shard loop?
     let env = Env::new("c", 1);
     let (srv, mut c) = env.start();
-    c.call(&Request::PushBatch((1..=20).map(|i| preq(i, 0)).collect())).unwrap();
+    c.call(&Request::PushBatch((1..=20).map(|i| preq(i, 0)).collect()))
+        .unwrap();
     assert_eq!(claim(&mut c, 300, 20), 20);
     let (b, brb, ..) = walk(&env.root, 1);
     std::thread::sleep(Duration::from_millis(1500)); // no client call during the wait
@@ -282,7 +359,8 @@ fn c2_t9_server_level() {
     // T9-E: restart with Claimed jobs (4 shards); does finish_recovery write?
     let env = Env::new("e", 4);
     let (srv, mut c) = env.start();
-    c.call(&Request::PushBatch((1..=40).map(|i| preq(i, 0)).collect())).unwrap();
+    c.call(&Request::PushBatch((1..=40).map(|i| preq(i, 0)).collect()))
+        .unwrap();
     c.call(&Request::PushJob(preq(1000, 1))).unwrap(); // max_attempts=1: Dead at recovery
     let n = claim(&mut c, 600_000, 256);
     let ones = state(&mut c, 1000);
@@ -304,7 +382,11 @@ fn c2_t9_server_level() {
         aseg - bseg,
         boot
     );
-    println!("C2T9 T9-E1  états : job 1 = {}, job 1000 = {}", state(&mut c, 1), state(&mut c, 1000));
+    println!(
+        "C2T9 T9-E1  états : job 1 = {}, job 1000 = {}",
+        state(&mut c, 1),
+        state(&mut c, 1000)
+    );
     drop(c);
     srv.shutdown();
     // Idempotence: a second restart must rewrite nothing.
@@ -320,6 +402,8 @@ fn c2_t9_server_level() {
     drop(c);
     srv.shutdown();
     for n in ["c", "e"] {
-        let _ = std::fs::remove_dir_all(std::env::temp_dir().join(format!("se-c2t9-{n}-{}", std::process::id())));
+        let _ = std::fs::remove_dir_all(
+            std::env::temp_dir().join(format!("se-c2t9-{n}-{}", std::process::id())),
+        );
     }
 }

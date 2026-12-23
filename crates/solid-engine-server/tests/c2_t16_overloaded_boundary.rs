@@ -17,7 +17,15 @@ use std::sync::Arc;
 type C = Client<std::net::TcpStream>;
 
 fn preq(id: u128, max_attempts: u32) -> PushRequest {
-    PushRequest { job_id: id, channel_id: 1, priority: 0, max_attempts, delay_ms: 0, partition_key: vec![], payload: vec![7; 32] }
+    PushRequest {
+        job_id: id,
+        channel_id: 1,
+        priority: 0,
+        max_attempts,
+        delay_ms: 0,
+        partition_key: vec![],
+        payload: vec![7; 32],
+    }
 }
 
 fn limited_shard(limit: usize) -> Shard {
@@ -30,7 +38,10 @@ fn limited_shard(limit: usize) -> Shard {
 }
 
 fn drain(s: &mut Shard) -> Vec<(u8, u64)> {
-    s.take_log().iter().map(|r: &Record| (r.record_type(), r.wire_len())).collect()
+    s.take_log()
+        .iter()
+        .map(|r: &Record| (r.record_type(), r.wire_len()))
+        .collect()
 }
 
 #[test]
@@ -97,13 +108,18 @@ fn wal_pushes(root: &Path, shards: usize) -> Vec<u128> {
     let mut ids = vec![];
     for sh in 0..shards {
         if let Ok(rd) = std::fs::read_dir(root.join("data").join(format!("shard-{sh}"))) {
-            for e in rd.flatten().filter(|e| e.file_name().to_string_lossy().starts_with("wal-")) {
+            for e in rd
+                .flatten()
+                .filter(|e| e.file_name().to_string_lossy().starts_with("wal-"))
+            {
                 let d = std::fs::read(e.path()).unwrap();
                 let mut off = 8usize;
                 while off + 36 <= d.len() {
                     let len = u32::from_le_bytes(d[off..off + 4].try_into().unwrap()) as usize;
                     if d[off + 5] == 1 {
-                        ids.push(u128::from_le_bytes(d[off + 16..off + 32].try_into().unwrap()));
+                        ids.push(u128::from_le_bytes(
+                            d[off + 16..off + 32].try_into().unwrap(),
+                        ));
                     }
                     off += 36 + len;
                 }
@@ -115,7 +131,10 @@ fn wal_pushes(root: &Path, shards: usize) -> Vec<u128> {
 }
 
 fn batch(c: &mut C, ids: std::ops::RangeInclusive<u128>) -> Vec<Result<PushOutcome>> {
-    match c.call(&Request::PushBatch(ids.map(|i| preq(i, 3)).collect())).unwrap() {
+    match c
+        .call(&Request::PushBatch(ids.map(|i| preq(i, 3)).collect()))
+        .unwrap()
+    {
         Response::PushBatch(v) => v,
         x => panic!("{x:?}"),
     }
@@ -126,23 +145,50 @@ fn run_batch(tag: &str, shards: usize, limit: usize, n: u128) {
     let _ = std::fs::remove_dir_all(&root);
     let (srv, mut c) = start(&root, shards, limit);
     let res = batch(&mut c, 1..=n);
-    let ok: Vec<u128> = (1..=n).zip(&res).filter(|(_, r)| r.is_ok()).map(|(i, _)| i).collect();
+    let ok: Vec<u128> = (1..=n)
+        .zip(&res)
+        .filter(|(_, r)| r.is_ok())
+        .map(|(i, _)| i)
+        .collect();
     let over: Vec<u128> = (1..=n)
         .zip(&res)
-        .filter(|(_, r)| r.as_ref().err().is_some_and(|e| e.code == ErrorCode::Overloaded))
+        .filter(|(_, r)| {
+            r.as_ref()
+                .err()
+                .is_some_and(|e| e.code == ErrorCode::Overloaded)
+        })
         .map(|(i, _)| i)
         .collect();
     let other = res.len() - ok.len() - over.len();
     // contiguous prefix?
     let prefix = ok.iter().enumerate().all(|(k, &i)| i == k as u128 + 1);
     // are the refused ones absent (GetJob)?
-    let leaked = over.iter().filter(|&&i| matches!(c.call(&Request::GetJob { job_id: i }), Ok(Response::Job(_)))).count();
+    let leaked = over
+        .iter()
+        .filter(|&&i| matches!(c.call(&Request::GetJob { job_id: i }), Ok(Response::Job(_))))
+        .count();
     drop(c);
     srv.shutdown();
     let wal = wal_pushes(&root, shards);
     let (srv2, mut c2) = start(&root, shards, limit);
-    let present_ok = ok.iter().filter(|&&i| matches!(c2.call(&Request::GetJob { job_id: i }), Ok(Response::Job(_)))).count();
-    let present_over = over.iter().filter(|&&i| matches!(c2.call(&Request::GetJob { job_id: i }), Ok(Response::Job(_)))).count();
+    let present_ok = ok
+        .iter()
+        .filter(|&&i| {
+            matches!(
+                c2.call(&Request::GetJob { job_id: i }),
+                Ok(Response::Job(_))
+            )
+        })
+        .count();
+    let present_over = over
+        .iter()
+        .filter(|&&i| {
+            matches!(
+                c2.call(&Request::GetJob { job_id: i }),
+                Ok(Response::Job(_))
+            )
+        })
+        .count();
     println!(
         "C2T16.2 {tag} : {shards} shard(s), limite {limit}/shard, lot de {n} : acceptés={} Overloaded={} autres={other} ; acceptés = préfixe contigu : {prefix} ; refusés visibles={leaked} ; WAL Push={} (= acceptés : {}) ; après restart : acceptés présents={present_ok}/{}, refusés présents={present_over}",
         ok.len(),
@@ -167,11 +213,15 @@ fn c2_t16_2_pushbatch_semantics() {
 
 #[test]
 fn c2_t16_3_single_push_over_tcp() {
-    let root: PathBuf = std::env::temp_dir().join(format!("se-c2t16-single-{}", std::process::id()));
+    let root: PathBuf =
+        std::env::temp_dir().join(format!("se-c2t16-single-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&root);
     let (srv, mut c) = start(&root, 1, 3);
     for i in 1..=3 {
-        assert!(matches!(c.call(&Request::PushJob(preq(i, 3))), Ok(Response::Push(_))));
+        assert!(matches!(
+            c.call(&Request::PushJob(preq(i, 3))),
+            Ok(Response::Push(_))
+        ));
     }
     let r = c.call(&Request::PushJob(preq(4, 3)));
     println!("C2T16.3 push client au-delà de la limite : {r:?}");

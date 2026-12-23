@@ -15,7 +15,11 @@ use std::time::{Duration, Instant};
 static SERIAL: Mutex<()> = Mutex::new(());
 
 fn temp_dir(tag: &str) -> PathBuf {
-    let p = std::env::temp_dir().join(format!("solid-engine-sf-{tag}-{}-{}", std::process::id(), now_ms()));
+    let p = std::env::temp_dir().join(format!(
+        "solid-engine-sf-{tag}-{}-{}",
+        std::process::id(),
+        now_ms()
+    ));
     let _ = std::fs::remove_dir_all(&p);
     std::fs::create_dir_all(&p).unwrap();
     p
@@ -50,7 +54,10 @@ fn reset_hooks() {
     SNAPSHOT_DELAY_MS.store(0, SeqCst);
     let deadline = Instant::now() + Duration::from_secs(10);
     while SNAPSHOTS_IN_FLIGHT.load(SeqCst) != 0 {
-        assert!(Instant::now() < deadline, "snapshots d'un test précédent toujours en vol");
+        assert!(
+            Instant::now() < deadline,
+            "snapshots d'un test précédent toujours en vol"
+        );
         std::thread::sleep(Duration::from_millis(5));
     }
     SNAPSHOTS_IN_FLIGHT_MAX.store(0, SeqCst);
@@ -82,7 +89,10 @@ fn slow_writer_keeps_at_most_one_snapshot_in_flight_per_shard() {
         if single_flight {
             assert_eq!(max, 1, "un seul snapshot en vol attendu");
         } else {
-            assert!(max > 1, "le témoin sans single-flight doit empiler des snapshots (max={max})");
+            assert!(
+                max > 1,
+                "le témoin sans single-flight doit empiler des snapshots (max={max})"
+            );
         }
     }
     reset_hooks();
@@ -103,19 +113,29 @@ fn mutations_during_slow_snapshots_survive_restart() {
         for id in 1..=300u128 {
             assert!(matches!(c.call(&push(id)).unwrap(), Response::Push(_)));
             if id > 60 && id % 3 == 0 {
-                assert_eq!(c.call(&Request::CancelJob { job_id: id - 60 }).unwrap(), Response::Cancel);
+                assert_eq!(
+                    c.call(&Request::CancelJob { job_id: id - 60 }).unwrap(),
+                    Response::Cancel
+                );
             }
         }
         SNAPSHOT_DELAY_MS.store(0, SeqCst);
         server.shutdown();
     }
-    assert!(SNAPSHOTS_IN_FLIGHT_MAX.load(SeqCst) <= 2, "au plus un snapshot en vol par shard (2 shards)");
+    assert!(
+        SNAPSHOTS_IN_FLIGHT_MAX.load(SeqCst) <= 2,
+        "au plus un snapshot en vol par shard (2 shards)"
+    );
     for _ in 0..2 {
         let server = Server::start(config(&dir, 2, true)).unwrap();
         let mut c = Client::connect_tcp(server.tcp_addr().unwrap()).unwrap();
         for id in 1..=300u128 {
             let cancelled = id <= 240 && (id + 60) % 3 == 0;
-            let expected = if cancelled { JobState::Cancelled } else { JobState::Ready };
+            let expected = if cancelled {
+                JobState::Cancelled
+            } else {
+                JobState::Ready
+            };
             assert_eq!(job_state(&mut c, id), Some(expected), "job {id}");
         }
         server.shutdown();
@@ -152,7 +172,10 @@ fn failed_snapshot_fails_the_shard_and_keeps_synced_jobs() {
             if failed {
                 break;
             }
-            assert!(Instant::now() < deadline, "l'échec du snapshot n'a pas fait passer le shard en erreur");
+            assert!(
+                Instant::now() < deadline,
+                "l'échec du snapshot n'a pas fait passer le shard en erreur"
+            );
             id += 1;
             std::thread::sleep(Duration::from_millis(10));
         }
@@ -160,17 +183,26 @@ fn failed_snapshot_fails_the_shard_and_keeps_synced_jobs() {
         SNAPSHOT_DELAY_MS.store(0, SeqCst);
         let deadline = Instant::now() + Duration::from_secs(5);
         while SNAPSHOTS_IN_FLIGHT.load(SeqCst) != 0 {
-            assert!(Instant::now() < deadline, "drapeau en vol non libéré après échec");
+            assert!(
+                Instant::now() < deadline,
+                "drapeau en vol non libéré après échec"
+            );
             std::thread::sleep(Duration::from_millis(5));
         }
         // The failure state is final, even once the disk is back.
-        assert!(matches!(c.call(&push(id + 1)).unwrap(), Response::Error(e) if e.code == ErrorCode::Internal));
+        assert!(
+            matches!(c.call(&push(id + 1)).unwrap(), Response::Error(e) if e.code == ErrorCode::Internal)
+        );
         server.shutdown();
     }
     let server = Server::start(config(&dir, 1, true)).unwrap();
     let mut c = Client::connect_tcp(server.tcp_addr().unwrap()).unwrap();
     for id in 1..=20u128 {
-        assert_eq!(job_state(&mut c, id), Some(JobState::Ready), "job synchronisé {id} perdu");
+        assert_eq!(
+            job_state(&mut c, id),
+            Some(JobState::Ready),
+            "job synchronisé {id} perdu"
+        );
     }
     server.shutdown();
     reset_hooks();

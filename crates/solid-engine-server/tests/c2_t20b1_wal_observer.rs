@@ -14,7 +14,15 @@ use std::sync::atomic::Ordering;
 use std::time::{Duration, Instant};
 
 fn push(id: u128, payload: usize) -> Request {
-    Request::PushJob(PushRequest { job_id: id, channel_id: (id % 7) as u16, priority: 0, max_attempts: 0, delay_ms: 0, partition_key: vec![], payload: vec![1; payload] })
+    Request::PushJob(PushRequest {
+        job_id: id,
+        channel_id: (id % 7) as u16,
+        priority: 0,
+        max_attempts: 0,
+        delay_ms: 0,
+        partition_key: vec![],
+        payload: vec![1; payload],
+    })
 }
 
 fn dir(tag: &str) -> PathBuf {
@@ -59,7 +67,9 @@ fn run_clients(server: &Server, clients: u128, per: u128, payload: usize, base: 
 fn settle<F: Fn(&[Report]) -> bool>(root: &Path, shards: usize, ok: F) -> Vec<Report> {
     let t = Instant::now();
     loop {
-        let r: Vec<Report> = (0..shards).map(|i| obs::reconcile(i as u16, &shard_dir(root, i))).collect();
+        let r: Vec<Report> = (0..shards)
+            .map(|i| obs::reconcile(i as u16, &shard_dir(root, i)))
+            .collect();
         if ok(&r) || t.elapsed() > Duration::from_secs(8) {
             return r;
         }
@@ -78,7 +88,12 @@ fn show(tag: &str, rs: &[Report]) {
 
 fn clean(rs: &[Report]) {
     for r in rs {
-        assert!(r.divergences.is_empty(), "s{} : {:?}", r.shard, r.divergences);
+        assert!(
+            r.divergences.is_empty(),
+            "s{} : {:?}",
+            r.shard,
+            r.divergences
+        );
     }
 }
 
@@ -111,12 +126,17 @@ fn b1_2_four_shards_strict_concurrent_no_double_transfer() {
     let root = dir("s4");
     let server = start(&root, Durability::Strict, 4, 5);
     run_clients(&server, 8, 400, 48, 1);
-    let rs = settle(&root, 4, |r| r.iter().all(|x| x.in_flight == 0 && x.in_writer == 0));
+    let rs = settle(&root, 4, |r| {
+        r.iter().all(|x| x.in_flight == 0 && x.in_writer == 0)
+    });
     show("B1.2", &rs);
     clean(&rs);
     let active = rs.iter().filter(|r| r.sealed > 0).count();
     let total: u64 = rs.iter().map(|r| r.sealed).sum();
-    println!("B1.2 shards actifs {active}/4, octets scellés {total}, push attendus {} x 95-ish", 8 * 400);
+    println!(
+        "B1.2 shards actifs {active}/4, octets scellés {total}, push attendus {} x 95-ish",
+        8 * 400
+    );
     assert!(active >= 2);
     assert!(rs.iter().all(|r| r.frozen == 0 && !r.failed));
     server.shutdown();
@@ -132,13 +152,19 @@ fn b1_3_one_shard_balanced_ack_write_sync_distinct() {
     // The ACKs have gone out; the sync timer (1.5 s) has not run: written != durable.
     let early = settle(&root, 1, |r| r[0].in_flight == 0 && r[0].in_writer > 0);
     show("B1.3 avant sync", &early);
-    assert_eq!(early[0].physical, 8, "seul l'en-tête initial est durable avant la sync");
+    assert_eq!(
+        early[0].physical, 8,
+        "seul l'en-tête initial est durable avant la sync"
+    );
     let before_sync_physical = early[0].physical;
     clean(&early);
     let late = settle(&root, 1, |r| r[0].in_writer == 0 && r[0].in_flight == 0);
     show("B1.3 après sync", &late);
     clean(&late);
-    assert!(late[0].physical > before_sync_physical, "la sync doit promouvoir les octets en durables");
+    assert!(
+        late[0].physical > before_sync_physical,
+        "la sync doit promouvoir les octets en durables"
+    );
     assert_eq!(late[0].in_writer, 0);
     server.shutdown();
     let _ = std::fs::remove_dir_all(&root);
@@ -150,7 +176,9 @@ fn b1_4_four_shards_balanced_concurrent() {
     let root = dir("b4");
     let server = start(&root, Durability::Balanced, 4, 20);
     run_clients(&server, 8, 400, 48, 1);
-    let rs = settle(&root, 4, |r| r.iter().all(|x| x.in_flight == 0 && x.in_writer == 0));
+    let rs = settle(&root, 4, |r| {
+        r.iter().all(|x| x.in_flight == 0 && x.in_writer == 0)
+    });
     show("B1.4", &rs);
     clean(&rs);
     assert!(rs.iter().all(|r| r.frozen == 0 && !r.failed));
@@ -173,7 +201,10 @@ fn b1_5_forced_rotation_headers_counted() {
     println!("B1.5 segments créés : {}", rs[0].file_segments);
     assert!(rs[0].file_segments > 3, "rotation attendue");
     clean(&rs);
-    assert_eq!(rs[0].file_bytes, rs[0].expected_min, "en-têtes de 8 o comptés exactement");
+    assert_eq!(
+        rs[0].file_bytes, rs[0].expected_min,
+        "en-têtes de 8 o comptés exactement"
+    );
     server.shutdown();
     let _ = std::fs::remove_dir_all(&root);
 }
@@ -190,7 +221,10 @@ fn b1_6_write_error_freezes_batch_no_refund() {
     let ok = obs::reconcile(0, &shard_dir(&root, 0));
     INJECT_IO_ERROR.store(true, Ordering::SeqCst);
     let r = c.call(&push(100, 32)).unwrap();
-    assert!(matches!(&r, Response::Error(e) if e.code == ErrorCode::Internal), "{r:?}");
+    assert!(
+        matches!(&r, Response::Error(e) if e.code == ErrorCode::Internal),
+        "{r:?}"
+    );
     INJECT_IO_ERROR.store(false, Ordering::SeqCst);
     // The shard is fail-stop: subsequent writes are no longer sealed but frozen, never returned.
     for i in 101..=105 {
@@ -201,8 +235,14 @@ fn b1_6_write_error_freezes_batch_no_refund() {
     show("B1.6", &rs);
     clean(&rs);
     assert!(rs[0].failed && rs[0].frozen > 0);
-    println!("B1.6 gelé {} = lot en échec {} + lots jetés au flush ensuite", rs[0].frozen, rs[0].uncertain);
-    assert_eq!(rs[0].physical, ok.physical, "aucune promotion après l'erreur");
+    println!(
+        "B1.6 gelé {} = lot en échec {} + lots jetés au flush ensuite",
+        rs[0].frozen, rs[0].uncertain
+    );
+    assert_eq!(
+        rs[0].physical, ok.physical,
+        "aucune promotion après l'erreur"
+    );
     assert!(rs[0].uncertain > 0);
     server.shutdown();
     let _ = std::fs::remove_dir_all(&root);
@@ -227,7 +267,10 @@ fn b1_7_sync_error_no_premature_release() {
     show("B1.7", &rs);
     clean(&rs);
     assert!(rs[0].sync_errors >= 1 && rs[0].failed);
-    assert_eq!(rs[0].in_writer, written, "octets écrits conservés, non promus");
+    assert_eq!(
+        rs[0].in_writer, written,
+        "octets écrits conservés, non promus"
+    );
     assert_eq!(rs[0].physical, base_phys, "aucune durabilité déclarée");
     server.shutdown();
     let _ = std::fs::remove_dir_all(&root);
@@ -239,22 +282,31 @@ fn b1_8_restart_rebuilds_from_files() {
     let root = dir("rst");
     let server = start(&root, Durability::Strict, 2, 5);
     run_clients(&server, 4, 200, 32, 1);
-    let r1 = settle(&root, 2, |r| r.iter().all(|x| x.in_flight == 0 && x.in_writer == 0));
+    let r1 = settle(&root, 2, |r| {
+        r.iter().all(|x| x.in_flight == 0 && x.in_writer == 0)
+    });
     show("B1.8 avant", &r1);
     clean(&r1);
     server.shutdown();
-    let files_before: Vec<u64> = (0..2).map(|i| obs::reconcile(i, &shard_dir(&root, i as usize)).file_bytes).collect();
+    let files_before: Vec<u64> = (0..2)
+        .map(|i| obs::reconcile(i, &shard_dir(&root, i as usize)).file_bytes)
+        .collect();
     obs::reset();
     let server = start(&root, Durability::Strict, 2, 5);
     let r2 = settle(&root, 2, |r| r.iter().all(|x| x.in_flight == 0));
     show("B1.8 redémarré", &r2);
     for (i, r) in r2.iter().enumerate() {
-        assert_eq!(r.physical, r.file_bytes, "s{i} reconstruit depuis les fichiers");
+        assert_eq!(
+            r.physical, r.file_bytes,
+            "s{i} reconstruit depuis les fichiers"
+        );
         assert!(r.file_bytes >= files_before[i], "recovery sans perte");
         assert_eq!(r.sealed, 0);
     }
     run_clients(&server, 4, 100, 32, 5_000_000);
-    let r3 = settle(&root, 2, |r| r.iter().all(|x| x.in_flight == 0 && x.in_writer == 0));
+    let r3 = settle(&root, 2, |r| {
+        r.iter().all(|x| x.in_flight == 0 && x.in_writer == 0)
+    });
     show("B1.8 après écritures", &r3);
     clean(&r3);
     server.shutdown();
@@ -274,7 +326,11 @@ fn b1_9_observer_does_not_change_behaviour() {
             assert!(matches!(c.call(&push(i, 32)).unwrap(), Response::Push(_)));
         }
         server.shutdown();
-        let mut sizes: Vec<u64> = std::fs::read_dir(shard_dir(&root, 0)).unwrap().filter_map(|e| e.ok()).map(|e| e.metadata().unwrap().len()).collect();
+        let mut sizes: Vec<u64> = std::fs::read_dir(shard_dir(&root, 0))
+            .unwrap()
+            .filter_map(|e| e.ok())
+            .map(|e| e.metadata().unwrap().len())
+            .collect();
         sizes.sort();
         let _ = std::fs::remove_dir_all(&root);
         sizes
@@ -285,8 +341,15 @@ fn b1_9_observer_does_not_change_behaviour() {
 }
 
 fn free_bytes(dir: &Path) -> u64 {
-    let o = std::process::Command::new("stat").args(["-f", "-c", "%f %S"]).arg(dir).output().expect("stat");
-    let v: Vec<u64> = String::from_utf8_lossy(&o.stdout).split_whitespace().map(|x| x.parse().unwrap()).collect();
+    let o = std::process::Command::new("stat")
+        .args(["-f", "-c", "%f %S"])
+        .arg(dir)
+        .output()
+        .expect("stat");
+    let v: Vec<u64> = String::from_utf8_lossy(&o.stdout)
+        .split_whitespace()
+        .map(|x| x.parse().unwrap())
+        .collect();
     v[0] * v[1]
 }
 
@@ -309,7 +372,11 @@ fn b1_10_enospc_partial_write_within_uncertain_interval() {
     let free = free_bytes(&small);
     let leave = 10_000u64;
     if free > leave + 4096 {
-        std::fs::write(small.join("ballast"), vec![0u8; ((free - leave) / 4096 * 4096) as usize]).unwrap();
+        std::fs::write(
+            small.join("ballast"),
+            vec![0u8; ((free - leave) / 4096 * 4096) as usize],
+        )
+        .unwrap();
     }
     let mut errs = 0;
     for i in 100..400 {
@@ -326,7 +393,11 @@ fn b1_10_enospc_partial_write_within_uncertain_interval() {
     let r = &rs[0];
     assert!(r.failed && r.uncertain > 0, "ENOSPC attendu");
     clean(&rs);
-    println!("B1.10 octets partiels réellement écrits : {} sur {} incertains", r.file_bytes - r.expected_min, r.uncertain);
+    println!(
+        "B1.10 octets partiels réellement écrits : {} sur {} incertains",
+        r.file_bytes - r.expected_min,
+        r.uncertain
+    );
     server.shutdown();
     let _ = std::fs::remove_file(small.join("ballast"));
     let _ = std::fs::remove_dir_all(&root);

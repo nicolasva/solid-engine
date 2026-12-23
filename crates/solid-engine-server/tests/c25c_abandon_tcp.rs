@@ -16,7 +16,10 @@ use std::time::{Duration, Instant};
 fn c25c_client_closing_without_reading_keeps_effects() {
     let mut cfg = Config::default();
     cfg.server.tcp_addr = Some("127.0.0.1:0".into());
-    if let Some(n) = std::env::var("C25_SHARDS").ok().and_then(|v| v.parse().ok()) {
+    if let Some(n) = std::env::var("C25_SHARDS")
+        .ok()
+        .and_then(|v| v.parse().ok())
+    {
         cfg.engine.shards = n;
     } else if std::env::var("SOLID_ENGINE_REACTOR_DIRECT").is_ok() {
         cfg.engine.shards = 2;
@@ -35,7 +38,15 @@ fn c25c_client_closing_without_reading_keeps_effects() {
                 solid_engine_protocol::read_frame(&mut s, 1 << 20).expect("réponse");
             }
         }
-        let p = PushRequest { job_id: 500_000 + i, channel_id: 1, priority: 0, max_attempts: 0, delay_ms: 0, partition_key: vec![], payload: vec![7; 512] };
+        let p = PushRequest {
+            job_id: 500_000 + i,
+            channel_id: 1,
+            priority: 0,
+            max_attempts: 0,
+            delay_ms: 0,
+            partition_key: vec![],
+            payload: vec![7; 512],
+        };
         if write_frame(&mut s, &Request::PushJob(p).to_frame(i as u64 + 1)).is_err() {
             break;
         }
@@ -46,7 +57,16 @@ fn c25c_client_closing_without_reading_keeps_effects() {
     let t = Instant::now();
     let mut present = 0u128;
     while t.elapsed() < Duration::from_secs(10) {
-        present = (0..sent).filter(|i| matches!(c.call(&Request::GetJob { job_id: 500_000 + i }), Ok(Response::Job(_)))).count() as u128;
+        present = (0..sent)
+            .filter(|i| {
+                matches!(
+                    c.call(&Request::GetJob {
+                        job_id: 500_000 + i
+                    }),
+                    Ok(Response::Job(_))
+                )
+            })
+            .count() as u128;
         if present >= sent.min(N) - 20 {
             break;
         }
@@ -60,8 +80,20 @@ fn c25c_client_closing_without_reading_keeps_effects() {
         OUT_ABANDONED_ZERO.load(SeqCst),
         OUT_ABANDONED_PARTIAL.load(SeqCst)
     );
-    let first = (0..READ).filter(|i| matches!(c.call(&Request::GetJob { job_id: 500_000 + i }), Ok(Response::Job(_)))).count() as u128;
-    assert_eq!(first, READ, "un effet dont la réponse a été reçue a disparu");
+    let first = (0..READ)
+        .filter(|i| {
+            matches!(
+                c.call(&Request::GetJob {
+                    job_id: 500_000 + i
+                }),
+                Ok(Response::Job(_))
+            )
+        })
+        .count() as u128;
+    assert_eq!(
+        first, READ,
+        "un effet dont la réponse a été reçue a disparu"
+    );
     drop(c);
     server.shutdown();
 }

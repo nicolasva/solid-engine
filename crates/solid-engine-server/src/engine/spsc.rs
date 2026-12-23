@@ -43,7 +43,16 @@ pub mod stats {
     pub static SNAPSHOT_APPLIED: AtomicU64 = AtomicU64::new(0);
     /// (spsc, mpsc, full, wakes, barriers, causal drains, applied via snapshot)
     pub fn snapshot() -> [u64; 7] {
-        [&SPSC_CMDS, &MPSC_CMDS, &FULL, &WAKES, &BARRIERS, &CAUSAL_DRAINED, &SNAPSHOT_APPLIED].map(|a| a.load(Ordering::Relaxed))
+        [
+            &SPSC_CMDS,
+            &MPSC_CMDS,
+            &FULL,
+            &WAKES,
+            &BARRIERS,
+            &CAUSAL_DRAINED,
+            &SNAPSHOT_APPLIED,
+        ]
+        .map(|a| a.load(Ordering::Relaxed))
     }
 }
 #[cfg(feature = "spsc-stats")]
@@ -69,7 +78,10 @@ pub struct SpscOpts {
 }
 
 pub(super) fn eligible(cmd: &Cmd) -> bool {
-    matches!(cmd, Cmd::Push(..) | Cmd::Ack(..) | Cmd::Nack(..) | Cmd::Extend(..) | Cmd::Claim { .. })
+    matches!(
+        cmd,
+        Cmd::Push(..) | Cmd::Ack(..) | Cmd::Nack(..) | Cmd::Extend(..) | Cmd::Claim { .. }
+    )
 }
 
 // ---------------------------------------------------------------- producer side
@@ -94,7 +106,11 @@ impl LaneProd {
         if f <= self.barriered {
             return Ok(());
         }
-        match self.tx.try_send(Cmd::Barrier { lane: self.lane, epoch: self.epoch, frontier: f }) {
+        match self.tx.try_send(Cmd::Barrier {
+            lane: self.lane,
+            epoch: self.epoch,
+            frontier: f,
+        }) {
             Ok(()) => {
                 self.barriered = f;
                 stat!(BARRIERS, 1);
@@ -128,7 +144,10 @@ pub(super) fn uninstall() {
 pub(super) fn send(shard: usize, tx: &SyncSender<Cmd>, cmd: Cmd) -> SendResult {
     PROD.with(|c| {
         let mut b = c.borrow_mut();
-        let lane = b.as_mut().and_then(|s| s.by_shard.get_mut(shard)).and_then(|l| l.as_mut());
+        let lane = b
+            .as_mut()
+            .and_then(|s| s.by_shard.get_mut(shard))
+            .and_then(|l| l.as_mut());
         let Some(l) = lane else {
             #[cfg(feature = "spsc-test-hooks")]
             let tag = super::spsc_hooks::kind_of(&cmd);
@@ -137,7 +156,13 @@ pub(super) fn send(shard: usize, tx: &SyncSender<Cmd>, cmd: Cmd) -> SendResult {
             let r = tx.try_send(cmd);
             #[cfg(feature = "spsc-test-hooks")]
             if r.is_ok() {
-                super::spsc_hooks::record_at(pre, super::spsc_hooks::STAGE_PUB_MAILBOX, 0, tag.0, tag.1);
+                super::spsc_hooks::record_at(
+                    pre,
+                    super::spsc_hooks::STAGE_PUB_MAILBOX,
+                    0,
+                    tag.0,
+                    tag.1,
+                );
             }
             return r.map_err(Box::new);
         };
@@ -150,7 +175,13 @@ pub(super) fn send(shard: usize, tx: &SyncSender<Cmd>, cmd: Cmd) -> SendResult {
                 Ok(()) => {
                     stat!(SPSC_CMDS, 1);
                     #[cfg(feature = "spsc-test-hooks")]
-                    super::spsc_hooks::record_at(pre, super::spsc_hooks::STAGE_PUB_LANE, 0, tag.0, tag.1);
+                    super::spsc_hooks::record_at(
+                        pre,
+                        super::spsc_hooks::STAGE_PUB_LANE,
+                        0,
+                        tag.0,
+                        tag.1,
+                    );
                     l.gate.after_publish(|| {
                         stat!(WAKES, 1);
                         tx.try_send(Cmd::LaneWake).is_ok()
@@ -160,7 +191,13 @@ pub(super) fn send(shard: usize, tx: &SyncSender<Cmd>, cmd: Cmd) -> SendResult {
                 Err(PushError::Full(c)) => {
                     stat!(FULL, 1);
                     #[cfg(feature = "spsc-test-hooks")]
-                    super::spsc_hooks::record_at(pre, super::spsc_hooks::STAGE_FULL, 0, tag.0, tag.1);
+                    super::spsc_hooks::record_at(
+                        pre,
+                        super::spsc_hooks::STAGE_FULL,
+                        0,
+                        tag.0,
+                        tag.1,
+                    );
                     Err(Box::new(TrySendError::Full(c)))
                 }
                 Err(PushError::Closed(c)) => Err(Box::new(TrySendError::Disconnected(c))),
@@ -172,12 +209,20 @@ pub(super) fn send(shard: usize, tx: &SyncSender<Cmd>, cmd: Cmd) -> SendResult {
                     let r = tx.try_send(cmd);
                     #[cfg(feature = "spsc-test-hooks")]
                     if r.is_ok() {
-                        super::spsc_hooks::record_at(pre, super::spsc_hooks::STAGE_PUB_MAILBOX, 0, tag.0, tag.1);
+                        super::spsc_hooks::record_at(
+                            pre,
+                            super::spsc_hooks::STAGE_PUB_MAILBOX,
+                            0,
+                            tag.0,
+                            tag.1,
+                        );
                     }
                     r.map_err(Box::new)
                 }
                 Err(TrySendError::Full(())) => Err(Box::new(TrySendError::Full(cmd))),
-                Err(TrySendError::Disconnected(())) => Err(Box::new(TrySendError::Disconnected(cmd))),
+                Err(TrySendError::Disconnected(())) => {
+                    Err(Box::new(TrySendError::Disconnected(cmd)))
+                }
             }
         }
     })
@@ -189,7 +234,9 @@ pub(super) fn send(shard: usize, tx: &SyncSender<Cmd>, cmd: Cmd) -> SendResult {
 pub(super) fn fence_all() -> Result<(), TrySendError<()>> {
     PROD.with(|c| {
         let mut b = c.borrow_mut();
-        let Some(side) = b.as_mut() else { return Ok(()) };
+        let Some(side) = b.as_mut() else {
+            return Ok(());
+        };
         for l in side.by_shard.iter_mut().flatten() {
             l.fence()?;
         }
@@ -218,7 +265,9 @@ pub(super) struct LaneSet {
 
 impl LaneSet {
     pub(super) fn has_work(&self) -> bool {
-        self.lanes.iter().any(|l| !l.buf.is_empty() || l.c.has_work())
+        self.lanes
+            .iter()
+            .any(|l| !l.buf.is_empty() || l.c.has_work())
     }
 
     fn has_buffered(&self) -> bool {
@@ -254,7 +303,8 @@ impl LaneSet {
 
     /// The snapshot can be applied: mailbox exhausted, or read enough to have covered everything that preceded the snapshot.
     pub(super) fn release_due(&self, mailbox_exhausted: bool) -> bool {
-        self.has_buffered() && (mailbox_exhausted || self.consumed_since_snapshot >= self.hold_limit)
+        self.has_buffered()
+            && (mailbox_exhausted || self.consumed_since_snapshot >= self.hold_limit)
     }
 
     /// Applies the snapshot, lane by lane, in FIFO order. Returns true if a command requested shutdown.
@@ -272,8 +322,16 @@ impl LaneSet {
 
     /// D2: applies the lane's commands up to the frontier before any following mailbox command.
     /// Different epoch (lane recreated): the frontier is not comparable, conservative draining bounded by one capacity.
-    pub(super) fn barrier(&mut self, lane: u32, epoch: u64, frontier: u64, mut apply: impl FnMut(Cmd) -> bool) -> bool {
-        let Some(l) = self.lanes.iter_mut().find(|l| l.lane == lane) else { return false };
+    pub(super) fn barrier(
+        &mut self,
+        lane: u32,
+        epoch: u64,
+        frontier: u64,
+        mut apply: impl FnMut(Cmd) -> bool,
+    ) -> bool {
+        let Some(l) = self.lanes.iter_mut().find(|l| l.lane == lane) else {
+            return false;
+        };
         let mut stop = false;
         if l.epoch == epoch {
             // The frontier attests APPLICATION: the snapshot (physically consumed, not applied) counts only up to it.
@@ -315,7 +373,8 @@ impl LaneSet {
     pub(super) fn close_and_refuse(&mut self, e: &EngineError) {
         for l in &mut self.lanes {
             let guard = |cmd: Cmd| {
-                let r = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| refuse_cmd(cmd, e)));
+                let r =
+                    std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| refuse_cmd(cmd, e)));
                 if let Err(p) = r {
                     let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(move || drop(p)));
                 }
@@ -329,24 +388,52 @@ impl LaneSet {
 }
 
 /// Creates the lanes (reactor × shard): one `LaneSet` per shard and one `ProducerSide` per reactor. `txs[s]`: mailbox of shard `s`.
-pub(super) fn build(opts: SpscOpts, txs: &[SyncSender<Cmd>], mailbox_capacity: usize) -> Result<(Vec<LaneSet>, Vec<ProducerSide>), String> {
+pub(super) fn build(
+    opts: SpscOpts,
+    txs: &[SyncSender<Cmd>],
+    mailbox_capacity: usize,
+) -> Result<(Vec<LaneSet>, Vec<ProducerSide>), String> {
     if opts.producers == 0 || txs.is_empty() {
         return Err("SPSC: aucun producteur ou aucun shard".into());
     }
-    solid_spsc::plan::<Cmd>(opts.producers, txs.len(), opts.slots).map_err(|e| format!("SPSC: capacité refusée avant admission: {e:?}"))?;
+    solid_spsc::plan::<Cmd>(opts.producers, txs.len(), opts.slots)
+        .map_err(|e| format!("SPSC: capacité refusée avant admission: {e:?}"))?;
     let mut sets: Vec<LaneSet> = Vec::new();
-    let mut sides: Vec<ProducerSide> = (0..opts.producers).map(|_| ProducerSide { by_shard: Vec::new() }).collect();
+    let mut sides: Vec<ProducerSide> = (0..opts.producers)
+        .map(|_| ProducerSide {
+            by_shard: Vec::new(),
+        })
+        .collect();
     for (s, tx) in txs.iter().enumerate() {
         let gate = Arc::new(WakeGate::default());
         let mut lanes = Vec::new();
         for (p, side) in sides.iter_mut().enumerate() {
-            let (prod, cons) = solid_spsc::channel::<Cmd>(opts.slots).map_err(|e| format!("SPSC: {e:?}"))?;
+            let (prod, cons) =
+                solid_spsc::channel::<Cmd>(opts.slots).map_err(|e| format!("SPSC: {e:?}"))?;
             let lane = (p * txs.len() + s) as u32;
             let epoch = NEXT_EPOCH.fetch_add(1, Ordering::Relaxed);
-            side.by_shard.push(Some(LaneProd { p: prod, gate: gate.clone(), tx: tx.clone(), lane, epoch, barriered: 0 }));
-            lanes.push(LaneCons { c: cons, lane, epoch, buf: VecDeque::with_capacity(B_LANE), applied: 0 });
+            side.by_shard.push(Some(LaneProd {
+                p: prod,
+                gate: gate.clone(),
+                tx: tx.clone(),
+                lane,
+                epoch,
+                barriered: 0,
+            }));
+            lanes.push(LaneCons {
+                c: cons,
+                lane,
+                epoch,
+                buf: VecDeque::with_capacity(B_LANE),
+                applied: 0,
+            });
         }
-        sets.push(LaneSet { gate, lanes, consumed_since_snapshot: 0, hold_limit: mailbox_capacity + super::MAX_BATCH });
+        sets.push(LaneSet {
+            gate,
+            lanes,
+            consumed_since_snapshot: 0,
+            hold_limit: mailbox_capacity + super::MAX_BATCH,
+        });
     }
     Ok((sets, sides))
 }

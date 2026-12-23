@@ -15,9 +15,25 @@ fn reactor_path_announces_its_own_limits() {
     let server = Server::start(cfg).unwrap();
     let addr = server.tcp_addr().unwrap().to_string();
     let mut c = Client::connect_tcp(&addr).unwrap();
-    let Response::Capabilities(a) = c.call(&Request::GetCapabilities).unwrap() else { panic!() };
-    let get = |id| a.entries.iter().find(|e| e.id == id).map(|e| (e.status, e.value)).unwrap();
-    assert_eq!(get(cap::MAX_REQUEST_BODY).1, (8 << 20) + 4096, "pas de plancher de 4 Mio sur ce chemin : borne propre au réacteur");
-    assert_eq!(get(cap::DISPATCH).0, cap::STATUS_UNSUPPORTED, "le réacteur refuse Subscribe");
+    let Response::Capabilities(a) = c.call(&Request::GetCapabilities).unwrap() else {
+        panic!()
+    };
+    let get = |id| {
+        a.entries
+            .iter()
+            .find(|e| e.id == id)
+            .map(|e| (e.status, e.value))
+            .unwrap()
+    };
+    assert_eq!(
+        get(cap::MAX_REQUEST_BODY).1,
+        (8 << 20) + 4096,
+        "pas de plancher de 4 Mio sur ce chemin : borne propre au réacteur"
+    );
+    assert_eq!(
+        get(cap::DISPATCH).0,
+        cap::STATUS_UNSUPPORTED,
+        "le réacteur refuse Subscribe"
+    );
     server.shutdown();
 }

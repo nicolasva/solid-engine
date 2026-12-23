@@ -84,7 +84,11 @@ pub fn append_frame(buf: &mut Vec<u8>, f: &Frame) {
 }
 
 /// Writes `pending` then the frame without copying its body (vectored write); handles partial writes.
-pub fn write_pending_and_frame<W: Write>(w: &mut W, pending: &[u8], f: &Frame) -> Result<(), ProtocolError> {
+pub fn write_pending_and_frame<W: Write>(
+    w: &mut W,
+    pending: &[u8],
+    f: &Frame,
+) -> Result<(), ProtocolError> {
     let header = frame_header(f);
     let crc = frame_crc(&header, &f.body);
     let parts: [&[u8]; 4] = [pending, &header, &f.body, &crc];

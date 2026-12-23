@@ -34,14 +34,27 @@ unsafe impl GlobalAlloc for Counting {
 static A: Counting = Counting;
 
 fn env_usize(k: &str, d: usize) -> usize {
-    std::env::var(k).ok().and_then(|v| v.parse().ok()).unwrap_or(d)
+    std::env::var(k)
+        .ok()
+        .and_then(|v| v.parse().ok())
+        .unwrap_or(d)
 }
 
 fn field(s: &str, k: &str) -> u64 {
-    s.split_whitespace().find_map(|w| w.strip_prefix(k).and_then(|v| v.strip_prefix('=')).and_then(|v| v.parse().ok())).unwrap_or(0)
+    s.split_whitespace()
+        .find_map(|w| {
+            w.strip_prefix(k)
+                .and_then(|v| v.strip_prefix('='))
+                .and_then(|v| v.parse().ok())
+        })
+        .unwrap_or(0)
 }
 
-fn run<T: Send + 'static>(clients: usize, addr: std::net::SocketAddr, f: impl Fn(usize, &mut Client<TcpStream>) -> T + Send + Sync + 'static) -> (f64, Vec<T>) {
+fn run<T: Send + 'static>(
+    clients: usize,
+    addr: std::net::SocketAddr,
+    f: impl Fn(usize, &mut Client<TcpStream>) -> T + Send + Sync + 'static,
+) -> (f64, Vec<T>) {
     let f = std::sync::Arc::new(f);
     let b = std::sync::Arc::new(std::sync::Barrier::new(clients + 1));
     let hs: Vec<_> = (0..clients)
@@ -62,12 +75,19 @@ fn run<T: Send + 'static>(clients: usize, addr: std::net::SocketAddr, f: impl Fn
 
 #[test]
 fn c22_cause() {
-    let mode = match std::env::var("AB_MODE").unwrap_or("balanced".into()).as_str() {
+    let mode = match std::env::var("AB_MODE")
+        .unwrap_or("balanced".into())
+        .as_str()
+    {
         "strict" => Durability::Strict,
         "memory" => Durability::Memory,
         _ => Durability::Balanced,
     };
-    let (shards, clients, jobs) = (env_usize("AB_SHARDS", 4), env_usize("AB_CLIENTS", 8), env_usize("AB_JOBS", 100_000));
+    let (shards, clients, jobs) = (
+        env_usize("AB_SHARDS", 4),
+        env_usize("AB_CLIENTS", 8),
+        env_usize("AB_JOBS", 100_000),
+    );
     let d = std::env::temp_dir().join(format!("c22cause-{}-{}", std::process::id(), now_ms()));
     std::fs::create_dir_all(&d).unwrap();
     let mut cf = Config::default();
@@ -82,7 +102,17 @@ fn c22_cause() {
     let per = jobs / clients;
     run(clients, addr, move |_, c| {
         for b in 0..per / 100 {
-            let batch: Vec<_> = (0..100).map(|i| PushRequest { job_id: 0, channel_id: 1, priority: 0, max_attempts: 3, delay_ms: 0, partition_key: vec![], payload: ((b * 100 + i) as u64).to_le_bytes().to_vec() }).collect();
+            let batch: Vec<_> = (0..100)
+                .map(|i| PushRequest {
+                    job_id: 0,
+                    channel_id: 1,
+                    priority: 0,
+                    max_attempts: 3,
+                    delay_ms: 0,
+                    partition_key: vec![],
+                    payload: ((b * 100 + i) as u64).to_le_bytes().to_vec(),
+                })
+                .collect();
             match c.call(&Request::PushBatch(batch)).unwrap() {
                 Response::PushBatch(_) => {}
                 r => panic!("{r:?}"),
@@ -96,7 +126,15 @@ fn c22_cause() {
         let (mut calls, mut n, mut maxb, mut acked) = (0u64, 0u64, 0usize, 0u64);
         let mut held: Vec<Vec<Reservation>> = vec![];
         loop {
-            match c.call(&Request::ClaimBatch { channel_id: 1, lease_ms: 600_000, max: 100, wait_ms: 0 }).unwrap() {
+            match c
+                .call(&Request::ClaimBatch {
+                    channel_id: 1,
+                    lease_ms: 600_000,
+                    max: 100,
+                    wait_ms: 0,
+                })
+                .unwrap()
+            {
                 Response::ClaimBatch(js) => {
                     if js.is_empty() {
                         break;
@@ -104,7 +142,15 @@ fn c22_cause() {
                     calls += 1;
                     n += js.len() as u64;
                     maxb = maxb.max(js.len());
-                    held.push(js.iter().map(|j| Reservation { job_id: j.job_id, reservation_id: j.reservation_id, fencing_token: j.fencing_token }).collect());
+                    held.push(
+                        js.iter()
+                            .map(|j| Reservation {
+                                job_id: j.job_id,
+                                reservation_id: j.reservation_id,
+                                fencing_token: j.fencing_token,
+                            })
+                            .collect(),
+                    );
                 }
                 r => panic!("{r:?}"),
             }

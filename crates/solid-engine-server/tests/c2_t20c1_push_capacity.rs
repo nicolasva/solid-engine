@@ -13,7 +13,15 @@ use std::sync::atomic::Ordering;
 use std::sync::Arc;
 
 fn req(id: u128, payload: usize) -> PushRequest {
-    PushRequest { job_id: id, channel_id: 1, priority: 0, max_attempts: 0, delay_ms: 0, partition_key: vec![], payload: vec![1; payload] }
+    PushRequest {
+        job_id: id,
+        channel_id: 1,
+        priority: 0,
+        max_attempts: 0,
+        delay_ms: 0,
+        partition_key: vec![],
+        payload: vec![1; payload],
+    }
 }
 
 fn dir(tag: &str) -> PathBuf {
@@ -34,7 +42,11 @@ fn start(root: &Path, mode: Durability, cap: Option<u64>) -> Arc<Engine> {
 }
 
 fn p_wal(root: &Path) -> u64 {
-    files(&root.join("shard-0")).iter().filter(|(n, _)| n.starts_with("wal-")).map(|(_, l)| *l).sum()
+    files(&root.join("shard-0"))
+        .iter()
+        .filter(|(n, _)| n.starts_with("wal-"))
+        .map(|(_, l)| *l)
+        .sum()
 }
 
 fn diag(e: &Engine) -> Diag {
@@ -95,11 +107,18 @@ fn c1_2_duplicate_reserves_nothing_and_pushmany_partial() {
     e.push(req(1, 32)).unwrap();
     let u = diag(&e).used;
     assert!(e.push(req(1, 32)).unwrap().duplicate);
-    assert_eq!(diag(&e).used, u, "un doublon ne réserve rien, même plafond presque atteint");
+    assert_eq!(
+        diag(&e).used,
+        u,
+        "un doublon ne réserve rien, même plafond presque atteint"
+    );
     // PushMany: current contract = per-element result; 1 admitted (room for only one), the rest refused.
     let rs = e.push_many(vec![req(2, 32), req(3, 32), req(4, 32)]);
     let ok = rs.iter().filter(|r| r.is_ok()).count();
-    let refused = rs.iter().filter(|r| r.as_ref().is_err_and(is_cap_refusal)).count();
+    let refused = rs
+        .iter()
+        .filter(|r| r.as_ref().is_err_and(is_cap_refusal))
+        .count();
     assert_eq!((ok, refused), (1, 2), "{rs:?}");
     assert!(e.get(3).is_err() && e.get(4).is_err());
     e.shutdown();
@@ -115,7 +134,10 @@ fn c1_3_batching_without_rotation_refunds_every_margin_once() {
     assert!(rs.iter().all(|r| r.is_ok()));
     let d = diag(&e);
     assert_eq!(d.u_push, 3 * 95, "coût exact des 3 records, marges rendues");
-    assert_eq!((d.refunded_margin, d.rotation_consumed, d.frozen_margin), (24, 0, 0));
+    assert_eq!(
+        (d.refunded_margin, d.rotation_consumed, d.frozen_margin),
+        (24, 0, 0)
+    );
     assert_eq!(p_wal(&root), init + 285);
     e.shutdown();
     let _ = std::fs::remove_dir_all(&root);
@@ -136,13 +158,19 @@ fn c1_4_rotation_consumes_margin_and_premature_refund_would_fail() {
         }
         let d = diag(&e);
         let phys = p_wal(&root);
-        println!("{mode:?} : used {} P_WAL {phys} rotations consommées {} marges rendues {}", d.used, d.rotation_consumed, d.refunded_margin);
+        println!(
+            "{mode:?} : used {} P_WAL {phys} rotations consommées {} marges rendues {}",
+            d.used, d.rotation_consumed, d.refunded_margin
+        );
         assert!(d.rotation_consumed >= 16, "des rotations ont eu lieu");
         // Push-only load: every byte written is funded, so coverage is exact.
         assert_eq!(d.used, phys, "{mode:?}");
         // Negative control: also returning the rotation margin (premature return) would leave physical bytes
         // without accounting coverage.
-        assert!(d.used - d.rotation_consumed < phys, "une restitution prématurée de 8 o par rotation serait détectée");
+        assert!(
+            d.used - d.rotation_consumed < phys,
+            "une restitution prématurée de 8 o par rotation serait détectée"
+        );
         assert_eq!(d.frozen_margin, 0);
         e.shutdown();
         let _ = std::fs::remove_dir_all(&root);
@@ -162,14 +190,25 @@ fn c1_5_write_error_freezes_without_refund_and_failstop_reserves_nothing() {
     INJECT_IO_ERROR.store(false, Ordering::SeqCst);
     assert_eq!(err.code, ErrorCode::Internal, "{err}");
     let d = diag(&e);
-    assert_eq!(d.used, ok.used + 103, "la réservation complète du Push perdu reste conservée");
-    assert_eq!((d.frozen_margin, d.refunded_margin), (8, ok.refunded_margin), "marge gelée, jamais restituée");
+    assert_eq!(
+        d.used,
+        ok.used + 103,
+        "la réservation complète du Push perdu reste conservée"
+    );
+    assert_eq!(
+        (d.frozen_margin, d.refunded_margin),
+        (8, ok.refunded_margin),
+        "marge gelée, jamais restituée"
+    );
     // The writer reports the failure at the next flush: that Push is still executed then lost (same scenario B:
     // reservation kept, margin frozen). Then the shard is in fail-stop and refuses without reserving anything.
     let err = e.push(req(3, 32)).unwrap_err();
     assert_eq!(err.code, ErrorCode::Internal, "{err}");
     let d3 = diag(&e);
-    assert_eq!((d3.used, d3.refunded_margin), (d.used + 103, d.refunded_margin));
+    assert_eq!(
+        (d3.used, d3.refunded_margin),
+        (d.used + 103, d.refunded_margin)
+    );
     let err = e.push(req(4, 32)).unwrap_err();
     assert_eq!(err.code, ErrorCode::Internal, "{err}");
     assert_eq!(diag(&e), d3, "fail-stop : aucune nouvelle réservation");
@@ -194,7 +233,16 @@ fn c1_6_restart_counts_existing_bytes_and_never_truncates() {
     assert!(is_cap_refusal(&e.push(req(50, 32)).unwrap_err()));
     assert!(e.get(3).is_ok(), "les jobs existants restent lisibles");
     e.shutdown();
-    assert_eq!(files(&root.join("shard-0")).iter().filter(|(n, _)| n.starts_with("wal-")).count(), names_before.keys().filter(|n| n.starts_with("wal-")).count());
+    assert_eq!(
+        files(&root.join("shard-0"))
+            .iter()
+            .filter(|(n, _)| n.starts_with("wal-"))
+            .count(),
+        names_before
+            .keys()
+            .filter(|n| n.starts_with("wal-"))
+            .count()
+    );
     assert!(p_wal(&root) >= existing);
     // A ceiling just sufficient above the bytes present admits exactly one Push.
     let probe = start(&root, Durability::Strict, Some(u64::MAX / 2));
@@ -266,11 +314,17 @@ fn c1_9_network_path_refuses_overloaded() {
     let mut c = Client::connect_tcp(server.tcp_addr().unwrap()).unwrap();
     let mut outcomes = vec![];
     for id in 1..=3u128 {
-        outcomes.push(c.call(&Request::PushJob(req(id, 32))).map(|r| matches!(r, Response::Push(_))));
+        outcomes.push(
+            c.call(&Request::PushJob(req(id, 32)))
+                .map(|r| matches!(r, Response::Push(_))),
+        );
     }
     println!("{outcomes:?}");
     assert!(matches!(outcomes[0], Ok(true)) && matches!(outcomes[1], Ok(true)));
-    assert!(!matches!(outcomes[2], Ok(true)), "le 3e Push doit être refusé : {outcomes:?}");
+    assert!(
+        !matches!(outcomes[2], Ok(true)),
+        "le 3e Push doit être refusé : {outcomes:?}"
+    );
     assert_eq!(p_wal(&root), 8 + 190, "aucun record pour le Push refusé");
     server.shutdown();
     let _ = std::fs::remove_dir_all(&root);
@@ -288,7 +342,15 @@ fn start_n(root: &Path, mode: Durability, shards: usize, cap: Option<u64>) -> Ar
 }
 
 fn p_wal_all(root: &Path, shards: usize) -> u64 {
-    (0..shards).map(|i| files(&root.join(format!("shard-{i}"))).iter().filter(|(n, _)| n.starts_with("wal-")).map(|(_, l)| *l).sum::<u64>()).sum()
+    (0..shards)
+        .map(|i| {
+            files(&root.join(format!("shard-{i}")))
+                .iter()
+                .filter(|(n, _)| n.starts_with("wal-"))
+                .map(|(_, l)| *l)
+                .sum::<u64>()
+        })
+        .sum()
 }
 
 /// Concurrency: a single controller for 4 shards, 12 producers released by a barrier, ceiling ~1/3 of the demand.
@@ -338,25 +400,46 @@ fn c1_10_concurrent_shards_never_over_admit() {
                 })
                 .collect();
             barrier.wait();
-            let results: Vec<(u128, bool)> = hs.into_iter().flat_map(|h| h.join().unwrap()).collect();
+            let results: Vec<(u128, bool)> =
+                hs.into_iter().flat_map(|h| h.join().unwrap()).collect();
             stop.store(true, Ordering::Relaxed);
             let max_used = max_used.join().unwrap();
-            let admitted: Vec<u128> = results.iter().filter(|(_, ok)| *ok).map(|(i, _)| *i).collect();
+            let admitted: Vec<u128> = results
+                .iter()
+                .filter(|(_, ok)| *ok)
+                .map(|(i, _)| *i)
+                .collect();
             let sum_admitted: u64 = admitted.iter().map(|i| 63 + payload(*i) as u64).sum();
             // Balanced: wait for confirmation of the asynchronous appends (margins returned).
             let t = std::time::Instant::now();
             while diag(&e).u_push != sum_admitted {
-                assert!(t.elapsed().as_secs() < 10, "settle : {:?} vs {sum_admitted}", diag(&e));
+                assert!(
+                    t.elapsed().as_secs() < 10,
+                    "settle : {:?} vs {sum_admitted}",
+                    diag(&e)
+                );
                 std::thread::sleep(std::time::Duration::from_millis(5));
             }
             let d = diag(&e);
             println!("{mode:?} #{round} : admis {}/{} refusés {} used {} / L {limit} (max échantillonné {max_used})", admitted.len(), results.len(), d.refused, d.used);
             assert!(max_used <= limit, "sur-admission : {max_used} > {limit}");
             assert!(d.used <= limit && !admitted.is_empty() && admitted.len() < results.len());
-            assert_eq!(d.refused as usize, results.len() - admitted.len(), "chaque refus compté une fois");
+            assert_eq!(
+                d.refused as usize,
+                results.len() - admitted.len(),
+                "chaque refus compté une fois"
+            );
             assert_eq!((d.frozen_margin, d.rotation_consumed), (0, 0));
-            assert_eq!(d.used, init + sum_admitted, "aucun crédit perdu ni dupliqué entre shards");
-            assert_eq!(p_wal_all(&root, SHARDS), d.used, "charge Push seule : WAL physique = used");
+            assert_eq!(
+                d.used,
+                init + sum_admitted,
+                "aucun crédit perdu ni dupliqué entre shards"
+            );
+            assert_eq!(
+                p_wal_all(&root, SHARDS),
+                d.used,
+                "charge Push seule : WAL physique = used"
+            );
             for (id, ok) in &results {
                 assert_eq!(e.get(*id).is_ok(), *ok, "job {id} : créé ssi admis");
             }
@@ -376,8 +459,15 @@ fn initial_bytes_n(tag: &str, mode: Durability, shards: usize) -> u64 {
 }
 
 fn free_bytes(dir: &Path) -> u64 {
-    let o = std::process::Command::new("stat").args(["-f", "-c", "%f %S"]).arg(dir).output().expect("stat");
-    let v: Vec<u64> = String::from_utf8_lossy(&o.stdout).split_whitespace().map(|x| x.parse().unwrap()).collect();
+    let o = std::process::Command::new("stat")
+        .args(["-f", "-c", "%f %S"])
+        .arg(dir)
+        .output()
+        .expect("stat");
+    let v: Vec<u64> = String::from_utf8_lossy(&o.stdout)
+        .split_whitespace()
+        .map(|x| x.parse().unwrap())
+        .collect();
     v[0] * v[1]
 }
 
@@ -397,7 +487,11 @@ fn c1_11_enospc_partial_write_with_controller() {
     }
     let free = free_bytes(&small);
     if free > 10_000 + 4096 {
-        std::fs::write(small.join("ballast"), vec![0u8; ((free - 10_000) / 4096 * 4096) as usize]).unwrap();
+        std::fs::write(
+            small.join("ballast"),
+            vec![0u8; ((free - 10_000) / 4096 * 4096) as usize],
+        )
+        .unwrap();
     }
     // Timeline: (index, result, used, refunded, frozen, p_wal) after each Push.
     let t0 = std::time::Instant::now();
@@ -421,7 +515,13 @@ fn c1_11_enospc_partial_write_with_controller() {
     }
     let f = first_err.expect("ENOSPC attendu");
     for (k, (i, kind, d, p)) in log.iter().enumerate().skip(f.saturating_sub(1)) {
-        println!("t+{:?} push {i}: {kind:<8} used {} refunded {} frozen {} P_WAL {p}", t0.elapsed(), d.used, d.refunded_margin, d.frozen_margin);
+        println!(
+            "t+{:?} push {i}: {kind:<8} used {} refunded {} frozen {} P_WAL {p}",
+            t0.elapsed(),
+            d.used,
+            d.refunded_margin,
+            d.frozen_margin
+        );
         let _ = k;
     }
     // No refund after the first error; used never decreased; conservative coverage.
@@ -430,17 +530,34 @@ fn c1_11_enospc_partial_write_with_controller() {
         assert!(w[1].2.used >= w[0].2.used, "used ne baisse jamais");
     }
     for (_, kind, d, p) in log.iter().skip(f) {
-        assert_eq!(d.refunded_margin, at_err.refunded_margin, "aucun remboursement après l'erreur ({kind})");
-        assert!(d.used >= *p, "Push-only : used couvre les octets écrits, partiels compris");
+        assert_eq!(
+            d.refunded_margin, at_err.refunded_margin,
+            "aucun remboursement après l'erreur ({kind})"
+        );
+        assert!(
+            d.used >= *p,
+            "Push-only : used couvre les octets écrits, partiels compris"
+        );
     }
     assert_eq!(at_err.frozen_margin, 8, "le lot échoué gèle sa marge");
     // Propagation window: at most ONE Push is still executed after the error (the shard does not yet know
     // about the failure); then the fail-stop refuses without reserving. A later reservation would be a violation.
     let after: Vec<_> = log.iter().skip(f + 1).collect();
-    let reserved_after: Vec<bool> = std::iter::once(&log[f]).chain(after.iter().copied()).collect::<Vec<_>>().windows(2).map(|w| w[1].2.used > w[0].2.used).collect();
+    let reserved_after: Vec<bool> = std::iter::once(&log[f])
+        .chain(after.iter().copied())
+        .collect::<Vec<_>>()
+        .windows(2)
+        .map(|w| w[1].2.used > w[0].2.used)
+        .collect();
     println!("réservations après la 1re erreur : {reserved_after:?}");
-    assert!(reserved_after.iter().filter(|r| **r).count() <= 1, "au plus une réservation dans la fenêtre de propagation");
-    assert!(reserved_after.iter().skip(1).all(|r| !*r), "fail-stop connu : aucune nouvelle réservation");
+    assert!(
+        reserved_after.iter().filter(|r| **r).count() <= 1,
+        "au plus une réservation dans la fenêtre de propagation"
+    );
+    assert!(
+        reserved_after.iter().skip(1).all(|r| !*r),
+        "fail-stop connu : aucune nouvelle réservation"
+    );
     let last = log.last().unwrap();
     assert_eq!(last.2.refused, 0);
     let present = last.3;
@@ -449,10 +566,18 @@ fn c1_11_enospc_partial_write_with_controller() {
     // Restart: reconstruction from the bytes actually present, no more frozen credit.
     let e = start(&root, Durability::Strict, Some(1 << 30));
     let d = diag(&e);
-    println!("restart : initial {} (WAL présent avant {present}), gelé {}", d.initial, d.frozen_margin);
+    println!(
+        "restart : initial {} (WAL présent avant {present}), gelé {}",
+        d.initial, d.frozen_margin
+    );
     // Recovery truncates the partial tail (existing behavior): we restart from the bytes actually present
     // after recovery, between the last durable state and what was on disk before the restart.
-    assert!(d.initial <= present && d.initial >= log[f - 1].3 && d.frozen_margin == 0 && d.used == d.initial);
+    assert!(
+        d.initial <= present
+            && d.initial >= log[f - 1].3
+            && d.frozen_margin == 0
+            && d.used == d.initial
+    );
     assert_eq!(d.initial, p_wal(&root));
     assert!(e.get(1).is_ok());
     e.push(req(9_000, 100)).unwrap();

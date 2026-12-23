@@ -18,12 +18,19 @@ fn on() -> bool {
     c::spsc_on()
 }
 fn dir(tag: &str) -> std::path::PathBuf {
-    std::env::temp_dir().join(format!("g3b2-tcp-{tag}-{}-{}", std::process::id(), now_ms()))
+    std::env::temp_dir().join(format!(
+        "g3b2-tcp-{tag}-{}-{}",
+        std::process::id(),
+        now_ms()
+    ))
 }
 fn wait_blocked(shard: u16) {
     let end = Instant::now() + Duration::from_secs(5);
     while SYNC_BLOCKED.load(SeqCst) & (1 << shard) == 0 {
-        assert!(Instant::now() < end, "le writer du shard {shard} n'a pas atteint le fsync (activation non démontrée)");
+        assert!(
+            Instant::now() < end,
+            "le writer du shard {shard} n'a pas atteint le fsync (activation non démontrée)"
+        );
         std::thread::sleep(Duration::from_millis(1));
     }
 }
@@ -44,10 +51,17 @@ fn wal_files(dir: &std::path::Path) -> Vec<std::path::PathBuf> {
     out
 }
 fn ev(kind: u8, id: u128, t0: u64, st: u8) -> Vec<h::Event> {
-    h::events().into_iter().filter(|e| e.kind == kind && e.id == id && e.seq > t0 && e.stage == st).collect()
+    h::events()
+        .into_iter()
+        .filter(|e| e.kind == kind && e.id == id && e.seq > t0 && e.stage == st)
+        .collect()
 }
 fn rsv(j: &ClaimedJob) -> Reservation {
-    Reservation { job_id: j.job_id, reservation_id: j.reservation_id, fencing_token: j.fencing_token }
+    Reservation {
+        job_id: j.job_id,
+        reservation_id: j.reservation_id,
+        fencing_token: j.fencing_token,
+    }
 }
 fn is_err(r: &Response) -> bool {
     matches!(r, Response::Error(_))
@@ -61,30 +75,67 @@ fn ad4_ad5(mode: Durability) {
     let server = c::start(1, mode, Some(&d));
     let mut cn = c::Conn::new(&server);
     let (job, ch) = (7001u128, 1u16);
-    assert!(matches!(cn.call(1, &Request::PushJob(c::pr(job, ch, b""))).0, Response::Push(_)));
+    assert!(matches!(
+        cn.call(1, &Request::PushJob(c::pr(job, ch, b""))).0,
+        Response::Push(_)
+    ));
 
     if durable {
         HOLD_SYNC.store(1, SeqCst);
     }
-    let t0 = cn.send(2, &Request::ClaimNextJob { channel_id: ch, lease_ms: 60_000, wait_ms: 0 });
+    let t0 = cn.send(
+        2,
+        &Request::ClaimNextJob {
+            channel_id: ch,
+            lease_ms: 60_000,
+            wait_ms: 0,
+        },
+    );
     if durable {
         wait_blocked(0);
-        assert!(cn.recv(SILENCE).is_none(), "AD4 {tag} : réservation reçue avant la preuve durable");
-        let (lane, mbx) = (ev(c::K_CLAIM, ch as u128, t0, c::STAGE_PUB_LANE).len(), ev(c::K_CLAIM, ch as u128, t0, c::STAGE_PUB_MAILBOX).len());
+        assert!(
+            cn.recv(SILENCE).is_none(),
+            "AD4 {tag} : réservation reçue avant la preuve durable"
+        );
+        let (lane, mbx) = (
+            ev(c::K_CLAIM, ch as u128, t0, c::STAGE_PUB_LANE).len(),
+            ev(c::K_CLAIM, ch as u128, t0, c::STAGE_PUB_MAILBOX).len(),
+        );
         let app = ev(c::K_CLAIM, ch as u128, t0, c::STAGE_APPLY);
         let aut = ev(c::K_CLAIM, ch as u128, t0, c::STAGE_AUTH);
-        assert_eq!((lane, mbx), if on() { (1, 0) } else { (0, 1) }, "AD4 {tag} : voie de publication");
-        assert_eq!(app.len(), 1, "AD4 {tag} : le claim est appliqué avant la synchronisation");
-        assert!(aut.is_empty(), "AD4 {tag} : réponse autorisée avant la synchronisation");
+        assert_eq!(
+            (lane, mbx),
+            if on() { (1, 0) } else { (0, 1) },
+            "AD4 {tag} : voie de publication"
+        );
+        assert_eq!(
+            app.len(),
+            1,
+            "AD4 {tag} : le claim est appliqué avant la synchronisation"
+        );
+        assert!(
+            aut.is_empty(),
+            "AD4 {tag} : réponse autorisée avant la synchronisation"
+        );
         HOLD_SYNC.store(0, SeqCst);
     }
-    let (rid, resp, t1) = cn.recv(Duration::from_secs(10)).expect("réponse après libération");
+    let (rid, resp, t1) = cn
+        .recv(Duration::from_secs(10))
+        .expect("réponse après libération");
     assert_eq!(rid, 2);
-    let Response::Claim(Some(j)) = resp else { panic!("AD4 {tag} : {resp:?}") };
+    let Response::Claim(Some(j)) = resp else {
+        panic!("AD4 {tag} : {resp:?}")
+    };
     assert_eq!(j.job_id, job, "identité exacte du job");
-    let (app, aut) = (ev(c::K_CLAIM, ch as u128, t0, c::STAGE_APPLY), ev(c::K_CLAIM, ch as u128, t0, c::STAGE_AUTH));
+    let (app, aut) = (
+        ev(c::K_CLAIM, ch as u128, t0, c::STAGE_APPLY),
+        ev(c::K_CLAIM, ch as u128, t0, c::STAGE_AUTH),
+    );
     assert_eq!((app.len(), aut.len()), (1, 1));
-    assert!(app[0].seq < aut[0].seq && aut[0].seq < t1, "AD4 {tag} : application < autorisation < réception");
+    assert!(
+        app[0].seq < aut[0].seq && aut[0].seq < t1,
+        "AD4 {tag} : application < autorisation < réception"
+    );
     assert_eq!(app[0].src, if on() { h::SRC_LANE } else { h::SRC_MAILBOX });
     println!("AD4 {tag} mode={} : silence {}ms puis réponse ; job={} reservation={} application={} autorisation={} reception={t1}", if on() { "SPSC" } else { "MPSC" }, SILENCE.as_millis(), j.job_id, j.reservation_id, app[0].seq, aut[0].seq);
     let old = rsv(&j);
@@ -93,17 +144,58 @@ fn ad4_ad5(mode: Durability) {
         // D1413: correlation of the exact identity of the authorized reservation with its WAL record (job, reservation, fencing,
         // lease deadline). Presence in the segments is established by binary re-read; it does not by itself prove the fsync,
         // which is established separately by client silence during the hold (HOLD_SYNC) and then the order application < authorization < reception.
-        let payload = solid_engine_core::record::Record::Claim { job_id: j.job_id, reservation_id: j.reservation_id, fencing_token: j.fencing_token, lease_deadline: j.lease_deadline }.encode_payload();
-        let found = wal_files(&d).iter().filter(|f| std::fs::read(f).is_ok_and(|b| b.windows(payload.len()).any(|w| w == payload.as_slice()))).count();
+        let payload = solid_engine_core::record::Record::Claim {
+            job_id: j.job_id,
+            reservation_id: j.reservation_id,
+            fencing_token: j.fencing_token,
+            lease_deadline: j.lease_deadline,
+        }
+        .encode_payload();
+        let found = wal_files(&d)
+            .iter()
+            .filter(|f| {
+                std::fs::read(f)
+                    .is_ok_and(|b| b.windows(payload.len()).any(|w| w == payload.as_slice()))
+            })
+            .count();
         println!("AD4 {tag} WAL : enregistrement Claim exact (job={}, reservation={}, fencing={}, échéance={}) présent dans {found} segment(s)", j.job_id, j.reservation_id, j.fencing_token, j.lease_deadline);
         assert_eq!(found, 1, "AD4 {tag} : l'enregistrement de la réservation autorisée doit figurer exactement dans un segment WAL");
     }
     if !durable {
         // Memory: volatile intra-incarnation contract only (no continuity guaranteed across restarts).
-        assert!(matches!(cn.call(3, &Request::ExtendLease { reservation: old, lease_ms: 60_000 }).0, Response::ExtendLease { .. }));
+        assert!(matches!(
+            cn.call(
+                3,
+                &Request::ExtendLease {
+                    reservation: old,
+                    lease_ms: 60_000
+                }
+            )
+            .0,
+            Response::ExtendLease { .. }
+        ));
         assert!(matches!(cn.call(4, &Request::AckJob(old)).0, Response::Ack));
-        for (rid, r) in [(5, Request::AckJob(old)), (6, Request::NackJob { reservation: old, kind: NackKind::Retry { delay_ms: None } }), (7, Request::ExtendLease { reservation: old, lease_ms: 1 })] {
-            assert!(is_err(&cn.call(rid, &r).0), "AD5 memory : réservation consommée acceptée ({r:?})");
+        for (rid, r) in [
+            (5, Request::AckJob(old)),
+            (
+                6,
+                Request::NackJob {
+                    reservation: old,
+                    kind: NackKind::Retry { delay_ms: None },
+                },
+            ),
+            (
+                7,
+                Request::ExtendLease {
+                    reservation: old,
+                    lease_ms: 1,
+                },
+            ),
+        ] {
+            assert!(
+                is_err(&cn.call(rid, &r).0),
+                "AD5 memory : réservation consommée acceptée ({r:?})"
+            );
         }
         println!("AD5 memory : réservation périmée intra-incarnation refusée (Ack/Nack/Extend) ; aucune garantie inter-redémarrage revendiquée");
         drop(cn);
@@ -121,25 +213,89 @@ fn ad4_ad5(mode: Durability) {
         other => panic!("{other:?}"),
     };
     let before = view(&mut cn, 10);
-    assert_eq!(before, (JobState::Ready, 1), "le claim était journalisé (attempts=1) ; la réservation est invalidée au redémarrage");
-    for (rid, kind, r) in [(11, c::K_ACK, Request::AckJob(old)), (12, c::K_NACK, Request::NackJob { reservation: old, kind: NackKind::Retry { delay_ms: None } }), (13, c::K_EXTEND, Request::ExtendLease { reservation: old, lease_ms: 60_000 })] {
+    assert_eq!(
+        before,
+        (JobState::Ready, 1),
+        "le claim était journalisé (attempts=1) ; la réservation est invalidée au redémarrage"
+    );
+    for (rid, kind, r) in [
+        (11, c::K_ACK, Request::AckJob(old)),
+        (
+            12,
+            c::K_NACK,
+            Request::NackJob {
+                reservation: old,
+                kind: NackKind::Retry { delay_ms: None },
+            },
+        ),
+        (
+            13,
+            c::K_EXTEND,
+            Request::ExtendLease {
+                reservation: old,
+                lease_ms: 60_000,
+            },
+        ),
+    ] {
         let t0 = cn.send(rid, &r);
         let (_, resp, t1) = cn.recv(Duration::from_secs(10)).unwrap();
-        assert!(is_err(&resp), "AD5 {tag} : ancienne réservation acceptée ({r:?}) -> {resp:?}");
-        let (lane, mbx) = (ev(kind, job, t0, c::STAGE_PUB_LANE).len(), ev(kind, job, t0, c::STAGE_PUB_MAILBOX).len());
-        assert_eq!((lane, mbx), if on() { (1, 0) } else { (0, 1) }, "AD5 {tag} : voie");
+        assert!(
+            is_err(&resp),
+            "AD5 {tag} : ancienne réservation acceptée ({r:?}) -> {resp:?}"
+        );
+        let (lane, mbx) = (
+            ev(kind, job, t0, c::STAGE_PUB_LANE).len(),
+            ev(kind, job, t0, c::STAGE_PUB_MAILBOX).len(),
+        );
+        assert_eq!(
+            (lane, mbx),
+            if on() { (1, 0) } else { (0, 1) },
+            "AD5 {tag} : voie"
+        );
         assert_eq!(ev(kind, job, t0, c::STAGE_APPLY).len(), 1);
         // AUTH authorizes sending the response (here: the error); the absence of mutation is checked by re-reading the job.
         assert_eq!(ev(kind, job, t0, c::STAGE_AUTH).len(), 1);
         // D1413: business state unchanged after EACH old operation (immediate re-read, not only at the end).
-        assert_eq!(view(&mut cn, 20 + rid), before, "AD5 {tag} : l'ancienne opération {r:?} a muté l'état métier");
-        println!("AD5 {tag} {r:?} -> {resp:?} (voie={}, t1={t1})", if on() { "SPSC" } else { "MPSC" });
+        assert_eq!(
+            view(&mut cn, 20 + rid),
+            before,
+            "AD5 {tag} : l'ancienne opération {r:?} a muté l'état métier"
+        );
+        println!(
+            "AD5 {tag} {r:?} -> {resp:?} (voie={}, t1={t1})",
+            if on() { "SPSC" } else { "MPSC" }
+        );
     }
-    assert_eq!(view(&mut cn, 14), before, "AD5 {tag} : aucune mutation métier injustifiée");
-    let Response::Claim(Some(j2)) = cn.call(15, &Request::ClaimNextJob { channel_id: ch, lease_ms: 60_000, wait_ms: 0 }).0 else { panic!() };
-    assert!(j2.fencing_token > old.fencing_token && j2.reservation_id != old.reservation_id, "AD5 {tag} : jeton strictement croissant, réservation distincte");
-    assert!(matches!(cn.call(16, &Request::AckJob(rsv(&j2))).0, Response::Ack));
-    println!("AD5 {tag} : nouvelle réservation fencing {} > ancienne {} ; Ack courant accepté", j2.fencing_token, old.fencing_token);
+    assert_eq!(
+        view(&mut cn, 14),
+        before,
+        "AD5 {tag} : aucune mutation métier injustifiée"
+    );
+    let Response::Claim(Some(j2)) = cn
+        .call(
+            15,
+            &Request::ClaimNextJob {
+                channel_id: ch,
+                lease_ms: 60_000,
+                wait_ms: 0,
+            },
+        )
+        .0
+    else {
+        panic!()
+    };
+    assert!(
+        j2.fencing_token > old.fencing_token && j2.reservation_id != old.reservation_id,
+        "AD5 {tag} : jeton strictement croissant, réservation distincte"
+    );
+    assert!(matches!(
+        cn.call(16, &Request::AckJob(rsv(&j2))).0,
+        Response::Ack
+    ));
+    println!(
+        "AD5 {tag} : nouvelle réservation fencing {} > ancienne {} ; Ack courant accepté",
+        j2.fencing_token, old.fencing_token
+    );
     drop(cn);
     server.shutdown();
     let _ = std::fs::remove_dir_all(&d);
@@ -151,9 +307,19 @@ fn ad4_sync_error(mode: Durability) {
     let d = dir(&tag);
     let server = c::start(1, mode, Some(&d));
     let mut cn = c::Conn::new(&server);
-    assert!(matches!(cn.call(1, &Request::PushJob(c::pr(7101, 1, b""))).0, Response::Push(_)));
+    assert!(matches!(
+        cn.call(1, &Request::PushJob(c::pr(7101, 1, b""))).0,
+        Response::Push(_)
+    ));
     HOLD_SYNC.store(1, SeqCst);
-    let t0 = cn.send(2, &Request::ClaimNextJob { channel_id: 1, lease_ms: 60_000, wait_ms: 0 });
+    let t0 = cn.send(
+        2,
+        &Request::ClaimNextJob {
+            channel_id: 1,
+            lease_ms: 60_000,
+            wait_ms: 0,
+        },
+    );
     wait_blocked(0);
     assert!(cn.recv(SILENCE).is_none());
     INJECT_IO_ERROR.store(true, SeqCst);
@@ -161,11 +327,20 @@ fn ad4_sync_error(mode: Durability) {
     let r = cn.recv(Duration::from_secs(10));
     INJECT_IO_ERROR.store(false, SeqCst);
     match r {
-        Some((_, Response::Claim(Some(j)), _)) => panic!("AD4 {tag} : réservation {j:?} rendue malgré l'échec de synchronisation"),
-        Some((_, Response::Error(e), _)) => println!("AD4 {tag} : erreur {:?} (effet public non exposé) ; autorisations={}", e.code, ev(c::K_CLAIM, 1, t0, c::STAGE_AUTH).len()),
+        Some((_, Response::Claim(Some(j)), _)) => {
+            panic!("AD4 {tag} : réservation {j:?} rendue malgré l'échec de synchronisation")
+        }
+        Some((_, Response::Error(e), _)) => println!(
+            "AD4 {tag} : erreur {:?} (effet public non exposé) ; autorisations={}",
+            e.code,
+            ev(c::K_CLAIM, 1, t0, c::STAGE_AUTH).len()
+        ),
         other => println!("AD4 {tag} : {other:?} (aucune réservation rendue)"),
     }
-    assert!(ev(c::K_CLAIM, 1, t0, c::STAGE_AUTH).is_empty(), "AD4 {tag} : autorisation de réponse malgré l'échec");
+    assert!(
+        ev(c::K_CLAIM, 1, t0, c::STAGE_AUTH).is_empty(),
+        "AD4 {tag} : autorisation de réponse malgré l'échec"
+    );
     drop(cn);
     server.shutdown();
     let _ = std::fs::remove_dir_all(&d);
@@ -183,7 +358,10 @@ fn d1388_d1389_ad4_ad5_via_tcp() {
 }
 
 fn key_for(shard: usize, shards: usize, ch: u16) -> Vec<u8> {
-    (0u32..).map(|i| i.to_le_bytes().to_vec()).find(|k| shard_for(ch, k, shards) == shard).unwrap()
+    (0u32..)
+        .map(|i| i.to_le_bytes().to_vec())
+        .find(|k| shard_for(ch, k, shards) == shard)
+        .unwrap()
 }
 
 /// D1390: concurrent saturating producers on shard 0 held at fsync, with an independent producer on shard 1.
@@ -210,7 +388,12 @@ fn d1390_saturation_and_isolation() {
                 for i in 0..per {
                     let mut r = c::pr(1_000_000 * (p as u128 + 1) + i, ch, &k);
                     r.payload = vec![7; 32 * 1024];
-                    if solid_engine_protocol::write_frame(&mut tx, &Request::PushJob(r).to_frame(100 + i as u64)).is_err() {
+                    if solid_engine_protocol::write_frame(
+                        &mut tx,
+                        &Request::PushJob(r).to_frame(100 + i as u64),
+                    )
+                    .is_err()
+                    {
                         break;
                     }
                 }
@@ -237,8 +420,25 @@ fn d1390_saturation_and_isolation() {
         s.join().unwrap();
     }
     let evs = h::events();
-    let pubs = |id: u128| evs.iter().filter(|e| e.kind == c::K_PUSH && e.id == id && e.seq > t0 && (e.stage == c::STAGE_PUB_LANE || e.stage == c::STAGE_PUB_MAILBOX)).count();
-    let (mut ok, mut refused, mut other_err, mut double, mut refused_published, mut ok_unpublished, mut missing) = (0, 0, 0, 0, 0, 0, 0);
+    let pubs = |id: u128| {
+        evs.iter()
+            .filter(|e| {
+                e.kind == c::K_PUSH
+                    && e.id == id
+                    && e.seq > t0
+                    && (e.stage == c::STAGE_PUB_LANE || e.stage == c::STAGE_PUB_MAILBOX)
+            })
+            .count()
+    };
+    let (
+        mut ok,
+        mut refused,
+        mut other_err,
+        mut double,
+        mut refused_published,
+        mut ok_unpublished,
+        mut missing,
+    ) = (0, 0, 0, 0, 0, 0, 0);
     for p in 0..producers as u128 {
         for i in 0..per {
             let id = 1_000_000 * (p + 1) + i;
@@ -263,8 +463,21 @@ fn d1390_saturation_and_isolation() {
         if on() { "ON" } else { "OFF" },
         producers as u128 * per
     );
-    assert_eq!((double, refused_published, ok_unpublished, other_err, missing), (0, 0, 0, 0, 0), "perte de responsabilité, double publication ou incohérence");
-    assert!(indep.0, "un producteur indépendant doit progresser pendant la saturation du shard 0");
+    assert_eq!(
+        (
+            double,
+            refused_published,
+            ok_unpublished,
+            other_err,
+            missing
+        ),
+        (0, 0, 0, 0, 0),
+        "perte de responsabilité, double publication ou incohérence"
+    );
+    assert!(
+        indep.0,
+        "un producteur indépendant doit progresser pendant la saturation du shard 0"
+    );
     drop(conns);
     drop(other);
     server.shutdown();
@@ -292,7 +505,10 @@ fn d1463_real_lane_saturation_via_tcp() {
     let id_of = |p: usize, i: u128| 1_000_000 * (p as u128 + 1) + i;
     for (p, cn) in conns.iter_mut().enumerate() {
         for i in 0..per {
-            cn.send(100 + i as u64, &Request::PushJob(c::pr(id_of(p, i), ch, &k0)));
+            cn.send(
+                100 + i as u64,
+                &Request::PushJob(c::pr(id_of(p, i), ch, &k0)),
+            );
         }
     }
     // Refusals (Overloaded) are returned while the shard is suspended; admitted requests stay pending.
@@ -306,11 +522,22 @@ fn d1463_real_lane_saturation_via_tcp() {
     let (r, ..) = other.call(5, &Request::PushJob(c::pr(30_000, ch, &k1)));
     let indep = (matches!(r, Response::Push(_)), t.elapsed());
     let full1 = solid_engine_server::engine::spsc_stats::snapshot()[2];
-    let held_evs: Vec<h::Event> = h::events().into_iter().filter(|e| e.seq > t0 && e.kind == c::K_PUSH && e.id >= 1_000_000 && e.id < 9_000_000).collect();
+    let held_evs: Vec<h::Event> = h::events()
+        .into_iter()
+        .filter(|e| e.seq > t0 && e.kind == c::K_PUSH && e.id >= 1_000_000 && e.id < 9_000_000)
+        .collect();
     let count = |evs: &[h::Event], st: u8| evs.iter().filter(|e| e.stage == st).count();
-    let (pub_lane, consumed, applied, full_ev, pub_mbx) =
-        (count(&held_evs, c::STAGE_PUB_LANE), count(&held_evs, c::STAGE_CONSUME), count(&held_evs, c::STAGE_APPLY), count(&held_evs, h::STAGE_FULL), count(&held_evs, c::STAGE_PUB_MAILBOX));
-    let refused_pre: usize = got.values().filter(|r| matches!(r, Response::Error(e) if e.code == ErrorCode::Overloaded)).count();
+    let (pub_lane, consumed, applied, full_ev, pub_mbx) = (
+        count(&held_evs, c::STAGE_PUB_LANE),
+        count(&held_evs, c::STAGE_CONSUME),
+        count(&held_evs, c::STAGE_APPLY),
+        count(&held_evs, h::STAGE_FULL),
+        count(&held_evs, c::STAGE_PUB_MAILBOX),
+    );
+    let refused_pre: usize = got
+        .values()
+        .filter(|r| matches!(r, Response::Error(e) if e.code == ErrorCode::Overloaded))
+        .count();
     println!(
         "D1463 mode={} envoyées={} publications_lane={pub_lane} consommées={consumed} appliquées={applied} événements_Full={full_ev} publications_mailbox={pub_mbx} refus_Overloaded_reçus={refused_pre} Full_compteur={} occupation(pub-cons)={} indépendant(shard1)={indep:?}",
         if on() { "ON" } else { "OFF" },
@@ -320,22 +547,48 @@ fn d1463_real_lane_saturation_via_tcp() {
     );
     if on() {
         // Saturation demonstrated: no consumption, occupancy bounded by 2 lanes of 256, at least one refusal before publication.
-        assert_eq!((consumed, applied), (0, 0), "consommateur réellement suspendu");
-        assert!((256..=512).contains(&pub_lane), "occupation lane hors bornes nominales : {pub_lane}");
-        assert!(full_ev >= 1 && full_ev as u64 == full1 - full0, "Full manifesté et cohérent avec le compteur");
-        assert_eq!(pub_lane + full_ev, conns_n * per as usize, "chaque requête admise est soit publiée, soit refusée avant publication");
+        assert_eq!(
+            (consumed, applied),
+            (0, 0),
+            "consommateur réellement suspendu"
+        );
+        assert!(
+            (256..=512).contains(&pub_lane),
+            "occupation lane hors bornes nominales : {pub_lane}"
+        );
+        assert!(
+            full_ev >= 1 && full_ev as u64 == full1 - full0,
+            "Full manifesté et cohérent avec le compteur"
+        );
+        assert_eq!(
+            pub_lane + full_ev,
+            conns_n * per as usize,
+            "chaque requête admise est soit publiée, soit refusée avant publication"
+        );
         assert_eq!(refused_pre, full_ev, "chaque Full est rendu en Overloaded");
     }
-    assert!(indep.0, "un producteur indépendant (shard 1) progresse pendant la saturation du shard 0");
+    assert!(
+        indep.0,
+        "un producteur indépendant (shard 1) progresse pendant la saturation du shard 0"
+    );
     h::consumer_hold(0, false);
     for (p, cn) in conns.iter_mut().enumerate() {
-        let want = per as usize - got.keys().filter(|id| **id >= id_of(p, 0) && **id < id_of(p, 0) + per).count();
+        let want = per as usize
+            - got
+                .keys()
+                .filter(|id| **id >= id_of(p, 0) && **id < id_of(p, 0) + per)
+                .count();
         for _ in 0..want {
-            let (rid, r, _) = cn.recv(Duration::from_secs(20)).expect("réponse après reprise");
+            let (rid, r, _) = cn
+                .recv(Duration::from_secs(20))
+                .expect("réponse après reprise");
             got.insert(id_of(p, rid as u128 - 100), r);
         }
     }
-    let evs: Vec<h::Event> = h::events().into_iter().filter(|e| e.seq > t0 && e.kind == c::K_PUSH && e.id >= 1_000_000 && e.id < 9_000_000).collect();
+    let evs: Vec<h::Event> = h::events()
+        .into_iter()
+        .filter(|e| e.seq > t0 && e.kind == c::K_PUSH && e.id >= 1_000_000 && e.id < 9_000_000)
+        .collect();
     let n = |id: u128, st: u8| evs.iter().filter(|e| e.id == id && e.stage == st).count();
     let (mut ok, mut refused, mut bad) = (0, 0, 0);
     for p in 0..conns_n {
@@ -351,8 +604,10 @@ fn d1463_real_lane_saturation_via_tcp() {
                     refused += 1;
                     // Refusal before publication: no publication (lane or mailbox: no fallback), no application, no job.
                     bad += (published != 0 || n(id, c::STAGE_APPLY) != 0) as u32;
-                    let (g, ..) = other.call(7000 + refused as u64, &Request::GetJob { job_id: id });
-                    bad += !matches!(g, Response::Error(ref e) if e.code == ErrorCode::NotFound) as u32;
+                    let (g, ..) =
+                        other.call(7000 + refused as u64, &Request::GetJob { job_id: id });
+                    bad += !matches!(g, Response::Error(ref e) if e.code == ErrorCode::NotFound)
+                        as u32;
                 }
                 other_resp => {
                     println!("D1463 réponse inattendue id={id} {other_resp:?}");
@@ -364,13 +619,22 @@ fn d1463_real_lane_saturation_via_tcp() {
     // Resume: a new request is published to the lane again and applied.
     let t1 = h::tick();
     let (r, ..) = conns[0].call(9000, &Request::PushJob(c::pr(950_000, ch, &k0)));
-    assert!(matches!(r, Response::Push(_)), "reprise après libération : {r:?}");
+    assert!(
+        matches!(r, Response::Push(_)),
+        "reprise après libération : {r:?}"
+    );
     let after = ev(c::K_PUSH, 950_000, t1, c::STAGE_PUB_LANE).len();
     println!("D1463 après reprise: ok={ok} refusés={refused} anomalies={bad} publications_lane_reprise={after}");
-    assert_eq!(bad, 0, "perte, double publication, application d'un refusé ou repli interdit");
+    assert_eq!(
+        bad, 0,
+        "perte, double publication, application d'un refusé ou repli interdit"
+    );
     if on() {
         assert_eq!(after, 1, "la lane libérée est de nouveau utilisée");
-        assert_eq!(ok, pub_lane, "toutes les requêtes publiées sont appliquées et acquittées exactement une fois");
+        assert_eq!(
+            ok, pub_lane,
+            "toutes les requêtes publiées sont appliquées et acquittées exactement une fois"
+        );
     }
     drop(conns);
     drop(other);
@@ -411,10 +675,31 @@ fn shutdown_case(hold_consumer: bool) {
         wait_blocked(0);
     }
     std::thread::sleep(Duration::from_millis(200));
-    let published: Vec<u128> = (0..n).map(|i| 40_000 + i).filter(|id| h::events().iter().any(|e| e.kind == c::K_PUSH && e.id == *id && e.seq > t0 && (e.stage == c::STAGE_PUB_LANE || e.stage == c::STAGE_PUB_MAILBOX))).collect();
-    let applied: Vec<u128> = (0..n).map(|i| 40_000 + i).filter(|id| h::events().iter().any(|e| e.kind == c::K_PUSH && e.id == *id && e.seq > t0 && e.stage == c::STAGE_APPLY)).collect();
+    let published: Vec<u128> = (0..n)
+        .map(|i| 40_000 + i)
+        .filter(|id| {
+            h::events().iter().any(|e| {
+                e.kind == c::K_PUSH
+                    && e.id == *id
+                    && e.seq > t0
+                    && (e.stage == c::STAGE_PUB_LANE || e.stage == c::STAGE_PUB_MAILBOX)
+            })
+        })
+        .collect();
+    let applied: Vec<u128> = (0..n)
+        .map(|i| 40_000 + i)
+        .filter(|id| {
+            h::events().iter().any(|e| {
+                e.kind == c::K_PUSH && e.id == *id && e.seq > t0 && e.stage == c::STAGE_APPLY
+            })
+        })
+        .collect();
     if hold_consumer && on() {
-        assert_eq!((published.len(), applied.len()), (n as usize, 0), "publiées mais non appliquées avant l'extinction");
+        assert_eq!(
+            (published.len(), applied.len()),
+            (n as usize, 0),
+            "publiées mais non appliquées avant l'extinction"
+        );
     }
     let rel = std::thread::spawn(move || {
         std::thread::sleep(Duration::from_millis(300));
@@ -434,10 +719,20 @@ fn shutdown_case(hold_consumer: bool) {
 
     let server = c::start(1, Durability::Strict, Some(&d));
     let mut v = c::Conn::new(&server);
-    let (mut ok_present, mut ok_absent, mut err_notexec_present, mut err_other, mut lost_present, mut lost_absent) = (0, 0, 0, 0, 0, 0);
+    let (
+        mut ok_present,
+        mut ok_absent,
+        mut err_notexec_present,
+        mut err_other,
+        mut lost_present,
+        mut lost_absent,
+    ) = (0, 0, 0, 0, 0, 0);
     for i in 0..n {
         let id = 40_000 + i;
-        let present = matches!(v.call(1, &Request::GetJob { job_id: id }).0, Response::Job(_));
+        let present = matches!(
+            v.call(1, &Request::GetJob { job_id: id }).0,
+            Response::Job(_)
+        );
         match resp.get(&id) {
             Some(Response::Push(_)) => {
                 if present {
@@ -470,8 +765,14 @@ fn shutdown_case(hold_consumer: bool) {
         applied.len(),
         resp.len()
     );
-    assert_eq!(ok_absent, 0, "une réponse de succès Strict n'a pas survécu au redémarrage");
-    assert_eq!(err_notexec_present, 0, "un refus non exécuté a pourtant été exécuté");
+    assert_eq!(
+        ok_absent, 0,
+        "une réponse de succès Strict n'a pas survécu au redémarrage"
+    );
+    assert_eq!(
+        err_notexec_present, 0,
+        "un refus non exécuté a pourtant été exécuté"
+    );
     drop(v);
     server.shutdown();
     let _ = std::fs::remove_dir_all(&d);

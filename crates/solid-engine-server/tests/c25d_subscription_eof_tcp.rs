@@ -19,7 +19,16 @@ fn state_of(c: &mut Client<TcpStream>, id: u128) -> Option<JobState> {
 }
 
 fn push(c: &mut Client<TcpStream>, id: u128) {
-    c.call(&Request::PushJob(PushRequest { job_id: id, channel_id: 1, priority: 0, max_attempts: 0, delay_ms: 0, partition_key: vec![], payload: vec![1] })).unwrap();
+    c.call(&Request::PushJob(PushRequest {
+        job_id: id,
+        channel_id: 1,
+        priority: 0,
+        max_attempts: 0,
+        delay_ms: 0,
+        partition_key: vec![],
+        payload: vec![1],
+    }))
+    .unwrap();
 }
 
 #[test]
@@ -34,22 +43,50 @@ fn c25d_subscription_closed_before_push_never_reserves() {
     // Positive control: a live subscription does reserve a job pushed after its registration.
     {
         let mut live = TcpStream::connect(&addr).unwrap();
-        write_frame(&mut live, &Request::Subscribe { channel_id: 1, lease_ms: 60_000, credits: 64 }.to_frame(1)).unwrap();
+        write_frame(
+            &mut live,
+            &Request::Subscribe {
+                channel_id: 1,
+                lease_ms: 60_000,
+                credits: 64,
+            }
+            .to_frame(1),
+        )
+        .unwrap();
         live.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
         let f = read_frame(&mut live, 1 << 20).unwrap();
-        assert_eq!(Response::decode(f.msg_type, &f.body).unwrap(), Response::Subscribed);
+        assert_eq!(
+            Response::decode(f.msg_type, &f.body).unwrap(),
+            Response::Subscribed
+        );
         let mut c = Client::connect_tcp(&addr).unwrap();
         push(&mut c, 50);
         let f = read_frame(&mut live, 1 << 20).expect("Dispatch reçu par l'abonnement vivant");
-        assert!(matches!(Response::decode(f.msg_type, &f.body).unwrap(), Response::Dispatch(_)));
+        assert!(matches!(
+            Response::decode(f.msg_type, &f.body).unwrap(),
+            Response::Dispatch(_)
+        ));
         assert_eq!(state_of(&mut c, 50), Some(JobState::Claimed));
     }
     std::thread::sleep(Duration::from_millis(300));
     let mut sub = TcpStream::connect(&addr).unwrap();
-    write_frame(&mut sub, &Request::Subscribe { channel_id: 1, lease_ms: 60_000, credits: 64 }.to_frame(1)).unwrap();
+    write_frame(
+        &mut sub,
+        &Request::Subscribe {
+            channel_id: 1,
+            lease_ms: 60_000,
+            credits: 64,
+        }
+        .to_frame(1),
+    )
+    .unwrap();
     sub.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
     let f = read_frame(&mut sub, 1 << 20).unwrap();
-    assert_eq!(Response::decode(f.msg_type, &f.body).unwrap(), Response::Subscribed, "abonnement enregistré");
+    assert_eq!(
+        Response::decode(f.msg_type, &f.body).unwrap(),
+        Response::Subscribed,
+        "abonnement enregistré"
+    );
     // Lets the dispatcher enter its wait (or the reactor its turn) before closing.
     std::thread::sleep(Duration::from_millis(20));
     sub.shutdown(std::net::Shutdown::Write).unwrap();
@@ -70,7 +107,10 @@ fn c25d_subscription_closed_before_push_never_reserves() {
     let t = Instant::now();
     let mut ghost = 0;
     while t.elapsed() < Duration::from_millis(400) {
-        ghost = ids.iter().filter(|id| state_of(&mut c, **id) == Some(JobState::Claimed)).count();
+        ghost = ids
+            .iter()
+            .filter(|id| state_of(&mut c, **id) == Some(JobState::Claimed))
+            .count();
         if ghost > 0 {
             break;
         }

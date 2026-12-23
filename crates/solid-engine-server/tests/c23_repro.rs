@@ -20,12 +20,23 @@ fn cfg(retention_ms: u64) -> Config {
 }
 
 fn req(id: u128, ch: u16, pk: &[u8]) -> PushRequest {
-    PushRequest { job_id: id, channel_id: ch, priority: 0, max_attempts: 3, delay_ms: 0, partition_key: pk.to_vec(), payload: vec![ch as u8; 8] }
+    PushRequest {
+        job_id: id,
+        channel_id: ch,
+        priority: 0,
+        max_attempts: 3,
+        delay_ms: 0,
+        partition_key: pk.to_vec(),
+        payload: vec![ch as u8; 8],
+    }
 }
 
 /// Partition key k such that shard_for(ch, k) == target.
 fn key_on(ch: u16, target: usize) -> Vec<u8> {
-    (0u32..).map(|i| i.to_le_bytes().to_vec()).find(|k| shard_for(ch, k, SH) == target).unwrap()
+    (0u32..)
+        .map(|i| i.to_le_bytes().to_vec())
+        .find(|k| shard_for(ch, k, SH) == target)
+        .unwrap()
 }
 
 /// [API] C-1 on an active job: same id, different channel, same shard.
@@ -39,9 +50,21 @@ fn w_c1_cross_channel_active() {
     let b = e.push(req(77, 2, &k2));
     let v = e.get(77).unwrap();
     let claimed2 = e.try_claim(2, 1000).unwrap();
-    println!("C23 C1-actif a.dup={} b={:?} get.channel={} claim(ch2)={:?}", a.duplicate, b.as_ref().map(|o| o.duplicate).map_err(|x| (x.code, x.message.clone())), v.channel_id, claimed2.map(|c| c.job_id));
+    println!(
+        "C23 C1-actif a.dup={} b={:?} get.channel={} claim(ch2)={:?}",
+        a.duplicate,
+        b.as_ref()
+            .map(|o| o.duplicate)
+            .map_err(|x| (x.code, x.message.clone())),
+        v.channel_id,
+        claimed2.map(|c| c.job_id)
+    );
     // After local D2: explicit conflict, no mutation (the ch1 job is intact).
-    assert!(!a.duplicate && b.as_ref().is_err_and(|x| x.message == solid_engine_core::shard::ID_CONFLICT_MSG));
+    assert!(
+        !a.duplicate
+            && b.as_ref()
+                .is_err_and(|x| x.message == solid_engine_core::shard::ID_CONFLICT_MSG)
+    );
     assert_eq!(v.channel_id, 1);
     s.shutdown();
 }
@@ -55,9 +78,20 @@ fn w_c1_cross_channel_done() {
     let k2 = key_on(2, 0);
     e.push(req(78, 1, &k1)).unwrap();
     let c = e.try_claim(1, 1000).unwrap().unwrap();
-    e.ack(Reservation { job_id: c.job_id, reservation_id: c.reservation_id, fencing_token: c.fencing_token }).unwrap();
+    e.ack(Reservation {
+        job_id: c.job_id,
+        reservation_id: c.reservation_id,
+        fencing_token: c.fencing_token,
+    })
+    .unwrap();
     let b = e.push(req(78, 2, &k2));
-    println!("C23 C1-done b={:?} claim(ch2)={:?}", b.as_ref().map(|o| o.duplicate).map_err(|x| x.message.clone()), e.try_claim(2, 1000).unwrap().map(|c| c.job_id));
+    println!(
+        "C23 C1-done b={:?} claim(ch2)={:?}",
+        b.as_ref()
+            .map(|o| o.duplicate)
+            .map_err(|x| x.message.clone()),
+        e.try_claim(2, 1000).unwrap().map(|c| c.job_id)
+    );
     assert!(b.is_err_and(|x| x.message == solid_engine_core::shard::ID_CONFLICT_MSG));
     // Same channel after done: historical deduplication.
     assert!(e.push(req(78, 1, &k1)).unwrap().duplicate);
@@ -85,10 +119,22 @@ fn w_c3_homonyms_two_shards() {
     e.push(req(90, 1, &k0)).unwrap();
     let g = e.get(90).unwrap_err();
     let c = e.cancel(90).unwrap_err();
-    assert_eq!(IdentityError::of(&g), Some(IdentityError::Ambiguous), "{g:?}");
-    assert_eq!(IdentityError::of(&c), Some(IdentityError::Ambiguous), "{c:?}");
+    assert_eq!(
+        IdentityError::of(&g),
+        Some(IdentityError::Ambiguous),
+        "{g:?}"
+    );
+    assert_eq!(
+        IdentityError::of(&c),
+        Some(IdentityError::Ambiguous),
+        "{c:?}"
+    );
     assert_ne!(g.code, ErrorCode::NotFound);
-    assert_eq!(e.stats(Some(1)).unwrap().ready, 2, "aucune mutation malgré Cancel ambigu");
+    assert_eq!(
+        e.stats(Some(1)).unwrap().ready,
+        2,
+        "aucune mutation malgré Cancel ambigu"
+    );
     s.shutdown();
 }
 
@@ -106,7 +152,11 @@ fn w_c4_stale_token_after_recreation() {
     let b = sh.observe(91, 2001).unwrap();
     assert_ne!(a.birth, b.birth, "recréation = nouveau jeton");
     let e = sh.cancel_if(&a, 2002).unwrap_err();
-    assert_eq!(IdentityError::of(&e), Some(IdentityError::IdentityChanged), "{e:?}");
+    assert_eq!(
+        IdentityError::of(&e),
+        Some(IdentityError::IdentityChanged),
+        "{e:?}"
+    );
     assert_eq!(sh.get(91, 2002).unwrap().state, JobState::Ready, "B intact");
     sh.cancel_if(&b, 2003).unwrap();
 }
@@ -119,11 +169,16 @@ fn w_m1_token_stable_across_transitions() {
     sh.push(req(7, 1, b"k"), 1000).unwrap();
     let b0 = sh.observe(7, 1000).unwrap().birth;
     let c = sh.claim(1, 1000, 1001).unwrap().unwrap();
-    let r = Reservation { job_id: 7, reservation_id: c.reservation_id, fencing_token: c.fencing_token };
+    let r = Reservation {
+        job_id: 7,
+        reservation_id: c.reservation_id,
+        fencing_token: c.fencing_token,
+    };
     assert_eq!(sh.observe(7, 1002).unwrap().birth, b0);
     sh.extend_lease(r, 2000, 1003).unwrap();
     assert_eq!(sh.observe(7, 1004).unwrap().birth, b0);
-    sh.nack(r, NackKind::Retry { delay_ms: Some(0) }, 1005).unwrap();
+    sh.nack(r, NackKind::Retry { delay_ms: Some(0) }, 1005)
+        .unwrap();
     let o = sh.observe(7, 1006).unwrap();
     assert_eq!((o.birth, o.view.state), (b0, JobState::Ready));
     // Distinct tokens for two distinct creations.
@@ -147,7 +202,11 @@ fn w_m1_stale_incarnation() {
     }
     rep.set_incarnation(2);
     let e = rep.cancel_if(&old, 1001).unwrap_err();
-    assert_eq!(IdentityError::of(&e), Some(IdentityError::IdentityChanged), "{e:?}");
+    assert_eq!(
+        IdentityError::of(&e),
+        Some(IdentityError::IdentityChanged),
+        "{e:?}"
+    );
     assert_eq!(rep.get(9, 1001).unwrap().state, JobState::Ready);
     let fresh = rep.observe(9, 1001).unwrap();
     assert_eq!(fresh.incarnation, 2);
@@ -168,12 +227,34 @@ fn w_m1_counter_exhaustion_no_wrap() {
     assert!(sh.get(2, 1001).is_err(), "aucun effet");
     // The rest of the lifecycle keeps working.
     let c = sh.claim(1, 1000, 1002).unwrap().unwrap();
-    sh.ack(Reservation { job_id: 1, reservation_id: c.reservation_id, fencing_token: c.fencing_token }, 1003).unwrap();
+    sh.ack(
+        Reservation {
+            job_id: 1,
+            reservation_id: c.reservation_id,
+            fencing_token: c.fencing_token,
+        },
+        1003,
+    )
+    .unwrap();
     sh.force_next_birth(u64::MAX);
-    assert_eq!(sh.push(req(3, 1, b"k"), 1004).unwrap_err().message, "birth_counter_exhausted");
+    assert_eq!(
+        sh.push(req(3, 1, b"k"), 1004).unwrap_err().message,
+        "birth_counter_exhausted"
+    );
     // Replay: same refusal, no panic.
-    let rec = Record::Push { job_id: 4, channel_id: 1, priority: 0, max_attempts: 3, created_at: 1, scheduled_at: 1, payload: vec![] };
-    assert!(sh.apply(&rec).unwrap_err().contains("birth_counter_exhausted"));
+    let rec = Record::Push {
+        job_id: 4,
+        channel_id: 1,
+        priority: 0,
+        max_attempts: 3,
+        created_at: 1,
+        scheduled_at: 1,
+        payload: vec![],
+    };
+    assert!(sh
+        .apply(&rec)
+        .unwrap_err()
+        .contains("birth_counter_exhausted"));
 }
 
 /// [API] Empty full search: NotFound; a single result: success; Cancel mutates exactly that job.
@@ -202,7 +283,11 @@ fn w_toctou_homonym_after_observation() {
     e.push(req(60, 1, &key_on(1, 1))).unwrap(); // concurrent namesake on shard 1
     e.cancel_observed(shard, obs).unwrap();
     assert_eq!(e.stats(Some(1)).unwrap().cancelled, 1);
-    assert_eq!(e.stats(Some(1)).unwrap().ready, 1, "l'homonyme reste intact");
+    assert_eq!(
+        e.stats(Some(1)).unwrap().ready,
+        1,
+        "l'homonyme reste intact"
+    );
     s.shutdown();
 }
 
@@ -245,7 +330,11 @@ fn w_c4_concurrent_cancel_vs_recreate() {
             Ok(()) => wrong += 1,
         }
         let v = e.get(70).unwrap();
-        assert_eq!(v.state, JobState::Ready, "la recréation n'a pas été annulée (gen {gen})");
+        assert_eq!(
+            v.state,
+            JobState::Ready,
+            "la recréation n'a pas été annulée (gen {gen})"
+        );
         e.cancel(70).unwrap();
         std::thread::sleep(std::time::Duration::from_millis(12));
         let _ = e.get(70);
@@ -264,12 +353,17 @@ fn w_reservations_with_homonyms() {
     e.push(req(61, 1, &key_on(1, 1))).unwrap();
     let mut rs = Vec::new();
     while let Some(c) = e.try_claim(1, 5000).unwrap() {
-        rs.push(Reservation { job_id: c.job_id, reservation_id: c.reservation_id, fencing_token: c.fencing_token });
+        rs.push(Reservation {
+            job_id: c.job_id,
+            reservation_id: c.reservation_id,
+            fencing_token: c.fencing_token,
+        });
     }
     assert_eq!(rs.len(), 2);
     e.ack(rs[0]).unwrap();
     e.extend_lease(rs[1], 1000).unwrap();
-    e.nack(rs[1], NackKind::Retry { delay_ms: Some(0) }).unwrap();
+    e.nack(rs[1], NackKind::Retry { delay_ms: Some(0) })
+        .unwrap();
     let st = e.stats(Some(1)).unwrap();
     assert_eq!((st.completed, st.ready), (1, 1));
     assert!(e.ack(rs[0]).is_err(), "réservation consommée");
@@ -285,8 +379,19 @@ fn w_legit_reuse_other_channel_replays() {
     live.set_incarnation(1);
     live.push(req(5, 1, b"k"), 1000).unwrap();
     let cl = live.claim(1, 1000, 1001).unwrap().unwrap();
-    live.ack(Reservation { job_id: 5, reservation_id: cl.reservation_id, fencing_token: cl.fencing_token }, 1002).unwrap();
-    assert!(live.push(req(5, 2, b"k"), 1010).is_err(), "pendant la rétention : conflit");
+    live.ack(
+        Reservation {
+            job_id: 5,
+            reservation_id: cl.reservation_id,
+            fencing_token: cl.fencing_token,
+        },
+        1002,
+    )
+    .unwrap();
+    assert!(
+        live.push(req(5, 2, b"k"), 1010).is_err(),
+        "pendant la rétention : conflit"
+    );
     live.tick(1500);
     assert!(!live.push(req(5, 2, b"k"), 1501).unwrap().duplicate);
     let log = live.take_log();
@@ -301,12 +406,24 @@ fn w_legit_reuse_other_channel_replays() {
 #[test]
 fn w_c6_artificial_refused() {
     let mut rep = Shard::new(0, Arc::new(cfg(60_000)));
-    let p = |ch| Record::Push { job_id: 6, channel_id: ch, priority: 0, max_attempts: 3, created_at: 10, scheduled_at: 10, payload: vec![ch as u8] };
+    let p = |ch| Record::Push {
+        job_id: 6,
+        channel_id: ch,
+        priority: 0,
+        max_attempts: 3,
+        created_at: 10,
+        scheduled_at: 10,
+        payload: vec![ch as u8],
+    };
     rep.apply(&p(1)).unwrap();
     rep.apply(&p(1)).unwrap(); // identical repetition: ignored
     let e = rep.apply(&p(2)).unwrap_err();
     assert!(e.starts_with("replay_conflict"), "{e}");
-    assert_eq!(rep.get(6, 11).unwrap().channel_id, 1, "le job d'origine est intact");
+    assert_eq!(
+        rep.get(6, 11).unwrap().channel_id,
+        1,
+        "le job d'origine est intact"
+    );
     assert_eq!(rep.sizes()[0], 1);
 }
 
@@ -321,13 +438,26 @@ fn w_c6_artificial_wal_refuses_open() {
     let c = Arc::new(c);
     {
         let (_sh, mut wal) = recover_shard(&dir, 0, c.clone()).unwrap();
-        let p = |ch| Record::Push { job_id: 6, channel_id: ch, priority: 0, max_attempts: 3, created_at: 10, scheduled_at: 10, payload: vec![ch as u8] };
+        let p = |ch| Record::Push {
+            job_id: 6,
+            channel_id: ch,
+            priority: 0,
+            max_attempts: 3,
+            created_at: 10,
+            scheduled_at: 10,
+            payload: vec![ch as u8],
+        };
         wal.append(&[p(1), p(2)]).unwrap();
     }
     let snap = |d: &std::path::Path| {
-        let mut v: Vec<_> = std::fs::read_dir(d).unwrap().map(|e| e.unwrap().path()).collect();
+        let mut v: Vec<_> = std::fs::read_dir(d)
+            .unwrap()
+            .map(|e| e.unwrap().path())
+            .collect();
         v.sort();
-        v.into_iter().map(|p| (p.clone(), std::fs::read(p).unwrap())).collect::<Vec<_>>()
+        v.into_iter()
+            .map(|p| (p.clone(), std::fs::read(p).unwrap()))
+            .collect::<Vec<_>>()
     };
     let before = snap(&dir);
     match recover_shard(&dir, 0, c.clone()) {
@@ -351,7 +481,9 @@ fn w_snapshot_restore_births() {
     let data = sh.encode_snapshot();
     let mut r = Shard::from_snapshot(0, c, &data).unwrap();
     r.set_incarnation(2);
-    let mut births: Vec<u64> = (1..=5u128).map(|i| r.observe(i, 1001).unwrap().birth).collect();
+    let mut births: Vec<u64> = (1..=5u128)
+        .map(|i| r.observe(i, 1001).unwrap().birth)
+        .collect();
     births.sort();
     births.dedup();
     assert_eq!(births.len(), 5);
@@ -377,9 +509,17 @@ fn w_sweep_stalled_shard_terminates() {
     let dt = t.elapsed();
     gate.release();
     solid_engine_server::engine::SWEEP_TIMEOUT_MS.store(5000, SeqCst);
-    println!("C23 stall get={:?} cancel={:?} miss={:?} dt={:?}", g.as_ref().map_err(|x| x.code), c.as_ref().map_err(|x| x.code), miss.as_ref().map_err(|x| x.code), dt);
+    println!(
+        "C23 stall get={:?} cancel={:?} miss={:?} dt={:?}",
+        g.as_ref().map_err(|x| x.code),
+        c.as_ref().map_err(|x| x.code),
+        miss.as_ref().map_err(|x| x.code),
+        dt
+    );
     assert!(g.is_err() && c.is_err() && miss.is_err());
-    assert!(g.unwrap_err().code != ErrorCode::NotFound && miss.unwrap_err().code != ErrorCode::NotFound);
+    assert!(
+        g.unwrap_err().code != ErrorCode::NotFound && miss.unwrap_err().code != ErrorCode::NotFound
+    );
     assert!(dt < std::time::Duration::from_secs(3));
     assert_eq!(e.get(80).unwrap().state, JobState::Ready, "aucune mutation");
     s.shutdown();
@@ -398,11 +538,25 @@ fn w_c6_replay_legit_reuse() {
     let t0 = 1_000_000u64;
     live.push(req(5, 1, b"k"), t0).unwrap();
     let cl = live.claim(1, 1000, t0 + 1).unwrap().unwrap();
-    live.ack(Reservation { job_id: 5, reservation_id: cl.reservation_id, fencing_token: cl.fencing_token }, t0 + 2).unwrap();
+    live.ack(
+        Reservation {
+            job_id: 5,
+            reservation_id: cl.reservation_id,
+            fencing_token: cl.fencing_token,
+        },
+        t0 + 2,
+    )
+    .unwrap();
     live.tick(t0 + 500); // purge (30 ms retention)
-    assert!(!live.push(req(5, 1, b"k"), t0 + 501).unwrap().duplicate, "réutilisation légitime après rétention");
+    assert!(
+        !live.push(req(5, 1, b"k"), t0 + 501).unwrap().duplicate,
+        "réutilisation légitime après rétention"
+    );
     let log = live.take_log();
-    println!("C23 C6 wal={:?}", log.iter().map(|r| r.record_type()).collect::<Vec<_>>());
+    println!(
+        "C23 C6 wal={:?}",
+        log.iter().map(|r| r.record_type()).collect::<Vec<_>>()
+    );
     let mut rep = Shard::new(0, c.clone());
     for r in &log {
         rep.apply(r).expect("séquence historiquement valide");
@@ -412,9 +566,15 @@ fn w_c6_replay_legit_reuse() {
     rep.set_incarnation(2);
     rep.finish_recovery(t0 + 1000);
     let v = rep.get(5, t0 + 1000).unwrap();
-    println!("C23 C6 entrées(jobs+done)_avant_finish={before} état_get_t0+501={:?} état_final={:?}", v_pre.state, v.state);
+    println!(
+        "C23 C6 entrées(jobs+done)_avant_finish={before} état_get_t0+501={:?} état_final={:?}",
+        v_pre.state, v.state
+    );
     // Expected result of a consistent engine: a single Ready/Retry-able job (reuse), no inherited Completed state.
-    assert!(v.state != JobState::Completed, "témoin inverse : si Completed, l'identité active a été masquée par done");
+    assert!(
+        v.state != JobState::Completed,
+        "témoin inverse : si Completed, l'identité active a été masquée par done"
+    );
 }
 
 /// [API/read] C-5: difference between certain absence / observed / incomplete. A healthy shard contains the id: Ok despite an unavailable shard
@@ -443,7 +603,12 @@ fn w_c5_unavailable_shard() {
     let found = e.get(95);
     let absent = e.get(96);
     let cancel = e.cancel(95);
-    println!("C23 C5 present={:?} absent={:?} cancel={:?}", found.as_ref().map_err(|x| x.code), absent.as_ref().map_err(|x| x.code), cancel.as_ref().map_err(|x| x.code));
+    println!(
+        "C23 C5 present={:?} absent={:?} cancel={:?}",
+        found.as_ref().map_err(|x| x.code),
+        absent.as_ref().map_err(|x| x.code),
+        cancel.as_ref().map_err(|x| x.code)
+    );
     // Incomplete search: never a "certain" success, never NotFound, no mutation.
     assert!(found.is_err() && found.unwrap_err().code != ErrorCode::NotFound);
     assert!(absent.is_err() && absent.unwrap_err().code != ErrorCode::NotFound);
@@ -459,9 +624,23 @@ fn q_pushbatch_partial_conflicts() {
     let (k1, k2) = (key_on(1, 0), key_on(2, 0));
     e.push(req(120, 1, &k1)).unwrap();
     let (tx, rx) = std::sync::mpsc::channel();
-    e.push_many_async(vec![req(121, 1, &k1), req(120, 2, &k2), req(120, 1, &k1), req(122, 2, &k2)], move |r| tx.send(r).unwrap());
+    e.push_many_async(
+        vec![
+            req(121, 1, &k1),
+            req(120, 2, &k2),
+            req(120, 1, &k1),
+            req(122, 2, &k2),
+        ],
+        move |r| tx.send(r).unwrap(),
+    );
     let r = rx.recv().unwrap();
-    let show: Vec<String> = r.iter().map(|x| match x { Ok(o) => format!("ok dup={}", o.duplicate), Err(e) => format!("err {:?}", e.code) }).collect();
+    let show: Vec<String> = r
+        .iter()
+        .map(|x| match x {
+            Ok(o) => format!("ok dup={}", o.duplicate),
+            Err(e) => format!("err {:?}", e.code),
+        })
+        .collect();
     println!("C23 PB {show:?}");
     assert!(matches!(&r[0], Ok(o) if !o.duplicate));
     assert!(matches!(&r[1], Err(x) if x.message == solid_engine_core::shard::ID_CONFLICT_MSG));

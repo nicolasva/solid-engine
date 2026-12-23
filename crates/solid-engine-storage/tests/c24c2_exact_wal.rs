@@ -6,7 +6,9 @@ use solid_engine_core::record::Record;
 use solid_engine_core::shard::Shard;
 use solid_engine_core::*;
 use solid_engine_storage::channels::{ChannelRegistry, Resolved};
-use solid_engine_storage::{lock_data_dir, recover_shard_at, recover_shard_exact_at, ExactValidator, StorageError, Wal};
+use solid_engine_storage::{
+    lock_data_dir, recover_shard_at, recover_shard_exact_at, ExactValidator, StorageError, Wal,
+};
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -40,13 +42,28 @@ impl Drop for Dir {
 }
 
 fn req(id: u128, tag: u8) -> PushRequest {
-    PushRequest { job_id: id, channel_id: 0, priority: 0, max_attempts: 2, delay_ms: 0, partition_key: b"k".to_vec(), payload: vec![tag; 5] }
+    PushRequest {
+        job_id: id,
+        channel_id: 0,
+        priority: 0,
+        max_attempts: 2,
+        delay_ms: 0,
+        partition_key: b"k".to_vec(),
+        payload: vec![tag; 5],
+    }
 }
 fn leg(id: u128, ch: u16, tag: u8) -> PushRequest {
-    PushRequest { channel_id: ch, ..req(id, tag) }
+    PushRequest {
+        channel_id: ch,
+        ..req(id, tag)
+    }
 }
 fn tok(c: &ClaimedJob) -> Reservation {
-    Reservation { job_id: c.job_id, reservation_id: c.reservation_id, fencing_token: c.fencing_token }
+    Reservation {
+        job_id: c.job_id,
+        reservation_id: c.reservation_id,
+        fencing_token: c.fencing_token,
+    }
 }
 fn flush(s: &mut Shard, w: &mut Wal) {
     let recs = s.take_log();
@@ -58,14 +75,28 @@ fn flush(s: &mut Shard, w: &mut Wal) {
 fn set(ids: &'static [u32]) -> ExactValidator {
     Arc::new(move |c| ids.iter().any(|&i| ChannelRef::exact(i).unwrap() == c))
 }
-fn open(dir: &Path, v: ExactValidator, now: u64) -> std::result::Result<(Shard, Wal), StorageError> {
+fn open(
+    dir: &Path,
+    v: ExactValidator,
+    now: u64,
+) -> std::result::Result<(Shard, Wal), StorageError> {
     recover_shard_exact_at(dir, 0, cfg(), now, v).map(|(mut s, w)| {
         s.set_incarnation(1);
         (s, w)
     })
 }
 fn dir_bytes(dir: &Path) -> BTreeMap<String, Vec<u8>> {
-    std::fs::read_dir(dir).unwrap().map(|e| e.unwrap()).filter(|e| e.path().is_file()).map(|e| (e.file_name().to_string_lossy().into_owned(), std::fs::read(e.path()).unwrap())).collect()
+    std::fs::read_dir(dir)
+        .unwrap()
+        .map(|e| e.unwrap())
+        .filter(|e| e.path().is_file())
+        .map(|e| {
+            (
+                e.file_name().to_string_lossy().into_owned(),
+                std::fs::read(e.path()).unwrap(),
+            )
+        })
+        .collect()
 }
 fn fresh(dir: &Path, v: ExactValidator) -> (Shard, Wal) {
     let (mut s, w) = open(dir, v, T0).unwrap();
@@ -73,7 +104,9 @@ fn fresh(dir: &Path, v: ExactValidator) -> (Shard, Wal) {
     (s, w)
 }
 fn view(s: &mut Shard, id: u128, now: u64) -> Option<(ChannelRef, JobState, u64, usize)> {
-    s.get_ref(id, now).ok().map(|v| (v.channel, v.state, v.created_at, v.payload_length as usize))
+    s.get_ref(id, now)
+        .ok()
+        .map(|v| (v.channel, v.state, v.created_at, v.payload_length as usize))
 }
 
 #[test]
@@ -85,12 +118,16 @@ fn legacy_only_snapshot_stays_v2_and_needs_no_registry() {
     flush(&mut s, &mut w);
     assert!(!s.has_exact());
     let blob = s.encode_snapshot();
-    assert!(!Shard::snapshot_blob_is_v3(&blob), "sans donnée Exact : format v2 conservé");
+    assert!(
+        !Shard::snapshot_blob_is_v3(&blob),
+        "sans donnée Exact : format v2 conservé"
+    );
     w.snapshot(&blob).unwrap();
     s.push(leg(3, 3, 3), T0 + 1).unwrap();
     flush(&mut s, &mut w);
     drop(w);
-    let (mut r, _) = recover_shard_at(&d.0, 0, cfg(), T0 + 2).expect("legacy : aucun validateur requis");
+    let (mut r, _) =
+        recover_shard_at(&d.0, 0, cfg(), T0 + 2).expect("legacy : aucun validateur requis");
     r.set_incarnation(1);
     assert_eq!(r.get(3, T0 + 2).unwrap().channel_id, 3);
     assert_eq!(r.get(2, T0 + 2).unwrap().channel_id, 4);
@@ -134,14 +171,26 @@ fn coexistence_terminal_traces_reuse_and_old_segments_purged() {
     s.ack(tok(&c), T0 + 2).unwrap(); // terminal Exact trace retained in the snapshot
     flush(&mut s, &mut w);
     let blob = s.encode_snapshot();
-    assert!(Shard::snapshot_blob_is_v3(&blob), "trace terminale Exact : v3");
+    assert!(
+        Shard::snapshot_blob_is_v3(&blob),
+        "trace terminale Exact : v3"
+    );
     w.snapshot(&blob).unwrap(); // old covered segments deleted
     let wal_firsts = || -> Vec<String> {
-        let mut v: Vec<_> = dir_bytes(&d.0).into_keys().filter(|n| n.starts_with("wal-")).collect();
+        let mut v: Vec<_> = dir_bytes(&d.0)
+            .into_keys()
+            .filter(|n| n.starts_with("wal-"))
+            .collect();
         v.sort();
         v
     };
-    assert!(!wal_firsts().iter().any(|n| n.contains("00000000000000000001")), "segment initial supprimé : {:?}", wal_firsts());
+    assert!(
+        !wal_firsts()
+            .iter()
+            .any(|n| n.contains("00000000000000000001")),
+        "segment initial supprimé : {:?}",
+        wal_firsts()
+    );
     // purge of the trace, then reuse of the same job_id: other channel (Legacy), then Exact
     let after = T0 + 2 + RET + 5;
     s.push(leg(21, 6, 9), after).unwrap();
@@ -155,7 +204,10 @@ fn coexistence_terminal_traces_reuse_and_old_segments_purged() {
     let (mut s2, mut w2) = (r, open(&d.0, v, after + 1).unwrap().1);
     s2.set_logging(true);
     let _ = &mut w2;
-    assert!(!s2.has_exact(), "trace Exact purgée et réutilisée en Legacy");
+    assert!(
+        !s2.has_exact(),
+        "trace Exact purgée et réutilisée en Legacy"
+    );
     assert!(!Shard::snapshot_blob_is_v3(&s2.encode_snapshot()));
 }
 
@@ -164,15 +216,29 @@ fn unregistered_or_missing_registry_refuses_recovery_without_touching_data() {
     let d = Dir::new("refuse");
     let v = set(&[1]);
     let (mut s, mut w) = fresh(&d.0, v.clone());
-    s.push_ref(ChannelRef::exact(1).unwrap(), req(30, 1), T0).unwrap();
+    s.push_ref(ChannelRef::exact(1).unwrap(), req(30, 1), T0)
+        .unwrap();
     flush(&mut s, &mut w);
     drop(w);
     let before = dir_bytes(&d.0);
     // Registry absent (no validator), registry not containing the identity, and Legacy-only recovery
-    assert!(matches!(recover_shard_at(&d.0, 0, cfg(), T0 + 1), Err(StorageError::Corrupt(_))));
-    assert!(matches!(open(&d.0, set(&[]), T0 + 1), Err(StorageError::Corrupt(_))));
-    assert!(matches!(open(&d.0, set(&[2]), T0 + 1), Err(StorageError::Corrupt(_))));
-    assert_eq!(dir_bytes(&d.0), before, "refus sans modification ni réparation");
+    assert!(matches!(
+        recover_shard_at(&d.0, 0, cfg(), T0 + 1),
+        Err(StorageError::Corrupt(_))
+    ));
+    assert!(matches!(
+        open(&d.0, set(&[]), T0 + 1),
+        Err(StorageError::Corrupt(_))
+    ));
+    assert!(matches!(
+        open(&d.0, set(&[2]), T0 + 1),
+        Err(StorageError::Corrupt(_))
+    ));
+    assert_eq!(
+        dir_bytes(&d.0),
+        before,
+        "refus sans modification ni réparation"
+    );
     assert!(open(&d.0, v, T0 + 1).is_ok());
 }
 
@@ -181,13 +247,16 @@ fn snapshot_with_unregistered_exact_ref_is_refused() {
     let d = Dir::new("snapref");
     let v = set(&[1, 2]);
     let (mut s, mut w) = fresh(&d.0, v);
-    s.push_ref(ChannelRef::exact(2).unwrap(), req(40, 1), T0).unwrap();
+    s.push_ref(ChannelRef::exact(2).unwrap(), req(40, 1), T0)
+        .unwrap();
     flush(&mut s, &mut w);
     w.snapshot(&s.encode_snapshot()).unwrap();
     drop(w);
     let before = dir_bytes(&d.0);
     match open(&d.0, set(&[1]), T0 + 1) {
-        Err(StorageError::Corrupt(m)) => assert!(m.contains("snapshot") || m.contains("CHANNELS"), "{m}"),
+        Err(StorageError::Corrupt(m)) => {
+            assert!(m.contains("snapshot") || m.contains("CHANNELS"), "{m}")
+        }
         _ => panic!("doit être refusé"),
     }
     assert_eq!(dir_bytes(&d.0), before);
@@ -197,13 +266,22 @@ fn snapshot_with_unregistered_exact_ref_is_refused() {
 fn append_refuses_unregistered_exact_record_and_writes_nothing() {
     let d = Dir::new("append");
     let (mut s, mut w) = fresh(&d.0, set(&[1]));
-    let bad = Record::PushExact { job_id: 50, channel: ChannelRef::exact(9).unwrap(), priority: 0, max_attempts: 1, created_at: T0, scheduled_at: T0, payload: vec![1] };
+    let bad = Record::PushExact {
+        job_id: 50,
+        channel: ChannelRef::exact(9).unwrap(),
+        priority: 0,
+        max_attempts: 1,
+        created_at: T0,
+        scheduled_at: T0,
+        payload: vec![1],
+    };
     let before = dir_bytes(&d.0);
     assert!(w.append(&[bad]).is_err());
     assert_eq!(dir_bytes(&d.0), before, "aucun octet écrit");
     // a Legacy record and a valid Exact one pass
     s.push(leg(51, 1, 1), T0).unwrap();
-    s.push_ref(ChannelRef::exact(1).unwrap(), req(52, 1), T0).unwrap();
+    s.push_ref(ChannelRef::exact(1).unwrap(), req(52, 1), T0)
+        .unwrap();
     flush(&mut s, &mut w);
 }
 

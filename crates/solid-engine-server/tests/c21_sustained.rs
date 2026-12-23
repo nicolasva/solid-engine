@@ -14,17 +14,33 @@ use std::sync::{Arc, Barrier, Mutex};
 use std::time::{Duration, Instant};
 
 fn env_usize(k: &str, d: usize) -> usize {
-    std::env::var(k).ok().and_then(|v| v.parse().ok()).unwrap_or(d)
+    std::env::var(k)
+        .ok()
+        .and_then(|v| v.parse().ok())
+        .unwrap_or(d)
 }
 
 fn pr(i: usize) -> PushRequest {
-    PushRequest { job_id: 0, channel_id: 1, priority: 0, max_attempts: 3, delay_ms: 0, partition_key: vec![], payload: (i as u64).to_le_bytes().to_vec() }
+    PushRequest {
+        job_id: 0,
+        channel_id: 1,
+        priority: 0,
+        max_attempts: 3,
+        delay_ms: 0,
+        partition_key: vec![],
+        payload: (i as u64).to_le_bytes().to_vec(),
+    }
 }
 
 fn rss_kb() -> u64 {
     std::fs::read_to_string("/proc/self/status")
         .ok()
-        .and_then(|s| s.lines().find_map(|l| l.strip_prefix("VmRSS:").map(|r| r.trim().trim_end_matches("kB").trim().parse().unwrap_or(0))))
+        .and_then(|s| {
+            s.lines().find_map(|l| {
+                l.strip_prefix("VmRSS:")
+                    .map(|r| r.trim().trim_end_matches("kB").trim().parse().unwrap_or(0))
+            })
+        })
         .unwrap_or(0)
 }
 
@@ -33,7 +49,8 @@ fn cpu_ticks() -> u64 {
     let s = std::fs::read_to_string("/proc/self/stat").unwrap_or_default();
     let rest = s.rsplit(')').next().unwrap_or("");
     let f: Vec<&str> = rest.split_whitespace().collect();
-    f.get(11).and_then(|v| v.parse::<u64>().ok()).unwrap_or(0) + f.get(12).and_then(|v| v.parse::<u64>().ok()).unwrap_or(0)
+    f.get(11).and_then(|v| v.parse::<u64>().ok()).unwrap_or(0)
+        + f.get(12).and_then(|v| v.parse::<u64>().ok()).unwrap_or(0)
 }
 
 fn dir_bytes(p: &Path) -> u64 {
@@ -42,7 +59,11 @@ fn dir_bytes(p: &Path) -> u64 {
         for e in rd.flatten() {
             let m = e.metadata();
             if let Ok(m) = m {
-                t += if m.is_dir() { dir_bytes(&e.path()) } else { m.len() };
+                t += if m.is_dir() {
+                    dir_bytes(&e.path())
+                } else {
+                    m.len()
+                };
             }
         }
     }
@@ -59,7 +80,12 @@ fn pct(v: &mut [u64], p: f64) -> u64 {
 }
 
 /// One slice: each client pushes batches of 100 until the deadline or the cap. Returns (jobs, requests, latencies, duration).
-fn push_slice(addr: std::net::SocketAddr, clients: usize, ms: u64, cap: usize) -> (usize, usize, Vec<u64>, f64) {
+fn push_slice(
+    addr: std::net::SocketAddr,
+    clients: usize,
+    ms: u64,
+    cap: usize,
+) -> (usize, usize, Vec<u64>, f64) {
     let total = Arc::new(AtomicU64::new(0));
     let barrier = Arc::new(Barrier::new(clients + 1));
     let hs: Vec<_> = (0..clients)
@@ -71,13 +97,20 @@ fn push_slice(addr: std::net::SocketAddr, clients: usize, ms: u64, cap: usize) -
                 b.wait();
                 let t0 = Instant::now();
                 let mut n = 0;
-                while t0.elapsed() < Duration::from_millis(ms) && (total.load(Ordering::Relaxed) as usize) < cap {
+                while t0.elapsed() < Duration::from_millis(ms)
+                    && (total.load(Ordering::Relaxed) as usize) < cap
+                {
                     let batch: Vec<_> = (0..100).map(|i| pr(n + i)).collect();
                     let t = Instant::now();
                     match c.call(&Request::PushBatch(batch)).unwrap() {
                         Response::PushBatch(rs) => {
-                            if let Some(bad) = rs.iter().find(|r| !r.as_ref().is_ok_and(|o| !o.duplicate)) {
-                                panic!("push refusé ou dupliqué après {} jobs : {bad:?}", total.load(Ordering::Relaxed));
+                            if let Some(bad) =
+                                rs.iter().find(|r| !r.as_ref().is_ok_and(|o| !o.duplicate))
+                            {
+                                panic!(
+                                    "push refusé ou dupliqué après {} jobs : {bad:?}",
+                                    total.load(Ordering::Relaxed)
+                                );
                             }
                         }
                         r => panic!("{r:?}"),
@@ -113,10 +146,25 @@ fn drain(addr: std::net::SocketAddr, clients: usize) -> (usize, f64) {
                 let mut c = Client::connect_tcp(addr).unwrap();
                 let mut n = 0;
                 loop {
-                    match c.call(&Request::ClaimBatch { channel_id: 1, lease_ms: 600_000, max: 100, wait_ms: 0 }).unwrap() {
+                    match c
+                        .call(&Request::ClaimBatch {
+                            channel_id: 1,
+                            lease_ms: 600_000,
+                            max: 100,
+                            wait_ms: 0,
+                        })
+                        .unwrap()
+                    {
                         Response::ClaimBatch(js) if js.is_empty() => break,
                         Response::ClaimBatch(js) => {
-                            let rs: Vec<_> = js.iter().map(|j| Reservation { job_id: j.job_id, reservation_id: j.reservation_id, fencing_token: j.fencing_token }).collect();
+                            let rs: Vec<_> = js
+                                .iter()
+                                .map(|j| Reservation {
+                                    job_id: j.job_id,
+                                    reservation_id: j.reservation_id,
+                                    fencing_token: j.fencing_token,
+                                })
+                                .collect();
                             match c.call(&Request::AckBatch(rs)).unwrap() {
                                 Response::AckBatch(r) => assert!(r.iter().all(|x| x.is_none())),
                                 r => panic!("{r:?}"),
@@ -141,7 +189,10 @@ fn drain(addr: std::net::SocketAddr, clients: usize) -> (usize, f64) {
 fn c21_sustained() {
     let (warm, meas) = (env_usize("SB_WARM_S", 5), env_usize("SB_MEAS_S", 15));
     let (shards, clients) = (env_usize("SB_SHARDS", 4), env_usize("SB_CLIENTS", 8));
-    let (sl_ms, sl_jobs) = (env_usize("SB_SL_MS", 500) as u64, env_usize("SB_SL_JOBS", 400_000));
+    let (sl_ms, sl_jobs) = (
+        env_usize("SB_SL_MS", 500) as u64,
+        env_usize("SB_SL_JOBS", 400_000),
+    );
     let d = std::env::temp_dir().join(format!("sb-{}-{}", std::process::id(), now_ms()));
     std::fs::create_dir_all(&d).unwrap();
     let mut c = Config::default();
@@ -155,7 +206,8 @@ fn c21_sustained() {
     let data = d.join("data");
     println!("SB env shards={shards} clients={clients} warm_s={warm} meas_push_s={meas} slice_ms={sl_ms} slice_cap_jobs={sl_jobs} os={}", std::env::consts::OS);
 
-    let (mut push_s, mut push_jobs, mut push_reqs, mut drain_s, mut drained) = (0f64, 0usize, 0usize, 0f64, 0usize);
+    let (mut push_s, mut push_jobs, mut push_reqs, mut drain_s, mut drained) =
+        (0f64, 0usize, 0usize, 0f64, 0usize);
     let mut lat_all: Vec<u64> = vec![];
     let (mut rss_peak, mut wal_peak) = (0u64, 0u64);
     let (mut cpu0, mut wall0) = (0u64, None::<Instant>);
@@ -172,7 +224,10 @@ fn c21_sustained() {
             cpu0 = cpu_ticks();
             cpu_mark = cpu0;
             wall0 = Some(Instant::now());
-            println!("SB warmup_end elapsed_s={:.2}", start.elapsed().as_secs_f64());
+            println!(
+                "SB warmup_end elapsed_s={:.2}",
+                start.elapsed().as_secs_f64()
+            );
             continue;
         }
         if warm_done && push_s >= meas as f64 {
@@ -209,7 +264,9 @@ fn c21_sustained() {
     let t = Instant::now();
     let mut last = dir_bytes(&data);
     let mut stable_since = Instant::now();
-    while stable_since.elapsed() < Duration::from_millis(500) && t.elapsed() < Duration::from_secs(60) {
+    while stable_since.elapsed() < Duration::from_millis(500)
+        && t.elapsed() < Duration::from_secs(60)
+    {
         std::thread::sleep(Duration::from_millis(50));
         let n = dir_bytes(&data);
         if n != last {
@@ -218,12 +275,28 @@ fn c21_sustained() {
         }
     }
     let settle = t.elapsed().as_secs_f64() - 0.5;
-    let stats = Client::connect_tcp(addr).unwrap().call(&Request::GetQueueStats { channel_id: Some(1) }).unwrap();
+    let stats = Client::connect_tcp(addr)
+        .unwrap()
+        .call(&Request::GetQueueStats {
+            channel_id: Some(1),
+        })
+        .unwrap();
     println!("SB admission jobs={push_jobs} push_requests={push_reqs} push_time_s={push_s:.3} admission_jobs_per_s={:.0} slices={slices}", push_jobs as f64 / push_s);
-    println!("SB latency_us p50={} p95={} p99={}", pct(&mut lat_all, 0.5), pct(&mut lat_all, 0.95), pct(&mut lat_all, 0.99));
+    println!(
+        "SB latency_us p50={} p95={} p99={}",
+        pct(&mut lat_all, 0.5),
+        pct(&mut lat_all, 0.95),
+        pct(&mut lat_all, 0.99)
+    );
     println!("SB cpu_total_s={:.2} measure_wall_s={measure_wall:.2} cpu_cores_avg={:.2} (inclut drainage, tranches et clients du banc)", cpu_total as f64 / 100.0, cpu_total as f64 / 100.0 / measure_wall);
-    println!("SB rss_peak_kb={rss_peak} data_dir_peak_bytes={wal_peak} rss_end_kb={}", rss_kb());
-    println!("SB drain jobs={drained} drain_time_s={drain_s:.3} drain_jobs_per_s_claim_ack={:.0}", drained as f64 / drain_s);
+    println!(
+        "SB rss_peak_kb={rss_peak} data_dir_peak_bytes={wal_peak} rss_end_kb={}",
+        rss_kb()
+    );
+    println!(
+        "SB drain jobs={drained} drain_time_s={drain_s:.3} drain_jobs_per_s_claim_ack={:.0}",
+        drained as f64 / drain_s
+    );
     println!("SB sustained_cycle_jobs_per_s_push_plus_drain={:.0} (jobs admis, claimés et acquittés / (temps push + temps drainage))", drained as f64 / (push_s + drain_s));
     println!("SB wal_settle_after_measure_s={settle:.2} data_dir_final_bytes={last}");
     println!("SB engine_stats_end={stats:?}");

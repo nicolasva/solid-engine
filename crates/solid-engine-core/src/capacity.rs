@@ -70,7 +70,11 @@ pub fn select_donor(views: &[DonorView], need: u64) -> Option<u16> {
     views
         .iter()
         .filter(|v| v.ready && v.new_record && v.reclaimable >= need)
-        .max_by(|a, b| a.reclaimable.cmp(&b.reclaimable).then(b.shard.cmp(&a.shard)))
+        .max_by(|a, b| {
+            a.reclaimable
+                .cmp(&b.reclaimable)
+                .then(b.shard.cmp(&a.shard))
+        })
         .map(|v| v.shard)
 }
 
@@ -116,7 +120,11 @@ impl SyncGuard {
     fn release(&self, backoff: bool) {
         let mut gates = self.ctl.gates.lock().unwrap();
         if let Some(g) = gates.get_mut(&self.shard) {
-            if g.state == (SyncState::Requested { request_id: self.request_id }) {
+            if g.state
+                == (SyncState::Requested {
+                    request_id: self.request_id,
+                })
+            {
                 g.state = SyncState::Idle;
                 if backoff {
                     g.next_allowed_us = mono_us() + SYNC_BACKOFF_US;
@@ -182,7 +190,10 @@ fn begin_hook(step: u8) {
 /// (panic rather than a token designating another cycle).
 pub fn token_value(donor: u16, epoch: u64) -> u64 {
     assert!(donor < u16::MAX, "donneur hors bornes du jeton");
-    assert!(epoch != 0 && epoch <= TOKEN_EPOCH_MASK, "epoch hors bornes du jeton");
+    assert!(
+        epoch != 0 && epoch <= TOKEN_EPOCH_MASK,
+        "epoch hors bornes du jeton"
+    );
     ((donor as u64 + 1) << 48) | epoch
 }
 
@@ -274,8 +285,11 @@ impl ShardPressure {
 
     /// Shard thread: `Waiting -> InFlight` for S3.
     pub fn begin_s3(&self, ctl: &CapacityController) -> Option<u64> {
-        self.state.compare_exchange(P_WAITING, P_INFLIGHT, SeqCst, SeqCst).ok()?;
-        self.released_at_begin.store(ctl.p_released.load(SeqCst), SeqCst);
+        self.state
+            .compare_exchange(P_WAITING, P_INFLIGHT, SeqCst, SeqCst)
+            .ok()?;
+        self.released_at_begin
+            .store(ctl.p_released.load(SeqCst), SeqCst);
         ctl.p_s3_started.fetch_add(1, SeqCst);
         Some(self.cycle.fetch_add(1, SeqCst) + 1)
     }
@@ -293,19 +307,29 @@ impl ShardPressure {
     /// fresh record has appeared since.
     fn request_plan(&self, ctl: &CapacityController) {
         use std::sync::atomic::Ordering::Relaxed;
-        if self.has_block.load(SeqCst) && self.last_seq.load(Relaxed) <= self.block_seq.load(SeqCst) {
+        if self.has_block.load(SeqCst) && self.last_seq.load(Relaxed) <= self.block_seq.load(SeqCst)
+        {
             ctl.p_plan_block_skips.fetch_add(1, SeqCst);
             return;
         }
-        if self.state.load(SeqCst) == P_COOLDOWN && mono_us() >= self.cooldown_until_us.load(SeqCst) {
-            let _ = self.state.compare_exchange(P_COOLDOWN, P_IDLE, SeqCst, SeqCst);
+        if self.state.load(SeqCst) == P_COOLDOWN && mono_us() >= self.cooldown_until_us.load(SeqCst)
+        {
+            let _ = self
+                .state
+                .compare_exchange(P_COOLDOWN, P_IDLE, SeqCst, SeqCst);
         }
         match self.state.load(SeqCst) {
             P_IDLE => {
-                let _ = self.wanted_epoch.compare_exchange(ARB_DECIDED, 0, SeqCst, SeqCst);
+                let _ = self
+                    .wanted_epoch
+                    .compare_exchange(ARB_DECIDED, 0, SeqCst, SeqCst);
                 self.plan.store(PLAN_S2, SeqCst);
                 self.wanted_since_us.store(mono_us(), SeqCst);
-                if self.state.compare_exchange(P_IDLE, P_WANTED, SeqCst, SeqCst).is_ok() {
+                if self
+                    .state
+                    .compare_exchange(P_IDLE, P_WANTED, SeqCst, SeqCst)
+                    .is_ok()
+                {
                     self.has_block.store(false, SeqCst);
                     ctl.p_requests.fetch_add(1, SeqCst);
                     ctl.p_plans_started.fetch_add(1, SeqCst);
@@ -346,15 +370,22 @@ impl ShardPressure {
             return None;
         }
         if e != 0 {
-            self.wanted_epoch.compare_exchange(e, ARB_DECIDED, SeqCst, SeqCst).ok()?;
+            self.wanted_epoch
+                .compare_exchange(e, ARB_DECIDED, SeqCst, SeqCst)
+                .ok()?;
         }
-        if self.state.compare_exchange(P_WANTED, P_INFLIGHT, SeqCst, SeqCst).is_err() {
+        if self
+            .state
+            .compare_exchange(P_WANTED, P_INFLIGHT, SeqCst, SeqCst)
+            .is_err()
+        {
             // Arbitration won but the cycle is no longer `Wanted`: responsibility for this epoch's token falls to this path.
             self.release_token_of(ctl, e);
             return None;
         }
         self.inflight_since_us.store(mono_us(), SeqCst);
-        self.released_at_begin.store(ctl.p_released.load(SeqCst), SeqCst);
+        self.released_at_begin
+            .store(ctl.p_released.load(SeqCst), SeqCst);
         Some(self.cycle.fetch_add(1, SeqCst) + 1)
     }
 
@@ -365,7 +396,8 @@ impl ShardPressure {
 
     /// Diagnostics: age (µs) of the `InFlight` snapshot, if there is one.
     fn inflight_age_us(&self) -> Option<u64> {
-        (self.state.load(SeqCst) == P_INFLIGHT).then(|| mono_us().saturating_sub(self.inflight_since_us.load(SeqCst)))
+        (self.state.load(SeqCst) == P_INFLIGHT)
+            .then(|| mono_us().saturating_sub(self.inflight_since_us.load(SeqCst)))
     }
 
     /// End of cycle `id` (idempotent: a stale or already finished identifier has no effect). `ok` false = snapshot
@@ -383,10 +415,18 @@ impl ShardPressure {
     }
 
     fn finish_cycle(&self, ctl: &CapacityController, id: u64, ok: bool) -> bool {
-        if self.cycle.load(SeqCst) != id || self.state.compare_exchange(P_INFLIGHT, P_COOLDOWN, SeqCst, SeqCst).is_err() {
+        if self.cycle.load(SeqCst) != id
+            || self
+                .state
+                .compare_exchange(P_INFLIGHT, P_COOLDOWN, SeqCst, SeqCst)
+                .is_err()
+        {
             return false;
         }
-        let released = ctl.p_released.load(SeqCst).saturating_sub(self.released_at_begin.load(SeqCst));
+        let released = ctl
+            .p_released
+            .load(SeqCst)
+            .saturating_sub(self.released_at_begin.load(SeqCst));
         if ok {
             ctl.p_completed.fetch_add(1, SeqCst);
         } else {
@@ -418,7 +458,10 @@ impl ShardPressure {
             _ => {
                 // S3 without recovery, or a step failed: structural block for this deficit.
                 self.plan.store(PLAN_NONE, SeqCst);
-                self.block_seq.store(self.last_seq.load(std::sync::atomic::Ordering::Relaxed), SeqCst);
+                self.block_seq.store(
+                    self.last_seq.load(std::sync::atomic::Ordering::Relaxed),
+                    SeqCst,
+                );
                 self.has_block.store(true, SeqCst);
                 ctl.p_plans_blocked.fetch_add(1, SeqCst);
             }
@@ -466,8 +509,11 @@ impl ShardPressure {
         if self.terminal.load(SeqCst) {
             return false;
         }
-        if self.state.load(SeqCst) == P_COOLDOWN && mono_us() >= self.cooldown_until_us.load(SeqCst) {
-            let _ = self.state.compare_exchange(P_COOLDOWN, P_IDLE, SeqCst, SeqCst);
+        if self.state.load(SeqCst) == P_COOLDOWN && mono_us() >= self.cooldown_until_us.load(SeqCst)
+        {
+            let _ = self
+                .state
+                .compare_exchange(P_COOLDOWN, P_IDLE, SeqCst, SeqCst);
         }
         if self.state.load(SeqCst) != P_IDLE {
             return false;
@@ -481,7 +527,11 @@ impl ShardPressure {
         self.token_epoch.store(epoch, SeqCst);
         // Published before `Wanted`: `begin` can only see `Wanted` with the cycle's epoch.
         self.wanted_epoch.store(epoch, SeqCst);
-        if self.state.compare_exchange(P_IDLE, P_WANTED, SeqCst, SeqCst).is_ok() {
+        if self
+            .state
+            .compare_exchange(P_IDLE, P_WANTED, SeqCst, SeqCst)
+            .is_ok()
+        {
             return true;
         }
         self.wanted_epoch.store(0, SeqCst);
@@ -493,17 +543,30 @@ impl ShardPressure {
     /// survives the token's release). Arbitrated against `begin` by the CAS on `wanted_epoch`: only one wins, and an
     /// old epoch has no effect. Returns true if this call abandoned the cycle.
     pub fn abort_cycle(&self, ctl: &CapacityController, epoch: u64) -> bool {
-        if epoch == 0 || epoch > TOKEN_EPOCH_MASK || self.wanted_epoch.compare_exchange(epoch, ARB_DECIDED, SeqCst, SeqCst).is_err() {
+        if epoch == 0
+            || epoch > TOKEN_EPOCH_MASK
+            || self
+                .wanted_epoch
+                .compare_exchange(epoch, ARB_DECIDED, SeqCst, SeqCst)
+                .is_err()
+        {
             return false;
         }
-        let _ = self.state.compare_exchange(P_WANTED, P_IDLE, SeqCst, SeqCst);
+        let _ = self
+            .state
+            .compare_exchange(P_WANTED, P_IDLE, SeqCst, SeqCst);
         self.release_token_of(ctl, epoch);
         true
     }
 
     /// Returns the token of cycle `epoch` if it is still held by this shard (exact CAS on the epoch: at most once).
     fn release_token_of(&self, ctl: &CapacityController, epoch: u64) {
-        if epoch != 0 && self.token_epoch.compare_exchange(epoch, 0, SeqCst, SeqCst).is_ok() {
+        if epoch != 0
+            && self
+                .token_epoch
+                .compare_exchange(epoch, 0, SeqCst, SeqCst)
+                .is_ok()
+        {
             ctl.release_token(token_value(self.id, epoch));
         }
     }
@@ -520,7 +583,9 @@ impl ShardPressure {
     }
 
     fn abort_terminal(&self, ctl: &CapacityController) {
-        if self.state.load(SeqCst) == P_WANTED && self.abort_cycle(ctl, self.wanted_epoch.load(SeqCst)) {
+        if self.state.load(SeqCst) == P_WANTED
+            && self.abort_cycle(ctl, self.wanted_epoch.load(SeqCst))
+        {
             ctl.p_donor_terminal.fetch_add(1, SeqCst);
         }
     }
@@ -571,14 +636,23 @@ impl ShardPressure {
     }
 
     fn request(&self, ctl: &CapacityController) {
-        if self.state.load(SeqCst) == P_COOLDOWN && mono_us() >= self.cooldown_until_us.load(SeqCst) {
-            let _ = self.state.compare_exchange(P_COOLDOWN, P_IDLE, SeqCst, SeqCst);
+        if self.state.load(SeqCst) == P_COOLDOWN && mono_us() >= self.cooldown_until_us.load(SeqCst)
+        {
+            let _ = self
+                .state
+                .compare_exchange(P_COOLDOWN, P_IDLE, SeqCst, SeqCst);
         }
         match self.state.load(SeqCst) {
             P_IDLE => {
-                let _ = self.wanted_epoch.compare_exchange(ARB_DECIDED, 0, SeqCst, SeqCst);
+                let _ = self
+                    .wanted_epoch
+                    .compare_exchange(ARB_DECIDED, 0, SeqCst, SeqCst);
                 self.wanted_since_us.store(mono_us(), SeqCst);
-                if self.state.compare_exchange(P_IDLE, P_WANTED, SeqCst, SeqCst).is_ok() {
+                if self
+                    .state
+                    .compare_exchange(P_IDLE, P_WANTED, SeqCst, SeqCst)
+                    .is_ok()
+                {
                     ctl.p_requests.fetch_add(1, SeqCst);
                 } else {
                     ctl.p_coalesced.fetch_add(1, SeqCst);
@@ -818,7 +892,9 @@ impl CapacityController {
             illegal_transitions: AtomicU64::new(0),
             gens: Mutex::new(HashMap::new()),
             oldest_pending_us: Mutex::new(HashMap::new()),
-            explicit: std::sync::atomic::AtomicBool::new(std::env::var("SOLID_ENGINE_WAL_CAPACITY_EXPLICIT_SYNC").is_ok_and(|v| v == "1")),
+            explicit: std::sync::atomic::AtomicBool::new(
+                std::env::var("SOLID_ENGINE_WAL_CAPACITY_EXPLICIT_SYNC").is_ok_and(|v| v == "1"),
+            ),
             gates: Mutex::new(HashMap::new()),
             senders: Mutex::new(HashMap::new()),
             sync_requests: AtomicU64::new(0),
@@ -834,7 +910,10 @@ impl CapacityController {
             refused_after_sync: AtomicU64::new(0),
             barrier_epoch: AtomicU64::new(0),
             last_refusal_epoch: AtomicU64::new(0),
-            pressure: std::sync::atomic::AtomicBool::new(std::env::var("SOLID_ENGINE_WAL_CAPACITY_PRESSURE_SNAPSHOT").is_ok_and(|v| v == "1")),
+            pressure: std::sync::atomic::AtomicBool::new(
+                std::env::var("SOLID_ENGINE_WAL_CAPACITY_PRESSURE_SNAPSHOT")
+                    .is_ok_and(|v| v == "1"),
+            ),
             pressure_shards: Mutex::new(HashMap::new()),
             pressure_multi: AtomicBool::new(false),
             #[cfg(feature = "test-hooks")]
@@ -890,11 +969,19 @@ impl CapacityController {
             self.release_rejected.fetch_add(1, SeqCst);
             return Err(ReleaseRejected::StaleGeneration);
         }
-        if self.credited_live.try_update(SeqCst, SeqCst, |c| c.checked_sub(t.bytes)).is_err() {
+        if self
+            .credited_live
+            .try_update(SeqCst, SeqCst, |c| c.checked_sub(t.bytes))
+            .is_err()
+        {
             self.double_release_rejected.fetch_add(1, SeqCst);
             return Err(ReleaseRejected::ExceedsCredited);
         }
-        if self.used.try_update(SeqCst, SeqCst, |u| u.checked_sub(t.bytes)).is_err() {
+        if self
+            .used
+            .try_update(SeqCst, SeqCst, |u| u.checked_sub(t.bytes))
+            .is_err()
+        {
             self.credited_live.fetch_add(t.bytes, SeqCst);
             self.release_rejected.fetch_add(1, SeqCst);
             return Err(ReleaseRejected::ExceedsUsed);
@@ -916,10 +1003,12 @@ impl CapacityController {
         let mut cur = self.used.load(SeqCst);
         loop {
             match cur.checked_add(cost) {
-                Some(n) if n <= self.limit => match self.used.compare_exchange_weak(cur, n, SeqCst, SeqCst) {
-                    Ok(_) => return true,
-                    Err(v) => cur = v,
-                },
+                Some(n) if n <= self.limit => {
+                    match self.used.compare_exchange_weak(cur, n, SeqCst, SeqCst) {
+                        Ok(_) => return true,
+                        Err(v) => cur = v,
+                    }
+                }
                 _ => {
                     self.refused.fetch_add(1, SeqCst);
                     return false;
@@ -966,7 +1055,9 @@ impl CapacityController {
         if self.pressure_multi.load(SeqCst) {
             return self.consider_pressure_multi(shard, pending, deficit, cost);
         }
-        let Some(p) = self.pressure_shards.lock().unwrap().get(&shard).cloned() else { return };
+        let Some(p) = self.pressure_shards.lock().unwrap().get(&shard).cloned() else {
+            return;
+        };
         use std::sync::atomic::Ordering::Relaxed;
         if p.waiting() {
             p.waiting_refused.store(true, SeqCst);
@@ -1010,7 +1101,9 @@ impl CapacityController {
             return;
         };
         let p = &shards.iter().find(|(s, _)| *s == donor).unwrap().1;
-        let Some(epoch) = self.start_cycle(donor, p, need, cost) else { return };
+        let Some(epoch) = self.start_cycle(donor, p, need, cost) else {
+            return;
+        };
         if donor == refused {
             return; // the current thread is the donor's: its `flush` follows this Push
         }
@@ -1028,7 +1121,11 @@ impl CapacityController {
             return None;
         }
         let tok = token_value(donor, epoch);
-        if self.global_token.compare_exchange(0, tok, SeqCst, SeqCst).is_err() {
+        if self
+            .global_token
+            .compare_exchange(0, tok, SeqCst, SeqCst)
+            .is_err()
+        {
             self.p_coalesced.fetch_add(1, SeqCst);
             return None;
         }
@@ -1053,7 +1150,10 @@ impl CapacityController {
     /// donor) is rejected and counted, without touching a more recent token.
     #[doc(hidden)]
     pub fn release_token(&self, tok: u64) -> bool {
-        let ok = self.global_token.compare_exchange(tok, 0, SeqCst, SeqCst).is_ok();
+        let ok = self
+            .global_token
+            .compare_exchange(tok, 0, SeqCst, SeqCst)
+            .is_ok();
         if ok {
             self.p_token_released.fetch_add(1, SeqCst);
         } else {
@@ -1072,7 +1172,9 @@ impl CapacityController {
     /// (the snapshot may still write or delete segments). Returns true if the token has just been released.
     fn check_token(&self, tok: u64, shards: &[(u16, Arc<ShardPressure>)]) -> bool {
         let (donor, epoch) = (token_donor(tok), token_epoch_of(tok));
-        let Some((_, p)) = shards.iter().find(|(s, _)| *s == donor) else { return false };
+        let Some((_, p)) = shards.iter().find(|(s, _)| *s == donor) else {
+            return false;
+        };
         let now = mono_us();
         match p.state.load(SeqCst) {
             P_WANTED if p.epoch.load(SeqCst) == epoch => {
@@ -1088,9 +1190,12 @@ impl CapacityController {
                 }
             }
             P_INFLIGHT
-                if p.inflight_age_us().is_some_and(|a| a >= self.inflight_stall_us.load(SeqCst)) && !p.stalled.swap(true, SeqCst) => {
-                    self.p_inflight_stalled.fetch_add(1, SeqCst);
-                }
+                if p.inflight_age_us()
+                    .is_some_and(|a| a >= self.inflight_stall_us.load(SeqCst))
+                    && !p.stalled.swap(true, SeqCst) =>
+            {
+                self.p_inflight_stalled.fetch_add(1, SeqCst);
+            }
             _ => {}
         }
         false
@@ -1162,14 +1267,28 @@ impl CapacityController {
 
     /// Is the shard in definitive failure? Read-only access to the published flag; false if no handle exists.
     fn is_terminal_shard(&self, shard: u16) -> bool {
-        self.pressure_shards.lock().unwrap().get(&shard).is_some_and(|p| p.is_terminal())
+        self.pressure_shards
+            .lock()
+            .unwrap()
+            .get(&shard)
+            .is_some_and(|p| p.is_terminal())
     }
 
     /// Accounting pending of terminal shards (kept in `pending_sync`, but with no promise of progress).
     /// Refusal path only; the two locks are never nested.
     fn terminal_pending(&self) -> u64 {
-        let v: Vec<(u16, u64)> = self.pending_by_shard.lock().unwrap().iter().map(|(s, b)| (*s, b.load(SeqCst))).filter(|(_, b)| *b > 0).collect();
-        v.into_iter().filter(|(s, _)| self.is_terminal_shard(*s)).map(|(_, b)| b).sum()
+        let v: Vec<(u16, u64)> = self
+            .pending_by_shard
+            .lock()
+            .unwrap()
+            .iter()
+            .map(|(s, b)| (*s, b.load(SeqCst)))
+            .filter(|(_, b)| *b > 0)
+            .collect();
+        v.into_iter()
+            .filter(|(s, _)| self.is_terminal_shard(*s))
+            .map(|(_, b)| b)
+            .sum()
     }
 
     /// Publishes the shard's definitive failure, independently of pressure being enabled (the handle is created on demand).
@@ -1184,7 +1303,12 @@ impl CapacityController {
 
     /// Pressure state of a shard (created on demand).
     pub fn pressure_handle(&self, shard: u16) -> Arc<ShardPressure> {
-        self.pressure_shards.lock().unwrap().entry(shard).or_insert_with(|| Arc::new(ShardPressure::new(shard))).clone()
+        self.pressure_shards
+            .lock()
+            .unwrap()
+            .entry(shard)
+            .or_insert_with(|| Arc::new(ShardPressure::new(shard)))
+            .clone()
     }
 
     /// C1b-V3-A: capacity is global, pending is held per shard and only the owning writer can
@@ -1217,16 +1341,28 @@ impl CapacityController {
 
     /// Pending observed per shard (diagnostics and tests).
     pub fn pending_by_shard(&self) -> Vec<(u16, u64)> {
-        let mut v: Vec<_> = self.pending_by_shard.lock().unwrap().iter().map(|(s, b)| (*s, b.load(SeqCst))).collect();
+        let mut v: Vec<_> = self
+            .pending_by_shard
+            .lock()
+            .unwrap()
+            .iter()
+            .map(|(s, b)| (*s, b.load(SeqCst)))
+            .collect();
         v.sort();
         v
     }
 
     fn request_sync(self: &Arc<Self>, shard: u16) {
-        let Some(sender) = self.senders.lock().unwrap().get(&shard).cloned() else { return };
+        let Some(sender) = self.senders.lock().unwrap().get(&shard).cloned() else {
+            return;
+        };
         let guard = {
             let mut gates = self.gates.lock().unwrap();
-            let gate = gates.entry(shard).or_insert(Gate { state: SyncState::Idle, next_id: 0, next_allowed_us: 0 });
+            let gate = gates.entry(shard).or_insert(Gate {
+                state: SyncState::Idle,
+                next_id: 0,
+                next_allowed_us: 0,
+            });
             if matches!(gate.state, SyncState::Requested { .. }) {
                 self.sync_coalesced.fetch_add(1, SeqCst);
                 return;
@@ -1236,8 +1372,15 @@ impl CapacityController {
                 return;
             }
             gate.next_id += 1;
-            gate.state = SyncState::Requested { request_id: gate.next_id };
-            SyncGuard { ctl: self.clone(), shard, request_id: gate.next_id, finished: false }
+            gate.state = SyncState::Requested {
+                request_id: gate.next_id,
+            };
+            SyncGuard {
+                ctl: self.clone(),
+                shard,
+                request_id: gate.next_id,
+                finished: false,
+            }
         };
         self.sync_requests.fetch_add(1, SeqCst);
         // If the send fails, the message (hence the guard) is abandoned: back to Idle via `Drop`, without back-off.
@@ -1262,7 +1405,11 @@ impl CapacityController {
     }
 
     pub fn sync_state(&self, shard: u16) -> SyncState {
-        self.gates.lock().unwrap().get(&shard).map_or(SyncState::Idle, |g| g.state)
+        self.gates
+            .lock()
+            .unwrap()
+            .get(&shard)
+            .map_or(SyncState::Idle, |g| g.state)
     }
 
     #[cfg(any(test, feature = "test-state-hooks"))]
@@ -1279,11 +1426,23 @@ impl CapacityController {
         let (pend_age, pend_n) = {
             let now = mono_us();
             let m = self.oldest_pending_us.lock().unwrap();
-            (m.values().map(|(since, _)| now.saturating_sub(*since)).max().unwrap_or(0), m.values().map(|(_, n)| *n).sum::<u64>())
+            (
+                m.values()
+                    .map(|(since, _)| now.saturating_sub(*since))
+                    .max()
+                    .unwrap_or(0),
+                m.values().map(|(_, n)| *n).sum::<u64>(),
+            )
         };
         let tok = self.global_token.load(SeqCst);
         let inflight_age_ms = (tok != 0)
-            .then(|| self.pressure_shards.lock().unwrap().get(&token_donor(tok)).cloned())
+            .then(|| {
+                self.pressure_shards
+                    .lock()
+                    .unwrap()
+                    .get(&token_donor(tok))
+                    .cloned()
+            })
             .flatten()
             .and_then(|p| p.inflight_age_us())
             .map_or(0, |us| us / 1000);
@@ -1397,7 +1556,10 @@ impl Credit {
         self.ctl.used.fetch_sub(refund, SeqCst);
         self.ctl.refunded.fetch_add(refund, SeqCst);
         self.ctl.rotation_consumed.fetch_add(consumed, SeqCst);
-        Confirmed { push_bytes: self.push_bytes, consumed }
+        Confirmed {
+            push_bytes: self.push_bytes,
+            consumed,
+        }
     }
 
     /// Explicit freeze (equivalent to abandon).
@@ -1457,7 +1619,12 @@ impl ReleaseToken {
     #[cfg(any(test, feature = "test-hooks"))]
     #[doc(hidden)]
     pub fn forged_for_test(shard: u16, gen: u64, bytes: u64) -> Self {
-        Self { shard, gen, bytes, pressure: false }
+        Self {
+            shard,
+            gen,
+            bytes,
+            pressure: false,
+        }
     }
 }
 
@@ -1501,7 +1668,13 @@ impl Ledger {
     pub fn new(ctl: Arc<CapacityController>, shard: u16, gen: u64) -> Self {
         ctl.gens.lock().unwrap().insert(shard, gen);
         let pressure = ctl.pressure_handle(shard);
-        let pending = ctl.pending_by_shard.lock().unwrap().entry(shard).or_default().clone();
+        let pending = ctl
+            .pending_by_shard
+            .lock()
+            .unwrap()
+            .entry(shard)
+            .or_default()
+            .clone();
         Self {
             ctl,
             shard,
@@ -1529,7 +1702,15 @@ impl Ledger {
         }
         let inc = self.next_inc;
         self.next_inc += 1;
-        self.entries.insert(inc, Entry { ident, credited, state: SegState::Live, by_pressure: false });
+        self.entries.insert(
+            inc,
+            Entry {
+                ident,
+                credited,
+                state: SegState::Live,
+                by_pressure: false,
+            },
+        );
         self.by_first.insert(first_seq, inc);
         if credited > 0 {
             self.ctl.credited_live.fetch_add(credited, SeqCst);
@@ -1575,9 +1756,13 @@ impl Ledger {
             return;
         }
         self.by_first.remove(&first_seq);
-        let verified = e.ident.is_some() && e.ident == ident && len.is_some_and(|l| l >= e.credited);
+        let verified =
+            e.ident.is_some() && e.ident == ident && len.is_some_and(|l| l >= e.credited);
         if verified {
-            e.state = SegState::PendingSync { stamp, since: Instant::now() };
+            e.state = SegState::PendingSync {
+                stamp,
+                since: Instant::now(),
+            };
             self.ctl.pending_sync.fetch_add(e.credited, SeqCst);
             self.pending.fetch_add(e.credited, SeqCst);
             if self.attribute_pressure {
@@ -1614,7 +1799,12 @@ impl Ledger {
             self.ctl.pending_sync.fetch_sub(e.credited, SeqCst);
             self.pending.fetch_sub(e.credited, SeqCst);
             if e.credited > 0 {
-                out.push(ReleaseToken { shard: self.shard, gen: self.gen, bytes: e.credited, pressure: e.by_pressure });
+                out.push(ReleaseToken {
+                    shard: self.shard,
+                    gen: self.gen,
+                    bytes: e.credited,
+                    pressure: e.by_pressure,
+                });
             }
         }
         self.publish_oldest();
@@ -1633,11 +1823,15 @@ impl Ledger {
     }
 
     pub fn note_explicit_failed(&self) {
-        self.ctl.explicit_sync_failures.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        self.ctl
+            .explicit_sync_failures
+            .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
     }
 
     pub fn note_explicit_skipped(&self) {
-        self.ctl.sync_skipped.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        self.ctl
+            .sync_skipped
+            .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
     }
 
     /// Writer: unlinks recorded while `on` is true come from a pressure snapshot.
@@ -1661,15 +1855,24 @@ impl Ledger {
 
     /// Writer, after a batch or an event: publishes the sequences (always) and R_unlink (only if the registry
     /// changed or the snapshot bound moved). `bound`: see `Wal::reclaim_bound`; `None` = nothing deletable.
-    pub fn publish_pressure(&mut self, last_seq: u64, snap_seq: u64, bound: Option<u64>, bound2: Option<u64>, registry_changed: bool) {
+    pub fn publish_pressure(
+        &mut self,
+        last_seq: u64,
+        snap_seq: u64,
+        bound: Option<u64>,
+        bound2: Option<u64>,
+        registry_changed: bool,
+    ) {
         if !self.ctl.pressure_enabled() {
             return;
         }
         self.pressure.publish_seqs(last_seq, snap_seq);
         if registry_changed || self.published_snap_seq != Some(snap_seq) {
             self.published_snap_seq = Some(snap_seq);
-            self.pressure.publish_reclaimable(bound.map_or(0, |b| self.reclaimable_bytes(b)));
-            self.pressure.publish_reclaimable2(bound2.map_or(0, |b| self.reclaimable_bytes(b)));
+            self.pressure
+                .publish_reclaimable(bound.map_or(0, |b| self.reclaimable_bytes(b)));
+            self.pressure
+                .publish_reclaimable2(bound2.map_or(0, |b| self.reclaimable_bytes(b)));
         }
     }
 
@@ -1682,7 +1885,9 @@ impl Ledger {
     }
 
     pub fn has_pending(&self) -> bool {
-        self.entries.values().any(|e| matches!(e.state, SegState::PendingSync { .. }))
+        self.entries
+            .values()
+            .any(|e| matches!(e.state, SegState::PendingSync { .. }))
     }
 
     fn publish_oldest(&self) {
@@ -1691,10 +1896,18 @@ impl Ledger {
             _ => None,
         });
         let first = pending.next();
-        let (oldest, n) = pending.fold((first, first.is_some() as u64), |(o, n), s| (o.map(|o| o.min(s)), n + 1));
+        let (oldest, n) = pending.fold((first, first.is_some() as u64), |(o, n), s| {
+            (o.map(|o| o.min(s)), n + 1)
+        });
         let mut m = self.ctl.oldest_pending_us.lock().unwrap();
         match oldest {
-            Some(since) => m.insert(self.shard, (since.saturating_duration_since(mono_epoch()).as_micros() as u64, n)),
+            Some(since) => m.insert(
+                self.shard,
+                (
+                    since.saturating_duration_since(mono_epoch()).as_micros() as u64,
+                    n,
+                ),
+            ),
             None => m.remove(&self.shard),
         };
     }
@@ -1743,7 +1956,14 @@ mod tests {
         let t = l.release_due(&SyncProof::new(7, 0, 1));
         assert_eq!(t.iter().map(|t| t.bytes()).sum::<u64>(), 293);
         l.apply(t);
-        assert_eq!((c.diag().used, c.diag().released_bytes, c.diag().credited_live), (0, 293, 0));
+        assert_eq!(
+            (
+                c.diag().used,
+                c.diag().released_bytes,
+                c.diag().credited_live
+            ),
+            (0, 293, 0)
+        );
     }
 
     #[test]
@@ -1751,16 +1971,34 @@ mod tests {
         let (c, mut l) = ledger(10_000);
         c.add_initial(100);
         l.on_open_segment(1, Some((1, 1)), 100);
-        assert_eq!((c.diag().pending_segments, c.diag().oldest_pending_sync_age_us), (0, 0));
+        assert_eq!(
+            (
+                c.diag().pending_segments,
+                c.diag().oldest_pending_sync_age_us
+            ),
+            (0, 0)
+        );
         l.on_unlinked(1, 1, Some((1, 1)), Some(100));
-        let (a, n) = (c.diag().oldest_pending_sync_age_us, c.diag().pending_segments);
+        let (a, n) = (
+            c.diag().oldest_pending_sync_age_us,
+            c.diag().pending_segments,
+        );
         std::thread::sleep(std::time::Duration::from_millis(30));
         let b = c.diag().oldest_pending_sync_age_us;
         assert_eq!(n, 1);
-        assert!(b >= a + 25_000, "l'âge croît à la lecture sans événement du writer ({a} -> {b})");
+        assert!(
+            b >= a + 25_000,
+            "l'âge croît à la lecture sans événement du writer ({a} -> {b})"
+        );
         let t = l.release_due(&SyncProof::new(7, 0, 1));
         l.apply(t);
-        assert_eq!((c.diag().pending_segments, c.diag().oldest_pending_sync_age_us), (0, 0));
+        assert_eq!(
+            (
+                c.diag().pending_segments,
+                c.diag().oldest_pending_sync_age_us
+            ),
+            (0, 0)
+        );
     }
 
     fn pending_ledger() -> (Arc<CapacityController>, Ledger, Arc<Mutex<Vec<SyncGuard>>>) {
@@ -1771,10 +2009,13 @@ mod tests {
         l.on_unlinked(1, 1, Some((1, 1)), Some(100));
         let stash = Arc::new(Mutex::new(Vec::new()));
         let s2 = stash.clone();
-        c.register_sync_sender(0, Box::new(move |g| {
-            s2.lock().unwrap().push(g);
-            true
-        }));
+        c.register_sync_sender(
+            0,
+            Box::new(move |g| {
+                s2.lock().unwrap().push(g);
+                true
+            }),
+        );
         (c, l, stash)
     }
 
@@ -1785,7 +2026,14 @@ mod tests {
             c.on_refusal(0, 32);
         }
         let d = c.diag();
-        assert_eq!((stash.lock().unwrap().len(), d.explicit_sync_requests, d.sync_coalesced), (1, 1, 999));
+        assert_eq!(
+            (
+                stash.lock().unwrap().len(),
+                d.explicit_sync_requests,
+                d.sync_coalesced
+            ),
+            (1, 1, 999)
+        );
         assert_eq!(d.refused_recoverable_by_sync, 1000);
     }
 
@@ -1813,9 +2061,15 @@ mod tests {
         let (c, _l, _stash) = pending_ledger();
         c.register_sync_sender(0, Box::new(|_g| false)); // message (hence guard) abandoned
         c.on_refusal(0, 32);
-        assert_eq!((c.sync_state(0), c.diag().explicit_send_failures), (SyncState::Idle, 1));
+        assert_eq!(
+            (c.sync_state(0), c.diag().explicit_send_failures),
+            (SyncState::Idle, 1)
+        );
         c.on_refusal(0, 32); // immediate new request: no back-off after a mere send failure
-        assert_eq!((c.diag().explicit_sync_requests, c.diag().sync_backoff_skips), (2, 0));
+        assert_eq!(
+            (c.diag().explicit_sync_requests, c.diag().sync_backoff_skips),
+            (2, 0)
+        );
     }
 
     #[test]
@@ -1826,7 +2080,10 @@ mod tests {
         g.finish(true);
         assert_eq!(c.sync_state(0), SyncState::Idle);
         c.on_refusal(0, 32);
-        assert_eq!((stash.lock().unwrap().len(), c.diag().sync_backoff_skips), (0, 1));
+        assert_eq!(
+            (stash.lock().unwrap().len(), c.diag().sync_backoff_skips),
+            (0, 1)
+        );
         std::thread::sleep(std::time::Duration::from_millis(60));
         c.on_refusal(0, 32);
         assert_eq!(stash.lock().unwrap().len(), 1);
@@ -1837,13 +2094,23 @@ mod tests {
         let (c, _l, stash) = pending_ledger();
         c.on_refusal(0, 32);
         let old = stash.lock().unwrap().pop().unwrap();
-        assert_eq!(c.sync_state(0), SyncState::Requested { request_id: old.request_id() });
+        assert_eq!(
+            c.sync_state(0),
+            SyncState::Requested {
+                request_id: old.request_id()
+            }
+        );
         c.force_idle_for_test(0);
         c.on_refusal(0, 32);
         let newer = stash.lock().unwrap().pop().unwrap();
         assert!(newer.request_id() > old.request_id());
         drop(old); // old guard: must not erase anything
-        assert_eq!(c.sync_state(0), SyncState::Requested { request_id: newer.request_id() });
+        assert_eq!(
+            c.sync_state(0),
+            SyncState::Requested {
+                request_id: newer.request_id()
+            }
+        );
         newer.finish(false);
         assert_eq!(c.sync_state(0), SyncState::Idle);
     }
@@ -1857,7 +2124,10 @@ mod tests {
         let reader = std::thread::spawn(move || {
             while !s2.load(std::sync::atomic::Ordering::Relaxed) {
                 let d = c2.diag();
-                assert!(!(d.oldest_pending_sync_age_us > 0 && d.pending_segments == 0), "âge sans segment");
+                assert!(
+                    !(d.oldest_pending_sync_age_us > 0 && d.pending_segments == 0),
+                    "âge sans segment"
+                );
             }
         });
         for i in 1..=2000u64 {
@@ -1885,23 +2155,48 @@ mod tests {
             s => panic!("attendu Requested, obtenu {s:?}"),
         };
         c.on_refusal(0, 32); // coalesced while A is queued
-        assert_eq!(c.diag().explicit_sync_requests - before.explicit_sync_requests, 1);
+        assert_eq!(
+            c.diag().explicit_sync_requests - before.explicit_sync_requests,
+            1
+        );
         drop(rx); // the writer stops: the queue and message A are destroyed
         assert_eq!(c.sync_state(0), SyncState::Idle);
         let d = c.diag();
-        assert_eq!((d.explicit_syncs, d.explicit_sync_failures, d.released_bytes), (0, 0, before.released_bytes));
-        assert_eq!(d.pending_sync_bytes, before.pending_sync_bytes, "aucun crédit restitué");
+        assert_eq!(
+            (d.explicit_syncs, d.explicit_sync_failures, d.released_bytes),
+            (0, 0, before.released_bytes)
+        );
+        assert_eq!(
+            d.pending_sync_bytes, before.pending_sync_bytes,
+            "aucun crédit restitué"
+        );
         assert_eq!(c.diag().sync_backoff_skips, 0, "destruction sans back-off");
         // New request B (replacement sender), then late destruction of an old guard A': B intact.
         let stash = Arc::new(Mutex::new(Vec::new()));
         let s2 = stash.clone();
-        c.register_sync_sender(0, Box::new(move |g| { s2.lock().unwrap().push(g); true }));
+        c.register_sync_sender(
+            0,
+            Box::new(move |g| {
+                s2.lock().unwrap().push(g);
+                true
+            }),
+        );
         c.on_refusal(0, 32);
         let b = stash.lock().unwrap().pop().unwrap();
         assert!(b.request_id() > a_id);
-        let old = SyncGuard { ctl: c.clone(), shard: 0, request_id: a_id, finished: false };
+        let old = SyncGuard {
+            ctl: c.clone(),
+            shard: 0,
+            request_id: a_id,
+            finished: false,
+        };
         drop(old);
-        assert_eq!(c.sync_state(0), SyncState::Requested { request_id: b.request_id() });
+        assert_eq!(
+            c.sync_state(0),
+            SyncState::Requested {
+                request_id: b.request_id()
+            }
+        );
         drop(b);
         assert_eq!(c.sync_state(0), SyncState::Idle);
     }
@@ -1924,7 +2219,10 @@ mod tests {
         // Repeated notification and proof: nothing more.
         l.on_unlinked(5, 1, Some((1, 5)), Some(700));
         assert!(l.release_due(&SyncProof::new(7, 0, 9)).is_empty());
-        assert_eq!((c.diag().released_bytes, c.diag().illegal_transition), (500, 1));
+        assert_eq!(
+            (c.diag().released_bytes, c.diag().illegal_transition),
+            (500, 1)
+        );
     }
 
     #[test]
@@ -1938,9 +2236,15 @@ mod tests {
         l.apply(t);
         assert_eq!(c.diag().used, 50);
         // Segment 2 keeps 50 credited: a forged token of 100 would exceed them.
-        assert_eq!(c.release(ReleaseToken::forged_for_test(0, 7, 100)), Err(ReleaseRejected::ExceedsCredited));
+        assert_eq!(
+            c.release(ReleaseToken::forged_for_test(0, 7, 100)),
+            Err(ReleaseRejected::ExceedsCredited)
+        );
         let d = c.diag();
-        assert_eq!((d.used, d.credited_live, d.double_release_rejected), (50, 50, 1));
+        assert_eq!(
+            (d.used, d.credited_live, d.double_release_rejected),
+            (50, 50, 1)
+        );
     }
 
     #[test]
@@ -1952,7 +2256,10 @@ mod tests {
         assert!(l.release_due(&SyncProof::new(6, 0, 1)).is_empty());
         assert!(l.release_due(&SyncProof::new(7, 1, 1)).is_empty());
         assert_eq!((c.diag().stale_proof, c.diag().used), (2, 100));
-        assert_eq!(c.release(ReleaseToken::forged_for_test(0, 6, 100)), Err(ReleaseRejected::StaleGeneration));
+        assert_eq!(
+            c.release(ReleaseToken::forged_for_test(0, 6, 100)),
+            Err(ReleaseRejected::StaleGeneration)
+        );
         assert_eq!(c.diag().used, 100);
     }
 
@@ -1968,7 +2275,10 @@ mod tests {
         l.on_unlinked(3, 3, Some((1, 3)), Some(50)); // smaller than the credited amount
         assert!(l.release_due(&SyncProof::new(7, 0, 9)).is_empty());
         let d = c.diag();
-        assert_eq!((d.used, d.quarantined_bytes, d.released_bytes), (300, 300, 0));
+        assert_eq!(
+            (d.used, d.quarantined_bytes, d.released_bytes),
+            (300, 300, 0)
+        );
     }
 
     #[test]
@@ -1980,7 +2290,10 @@ mod tests {
         l.on_unlinked(4, 1, Some((1, 44)), Some(8));
         assert!(l.release_due(&SyncProof::new(7, 0, 1)).is_empty());
         let d = c.diag();
-        assert_eq!((d.used, d.quarantined_bytes, d.released_bytes), (100, 100, 0));
+        assert_eq!(
+            (d.used, d.quarantined_bytes, d.released_bytes),
+            (100, 100, 0)
+        );
     }
 
     #[test]
@@ -2020,7 +2333,15 @@ mod tests {
         assert!(c.try_reserve(32));
         drop(Credit::new(c.clone(), 1, 95).unwrap());
         let d = c.diag();
-        assert_eq!((d.used, d.frozen_margin, d.refunded_margin, d.rotation_consumed), (396, 8, 16, 8));
+        assert_eq!(
+            (
+                d.used,
+                d.frozen_margin,
+                d.refunded_margin,
+                d.rotation_consumed
+            ),
+            (396, 8, 16, 8)
+        );
     }
 
     fn pressure_ledger() -> (Arc<CapacityController>, Ledger) {
@@ -2040,13 +2361,26 @@ mod tests {
         // Deficit 53; no record since the last snapshot: nothing to gain.
         l.publish_pressure(30, 30, Some(30), Some(30), true);
         c.on_refusal(0, 32);
-        assert_eq!((c.diag().pressure_no_new_records, c.diag().capacity_snapshot_requests), (1, 0));
+        assert_eq!(
+            (
+                c.diag().pressure_no_new_records,
+                c.diag().capacity_snapshot_requests
+            ),
+            (1, 0)
+        );
         // The active segment (21) is never counted: 400 + 400 reclaimable, well beyond 53.
         l.publish_pressure(40, 30, Some(40), Some(40), true);
         c.on_refusal(0, 32);
         c.on_refusal(0, 32);
         let d = c.diag();
-        assert_eq!((d.capacity_snapshot_requests, d.pressure_coalesced, d.pressure_insufficient), (1, 1, 0));
+        assert_eq!(
+            (
+                d.capacity_snapshot_requests,
+                d.pressure_coalesced,
+                d.pressure_insufficient
+            ),
+            (1, 1, 0)
+        );
         assert!(l.pressure().wanted());
         // Low bound (two-generation retention): only the first segment is covered; 400 >= 53 remains sufficient,
         // but a deficit larger than the reclaimable amount is refused.
@@ -2072,9 +2406,22 @@ mod tests {
         p.finish(&c, 1, true); // finished with no byte refunded: cooldown
         p.finish(&c, 1, true); // double finish: no effect
         let d = c.diag();
-        assert_eq!((d.capacity_snapshots_completed, d.pressure_no_progress, d.capacity_snapshot_released_bytes), (1, 1, 0));
+        assert_eq!(
+            (
+                d.capacity_snapshots_completed,
+                d.pressure_no_progress,
+                d.capacity_snapshot_released_bytes
+            ),
+            (1, 1, 0)
+        );
         c.on_refusal(0, 32);
-        assert_eq!((c.diag().pressure_cooldown_skips, c.diag().capacity_snapshot_requests), (1, 1));
+        assert_eq!(
+            (
+                c.diag().pressure_cooldown_skips,
+                c.diag().capacity_snapshot_requests
+            ),
+            (1, 1)
+        );
         std::thread::sleep(std::time::Duration::from_millis(60));
         c.on_refusal(0, 32);
         assert_eq!(c.diag().capacity_snapshot_requests, 2, "le cooldown expire");
@@ -2090,7 +2437,14 @@ mod tests {
         l.set_pressure_attribution(true);
         l.on_unlinked(1, 1, Some((1, 1)), Some(400));
         l.set_pressure_attribution(false);
-        assert_eq!((c.diag().pressure_unlinked_bytes, c.diag().used, c.diag().capacity_snapshot_released_bytes), (400, 950, 0));
+        assert_eq!(
+            (
+                c.diag().pressure_unlinked_bytes,
+                c.diag().used,
+                c.diag().capacity_snapshot_released_bytes
+            ),
+            (400, 950, 0)
+        );
         let t = l.release_due(&SyncProof::new(7, 0, 1));
         l.apply(t);
         p.finish(&c, id, true);
@@ -2107,7 +2461,13 @@ mod tests {
         l.publish_pressure(40, 30, Some(10), Some(40), true);
         c.on_refusal(0, 400);
         let p = l.pressure().clone();
-        assert_eq!((c.diag().pressure_plans_started, c.diag().capacity_snapshot_requests), (1, 1));
+        assert_eq!(
+            (
+                c.diag().pressure_plans_started,
+                c.diag().capacity_snapshot_requests
+            ),
+            (1, 1)
+        );
         let id = p.begin(&c).unwrap();
         (c, l, p, id)
     }
@@ -2122,8 +2482,19 @@ mod tests {
             c.on_refusal(0, 400);
         }
         let d = c.diag();
-        assert_eq!((d.pressure_plans_started, d.capacity_snapshot_requests, d.pressure_cooldown_skips), (1, 1, 0), "un seul plan actif");
-        assert!(!p.s3_ready(), "aucun record neuf : last_seq == snapshot_seq");
+        assert_eq!(
+            (
+                d.pressure_plans_started,
+                d.capacity_snapshot_requests,
+                d.pressure_cooldown_skips
+            ),
+            (1, 1, 0),
+            "un seul plan actif"
+        );
+        assert!(
+            !p.s3_ready(),
+            "aucun record neuf : last_seq == snapshot_seq"
+        );
         l.publish_pressure(41, 40, Some(40), Some(40), false);
         assert!(p.s3_ready());
         let id3 = p.begin_s3(&c).unwrap();
@@ -2131,14 +2502,30 @@ mod tests {
         l.set_pressure_attribution(true);
         l.on_unlinked(1, 1, Some((1, 1)), Some(400));
         l.set_pressure_attribution(false);
-        assert_eq!(c.diag().capacity_snapshot_released_bytes, 0, "aucune restitution avant la preuve");
+        assert_eq!(
+            c.diag().capacity_snapshot_released_bytes,
+            0,
+            "aucune restitution avant la preuve"
+        );
         let t = l.release_due(&SyncProof::new(7, 0, 1));
         l.apply(t);
         p.finish(&c, id3, true);
         let d = c.diag();
-        assert_eq!((d.pressure_s3_started, d.pressure_plans_completed, d.pressure_plans_blocked, d.capacity_snapshot_released_bytes), (1, 1, 0, 400));
+        assert_eq!(
+            (
+                d.pressure_s3_started,
+                d.pressure_plans_completed,
+                d.pressure_plans_blocked,
+                d.capacity_snapshot_released_bytes
+            ),
+            (1, 1, 0, 400)
+        );
         c.on_refusal(0, 400);
-        assert_eq!(c.diag().pressure_cooldown_skips, 0, "retour immédiat à Idle après récupération");
+        assert_eq!(
+            c.diag().pressure_cooldown_skips,
+            0,
+            "retour immédiat à Idle après récupération"
+        );
     }
 
     #[test]
@@ -2146,13 +2533,24 @@ mod tests {
         let (c, mut l, p, id) = plan_started();
         p.finish(&c, id, false);
         let d = c.diag();
-        assert_eq!((d.pressure_failed, d.pressure_plans_blocked, d.pressure_s3_started), (1, 1, 0));
+        assert_eq!(
+            (
+                d.pressure_failed,
+                d.pressure_plans_blocked,
+                d.pressure_s3_started
+            ),
+            (1, 1, 0)
+        );
         l.publish_pressure(41, 30, Some(10), Some(40), false);
         assert!(!p.s3_ready());
         std::thread::sleep(std::time::Duration::from_millis(60));
         c.on_refusal(0, 400);
         let d = c.diag();
-        assert_eq!((d.pressure_plans_started, d.pressure_plan_block_skips), (2, 0), "last_seq a changé : nouveau plan permis");
+        assert_eq!(
+            (d.pressure_plans_started, d.pressure_plan_block_skips),
+            (2, 0),
+            "last_seq a changé : nouveau plan permis"
+        );
     }
 
     #[test]
@@ -2164,15 +2562,30 @@ mod tests {
         let id3 = p.begin_s3(&c).unwrap();
         p.finish(&c, id3, true); // S3 succeeded but no credit refunded
         let d = c.diag();
-        assert_eq!((d.pressure_plans_blocked, d.pressure_plans_completed, d.pressure_no_progress), (1, 0, 2));
+        assert_eq!(
+            (
+                d.pressure_plans_blocked,
+                d.pressure_plans_completed,
+                d.pressure_no_progress
+            ),
+            (1, 0, 2)
+        );
         std::thread::sleep(std::time::Duration::from_millis(120));
         l.publish_pressure(41, 41, Some(10), Some(41), true);
         c.on_refusal(0, 400);
         let d = c.diag();
-        assert_eq!((d.pressure_plans_started, d.pressure_plan_block_skips), (1, 0), "R_1/R_2 inchangés sans record neuf");
+        assert_eq!(
+            (d.pressure_plans_started, d.pressure_plan_block_skips),
+            (1, 0),
+            "R_1/R_2 inchangés sans record neuf"
+        );
         l.publish_pressure(42, 41, Some(10), Some(42), true);
         c.on_refusal(0, 400);
-        assert_eq!(c.diag().pressure_plans_started, 2, "un record neuf autorise un nouveau plan");
+        assert_eq!(
+            c.diag().pressure_plans_started,
+            2,
+            "un record neuf autorise un nouveau plan"
+        );
     }
 }
 

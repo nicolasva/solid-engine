@@ -84,7 +84,7 @@ struct Sys {
     pool_cap: u64,
     pool_free: i64,
     bug: Bug,
-    force: u8,         // 1 = next partial flush, 2 = sync failure
+    force: u8, // 1 = next partial flush, 2 = sync failure
     fail_publish: bool,
     fail_unlink: bool,
     n_partial: u64,
@@ -101,7 +101,10 @@ impl Rng {
         Rng(s.wrapping_mul(0x9E37_79B9_7F4A_7C15) ^ 0xDEAD_BEEF)
     }
     fn below(&mut self, n: u64) -> u64 {
-        self.0 = self.0.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+        self.0 = self
+            .0
+            .wrapping_mul(6364136223846793005)
+            .wrapping_add(1442695040888963407);
         (self.0 >> 33) % n
     }
 }
@@ -154,14 +157,47 @@ fn unlink(s: &mut Sh, rng: &mut Rng, faults: bool, forced: bool, fails: &mut u64
 
 impl Sys {
     fn new(shards: usize, l: u64, pool_cap: u64, bug: Bug) -> Sys {
-        let sh = (0..shards).map(|_| Sh { files: vec![File { bytes: HDR, covered: false }], p: HDR, ..Default::default() }).collect();
-        Sys { sh, l, h: l, pool_cap, pool_free: pool_cap as i64, bug, force: 0, fail_publish: false, fail_unlink: false, n_partial: 0, n_sync: 0, n_unlink_fail: 0, n_snap: 0, n_rec_rot: 0, n_restart: 0 }
+        let sh = (0..shards)
+            .map(|_| Sh {
+                files: vec![File {
+                    bytes: HDR,
+                    covered: false,
+                }],
+                p: HDR,
+                ..Default::default()
+            })
+            .collect();
+        Sys {
+            sh,
+            l,
+            h: l,
+            pool_cap,
+            pool_free: pool_cap as i64,
+            bug,
+            force: 0,
+            fail_publish: false,
+            fail_unlink: false,
+            n_partial: 0,
+            n_sync: 0,
+            n_unlink_fail: 0,
+            n_snap: 0,
+            n_rec_rot: 0,
+            n_restart: 0,
+        }
     }
     fn lease(&self) -> u64 {
-        if self.bug == Bug::LeaseShort { 52 } else { 60 }
+        if self.bug == Bug::LeaseShort {
+            52
+        } else {
+            60
+        }
     }
     fn m(&self) -> u64 {
-        if self.bug == Bug::NoMargin { 0 } else { MARGIN }
+        if self.bug == Bug::NoMargin {
+            0
+        } else {
+            MARGIN
+        }
     }
     fn held(&self) -> u64 {
         self.sh.iter().map(|s| s.held).sum()
@@ -173,7 +209,9 @@ impl Sys {
         self.u_ord() + self.held()
     }
     fn real_of(s: &Sh) -> u64 {
-        s.files.iter().map(|f| f.bytes).sum::<u64>() + s.snaps.iter().map(|f| f.bytes).sum::<u64>() + s.tmp
+        s.files.iter().map(|f| f.bytes).sum::<u64>()
+            + s.snaps.iter().map(|f| f.bytes).sum::<u64>()
+            + s.tmp
     }
     fn real(&self) -> u64 {
         self.sh.iter().map(Sys::real_of).sum()
@@ -182,30 +220,59 @@ impl Sys {
     fn check(&self) -> Result<(), String> {
         for (i, s) in self.sh.iter().enumerate() {
             if s.o != self.lease() * s.claimed {
-                return Err(format!("shard {i} : crédit de lease {} != {} x {} Claimed", s.o, self.lease(), s.claimed));
+                return Err(format!(
+                    "shard {i} : crédit de lease {} != {} x {} Claimed",
+                    s.o,
+                    self.lease(),
+                    s.claimed
+                ));
             }
             if s.failed && s.uncertain && s.f == 0 {
                 return Err(format!("shard {i} : crédits incertains libérés après écriture partielle / échec de sync"));
             }
             if !s.failed {
                 let need = s.cyc.as_ref().map_or(0, |c| c.need);
-                let extra = s.cyc.as_ref().map_or(0, |c| if c.published { c.need } else { c.s });
+                let extra = s
+                    .cyc
+                    .as_ref()
+                    .map_or(0, |c| if c.published { c.need } else { c.s });
                 if Sys::real_of(s) != s.p + extra {
-                    return Err(format!("shard {i} : physique réel {} != p {} + snapshot en cours {extra}", Sys::real_of(s), s.p));
+                    return Err(format!(
+                        "shard {i} : physique réel {} != p {} + snapshot en cours {extra}",
+                        Sys::real_of(s),
+                        s.p
+                    ));
                 }
                 if s.held != need {
-                    return Err(format!("shard {i} : réserve de maintenance {} != besoin du cycle {need}", s.held));
+                    return Err(format!(
+                        "shard {i} : réserve de maintenance {} != besoin du cycle {need}",
+                        s.held
+                    ));
                 }
             }
         }
         if self.u_ord() > self.l.max(self.h) {
-            return Err(format!("dépassement non autorisé : U ordinaire {} > max(L {}, hérité {})", self.u_ord(), self.l, self.h));
+            return Err(format!(
+                "dépassement non autorisé : U ordinaire {} > max(L {}, hérité {})",
+                self.u_ord(),
+                self.l,
+                self.h
+            ));
         }
         if self.pool_free < 0 || self.held() as i64 != self.pool_cap as i64 - self.pool_free {
-            return Err(format!("réserve de maintenance : réservé {} pour une réserve de {} (libre {})", self.held(), self.pool_cap, self.pool_free));
+            return Err(format!(
+                "réserve de maintenance : réservé {} pour une réserve de {} (libre {})",
+                self.held(),
+                self.pool_cap,
+                self.pool_free
+            ));
         }
         if self.u_total() < self.real() {
-            return Err(format!("octets physiques non couverts : U {} < réel {}", self.u_total(), self.real()));
+            return Err(format!(
+                "octets physiques non couverts : U {} < réel {}",
+                self.u_total(),
+                self.real()
+            ));
         }
         Ok(())
     }
@@ -220,7 +287,10 @@ impl Sys {
         }
         let s = &mut self.sh[i];
         s.w += c;
-        s.pend.push(Rec { len: PUSH, d: D::Push });
+        s.pend.push(Rec {
+            len: PUSH,
+            d: D::Push,
+        });
         s.ready += 1;
         true
     }
@@ -233,7 +303,10 @@ impl Sys {
         let s = &mut self.sh[i];
         s.w += CLAIM + m;
         s.o += le;
-        s.pend.push(Rec { len: CLAIM, d: D::Claim });
+        s.pend.push(Rec {
+            len: CLAIM,
+            d: D::Claim,
+        });
         s.ready -= 1;
         s.claimed += 1;
         true
@@ -246,7 +319,10 @@ impl Sys {
         let s = &mut self.sh[i];
         s.o = s.o.saturating_sub(le);
         s.w += ACK + m;
-        s.pend.push(Rec { len: ACK, d: D::Ack });
+        s.pend.push(Rec {
+            len: ACK,
+            d: D::Ack,
+        });
         s.claimed -= 1;
         if self.u_total() > before {
             return Err("Ack : transition autonome non financée par son crédit".into());
@@ -259,9 +335,17 @@ impl Sys {
         }
         let (m, le, before, bug) = (self.m(), self.lease(), self.u_total(), self.bug);
         let s = &mut self.sh[i];
-        let rel = if bug == Bug::DoubleRelease { 2 * le } else { le };
+        let rel = if bug == Bug::DoubleRelease {
+            2 * le
+        } else {
+            le
+        };
         s.o = s.o.saturating_sub(rel);
-        let (len, d) = if dead { (DEAD, D::Dead) } else { (RETRY, D::Retry) };
+        let (len, d) = if dead {
+            (DEAD, D::Dead)
+        } else {
+            (RETRY, D::Retry)
+        };
         s.w += len + m;
         s.pend.push(Rec { len, d });
         s.claimed -= 1;
@@ -314,7 +398,10 @@ impl Sys {
             }
             2 => {
                 if rot {
-                    s.files.push(File { bytes: HDR + n, covered: false });
+                    s.files.push(File {
+                        bytes: HDR + n,
+                        covered: false,
+                    });
                 } else {
                     s.files.last_mut().unwrap().bytes += n;
                 }
@@ -328,7 +415,10 @@ impl Sys {
             _ => {
                 let hdr = if rot { HDR } else { 0 };
                 if rot {
-                    s.files.push(File { bytes: HDR + n, covered: false });
+                    s.files.push(File {
+                        bytes: HDR + n,
+                        covered: false,
+                    });
                 } else {
                     s.files.last_mut().unwrap().bytes += n;
                 }
@@ -338,7 +428,9 @@ impl Sys {
                     apply_durable(s, r.d);
                 }
                 if self.u_total() > before {
-                    return Err("écriture réussie : U a augmenté (en-tête de rotation non financé)".into());
+                    return Err(
+                        "écriture réussie : U a augmenté (en-tête de rotation non financé)".into(),
+                    );
                 }
             }
         }
@@ -360,7 +452,11 @@ impl Sys {
                 let live = (s.dready + s.dclaimed) * SNAPJ;
                 let need = live + HDR;
                 let n = s.files.len();
-                let floor: u64 = s.files[..n - 1].iter().chain(s.snaps.iter()).map(|f| f.bytes).sum();
+                let floor: u64 = s.files[..n - 1]
+                    .iter()
+                    .chain(s.snaps.iter())
+                    .map(|f| f.bytes)
+                    .sum();
                 let avail = seen.unwrap_or(self.pool_free);
                 if floor < need || avail < need as i64 {
                     return;
@@ -368,7 +464,13 @@ impl Sys {
                 self.pool_free -= need as i64;
                 s.held = need;
                 s.tmp = live;
-                s.cyc = Some(Cycle { need, s: live, ncov: n, last_bytes: s.files[n - 1].bytes, published: false });
+                s.cyc = Some(Cycle {
+                    need,
+                    s: live,
+                    ncov: n,
+                    last_bytes: s.files[n - 1].bytes,
+                    published: false,
+                });
             }
             Some(c) if !c.published => {
                 let s = &mut self.sh[i];
@@ -382,11 +484,17 @@ impl Sys {
                 for (idx, f) in s.files.iter_mut().take(c.ncov).enumerate() {
                     f.covered = idx + 1 < c.ncov || f.bytes == c.last_bytes;
                 }
-                s.files.push(File { bytes: HDR, covered: false });
+                s.files.push(File {
+                    bytes: HDR,
+                    covered: false,
+                });
                 for f in s.snaps.iter_mut() {
                     f.covered = true;
                 }
-                s.snaps.push(File { bytes: c.s, covered: false });
+                s.snaps.push(File {
+                    bytes: c.s,
+                    covered: false,
+                });
                 s.tmp = 0;
                 s.cyc.as_mut().unwrap().published = true;
                 self.n_snap += 1;
@@ -410,7 +518,11 @@ impl Sys {
         }
     }
     fn burst(&mut self, rng: &mut Rng, faults: bool) {
-        let seen = if self.bug == Bug::NonAtomicPool { Some(self.pool_free) } else { None };
+        let seen = if self.bug == Bug::NonAtomicPool {
+            Some(self.pool_free)
+        } else {
+            None
+        };
         for i in 0..self.sh.len() {
             self.snap_step(i, rng, faults, seen);
         }
@@ -454,7 +566,10 @@ impl Sys {
             if c > 0 {
                 let rot = s.files.last().unwrap().bytes + n > HARD;
                 if rot {
-                    s.files.push(File { bytes: HDR + n, covered: false });
+                    s.files.push(File {
+                        bytes: HDR + n,
+                        covered: false,
+                    });
                     rot_count += 1;
                 } else {
                     s.files.last_mut().unwrap().bytes += n;
@@ -499,7 +614,13 @@ struct St {
     refused: u64,
 }
 
-fn campaign(seed: u64, steps: usize, faults: bool, bug: Bug, shards: usize) -> Result<(St, Sys), String> {
+fn campaign(
+    seed: u64,
+    steps: usize,
+    faults: bool,
+    bug: Bug,
+    shards: usize,
+) -> Result<(St, Sys), String> {
     let mut r = Rng::new(seed);
     let mut s = Sys::new(shards, 6_000, 1_500, bug);
     let mut st = St::default();
@@ -556,7 +677,10 @@ fn quiesce(mut s: Sys, seed: u64) -> Result<Sys, String> {
     s.settle(&mut r)?;
     for (i, x) in s.sh.iter().enumerate() {
         if x.w != 0 || x.f != 0 || x.held != 0 || x.cyc.is_some() {
-            return Err(format!("shard {i} non quiescent : w={} f={} held={}", x.w, x.f, x.held));
+            return Err(format!(
+                "shard {i} non quiescent : w={} f={} held={}",
+                x.w, x.f, x.held
+            ));
         }
         if Sys::real_of(x) != x.p {
             return Err(format!("shard {i} : p {} != réel {}", x.p, Sys::real_of(x)));
@@ -620,14 +744,27 @@ fn t18_3_partial_write_freezes_until_restart() {
     s.flush(0, &mut r, false).unwrap();
     s.check().unwrap();
     let x = &s.sh[0];
-    println!("T18.3 écriture partielle : failed={} f={} (gelés) réel={} U={} ; push refusé={}", x.failed, x.f, s.real(), s.u_total(), !s.clone().push(0));
+    println!(
+        "T18.3 écriture partielle : failed={} f={} (gelés) réel={} U={} ; push refusé={}",
+        x.failed,
+        x.f,
+        s.real(),
+        s.u_total(),
+        !s.clone().push(0)
+    );
     assert!(x.failed && x.f == 3 * (PUSH + MARGIN) && s.real() > x.p);
     let snap = s.clone();
     assert!(!s.push(0) && !s.claim(0));
     assert_eq!(s, snap, "fail-stop : aucune mutation");
     s.restart(10_000, &mut r).unwrap();
     let x = &s.sh[0];
-    println!("T18.3 après redémarrage : torn tronqué, p={} réel={} f={} ready={}", x.p, s.real(), x.f, x.ready);
+    println!(
+        "T18.3 après redémarrage : torn tronqué, p={} réel={} f={} ready={}",
+        x.p,
+        s.real(),
+        x.f,
+        x.ready
+    );
     assert_eq!((x.f, x.ready), (0, 0));
     assert_eq!(x.p, s.real());
 }
@@ -668,7 +805,13 @@ fn t18_5_snapshot_concurrent_with_writes_and_failing_unlink() {
     s.snap_step(0, &mut r, false, None);
     s.check().unwrap();
     let c = s.sh[0].cyc.clone().unwrap();
-    println!("T18.5 begin : réserve {} o (S={} + 8), U_total={} >= réel={}", s.sh[0].held, c.s, s.u_total(), s.real());
+    println!(
+        "T18.5 begin : réserve {} o (S={} + 8), U_total={} >= réel={}",
+        s.sh[0].held,
+        c.s,
+        s.u_total(),
+        s.real()
+    );
     for _ in 0..5 {
         s.push(0);
         s.flush(0, &mut r, false).unwrap();
@@ -680,13 +823,23 @@ fn t18_5_snapshot_concurrent_with_writes_and_failing_unlink() {
         s.snap_step(0, &mut r, false, None);
         s.check().unwrap();
     }
-    let stuck = (s.sh[0].held, s.sh[0].files.iter().filter(|f| f.covered).count(), s.u_total(), s.real());
+    let stuck = (
+        s.sh[0].held,
+        s.sh[0].files.iter().filter(|f| f.covered).count(),
+        s.u_total(),
+        s.real(),
+    );
     println!("T18.5 unlink en échec : réserve toujours {} ; {} segments couverts conservés ; U_total={} >= réel={}", stuck.0, stuck.1, stuck.2, stuck.3);
     assert!(stuck.0 > 0 && stuck.1 > 0);
     s.fail_unlink = false;
     s.snap_step(0, &mut r, false, None);
     s.check().unwrap();
-    println!("T18.5 unlink réussi : réserve {} libérée, p={} = réel={}", s.sh[0].held, s.sh[0].p, s.real());
+    println!(
+        "T18.5 unlink réussi : réserve {} libérée, p={} = réel={}",
+        s.sh[0].held,
+        s.sh[0].p,
+        s.real()
+    );
     assert!(s.sh[0].cyc.is_none() && s.sh[0].p == s.real() && s.pool_free == 2_000);
     // the 5 pushes written during the snapshot remain replayable
     s.restart(20_000, &mut r).unwrap();
@@ -749,7 +902,10 @@ fn t18_7_reduced_cap_recovery_admission_and_maintenance() {
 
 #[test]
 fn t18_8_four_shards_atomic_maintenance_reserve() {
-    for (bug, label) in [(Bug::None, "atomique"), (Bug::NonAtomicPool, "NÉGATIF lecture périmée")] {
+    for (bug, label) in [
+        (Bug::None, "atomique"),
+        (Bug::NonAtomicPool, "NÉGATIF lecture périmée"),
+    ] {
         let mut r = Rng::new(8);
         let mut s = Sys::new(4, 100_000, 1_000, bug);
         for i in 0..4 {
@@ -761,7 +917,15 @@ fn t18_8_four_shards_atomic_maintenance_reserve() {
         s.burst(&mut r, false);
         let begun = s.sh.iter().filter(|x| x.cyc.is_some()).count();
         let res = s.check();
-        println!("T18.8 {label} : {begun}/4 shards démarrent, réservé {} pour {} -> {}", s.held(), s.pool_cap, match &res { Ok(_) => "OK".to_string(), Err(e) => format!("VIOLATION détectée : {e}") });
+        println!(
+            "T18.8 {label} : {begun}/4 shards démarrent, réservé {} pour {} -> {}",
+            s.held(),
+            s.pool_cap,
+            match &res {
+                Ok(_) => "OK".to_string(),
+                Err(e) => format!("VIOLATION détectée : {e}"),
+            }
+        );
         if bug == Bug::None {
             assert!(res.is_ok() && begun == 2);
         } else {
@@ -798,7 +962,11 @@ fn t18_9_failed_publish_and_failed_unlink_keep_capacity() {
     assert!(s.sh[0].cyc.is_some() && s.sh[0].held > 0);
     s.fail_unlink = false;
     s.settle(&mut r).unwrap();
-    println!("T18.9 unlink rétabli : réserve libérée, p={} = réel={}", s.sh[0].p, s.real());
+    println!(
+        "T18.9 unlink rétabli : réserve libérée, p={} = réel={}",
+        s.sh[0].p,
+        s.real()
+    );
     assert_eq!(s.sh[0].p, s.real());
 }
 
@@ -852,7 +1020,8 @@ fn t18_10_administrative_saturation_detected_without_looping() {
 fn t18_campaign_nominal() {
     let (mut adm, mut refu, mut snaps) = (0, 0, 0);
     for seed in 0..20 {
-        let (st, s) = campaign(seed, 20_000, false, Bug::None, 4).unwrap_or_else(|e| panic!("seed {seed}: {e}"));
+        let (st, s) = campaign(seed, 20_000, false, Bug::None, 4)
+            .unwrap_or_else(|e| panic!("seed {seed}: {e}"));
         let s = quiesce(s, seed).unwrap_or_else(|e| panic!("seed {seed} quiescence: {e}"));
         let claimed: u64 = s.sh.iter().map(|x| x.claimed).sum();
         let u = s.u_total();
@@ -872,7 +1041,8 @@ fn t18_campaign_nominal() {
 fn t18_campaign_faults() {
     let (mut part, mut sync, mut ul, mut rs, mut rr, mut snaps) = (0, 0, 0, 0, 0, 0);
     for seed in 100..130 {
-        let (_, s) = campaign(seed, 20_000, true, Bug::None, 4).unwrap_or_else(|e| panic!("seed {seed}: {e}"));
+        let (_, s) = campaign(seed, 20_000, true, Bug::None, 4)
+            .unwrap_or_else(|e| panic!("seed {seed}: {e}"));
         part += s.n_partial;
         sync += s.n_sync;
         ul += s.n_unlink_fail;
@@ -887,7 +1057,13 @@ fn t18_campaign_faults() {
 
 #[test]
 fn t18_negative_controls() {
-    for bug in [Bug::DoubleRelease, Bug::LeaseShort, Bug::NoMargin, Bug::ReleaseOnPublish, Bug::ReleaseOnPartial] {
+    for bug in [
+        Bug::DoubleRelease,
+        Bug::LeaseShort,
+        Bug::NoMargin,
+        Bug::ReleaseOnPublish,
+        Bug::ReleaseOnPartial,
+    ] {
         let mut found = None;
         for seed in 0..40 {
             if let Err(e) = campaign(seed, 5_000, true, bug, 4) {

@@ -103,7 +103,18 @@ type Model = BTreeMap<u128, JobState>;
 
 /// After recovery, reservations are invalidated: a reserved job becomes ready again.
 fn after_recovery(m: &Model) -> Model {
-    m.iter().map(|(k, v)| (*k, if *v == JobState::Claimed { JobState::Ready } else { *v })).collect()
+    m.iter()
+        .map(|(k, v)| {
+            (
+                *k,
+                if *v == JobState::Claimed {
+                    JobState::Ready
+                } else {
+                    *v
+                },
+            )
+        })
+        .collect()
 }
 
 fn observed(shard: &mut Shard, upto: u128) -> Model {
@@ -147,14 +158,28 @@ struct Run {
 
 impl Run {
     fn seg_len(&self) -> u64 {
-        fs::metadata(files(&self.dir.0, "wal-").pop().unwrap()).unwrap().len()
+        fs::metadata(files(&self.dir.0, "wal-").pop().unwrap())
+            .unwrap()
+            .len()
     }
 
     fn new(tag: &str) -> Self {
         let dir = TempDir::new(tag);
         let (shard, wal) = recover(&dir.0).unwrap();
-        let mut r = Self { shard, wal, dir, model: Model::new(), entries: vec![], synced: 0, next_id: 1, claims: vec![] };
-        r.entries.push(Entry { len: r.seg_len(), model: Model::new() });
+        let mut r = Self {
+            shard,
+            wal,
+            dir,
+            model: Model::new(),
+            entries: vec![],
+            synced: 0,
+            next_id: 1,
+            claims: vec![],
+        };
+        r.entries.push(Entry {
+            len: r.seg_len(),
+            model: Model::new(),
+        });
         r
     }
 
@@ -166,13 +191,24 @@ impl Run {
             0..=3 => {
                 let id = self.next_id;
                 self.next_id += 1;
-                assert!(!self.shard.push(push_req(id), now).unwrap().duplicate, "seed {seed}");
+                assert!(
+                    !self.shard.push(push_req(id), now).unwrap().duplicate,
+                    "seed {seed}"
+                );
                 self.model.insert(id, JobState::Ready);
             }
             4..=6 => {
-                let oldest_ready = self.model.iter().find(|(_, s)| **s == JobState::Ready).map(|(k, _)| *k);
+                let oldest_ready = self
+                    .model
+                    .iter()
+                    .find(|(_, s)| **s == JobState::Ready)
+                    .map(|(k, _)| *k);
                 let got = self.shard.claim(1, 60_000, now).unwrap();
-                assert_eq!(got.as_ref().map(|c| c.job_id), oldest_ready, "seed {seed}: claim FIFO");
+                assert_eq!(
+                    got.as_ref().map(|c| c.job_id),
+                    oldest_ready,
+                    "seed {seed}: claim FIFO"
+                );
                 if let Some(c) = got {
                     self.model.insert(c.job_id, JobState::Claimed);
                     self.claims.push(c);
@@ -180,7 +216,11 @@ impl Run {
             }
             7 | 8 => {
                 if let Some(c) = self.claims.pop() {
-                    let r = Reservation { job_id: c.job_id, reservation_id: c.reservation_id, fencing_token: c.fencing_token };
+                    let r = Reservation {
+                        job_id: c.job_id,
+                        reservation_id: c.reservation_id,
+                        fencing_token: c.fencing_token,
+                    };
                     self.shard.ack(r, now).unwrap();
                     self.model.insert(c.job_id, JobState::Completed);
                 }
@@ -189,7 +229,12 @@ impl Run {
                 let id = 1 + rng.below(self.next_id as u64) as u128;
                 let expect_ok = self.model.get(&id) == Some(&JobState::Ready);
                 let r = self.shard.cancel(id, now);
-                assert_eq!(r.is_ok(), expect_ok, "seed {seed}: cancel({id}) vs modèle {:?}", self.model.get(&id));
+                assert_eq!(
+                    r.is_ok(),
+                    expect_ok,
+                    "seed {seed}: cancel({id}) vs modèle {:?}",
+                    self.model.get(&id)
+                );
                 if r.is_ok() {
                     self.model.insert(id, JobState::Cancelled);
                 }
@@ -201,7 +246,10 @@ impl Run {
     fn persist(&mut self, sync: bool) -> std::io::Result<()> {
         let log = self.shard.take_log();
         self.wal.append(&log)?;
-        self.entries.push(Entry { len: self.seg_len(), model: self.model.clone() });
+        self.entries.push(Entry {
+            len: self.seg_len(),
+            model: self.model.clone(),
+        });
         if sync {
             self.wal.sync()?;
             self.synced = self.entries.len() - 1;
@@ -214,24 +262,47 @@ fn truncated_copy(run: &Run, len: u64, tag: &str) -> TempDir {
     let d = TempDir::new(tag);
     copy_dir(&run.dir.0, &d.0);
     let seg = files(&d.0, "wal-").pop().unwrap();
-    OpenOptions::new().write(true).open(seg).unwrap().set_len(len).unwrap();
+    OpenOptions::new()
+        .write(true)
+        .open(seg)
+        .unwrap()
+        .set_len(len)
+        .unwrap();
     d
 }
 
 /// Recovers the copy; the result must be exactly the state of the last consistency point contained in the prefix.
 fn check_prefix(run: &Run, len: u64, tag: &str, seed: u64) -> TempDir {
     let d = truncated_copy(run, len, tag);
-    let want = run.entries.iter().rev().find(|e| e.len <= len).map(|e| e.model.clone()).unwrap_or_default();
+    let want = run
+        .entries
+        .iter()
+        .rev()
+        .find(|e| e.len <= len)
+        .map(|e| e.model.clone())
+        .unwrap_or_default();
     // Q-C10 option A: only a cut on a record boundary is recoverable; any other tail is rejected, bytes left intact.
     if len > MAGIC_LEN && !run.entries.iter().any(|e| e.len == len) {
         let seg = files(&d.0, "wal-").pop().unwrap();
         let before = fs::read(&seg).unwrap();
-        assert!(recover(&d.0).is_err(), "seed {seed} {tag} len={len}: queue douteuse acceptée");
-        assert_eq!(fs::read(&seg).unwrap(), before, "seed {seed} {tag} len={len}: octets modifiés");
+        assert!(
+            recover(&d.0).is_err(),
+            "seed {seed} {tag} len={len}: queue douteuse acceptée"
+        );
+        assert_eq!(
+            fs::read(&seg).unwrap(),
+            before,
+            "seed {seed} {tag} len={len}: octets modifiés"
+        );
         return d;
     }
-    let (mut shard, _) = recover(&d.0).unwrap_or_else(|e| panic!("seed {seed} {tag} len={len}: {e:?}"));
-    assert_eq!(observed(&mut shard, run.next_id), after_recovery(&want), "seed {seed} {tag} len={len}");
+    let (mut shard, _) =
+        recover(&d.0).unwrap_or_else(|e| panic!("seed {seed} {tag} len={len}: {e:?}"));
+    assert_eq!(
+        observed(&mut shard, run.next_id),
+        after_recovery(&want),
+        "seed {seed} {tag} len={len}"
+    );
     d
 }
 
@@ -246,7 +317,10 @@ fn one_seed(seed: u64) {
                 // Snapshot: the new segment restarts from the current state, already written and synced.
                 run.persist(true).unwrap();
                 run.wal.snapshot(&run.shard.encode_snapshot()).unwrap();
-                run.entries = vec![Entry { len: run.seg_len(), model: run.model.clone() }];
+                run.entries = vec![Entry {
+                    len: run.seg_len(),
+                    model: run.model.clone(),
+                }];
                 run.synced = 0;
             }
             1 => {
@@ -255,7 +329,10 @@ fn one_seed(seed: u64) {
                 INJECT_IO_ERROR.store(true, Ordering::SeqCst);
                 let r = run.persist(false);
                 INJECT_IO_ERROR.store(false, Ordering::SeqCst);
-                assert!(r.is_err(), "seed {seed}: l'erreur d'écriture injectée doit être propagée");
+                assert!(
+                    r.is_err(),
+                    "seed {seed}: l'erreur d'écriture injectée doit être propagée"
+                );
                 break;
             }
             2 => {
@@ -265,7 +342,10 @@ fn one_seed(seed: u64) {
                 INJECT_IO_ERROR.store(true, Ordering::SeqCst);
                 let r = run.wal.sync();
                 INJECT_IO_ERROR.store(false, Ordering::SeqCst);
-                assert!(r.is_err(), "seed {seed}: l'erreur de fsync injectée doit être propagée");
+                assert!(
+                    r.is_err(),
+                    "seed {seed}: l'erreur de fsync injectée doit être propagée"
+                );
                 break;
             }
             _ => {
@@ -306,7 +386,11 @@ fn one_seed(seed: u64) {
     drop((shard, wal));
     for _ in 0..3 {
         let (mut shard, wal) = recover(&d.0).unwrap();
-        assert_eq!(observed(&mut shard, id), want, "seed {seed}: redémarrage répété");
+        assert_eq!(
+            observed(&mut shard, id),
+            want,
+            "seed {seed}: redémarrage répété"
+        );
         drop(wal);
     }
 
@@ -325,14 +409,23 @@ fn one_seed(seed: u64) {
         if let Ok((mut shard, _)) = recover(&d.0) {
             let got = observed(&mut shard, run.next_id);
             let ok = run.entries.iter().any(|e| after_recovery(&e.model) == got);
-            assert!(ok, "seed {seed}: bit flip à {pos} a produit un état hors de tout préfixe valide");
+            assert!(
+                ok,
+                "seed {seed}: bit flip à {pos} a produit un état hors de tout préfixe valide"
+            );
         }
     }
 }
 
 fn seeds() -> std::ops::Range<u64> {
-    let n: u64 = std::env::var("CAMP31_SEEDS").ok().and_then(|v| v.parse().ok()).unwrap_or(200);
-    let base: u64 = std::env::var("CAMP31_BASE").ok().and_then(|v| v.parse().ok()).unwrap_or(0);
+    let n: u64 = std::env::var("CAMP31_SEEDS")
+        .ok()
+        .and_then(|v| v.parse().ok())
+        .unwrap_or(200);
+    let base: u64 = std::env::var("CAMP31_BASE")
+        .ok()
+        .and_then(|v| v.parse().ok())
+        .unwrap_or(0);
     base..base + n
 }
 
@@ -364,7 +457,10 @@ fn completed_retention_follows_the_virtual_clock() {
     let _g = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
     reset_clock();
     let retention = cfg().jobs.completed_retention_ms;
-    assert_eq!(retention, 60_000, "la rétention par défaut sert de référence au test");
+    assert_eq!(
+        retention, 60_000,
+        "la rétention par défaut sert de référence au test"
+    );
 
     let dir = TempDir::new("retention");
     let (mut shard, mut wal) = recover(&dir.0).unwrap();
@@ -373,7 +469,16 @@ fn completed_retention_follows_the_virtual_clock() {
         shard.push(push_req(id), t0).unwrap();
     }
     let done = shard.claim(1, 600_000, t0).unwrap().unwrap();
-    shard.ack(Reservation { job_id: done.job_id, reservation_id: done.reservation_id, fencing_token: done.fencing_token }, t0).unwrap();
+    shard
+        .ack(
+            Reservation {
+                job_id: done.job_id,
+                reservation_id: done.reservation_id,
+                fencing_token: done.fencing_token,
+            },
+            t0,
+        )
+        .unwrap();
     let held = shard.claim(1, 600_000, t0).unwrap().unwrap();
     shard.cancel(4, t0).unwrap();
     wal.append(&shard.take_log()).unwrap();
@@ -381,13 +486,34 @@ fn completed_retention_follows_the_virtual_clock() {
     drop((shard, wal));
     assert_eq!((done.job_id, held.job_id), (1, 2));
 
-    let kept = Model::from([(1, JobState::Completed), (2, JobState::Ready), (3, JobState::Ready), (4, JobState::Cancelled)]);
+    let kept = Model::from([
+        (1, JobState::Completed),
+        (2, JobState::Ready),
+        (3, JobState::Ready),
+        (4, JobState::Cancelled),
+    ]);
     assert_eq!(recovered_at(&dir.0, 4, t0), kept);
-    assert_eq!(recovered_at(&dir.0, 4, t0 + retention - 1), kept, "juste avant l'échéance");
+    assert_eq!(
+        recovered_at(&dir.0, 4, t0 + retention - 1),
+        kept,
+        "juste avant l'échéance"
+    );
     let purged = Model::from([(2, JobState::Ready), (3, JobState::Ready)]);
-    assert_eq!(recovered_at(&dir.0, 4, t0 + retention), purged, "à l'échéance");
-    assert_eq!(recovered_at(&dir.0, 4, t0 + 61_000), purged, "après une avance simulée de 61 s");
-    assert_eq!(recovered_at(&dir.0, 4, t0 + 3_600_000), purged, "après une avance d'une heure");
+    assert_eq!(
+        recovered_at(&dir.0, 4, t0 + retention),
+        purged,
+        "à l'échéance"
+    );
+    assert_eq!(
+        recovered_at(&dir.0, 4, t0 + 61_000),
+        purged,
+        "après une avance simulée de 61 s"
+    );
+    assert_eq!(
+        recovered_at(&dir.0, 4, t0 + 3_600_000),
+        purged,
+        "après une avance d'une heure"
+    );
     // Recovery is replayed from the journal: re-reading at the original instant restores the full state.
     assert_eq!(recovered_at(&dir.0, 4, t0), kept);
 }

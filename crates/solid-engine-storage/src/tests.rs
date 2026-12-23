@@ -1,8 +1,8 @@
 use super::*;
-use solid_engine_core::*;
 use solid_engine_core::config::Config;
 use solid_engine_core::record::Record;
 use solid_engine_core::shard::Shard;
+use solid_engine_core::*;
 use solid_snapshot::format::{name as snapshot_name, MAGIC as SNAPSHOT_MAGIC};
 #[cfg(feature = "snapshot-fault-injection")]
 use solid_snapshot::publication::set_local_snapshot_fail_at;
@@ -15,7 +15,11 @@ use std::path::PathBuf;
 
 /// C2.1: `recover_shard` returns a non-operational state; these format tests exercise worker transitions on a
 /// rebuilt shard: explicit transition to incarnation 1 (without a file, outside the engine).
-fn recover_shard(dir: &Path, id: u16, cfg: Arc<Config>) -> std::result::Result<(Shard, Wal), StorageError> {
+fn recover_shard(
+    dir: &Path,
+    id: u16,
+    cfg: Arc<Config>,
+) -> std::result::Result<(Shard, Wal), StorageError> {
     let (mut shard, wal) = super::recover_shard(dir, id, cfg)?;
     shard.set_incarnation(1);
     Ok((shard, wal))
@@ -25,7 +29,11 @@ struct TempDir(PathBuf);
 
 impl TempDir {
     fn new(tag: &str) -> Self {
-        let p = std::env::temp_dir().join(format!("solid-engine-{tag}-{}-{}", std::process::id(), now_ms()));
+        let p = std::env::temp_dir().join(format!(
+            "solid-engine-{tag}-{}-{}",
+            std::process::id(),
+            now_ms()
+        ));
         let _ = fs::remove_dir_all(&p);
         fs::create_dir_all(&p).unwrap();
         Self(p)
@@ -66,7 +74,11 @@ fn segment_path(dir: &Path) -> PathBuf {
 }
 
 fn reservation(c: &ClaimedJob) -> Reservation {
-    Reservation { job_id: c.job_id, reservation_id: c.reservation_id, fencing_token: c.fencing_token }
+    Reservation {
+        job_id: c.job_id,
+        reservation_id: c.reservation_id,
+        fencing_token: c.fencing_token,
+    }
 }
 
 #[test]
@@ -78,15 +90,25 @@ fn record_wire_len_matches_bytes_written() {
     let c = shard.claim(1, 60_000, now_ms()).unwrap().unwrap();
     shard.ack(reservation(&c), now_ms()).unwrap();
     let mut records = shard.take_log();
-    records.push(Record::Retry { job_id: 9, at: 1, scheduled_at: 2 });
-    records.push(Record::Extend { job_id: 9, lease_deadline: 3 });
+    records.push(Record::Retry {
+        job_id: 9,
+        at: 1,
+        scheduled_at: 2,
+    });
+    records.push(Record::Extend {
+        job_id: 9,
+        lease_deadline: 3,
+    });
     records.push(Record::Dead { job_id: 9, at: 4 });
     records.push(Record::Cancel { job_id: 9, at: 5 });
     let before = fs::metadata(segment_path(&t.0)).unwrap().len();
     wal.append(&records).unwrap();
     wal.sync().unwrap();
     let after = fs::metadata(segment_path(&t.0)).unwrap().len();
-    assert_eq!(after - before, records.iter().map(|r| r.wire_len()).sum::<u64>());
+    assert_eq!(
+        after - before,
+        records.iter().map(|r| r.wire_len()).sum::<u64>()
+    );
 }
 
 #[test]
@@ -107,12 +129,18 @@ fn replay_restores_jobs_and_invalidates_old_reservations() {
         let (mut shard, _wal) = recover_shard(&t.0, 0, cfg()).unwrap();
         let stats = shard.stats(Some(1), now_ms());
         assert_eq!((stats.ready, stats.claimed, stats.completed), (2, 0, 1));
-        assert_eq!(shard.get(done.job_id, now_ms()).unwrap().state, JobState::Completed);
+        assert_eq!(
+            shard.get(done.job_id, now_ms()).unwrap().state,
+            JobState::Completed
+        );
     }
 
     let (mut shard, mut wal) = recover_shard(&t.0, 0, cfg()).unwrap();
     // The old worker can no longer acknowledge; the new reservation has a higher token.
-    assert_eq!(shard.ack(reservation(&old), now_ms()).unwrap_err().code, ErrorCode::StaleReservation);
+    assert_eq!(
+        shard.ack(reservation(&old), now_ms()).unwrap_err().code,
+        ErrorCode::StaleReservation
+    );
     let mut seen = Vec::new();
     while let Some(c) = shard.claim(1, 60_000, now_ms()).unwrap() {
         if c.job_id == old.job_id {
@@ -153,7 +181,10 @@ fn doubtful_tail_is_refused_and_bytes_are_preserved() {
         let mut data = fs::read(&seg).unwrap();
         mutate(&mut data);
         fs::write(&seg, &data).unwrap();
-        assert!(matches!(recover_shard(&t.0, 0, cfg()), Err(StorageError::Corrupt(_))), "{name}");
+        assert!(
+            matches!(recover_shard(&t.0, 0, cfg()), Err(StorageError::Corrupt(_))),
+            "{name}"
+        );
         assert_eq!(fs::read(&seg).unwrap(), data, "{name}: octets modifiés");
     }
 }
@@ -172,7 +203,10 @@ fn mid_log_corruption_is_an_explicit_error() {
     let mut data = fs::read(&seg).unwrap();
     data[SEGMENT_MAGIC.len() + RECORD_HEADER_LEN + 2] ^= 0xFF; // payload of the first record
     fs::write(&seg, data).unwrap();
-    assert!(matches!(recover_shard(&t.0, 0, cfg()), Err(StorageError::Corrupt(_))));
+    assert!(matches!(
+        recover_shard(&t.0, 0, cfg()),
+        Err(StorageError::Corrupt(_))
+    ));
 }
 
 #[test]
@@ -215,7 +249,10 @@ fn corrupt_snapshot_without_wal_history_is_an_error() {
     let mid = data.len() / 2;
     data[mid] ^= 0xFF;
     fs::write(&snap, data).unwrap();
-    assert!(matches!(recover_shard(&t.0, 0, cfg()), Err(StorageError::Corrupt(_))));
+    assert!(matches!(
+        recover_shard(&t.0, 0, cfg()),
+        Err(StorageError::Corrupt(_))
+    ));
 }
 
 fn copy_files(from: &Path, to: &Path) {
@@ -251,7 +288,11 @@ fn crash_between_snapshot_steps_recovers_exactly() {
     // 2. snapshot published, old and new segments present.
     for (tag, keep_new) in [("published", false), ("rotated", true)] {
         let d = TempDir::new(tag);
-        fs::copy(list(&t.0, "snap-", ".snap").unwrap().pop().unwrap().1, d.0.join(snapshot_name(snap_seq))).unwrap();
+        fs::copy(
+            list(&t.0, "snap-", ".snap").unwrap().pop().unwrap().1,
+            d.0.join(snapshot_name(snap_seq)),
+        )
+        .unwrap();
         fs::copy(&old_segment.1, d.0.join(segment_name(old_segment.0))).unwrap();
         let new_segment = list(&t.0, "wal-", ".log").unwrap().pop().unwrap();
         if keep_new {
@@ -287,7 +328,10 @@ fn data_dir_is_locked_and_pinned_to_shard_count() {
     let lock = lock_data_dir(&t.0, 4).unwrap();
     assert!(lock_data_dir(&t.0, 4).is_err());
     drop(lock);
-    assert!(matches!(lock_data_dir(&t.0, 8), Err(StorageError::Corrupt(_))));
+    assert!(matches!(
+        lock_data_dir(&t.0, 8),
+        Err(StorageError::Corrupt(_))
+    ));
     lock_data_dir(&t.0, 4).unwrap();
 }
 
@@ -355,7 +399,11 @@ fn push_persist(shard: &mut Shard, wal: &mut Wal, id: u128) {
 }
 
 fn segment_sizes(dir: &Path) -> Vec<u64> {
-    list(dir, "wal-", ".log").unwrap().iter().map(|(_, p)| fs::metadata(p).unwrap().len()).collect()
+    list(dir, "wal-", ".log")
+        .unwrap()
+        .iter()
+        .map(|(_, p)| fs::metadata(p).unwrap().len())
+        .collect()
 }
 
 #[test]
@@ -367,7 +415,11 @@ fn threshold_rotation_keeps_one_segment_across_snapshots_and_recovers() {
         push_persist(&mut shard, &mut wal, id);
         snapshot_cycle(&mut shard, &mut wal);
     }
-    assert_eq!(list(&t.0, "wal-", ".log").unwrap().len(), 1, "aucune rotation sous le seuil");
+    assert_eq!(
+        list(&t.0, "wal-", ".log").unwrap().len(),
+        1,
+        "aucune rotation sous le seuil"
+    );
     assert_eq!(list(&t.0, "snap-", ".snap").unwrap().len(), 1);
     push_persist(&mut shard, &mut wal, 31);
     drop((shard, wal));
@@ -387,7 +439,11 @@ fn threshold_rotation_keeps_sequences_continuous() {
         }
     }
     let segs = list(&t.0, "wal-", ".log").unwrap();
-    assert!(segs.len() <= 3, "rétention bornée : {} segments", segs.len());
+    assert!(
+        segs.len() <= 3,
+        "rétention bornée : {} segments",
+        segs.len()
+    );
     drop((shard, wal));
     let (mut shard, wal) = recover_shard(&t.0, 0, cfg()).unwrap();
     assert_eq!(shard.stats(Some(1), now_ms()).ready, 200);
@@ -426,7 +482,11 @@ fn batch_larger_than_hard_limit_is_written_alone() {
     assert!(wal.active_segment_bytes() > 300);
     push_persist(&mut shard, &mut wal, 22);
     let sizes = segment_sizes(&t.0);
-    assert_eq!(sizes.len(), 3, "{sizes:?}: petit lot, lot oversize seul, lot suivant");
+    assert_eq!(
+        sizes.len(),
+        3,
+        "{sizes:?}: petit lot, lot oversize seul, lot suivant"
+    );
     drop((shard, wal));
     let (mut shard, _) = recover_shard(&t.0, 0, cfg()).unwrap();
     assert_eq!(shard.stats(Some(1), now_ms()).ready, 22);
@@ -442,18 +502,33 @@ fn restart_with_active_segment_above_threshold_neither_truncates_nor_loops() {
     let big = wal.active_segment_bytes();
     drop((shard, wal));
     let (mut shard, mut wal) = recover_shard(&t.0, 0, cfg()).unwrap();
-    assert_eq!(wal.active_segment_bytes(), big, "aucune troncature de données valides");
+    assert_eq!(
+        wal.active_segment_bytes(),
+        big,
+        "aucune troncature de données valides"
+    );
     wal.set_rotation(500, 1000);
     assert!(wal.active_segment_bytes() > 1000);
     for id in 101..=104 {
         push_persist(&mut shard, &mut wal, id);
     }
-    assert_eq!(list(&t.0, "wal-", ".log").unwrap().len(), 2, "une seule rotation, pas de boucle");
+    assert_eq!(
+        list(&t.0, "wal-", ".log").unwrap().len(),
+        2,
+        "une seule rotation, pas de boucle"
+    );
     let active_first = list(&t.0, "wal-", ".log").unwrap().pop().unwrap().0;
     snapshot_cycle(&mut shard, &mut wal);
     let segs = list(&t.0, "wal-", ".log").unwrap();
-    assert_eq!(segs.len(), 1, "l'ancien segment, couvert par le snapshot, est supprimé");
-    assert_eq!(segs[0].0, active_first, "le segment actif est conservé, sans rotation");
+    assert_eq!(
+        segs.len(),
+        1,
+        "l'ancien segment, couvert par le snapshot, est supprimé"
+    );
+    assert_eq!(
+        segs[0].0, active_first,
+        "le segment actif est conservé, sans rotation"
+    );
     drop((shard, wal));
     let (mut shard, _) = recover_shard(&t.0, 0, cfg()).unwrap();
     assert_eq!(shard.stats(Some(1), now_ms()).ready, 104);
@@ -474,7 +549,11 @@ fn synchronous_snapshot_uses_same_threshold_and_cleanup_rules() {
         push_persist(&mut shard, &mut wal, id);
         wal.snapshot(&shard.encode_snapshot()).unwrap();
     }
-    assert_eq!(list(&t.0, "wal-", ".log").unwrap().len(), 1, "segments couverts supprimés, jamais l'actif");
+    assert_eq!(
+        list(&t.0, "wal-", ".log").unwrap().len(),
+        1,
+        "segments couverts supprimés, jamais l'actif"
+    );
     push_persist(&mut shard, &mut wal, 41);
     drop((shard, wal));
     let (mut shard, _) = recover_shard(&t.0, 0, cfg()).unwrap();
@@ -521,11 +600,19 @@ fn hard_rotation_failure_is_terminal_and_leaves_recoverable_state() {
         assert!(failed, "la rotation de sécurité doit échouer au point {at}");
         drop((shard, wal));
         let (mut shard, mut wal) = recover_shard(&t.0, 0, cfg()).unwrap();
-        assert_eq!(shard.stats(Some(1), now_ms()).ready as u128, acked, "point {at} : seuls les lots acquittés sont présents");
+        assert_eq!(
+            shard.stats(Some(1), now_ms()).ready as u128,
+            acked,
+            "point {at} : seuls les lots acquittés sont présents"
+        );
         push_persist(&mut shard, &mut wal, 1000);
         drop((shard, wal));
         let (mut shard, _) = recover_shard(&t.0, 0, cfg()).unwrap();
-        assert_eq!(shard.stats(Some(1), now_ms()).ready as u128, acked + 1, "point {at}");
+        assert_eq!(
+            shard.stats(Some(1), now_ms()).ready as u128,
+            acked + 1,
+            "point {at}"
+        );
     }
 }
 
@@ -554,13 +641,18 @@ fn snapshot_finish_rotation_failure_keeps_old_segment_and_covered_wal() {
 fn normal_open_refuses_a_diagnostic_data_dir() {
     let t = TempDir::new("diag-marker");
     fs::write(t.0.join(DIAG_MARKER), b"").unwrap();
-    assert!(lock_data_dir(&t.0, 1).is_err(), "le répertoire diagnostique ne doit jamais être réutilisé");
+    assert!(
+        lock_data_dir(&t.0, 1).is_err(),
+        "le répertoire diagnostique ne doit jamais être réutilisé"
+    );
 }
 
 #[cfg(feature = "diag-publish")]
 mod diag_publish {
     use super::*;
-    use solid_snapshot::publication::{set_thread_mode, DIAG_NO_CLEANUP, DIAG_SKIP_ALL, DIAG_SKIP_FILE_SYNC, DIAG_SKIP_SYNC};
+    use solid_snapshot::publication::{
+        set_thread_mode, DIAG_NO_CLEANUP, DIAG_SKIP_ALL, DIAG_SKIP_FILE_SYNC, DIAG_SKIP_SYNC,
+    };
 
     fn run(mode: u8, cap: Option<u64>, cycles: u128) -> (TempDir, std::io::Result<()>) {
         let t = TempDir::new(&format!("diag-{mode}-{}", cap.is_some()));
@@ -586,18 +678,37 @@ mod diag_publish {
 
     #[test]
     fn diagnostic_modes_never_remove_wal_segments() {
-        for mode in [DIAG_NO_CLEANUP, DIAG_SKIP_FILE_SYNC, DIAG_SKIP_SYNC, DIAG_SKIP_ALL] {
+        for mode in [
+            DIAG_NO_CLEANUP,
+            DIAG_SKIP_FILE_SYNC,
+            DIAG_SKIP_SYNC,
+            DIAG_SKIP_ALL,
+        ] {
             let (t, res) = run(mode, None, 150);
             res.unwrap();
             let segs = list(&t.0, "wal-", ".log").unwrap();
-            assert!(segs.len() > 5, "mode {mode} : rotations attendues, {} segments", segs.len());
-            assert_eq!(segs[0].0, 1, "mode {mode} : le premier segment doit subsister");
+            assert!(
+                segs.len() > 5,
+                "mode {mode} : rotations attendues, {} segments",
+                segs.len()
+            );
+            assert_eq!(
+                segs[0].0, 1,
+                "mode {mode} : le premier segment doit subsister"
+            );
             let snaps = list(&t.0, "snap-", ".snap").unwrap();
             if mode == DIAG_SKIP_ALL {
                 assert!(snaps.is_empty(), "mode C : aucun fichier snapshot");
-                assert!(!fs::read_dir(&t.0).unwrap().any(|e| e.unwrap().path().extension().is_some_and(|x| x == "tmp")));
+                assert!(!fs::read_dir(&t.0).unwrap().any(|e| e
+                    .unwrap()
+                    .path()
+                    .extension()
+                    .is_some_and(|x| x == "tmp")));
             } else {
-                assert!(snaps.len() <= 2, "mode {mode} : seuls les anciens snapshots sont remplacés");
+                assert!(
+                    snaps.len() <= 2,
+                    "mode {mode} : seuls les anciens snapshots sont remplacés"
+                );
             }
         }
     }
@@ -614,7 +725,10 @@ mod diag_publish {
         let t = TempDir::new("diag-prep");
         diag_prepare_dir(&t.0).unwrap();
         assert!(t.0.join(DIAG_MARKER).exists());
-        assert!(diag_prepare_dir(&t.0).is_err(), "répertoire non vide refusé");
+        assert!(
+            diag_prepare_dir(&t.0).is_err(),
+            "répertoire non vide refusé"
+        );
         assert!(lock_data_dir(&t.0, 1).is_err(), "ouverture normale refusée");
     }
 }
@@ -643,7 +757,10 @@ mod c1_boundary {
         let mut s2 = 0;
         for id in 1..=TOTAL {
             push_persist(&mut shard, &mut wal, id);
-            if s1 == 0 && list(&t.0, "wal-", ".log").unwrap().len() >= 3 && wal.active_segment_bytes() > 100 {
+            if s1 == 0
+                && list(&t.0, "wal-", ".log").unwrap().len() >= 3
+                && wal.active_segment_bytes() > 100
+            {
                 let job = wal.snapshot_begin(wal.last_seq()).unwrap().unwrap();
                 job.publish(&shard.encode_snapshot()).unwrap();
                 s1 = job.seq;
@@ -661,13 +778,17 @@ mod c1_boundary {
 
     fn straddles(dir: &Path, seq: u64) -> bool {
         let segs = list(dir, "wal-", ".log").unwrap();
-        segs.windows(2).any(|p| p[0].0 <= seq && seq + 1 < p[1].0) || segs.last().is_some_and(|l| l.0 <= seq)
+        segs.windows(2).any(|p| p[0].0 <= seq && seq + 1 < p[1].0)
+            || segs.last().is_some_and(|l| l.0 <= seq)
     }
 
     // Deletable segments to keep the chain from `oldest`: first(i+1) <= oldest+1.
     fn removable(dir: &Path, oldest: u64) -> Vec<PathBuf> {
         let segs = list(dir, "wal-", ".log").unwrap();
-        segs.windows(2).filter(|p| p[1].0 <= oldest + 1).map(|p| p[0].1.clone()).collect()
+        segs.windows(2)
+            .filter(|p| p[1].0 <= oldest + 1)
+            .map(|p| p[0].1.clone())
+            .collect()
     }
 
     fn ready_after_recovery(dir: &Path) -> std::result::Result<u64, crate::StorageError> {
@@ -683,14 +804,23 @@ mod c1_boundary {
     #[test]
     fn retention_rule_keeps_the_oldest_generation_recoverable() {
         let f = fixture("c1-gens");
-        assert!(straddles(&f.dir.0, f.s1), "un segment doit chevaucher la frontière de S1");
+        assert!(
+            straddles(&f.dir.0, f.s1),
+            "un segment doit chevaucher la frontière de S1"
+        );
         let d = clone_dir(&f.dir.0, "c1-gens-run");
         let del = removable(&d.0, f.s1);
-        assert!(!del.is_empty(), "la règle doit supprimer des segments anciens");
+        assert!(
+            !del.is_empty(),
+            "la règle doit supprimer des segments anciens"
+        );
         for p in &del {
             fs::remove_file(p).unwrap();
         }
-        assert_eq!(ready_after_recovery(&clone_dir(&d.0, "c1-a").0).unwrap(), TOTAL as u64);
+        assert_eq!(
+            ready_after_recovery(&clone_dir(&d.0, "c1-a").0).unwrap(),
+            TOTAL as u64
+        );
         // Recent generation corrupted: fall back to S1 and replay to the end of the WAL.
         let c = clone_dir(&d.0, "c1-b");
         let mut data = fs::read(c.0.join(snapshot_name(f.s2))).unwrap();
@@ -705,9 +835,17 @@ mod c1_boundary {
         // Counter-test: additionally deleting the segment that overlaps S1 breaks the chain.
         let c = clone_dir(&d.0, "c1-d");
         fs::remove_file(c.0.join(snapshot_name(f.s2))).unwrap();
-        let straddling = list(&c.0, "wal-", ".log").unwrap().into_iter().rev().find(|(first, _)| *first <= f.s1).unwrap();
+        let straddling = list(&c.0, "wal-", ".log")
+            .unwrap()
+            .into_iter()
+            .rev()
+            .find(|(first, _)| *first <= f.s1)
+            .unwrap();
         fs::remove_file(straddling.1).unwrap();
-        assert!(ready_after_recovery(&c.0).is_err(), "sans le segment chevauchant, S1 n'est plus récupérable");
+        assert!(
+            ready_after_recovery(&c.0).is_err(),
+            "sans le segment chevauchant, S1 n'est plus récupérable"
+        );
     }
 
     #[test]
@@ -720,7 +858,11 @@ mod c1_boundary {
                 for p in del.iter().take(k) {
                     fs::remove_file(d.0.join(p.file_name().unwrap())).unwrap();
                 }
-                assert_eq!(ready_after_recovery(&d.0).unwrap(), TOTAL as u64, "oldest={oldest} préfixe={k}");
+                assert_eq!(
+                    ready_after_recovery(&d.0).unwrap(),
+                    TOTAL as u64,
+                    "oldest={oldest} préfixe={k}"
+                );
             }
         }
     }
@@ -744,7 +886,10 @@ mod c1_boundary {
         let mid = data.len() / 2;
         data[mid] ^= 0xFF;
         fs::write(&newest, data).unwrap();
-        assert!(matches!(recover_shard(&t.0, 0, cfg()), Err(StorageError::Corrupt(_))));
+        assert!(matches!(
+            recover_shard(&t.0, 0, cfg()),
+            Err(StorageError::Corrupt(_))
+        ));
     }
 
     // No cleanup before snapshot_finish: a published snapshot never confirmed durable leaves everything in place.
@@ -789,15 +934,31 @@ mod c1_boundary {
             let res = job.publish(&shard.encode_snapshot());
             set_local_snapshot_fail_at(0);
             assert!(res.is_err(), "frontière {at}");
-            assert_eq!(list(&t.0, "wal-", ".log").unwrap(), segs_before, "frontière {at} : aucun segment supprimé");
+            assert_eq!(
+                list(&t.0, "wal-", ".log").unwrap(),
+                segs_before,
+                "frontière {at} : aucun segment supprimé"
+            );
             let visible = list(&t.0, "snap-", ".snap").unwrap();
-            assert_eq!(visible.len(), snap_before.len() + usize::from(at == 4), "frontière {at}");
+            assert_eq!(
+                visible.len(),
+                snap_before.len() + usize::from(at == 4),
+                "frontière {at}"
+            );
             drop((shard, wal));
-            assert_eq!(ready_after_recovery(&clone_dir(&t.0, "c1-pf-a").0).unwrap(), TOTAL as u64, "frontière {at}");
+            assert_eq!(
+                ready_after_recovery(&clone_dir(&t.0, "c1-pf-a").0).unwrap(),
+                TOTAL as u64,
+                "frontière {at}"
+            );
             if at == 4 {
                 let c = clone_dir(&t.0, "c1-pf-b");
                 fs::remove_file(c.0.join(snapshot_name(job.seq))).unwrap();
-                assert_eq!(ready_after_recovery(&c.0).unwrap(), TOTAL as u64, "frontière 4, nom perdu");
+                assert_eq!(
+                    ready_after_recovery(&c.0).unwrap(),
+                    TOTAL as u64,
+                    "frontière 4, nom perdu"
+                );
             }
         }
     }
@@ -827,11 +988,24 @@ mod c1_boundary {
         assert!(res.is_err());
         // The worker does not call snapshot_finish after a publish failure.
         assert_eq!(wal.durable_snapshot_seq(), durable);
-        assert_eq!(list(&t.0, "wal-", ".log").unwrap(), segs, "aucune suppression fondée sur le nouveau snapshot");
-        assert!(t.0.join(snapshot_name(durable)).exists(), "ancien snapshot conservé");
-        assert!(t.0.join(snapshot_name(job.seq)).exists(), "nom visible mais non confirmé");
+        assert_eq!(
+            list(&t.0, "wal-", ".log").unwrap(),
+            segs,
+            "aucune suppression fondée sur le nouveau snapshot"
+        );
+        assert!(
+            t.0.join(snapshot_name(durable)).exists(),
+            "ancien snapshot conservé"
+        );
+        assert!(
+            t.0.join(snapshot_name(job.seq)).exists(),
+            "nom visible mais non confirmé"
+        );
         drop((shard, wal));
-        assert_eq!(ready_after_recovery(&clone_dir(&t.0, "c1-f1-a").0).unwrap(), TOTAL as u64);
+        assert_eq!(
+            ready_after_recovery(&clone_dir(&t.0, "c1-f1-a").0).unwrap(),
+            TOTAL as u64
+        );
         let c = clone_dir(&t.0, "c1-f1-b");
         fs::remove_file(c.0.join(snapshot_name(job.seq))).unwrap();
         assert_eq!(ready_after_recovery(&c.0).unwrap(), TOTAL as u64);
@@ -861,14 +1035,28 @@ mod c1_boundary {
                 continue;
             }
             set_remove_fail_nth(nth);
-            assert!(wal.snapshot_finish(job.seq).is_err(), "nth={nth} : l'erreur remonte");
+            assert!(
+                wal.snapshot_finish(job.seq).is_err(),
+                "nth={nth} : l'erreur remonte"
+            );
             set_remove_fail_nth(0);
-            assert!(t.0.join(snapshot_name(job.seq)).exists(), "nth={nth} : snapshot durable conservé");
-            assert_eq!(ready_after_recovery(&clone_dir(&t.0, "c1-f2-a").0).unwrap(), total, "nth={nth} : état intermédiaire");
+            assert!(
+                t.0.join(snapshot_name(job.seq)).exists(),
+                "nth={nth} : snapshot durable conservé"
+            );
+            assert_eq!(
+                ready_after_recovery(&clone_dir(&t.0, "c1-f2-a").0).unwrap(),
+                total,
+                "nth={nth} : état intermédiaire"
+            );
             // Cleanup retryable at the next snapshot.
             push_persist(&mut shard, &mut wal, 1000);
             snapshot_cycle(&mut shard, &mut wal);
-            assert_eq!(list(&t.0, "snap-", ".snap").unwrap().len(), 1, "nth={nth} : nettoyage rattrapé");
+            assert_eq!(
+                list(&t.0, "snap-", ".snap").unwrap().len(),
+                1,
+                "nth={nth} : nettoyage rattrapé"
+            );
             drop((shard, wal));
             assert_eq!(ready_after_recovery(&t.0).unwrap(), total + 1, "nth={nth}");
         }
@@ -888,7 +1076,10 @@ mod c1_boundary {
                 snapshot_cycle(&mut shard, &mut wal);
                 let n = list(&t.0, "snap-", ".snap").unwrap().len();
                 assert_eq!(n, (id as usize / 10).min(2), "id={id}");
-                assert_eq!(ready_after_recovery(&clone_dir(&t.0, "c1-impl-a").0).unwrap(), id as u64);
+                assert_eq!(
+                    ready_after_recovery(&clone_dir(&t.0, "c1-impl-a").0).unwrap(),
+                    id as u64
+                );
             }
         }
         drop((shard, wal));
@@ -898,7 +1089,10 @@ mod c1_boundary {
         let mid = data.len() / 2;
         data[mid] ^= 0xFF;
         fs::write(&snaps[1].1, data).unwrap();
-        assert_eq!(ready_after_recovery(&clone_dir(&t.0, "c1-impl-b").0).unwrap(), 120);
+        assert_eq!(
+            ready_after_recovery(&clone_dir(&t.0, "c1-impl-b").0).unwrap(),
+            120
+        );
         // The segment containing the boundary of the old generation is kept.
         let oldest = snaps[0].0;
         let first_needed = list(&t.0, "wal-", ".log").unwrap()[0].0;
@@ -972,7 +1166,11 @@ mod c1_boundary {
                 let r = wal.snapshot_finish(job.seq);
                 set_remove_fail_nth(0);
                 // Recoverable intermediate state after each rank (crash after nth-1 deletions).
-                assert_eq!(ready_after_recovery(&clone_dir(&t.0, "c1-f2all-r").0).unwrap(), total, "gens={gens} nth={nth}");
+                assert_eq!(
+                    ready_after_recovery(&clone_dir(&t.0, "c1-f2all-r").0).unwrap(),
+                    total,
+                    "gens={gens} nth={nth}"
+                );
                 assert!(t.0.join(snapshot_name(job.seq)).exists());
                 if r.is_ok() {
                     break;
@@ -980,7 +1178,10 @@ mod c1_boundary {
                 nth += 1;
                 assert!(nth < 50);
             }
-            assert!(nth >= 3, "gens={gens} : au moins deux rangs d'échec atteints (nth={nth})");
+            assert!(
+                nth >= 3,
+                "gens={gens} : au moins deux rangs d'échec atteints (nth={nth})"
+            );
             let snaps = list(&t.0, "snap-", ".snap").unwrap();
             assert_eq!(snaps.len(), gens as usize);
             // Variant: corruption of the recent snapshot after full cleanup (2 generations).
@@ -1017,23 +1218,45 @@ mod c1_selection {
     }
 
     fn candidates(dir: &Path) -> (Vec<u64>, Vec<u64>) {
-        let s = list(dir, "snap-", ".snap").unwrap().into_iter().map(|x| x.0).collect();
-        let w = list(dir, "wal-", ".log").unwrap().into_iter().map(|x| x.0).collect();
+        let s = list(dir, "snap-", ".snap")
+            .unwrap()
+            .into_iter()
+            .map(|x| x.0)
+            .collect();
+        let w = list(dir, "wal-", ".log")
+            .unwrap()
+            .into_iter()
+            .map(|x| x.0)
+            .collect();
         (s, w)
     }
 
     // Recovers the directory and reports the chosen generation; `total` = ids 1..=total expected Ready.
-    fn recover_report(tag: &str, dir: &Path, total: u128) -> std::result::Result<Outcome, StorageError> {
+    fn recover_report(
+        tag: &str,
+        dir: &Path,
+        total: u128,
+    ) -> std::result::Result<Outcome, StorageError> {
         let (snaps, segs) = candidates(dir);
         let r = recover_shard(dir, 0, cfg());
         match &r {
-            Ok((_, wal)) => println!("C1S {tag}: snapshots={snaps:?} wal_first={segs:?} sélectionné={}", wal.durable_snapshot_seq()),
-            Err(e) => println!("C1S {tag}: snapshots={snaps:?} wal_first={segs:?} échec explicite: {e:?}"),
+            Ok((_, wal)) => println!(
+                "C1S {tag}: snapshots={snaps:?} wal_first={segs:?} sélectionné={}",
+                wal.durable_snapshot_seq()
+            ),
+            Err(e) => {
+                println!("C1S {tag}: snapshots={snaps:?} wal_first={segs:?} échec explicite: {e:?}")
+            }
         }
         let (mut shard, wal) = r?;
         let now = now_ms();
-        let exact = (1..=total).all(|id| shard.get(id, now).is_ok()) && shard.get(total + 1, now).is_err();
-        Ok(Outcome { selected: wal.durable_snapshot_seq(), ready: shard.stats(Some(1), now).ready, exact })
+        let exact =
+            (1..=total).all(|id| shard.get(id, now).is_ok()) && shard.get(total + 1, now).is_err();
+        Ok(Outcome {
+            selected: wal.durable_snapshot_seq(),
+            ready: shard.stats(Some(1), now).ready,
+            exact,
+        })
     }
 
     fn clone_dir(from: &Path, tag: &str) -> TempDir {
@@ -1072,24 +1295,45 @@ mod c1_selection {
         for id in 61..=70u128 {
             push_persist(&mut shard, &mut wal, id);
         }
-        assert_eq!(wal.durable_snapshot_seq(), seqs[1], "S3 non confirmé : last_durable inchangé");
+        assert_eq!(
+            wal.durable_snapshot_seq(),
+            seqs[1],
+            "S3 non confirmé : last_durable inchangé"
+        );
         drop((shard, wal));
-        Fx { dir: t, s1: seqs[0], s2: seqs[1], s3: job.seq, total: 70 }
+        Fx {
+            dir: t,
+            s1: seqs[0],
+            s2: seqs[1],
+            s3: job.seq,
+            total: 70,
+        }
     }
 
     // Segments entirely older than `oldest`: the WAL needed by generation `oldest` is kept.
     fn removable(dir: &Path, oldest: u64) -> Vec<PathBuf> {
         let segs = list(dir, "wal-", ".log").unwrap();
-        segs.windows(2).filter(|p| p[1].0 <= oldest + 1).map(|p| p[0].1.clone()).collect()
+        segs.windows(2)
+            .filter(|p| p[1].0 <= oldest + 1)
+            .map(|p| p[0].1.clone())
+            .collect()
     }
 
     #[test]
     fn t1_t2_visible_or_absent_unconfirmed_snapshot_recovers_exactly() {
         let f = fixture("c1s-t12");
         assert!(f.s1 < f.s2 && f.s2 < f.s3);
-        let o = recover_report("T1 S3 présent, CRC valide, WAL complet", &clone_dir(&f.dir.0, "c1s-t1").0, f.total).unwrap();
+        let o = recover_report(
+            "T1 S3 présent, CRC valide, WAL complet",
+            &clone_dir(&f.dir.0, "c1s-t1").0,
+            f.total,
+        )
+        .unwrap();
         assert!(o.exact && o.ready == f.total as u64);
-        assert_eq!(o.selected, f.s3, "T1 : le snapshot visible valide est sélectionné (la confirmation n'est pas persistée)");
+        assert_eq!(
+            o.selected, f.s3,
+            "T1 : le snapshot visible valide est sélectionné (la confirmation n'est pas persistée)"
+        );
         let c = clone_dir(&f.dir.0, "c1s-t2");
         fs::remove_file(c.0.join(snapshot_name(f.s3))).unwrap();
         let o = recover_report("T2 S3 absent, WAL complet", &c.0, f.total).unwrap();
@@ -1131,11 +1375,15 @@ mod c1_selection {
         // S3 valid: the S3 + WAL chain suffices, even if the WAL specific to S2 (and S1) is incomplete.
         let c = clone_dir(&f.dir.0, "c1s-t4a");
         let del = removable(&c.0, f.s3);
-        assert!(!del.is_empty(), "fixture : des segments antérieurs à S3 doivent exister");
+        assert!(
+            !del.is_empty(),
+            "fixture : des segments antérieurs à S3 doivent exister"
+        );
         for p in &del {
             fs::remove_file(p).unwrap();
         }
-        let o = recover_report("T4a S3 valide, WAL antérieur à S3 supprimé", &c.0, f.total).unwrap();
+        let o =
+            recover_report("T4a S3 valide, WAL antérieur à S3 supprimé", &c.0, f.total).unwrap();
         assert!(o.exact && o.ready == f.total as u64);
         assert_eq!(o.selected, f.s3);
         // S3 invalid and S2's WAL incomplete: no complete chain, explicit failure (never a partial state).
@@ -1148,8 +1396,13 @@ mod c1_selection {
         let n = data.len();
         data[n - 1] ^= 0xFF;
         fs::write(&p, data).unwrap();
-        let e = recover_report("T4b S3 invalide, WAL de S2 incomplet", &c.0, f.total).err().expect("échec explicite attendu");
-        assert!(matches!(&e, StorageError::Corrupt(m) if m.contains("sequence gap") || m.contains("WAL starts at sequence")), "{e:?}");
+        let e = recover_report("T4b S3 invalide, WAL de S2 incomplet", &c.0, f.total)
+            .err()
+            .expect("échec explicite attendu");
+        assert!(
+            matches!(&e, StorageError::Corrupt(m) if m.contains("sequence gap") || m.contains("WAL starts at sequence")),
+            "{e:?}"
+        );
         // S3 absent, same incomplete WAL: same verdict.
         let c = clone_dir(&f.dir.0, "c1s-t4c");
         for p in removable(&c.0, f.s3) {
@@ -1167,7 +1420,11 @@ mod c1_selection {
             let (mut shard, mut wal) = recover_shard(&d.0, 0, cfg()).unwrap();
             wal.set_rotation(600, 900);
             wal.set_retain_generations(gens);
-            assert_eq!(wal.durable_snapshot_seq(), f.s3, "au redémarrage S3 visible est la base");
+            assert_eq!(
+                wal.durable_snapshot_seq(),
+                f.s3,
+                "au redémarrage S3 visible est la base"
+            );
             for id in 71..=90u128 {
                 push_persist(&mut shard, &mut wal, id);
             }
@@ -1179,8 +1436,16 @@ mod c1_selection {
             let expect: Vec<u64> = if gens >= 2 { vec![f.s3, s4] } else { vec![s4] };
             assert_eq!(snaps, expect, "T5 gens={gens}");
             let oldest = expect[0];
-            assert!(segs[0] <= oldest + 1, "T5 gens={gens} : le WAL doit couvrir la plus ancienne génération conservée");
-            let o = recover_report(&format!("T5 gens={gens} nominal"), &clone_dir(&d.0, "c1s-t5a").0, 90).unwrap();
+            assert!(
+                segs[0] <= oldest + 1,
+                "T5 gens={gens} : le WAL doit couvrir la plus ancienne génération conservée"
+            );
+            let o = recover_report(
+                &format!("T5 gens={gens} nominal"),
+                &clone_dir(&d.0, "c1s-t5a").0,
+                90,
+            )
+            .unwrap();
             assert!(o.exact && o.ready == 90 && o.selected == s4);
             if gens >= 2 {
                 let c = clone_dir(&d.0, "c1s-t5b");
@@ -1217,9 +1482,19 @@ mod c1_selection {
             drop((shard, wal));
             let (s, w) = candidates(&d.0);
             println!("C1S T6 cycle={cycle}: snapshots={s:?} wal_first={w:?} total={total}");
-            assert!(snaps0.iter().all(|x| s.contains(x)), "T6 cycle {cycle}: snapshot supprimé");
-            assert!(wal0.iter().all(|x| w.contains(x)), "T6 cycle {cycle}: segment supprimé");
-            assert_eq!(s.len(), snaps0.len() + cycle, "un snapshot non confirmé de plus par redémarrage");
+            assert!(
+                snaps0.iter().all(|x| s.contains(x)),
+                "T6 cycle {cycle}: snapshot supprimé"
+            );
+            assert!(
+                wal0.iter().all(|x| w.contains(x)),
+                "T6 cycle {cycle}: segment supprimé"
+            );
+            assert_eq!(
+                s.len(),
+                snaps0.len() + cycle,
+                "un snapshot non confirmé de plus par redémarrage"
+            );
         }
         let o = recover_report("T6 final nominal", &clone_dir(&d.0, "c1s-t6a").0, total).unwrap();
         assert!(o.exact && o.ready == total as u64);
@@ -1230,7 +1505,12 @@ mod c1_selection {
             for s in all.iter().rev().take(k) {
                 fs::remove_file(c.0.join(snapshot_name(*s))).unwrap();
             }
-            let o = recover_report(&format!("T6 {k} snapshot(s) non confirmé(s) perdu(s)"), &c.0, total).unwrap();
+            let o = recover_report(
+                &format!("T6 {k} snapshot(s) non confirmé(s) perdu(s)"),
+                &c.0,
+                total,
+            )
+            .unwrap();
             assert!(o.exact && o.ready == total as u64);
             assert_eq!(o.selected, all[all.len() - 1 - k]);
         }
@@ -1278,7 +1558,11 @@ mod c1_selection {
         let f = fixture("c1s2-a");
         let segs = list(&f.dir.0, "wal-", ".log").unwrap();
         let mid = segs.iter().find(|x| x.0 > f.s2).unwrap().1.clone();
-        for (what, sel) in [("S3 présent", 0), ("S3 absent (S2 sélectionné)", 1), ("S2+S3 absents (S1 sélectionné)", 2)] {
+        for (what, sel) in [
+            ("S3 présent", 0),
+            ("S3 absent (S2 sélectionné)", 1),
+            ("S2+S3 absents (S1 sélectionné)", 2),
+        ] {
             for kind in ["segment supprimé", "record corrompu"] {
                 let c = clone_dir(&f.dir.0, "c1s2-ac");
                 let m = c.0.join(mid.file_name().unwrap());
@@ -1334,13 +1618,21 @@ mod c1_selection {
         let stale = snap_body(&c.0, f.s1);
         craft_snapshot(&c.0.join(snapshot_name(f.s2)), f.s2, &stale);
         match recover_report("S2-B2 S2 d'en-tête cohérent, corps de S1", &c.0, f.total) {
-            Ok(o) => println!("C1S S2-B2 récupération acceptée: exact={} ready={} (attendu {})", o.exact, o.ready, f.total),
+            Ok(o) => println!(
+                "C1S S2-B2 récupération acceptée: exact={} ready={} (attendu {})",
+                o.exact, o.ready, f.total
+            ),
             Err(e) => println!("C1S S2-B2 échec explicite: {e:?}"),
         }
     }
 
     // S4-A: fallback after decode failure (recover_shard_with, decode_fallback=true).
-    fn recover_fb(tag: &str, dir: &Path, fallback: bool, total: u128) -> std::result::Result<Outcome, StorageError> {
+    fn recover_fb(
+        tag: &str,
+        dir: &Path,
+        fallback: bool,
+        total: u128,
+    ) -> std::result::Result<Outcome, StorageError> {
         let (snaps, segs) = candidates(dir);
         let r = recover_shard_with(dir, 0, cfg(), now_ms(), fallback, false);
         match &r {
@@ -1349,8 +1641,13 @@ mod c1_selection {
         }
         let (mut shard, wal) = r?;
         let now = now_ms();
-        let exact = (1..=total).all(|id| shard.get(id, now).is_ok()) && shard.get(total + 1, now).is_err();
-        Ok(Outcome { selected: wal.durable_snapshot_seq(), ready: shard.stats(Some(1), now).ready, exact })
+        let exact =
+            (1..=total).all(|id| shard.get(id, now).is_ok()) && shard.get(total + 1, now).is_err();
+        Ok(Outcome {
+            selected: wal.durable_snapshot_seq(),
+            ready: shard.stats(Some(1), now).ready,
+            exact,
+        })
     }
 
     #[test]
@@ -1360,8 +1657,20 @@ mod c1_selection {
         let c = clone_dir(&f.dir.0, "c1s4a-c");
         craft_snapshot(&c.0.join(snapshot_name(f.s3)), f.s3, &[0xAB; 64]);
         craft_snapshot(&c.0.join(snapshot_name(f.s2)), f.s2, &[0xCD; 64]);
-        assert!(recover_fb("S4A défaut (désactivé)", &clone_dir(&c.0, "c1s4a-d").0, false, f.total).is_err());
-        let o = recover_fb("S4A repli S3,S2 indécodables -> S1", &clone_dir(&c.0, "c1s4a-e").0, true, f.total).unwrap();
+        assert!(recover_fb(
+            "S4A défaut (désactivé)",
+            &clone_dir(&c.0, "c1s4a-d").0,
+            false,
+            f.total
+        )
+        .is_err());
+        let o = recover_fb(
+            "S4A repli S3,S2 indécodables -> S1",
+            &clone_dir(&c.0, "c1s4a-e").0,
+            true,
+            f.total,
+        )
+        .unwrap();
         assert!(o.exact && o.ready == f.total as u64 && o.selected == f.s1);
         // S2 alone undecodable, S3 deleted: fallback to S1.
         let c = clone_dir(&f.dir.0, "c1s4a-f");
@@ -1370,7 +1679,13 @@ mod c1_selection {
         let o = recover_fb("S4A repli S2 indécodable -> S1", &c.0, true, f.total).unwrap();
         assert!(o.exact && o.selected == f.s1);
         // Valid snapshots: the enabled fallback changes nothing.
-        let o = recover_fb("S4A repli activé, S3 valide", &clone_dir(&f.dir.0, "c1s4a-g").0, true, f.total).unwrap();
+        let o = recover_fb(
+            "S4A repli activé, S3 valide",
+            &clone_dir(&f.dir.0, "c1s4a-g").0,
+            true,
+            f.total,
+        )
+        .unwrap();
         assert!(o.exact && o.selected == f.s3);
     }
 
@@ -1383,23 +1698,36 @@ mod c1_selection {
         craft_snapshot(&c.0.join(snapshot_name(f.s2)), f.s2, &[0xAB; 64]);
         let first = list(&c.0, "wal-", ".log").unwrap()[0].1.clone();
         fs::remove_file(first).unwrap();
-        let e = recover_fb("S4A repli sans chaîne WAL de S1", &c.0, true, f.total).err().expect("échec attendu");
+        let e = recover_fb("S4A repli sans chaîne WAL de S1", &c.0, true, f.total)
+            .err()
+            .expect("échec attendu");
         let m = format!("{e:?}");
-        assert!((m.contains("WAL starts at sequence") || m.contains("sequence gap")) && m.contains("snapshot state"), "{m}");
+        assert!(
+            (m.contains("WAL starts at sequence") || m.contains("sequence gap"))
+                && m.contains("snapshot state"),
+            "{m}"
+        );
         // All generations undecodable and partial WAL: failure with both diagnostics.
         let c = clone_dir(&f.dir.0, "c1s4a-n2");
         for s in [f.s1, f.s2, f.s3] {
             craft_snapshot(&c.0.join(snapshot_name(s)), s, &[0xEE; 64]);
         }
         fs::remove_file(list(&c.0, "wal-", ".log").unwrap()[0].1.clone()).unwrap();
-        let m = format!("{:?}", recover_fb("S4A toutes générations indécodables", &c.0, true, f.total).err().expect("échec"));
+        let m = format!(
+            "{:?}",
+            recover_fb("S4A toutes générations indécodables", &c.0, true, f.total)
+                .err()
+                .expect("échec")
+        );
         assert_eq!(m.matches("snapshot state").count(), 3, "{m}");
         // I/O error (the "snapshot" is a directory): no fallback.
         let c = clone_dir(&f.dir.0, "c1s4a-n3");
         let p = c.0.join(snapshot_name(f.s3));
         fs::remove_file(&p).unwrap();
         fs::create_dir(&p).unwrap();
-        let e = recover_fb("S4A erreur I/O sans repli", &c.0, true, f.total).err().expect("échec");
+        let e = recover_fb("S4A erreur I/O sans repli", &c.0, true, f.total)
+            .err()
+            .expect("échec");
         assert!(matches!(e, StorageError::Io(_)), "{e:?}");
     }
 
@@ -1428,7 +1756,13 @@ mod c1_selection {
                     offsets.push((seq, off));
                     off += RECORD_HEADER_LEN + len + CRC_LEN;
                 }
-                SegInfo { path, name_first, first_rec: offsets[0].0, last_rec: offsets.last().unwrap().0, offsets }
+                SegInfo {
+                    path,
+                    name_first,
+                    first_rec: offsets[0].0,
+                    last_rec: offsets.last().unwrap().0,
+                    offsets,
+                }
             })
             .collect()
     }
@@ -1466,14 +1800,20 @@ mod c1_selection {
                 class(i, f.s3)
             );
             // Available metadata: the name gives the lower bound; the upper bound = successor - 1 (except for the last segment).
-            assert_eq!(i.name_first, i.first_rec, "le nom du segment reflète le premier record (écrit à la rotation)");
+            assert_eq!(
+                i.name_first, i.first_rec,
+                "le nom du segment reflète le premier record (écrit à la rotation)"
+            );
             if let Some(n) = succ {
                 assert_eq!(i.last_rec + 1, n, "continuité entre segments");
             }
         }
         // The last segment has no external upper bound; the header has only the magic (8 bytes), without bounds.
         assert_eq!(SEGMENT_MAGIC.len(), 8);
-        assert!(infos.iter().any(|i| class(i, f.s3) == "chevauchant"), "la fixture doit contenir un segment chevauchant");
+        assert!(
+            infos.iter().any(|i| class(i, f.s3) == "chevauchant"),
+            "la fixture doit contenir un segment chevauchant"
+        );
     }
 
     // Recovery attempt and diagnostic; `Ok(selected)` or `Err(message)`.
@@ -1488,18 +1828,35 @@ mod c1_selection {
     fn s4b1_characterize_wal_corruption_and_loss_with_s3_selected() {
         let f = fixture("c1s4b");
         let infos = seg_infos(&f.dir.0);
-        let by = |c: &str| infos.iter().filter(|i| class(i, f.s3) == c).collect::<Vec<_>>();
+        let by = |c: &str| {
+            infos
+                .iter()
+                .filter(|i| class(i, f.s3) == c)
+                .collect::<Vec<_>>()
+        };
         let (ant, chev, post) = (by("antérieur"), by("chevauchant"), by("postérieur"));
         let name = |i: &SegInfo| i.path.file_name().unwrap().to_owned();
-        let off_of = |i: &SegInfo, pred: &dyn Fn(u64) -> bool| i.offsets.iter().find(|o| pred(o.0)).unwrap().1;
+        let off_of = |i: &SegInfo, pred: &dyn Fn(u64) -> bool| {
+            i.offsets.iter().find(|o| pred(o.0)).unwrap().1
+        };
 
         // B1: corruption of an entirely older segment (a record in the middle).
         for i in &ant {
             let c = clone_dir(&f.dir.0, "c1s4b-b1");
             flip(&c.0.join(name(i)), i.offsets[i.offsets.len() / 2].1 + 12);
-            let r = try_recover(&format!("B1 segment antérieur {} corrompu", i.name_first), &c.0, f.total);
-            println!("C1S S4B B1 actuel={:?} | après évolution attendu: exact depuis S3", r.as_ref().map(|x| x.1));
-            assert!(r.is_err(), "comportement actuel : le segment antérieur est parsé strictement");
+            let r = try_recover(
+                &format!("B1 segment antérieur {} corrompu", i.name_first),
+                &c.0,
+                f.total,
+            );
+            println!(
+                "C1S S4B B1 actuel={:?} | après évolution attendu: exact depuis S3",
+                r.as_ref().map(|x| x.1)
+            );
+            assert!(
+                r.is_err(),
+                "comportement actuel : le segment antérieur est parsé strictement"
+            );
         }
         // B5: several older segments corrupted.
         let c = clone_dir(&f.dir.0, "c1s4b-b5");
@@ -1523,13 +1880,28 @@ mod c1_selection {
         let c = clone_dir(&f.dir.0, "c1s4b-b3");
         fs::remove_file(c.0.join(snapshot_name(f.s3))).unwrap();
         flip(&c.0.join(name(ant[0])), ant[0].offsets[0].1 + 12);
-        let r3 = try_recover("B3 S3 absent et segment 21 corrompu (S2 n'en dépend pas)", &c.0, f.total);
+        let r3 = try_recover(
+            "B3 S3 absent et segment 21 corrompu (S2 n'en dépend pas)",
+            &c.0,
+            f.total,
+        );
         println!("C1S S4B B3 actuel_err={} (après évolution : exact depuis S2 car 21..32 antérieurs à S2)", r3.is_err());
         let c = clone_dir(&f.dir.0, "c1s4b-b3b");
         fs::remove_file(c.0.join(snapshot_name(f.s3))).unwrap();
-        let needed = infos.iter().find(|i| i.first_rec <= f.s2 + 1 && i.last_rec > f.s2).unwrap();
-        flip(&c.0.join(name(needed)), needed.offsets.iter().find(|o| o.0 > f.s2).unwrap().1 + 12);
-        assert!(try_recover("B3b S3 absent, record nécessaire à S2 corrompu", &c.0, f.total).is_err());
+        let needed = infos
+            .iter()
+            .find(|i| i.first_rec <= f.s2 + 1 && i.last_rec > f.s2)
+            .unwrap();
+        flip(
+            &c.0.join(name(needed)),
+            needed.offsets.iter().find(|o| o.0 > f.s2).unwrap().1 + 12,
+        );
+        assert!(try_recover(
+            "B3b S3 absent, record nécessaire à S2 corrompu",
+            &c.0,
+            f.total
+        )
+        .is_err());
 
         // B4: missing segment after S3 -> discontinuity; missing last segment -> undetectable tail loss.
         let c = clone_dir(&f.dir.0, "c1s4b-b4");
@@ -1537,7 +1909,11 @@ mod c1_selection {
         assert!(try_recover("B4 segment chevauchant manquant", &c.0, f.total).is_err());
         let c = clone_dir(&f.dir.0, "c1s4b-b4b");
         fs::remove_file(c.0.join(name(post.last().unwrap()))).unwrap();
-        let rt = try_recover("B4b dernier segment manquant (perte de queue)", &c.0, f.total);
+        let rt = try_recover(
+            "B4b dernier segment manquant (perte de queue)",
+            &c.0,
+            f.total,
+        );
         println!("C1S S4B B4b récupération={:?} : une suppression de la queue du WAL n'est PAS détectable (hors modèle de pannes)", rt.as_ref().map(|x| x.1));
         assert!(matches!(rt, Ok((_, false))) || rt.is_err());
 
@@ -1546,7 +1922,15 @@ mod c1_selection {
         fs::remove_file(c.0.join(snapshot_name(f.s3))).unwrap();
         let seg32 = infos.iter().find(|i| i.last_rec <= f.s2).unwrap();
         flip(&c.0.join(name(seg32)), seg32.offsets[0].1 + 12);
-        println!("C1S S4B B6 actuel_err={}", try_recover("B6 S2 sélectionné, segment antérieur à S2 corrompu", &c.0, f.total).is_err());
+        println!(
+            "C1S S4B B6 actuel_err={}",
+            try_recover(
+                "B6 S2 sélectionné, segment antérieur à S2 corrompu",
+                &c.0,
+                f.total
+            )
+            .is_err()
+        );
     }
 
     // A segment's name is not checked against its first record: only the order of names and the continuity of the seq
@@ -1557,9 +1941,20 @@ mod c1_selection {
         let infos = seg_infos(&f.dir.0);
         let last = infos.last().unwrap();
         let c = clone_dir(&f.dir.0, "c1s4b-name-c");
-        fs::rename(c.0.join(last.path.file_name().unwrap()), c.0.join(segment_name(last.first_rec + 1000))).unwrap();
-        let r = try_recover("NOM segment 63 renommé 1063 (contenu inchangé)", &c.0, f.total);
-        println!("C1S S4B NOM récupération={:?} : le nom n'est pas contrôlé", r.as_ref().map(|x| x.1));
+        fs::rename(
+            c.0.join(last.path.file_name().unwrap()),
+            c.0.join(segment_name(last.first_rec + 1000)),
+        )
+        .unwrap();
+        let r = try_recover(
+            "NOM segment 63 renommé 1063 (contenu inchangé)",
+            &c.0,
+            f.total,
+        );
+        println!(
+            "C1S S4B NOM récupération={:?} : le nom n'est pas contrôlé",
+            r.as_ref().map(|x| x.1)
+        );
         assert!(matches!(r, Ok((_, true))), "{r:?}");
     }
 
@@ -1629,7 +2024,11 @@ mod c1_selection {
     }
 
     // Prototype recovery: selection like the engine, Skippable segments not read, the others strictly validated.
-    fn proto_recover(dir: &Path, walk: bool, total: u128) -> std::result::Result<(u64, bool), String> {
+    fn proto_recover(
+        dir: &Path,
+        walk: bool,
+        total: u128,
+    ) -> std::result::Result<(u64, bool), String> {
         let mut chosen: Option<(u64, Shard)> = None;
         for (_, p) in list(dir, "snap-", ".snap").unwrap().into_iter().rev() {
             if let Ok((seq, data)) = read_snapshot(&p, 0) {
@@ -1649,25 +2048,33 @@ mod c1_selection {
                 continue;
             }
             let name = path.file_name().unwrap().to_string_lossy().into_owned();
-            let parsed = parse_segment(&fs::read(path).unwrap(), 0, max_payload, &name).map_err(|e| format!("{e:?}"))?;
+            let parsed = parse_segment(&fs::read(path).unwrap(), 0, max_payload, &name)
+                .map_err(|e| format!("{e:?}"))?;
             for (seq, rec) in &parsed {
                 if *seq < expected {
                     continue;
                 }
                 if *seq != expected {
-                    return Err(format!("{name}: sequence gap (expected {expected}, found {seq}) first={first}"));
+                    return Err(format!(
+                        "{name}: sequence gap (expected {expected}, found {seq}) first={first}"
+                    ));
                 }
                 shard.apply(rec).unwrap();
                 expected += 1;
             }
         }
         let now = now_ms();
-        let exact = (1..=total).all(|id| shard.get(id, now).is_ok()) && shard.get(total + 1, now).is_err();
+        let exact =
+            (1..=total).all(|id| shard.get(id, now).is_ok()) && shard.get(total + 1, now).is_err();
         Ok((sel, exact))
     }
 
     fn plan_str(dir: &Path, sel: u64, walk: bool) -> String {
-        classify(dir, sel, walk).iter().map(|(f, c)| format!("{f}:{c:?}")).collect::<Vec<_>>().join(" ")
+        classify(dir, sel, walk)
+            .iter()
+            .map(|(f, c)| format!("{f}:{c:?}"))
+            .collect::<Vec<_>>()
+            .join(" ")
     }
 
     #[test]
@@ -1675,12 +2082,41 @@ mod c1_selection {
         let f = fixture("c1s4b2-ok");
         for walk in [false, true] {
             let p = classify(&f.dir.0, f.s3, walk);
-            println!("C1S S4B2 sel=S3({}) walk={walk}: {}", f.s3, plan_str(&f.dir.0, f.s3, walk));
-            assert_eq!(p.iter().map(|x| x.1).collect::<Vec<_>>(), [Class::Skippable, Class::Skippable, Class::Skippable, Class::Required, Class::Required]);
+            println!(
+                "C1S S4B2 sel=S3({}) walk={walk}: {}",
+                f.s3,
+                plan_str(&f.dir.0, f.s3, walk)
+            );
+            assert_eq!(
+                p.iter().map(|x| x.1).collect::<Vec<_>>(),
+                [
+                    Class::Skippable,
+                    Class::Skippable,
+                    Class::Skippable,
+                    Class::Required,
+                    Class::Required
+                ]
+            );
             let p = classify(&f.dir.0, f.s2, walk);
-            println!("C1S S4B2 sel=S2({}) walk={walk}: {}", f.s2, plan_str(&f.dir.0, f.s2, walk));
-            assert_eq!(p.iter().map(|x| x.1).collect::<Vec<_>>(), [Class::Skippable, Class::Skippable, Class::Required, Class::Required, Class::Required]);
-            assert_eq!(proto_recover(&f.dir.0, walk, f.total).unwrap(), (f.s3, true));
+            println!(
+                "C1S S4B2 sel=S2({}) walk={walk}: {}",
+                f.s2,
+                plan_str(&f.dir.0, f.s2, walk)
+            );
+            assert_eq!(
+                p.iter().map(|x| x.1).collect::<Vec<_>>(),
+                [
+                    Class::Skippable,
+                    Class::Skippable,
+                    Class::Required,
+                    Class::Required,
+                    Class::Required
+                ]
+            );
+            assert_eq!(
+                proto_recover(&f.dir.0, walk, f.total).unwrap(),
+                (f.s3, true)
+            );
         }
     }
 
@@ -1696,12 +2132,20 @@ mod c1_selection {
             for i in infos.iter().filter(|i| i.last_rec <= f.s3) {
                 flip(&c.0.join(nm(i)), i.offsets[i.offsets.len() / 2].1 + 33);
             }
-            assert_eq!(proto_recover(&c.0, walk, f.total).unwrap(), (f.s3, true), "B1/B5 walk={walk}");
+            assert_eq!(
+                proto_recover(&c.0, walk, f.total).unwrap(),
+                (f.s3, true),
+                "B1/B5 walk={walk}"
+            );
             // Overlapping or later segment corrupted: failure.
             for i in infos.iter().filter(|i| i.last_rec > f.s3) {
                 let c = clone_dir(&f.dir.0, "c1s4b2-b");
                 flip(&c.0.join(nm(i)), i.offsets[0].1 + 12);
-                assert!(proto_recover(&c.0, walk, f.total).is_err(), "B2 {} walk={walk}", i.name_first);
+                assert!(
+                    proto_recover(&c.0, walk, f.total).is_err(),
+                    "B2 {} walk={walk}",
+                    i.name_first
+                );
             }
             // B12: S3 corrupted -> S2; segments <= S2 (21, 32) corrupted: exact; segment 41 (needed by S2) corrupted: failure.
             let c = clone_dir(&f.dir.0, "c1s4b2-c");
@@ -1709,11 +2153,21 @@ mod c1_selection {
             for i in infos.iter().filter(|i| i.last_rec <= f.s2) {
                 flip(&c.0.join(nm(i)), i.offsets[0].1 + 33);
             }
-            println!("C1S S4B2 B12 walk={walk} plan S2: {}", plan_str(&c.0, f.s2, walk));
-            assert_eq!(proto_recover(&c.0, walk, f.total).unwrap(), (f.s2, true), "B12 walk={walk}");
+            println!(
+                "C1S S4B2 B12 walk={walk} plan S2: {}",
+                plan_str(&c.0, f.s2, walk)
+            );
+            assert_eq!(
+                proto_recover(&c.0, walk, f.total).unwrap(),
+                (f.s2, true),
+                "B12 walk={walk}"
+            );
             let n41 = infos.iter().find(|i| i.name_first == 41).unwrap();
             flip(&c.0.join(nm(n41)), n41.offsets[0].1 + 33);
-            assert!(proto_recover(&c.0, walk, f.total).is_err(), "B12 segment 41 nécessaire à S2");
+            assert!(
+                proto_recover(&c.0, walk, f.total).is_err(),
+                "B12 segment 41 nécessaire à S2"
+            );
         }
     }
 
@@ -1731,17 +2185,26 @@ mod c1_selection {
             for to in [35u64, 45, 50] {
                 let c = rename("c1s4b2-b7", 41, to);
                 let p = classify(&c.0, f.s3, walk);
-                println!("C1S S4B2 B7 41->{to} walk={walk}: {}", plan_str(&c.0, f.s3, walk));
+                println!(
+                    "C1S S4B2 B7 41->{to} walk={walk}: {}",
+                    plan_str(&c.0, f.s3, walk)
+                );
                 assert!(p.iter().find(|x| x.0 == to).unwrap().1 != Class::Skippable);
             }
             // B8: name of the successor (52) modified: upwards (looser bound) and downwards (inconsistent).
             for to in [70u64, 55, 50, 30] {
                 let c = rename("c1s4b2-b8", 52, to);
                 let p = classify(&c.0, f.s3, walk);
-                println!("C1S S4B2 B8 52->{to} walk={walk}: {}", plan_str(&c.0, f.s3, walk));
+                println!(
+                    "C1S S4B2 B8 52->{to} walk={walk}: {}",
+                    plan_str(&c.0, f.s3, walk)
+                );
                 let pred = p.iter().find(|x| x.0 == 41);
                 if let Some(pred) = pred {
-                    assert!(pred.1 != Class::Skippable, "le prédécesseur de 52->{to} ne doit pas être ignoré");
+                    assert!(
+                        pred.1 != Class::Skippable,
+                        "le prédécesseur de 52->{to} ne doit pas être ignoré"
+                    );
                 }
             }
             // B9: seq of the successor's first record corrupted (header): conservative classification.
@@ -1752,7 +2215,10 @@ mod c1_selection {
             let p = classify(&c.0, f.s3, walk);
             println!("C1S S4B2 B9 walk={walk}: {}", plan_str(&c.0, f.s3, walk));
             assert!(p.iter().find(|x| x.0 == 41).unwrap().1 != Class::Skippable);
-            assert!(proto_recover(&c.0, walk, f.total).is_err(), "le segment 52 reste validé strictement");
+            assert!(
+                proto_recover(&c.0, walk, f.total).is_err(),
+                "le segment 52 reste validé strictement"
+            );
         }
     }
 
@@ -1764,7 +2230,10 @@ mod c1_selection {
         let f = fixture("c1s4b2-b10");
         let infos = seg_infos(&f.dir.0);
         let c = clone_dir(&f.dir.0, "c1s4b2-b10c");
-        let (a, b) = (infos.iter().find(|i| i.name_first == 41).unwrap(), infos.iter().find(|i| i.name_first == 52).unwrap());
+        let (a, b) = (
+            infos.iter().find(|i| i.name_first == 41).unwrap(),
+            infos.iter().find(|i| i.name_first == 52).unwrap(),
+        );
         let (da, db) = (fs::read(&a.path).unwrap(), fs::read(&b.path).unwrap());
         // A = 41..62 under name 41; segment 52 is reduced to 52..60: records 61 and 62 now exist only in A.
         let cut = b.offsets.iter().find(|o| o.0 == 61).unwrap().1;
@@ -1772,10 +2241,18 @@ mod c1_selection {
         merged.extend_from_slice(&db[SEGMENT_MAGIC.len()..]);
         fs::write(c.0.join(a.path.file_name().unwrap()), merged).unwrap();
         fs::write(c.0.join(b.path.file_name().unwrap()), &db[..cut]).unwrap();
-        let strict = try_recover("B10 contenu au-delà de la borne (moteur actuel, tout validé)", &c.0, f.total);
+        let strict = try_recover(
+            "B10 contenu au-delà de la borne (moteur actuel, tout validé)",
+            &c.0,
+            f.total,
+        );
         let basic = proto_recover(&c.0, false, f.total);
         let walked = proto_recover(&c.0, true, f.total);
-        println!("C1S S4B2 B10 plan basic: {} | walk: {}", plan_str(&c.0, f.s3, false), plan_str(&c.0, f.s3, true));
+        println!(
+            "C1S S4B2 B10 plan basic: {} | walk: {}",
+            plan_str(&c.0, f.s3, false),
+            plan_str(&c.0, f.s3, true)
+        );
         println!("C1S S4B2 B10 moteur_actuel={strict:?} basic={basic:?} walk={walked:?}");
         assert!(matches!(strict, Ok((_, true))));
         assert!(basic.is_err(), "la classification de base ignore A à tort : discontinuité détectée, jamais d'état silencieusement faux");
@@ -1809,11 +2286,22 @@ mod c1_selection {
             assert!(acked < 200, "la rotation injectée aurait dû échouer");
             drop((shard, wal));
             let segs = list(&t.0, "wal-", ".log").unwrap();
-            println!("C1S S4B2 B11 frontière={boundary_n}: acquittés={acked} segments={:?}", segs.iter().map(|s| s.0).collect::<Vec<_>>());
-            let o = recover_report(&format!("B11 frontière {boundary_n}"), &clone_dir(&t.0, "c1s4b2-b11c").0, acked).unwrap();
+            println!(
+                "C1S S4B2 B11 frontière={boundary_n}: acquittés={acked} segments={:?}",
+                segs.iter().map(|s| s.0).collect::<Vec<_>>()
+            );
+            let o = recover_report(
+                &format!("B11 frontière {boundary_n}"),
+                &clone_dir(&t.0, "c1s4b2-b11c").0,
+                acked,
+            )
+            .unwrap();
             assert!(o.exact);
             for walk in [false, true] {
-                println!("C1S S4B2 B11 plan walk={walk}: {}", plan_str(&t.0, o.selected, walk));
+                println!(
+                    "C1S S4B2 B11 plan walk={walk}: {}",
+                    plan_str(&t.0, o.selected, walk)
+                );
                 assert!(proto_recover(&t.0, walk, acked).unwrap().1);
             }
         }
@@ -1822,14 +2310,20 @@ mod c1_selection {
     // ---- S4-B3: production recovery (skip_unneeded) ----
 
     fn recover_skip(dir: &Path, total: u128) -> std::result::Result<(u64, bool), String> {
-        let (mut shard, wal) = recover_shard_with(dir, 0, cfg(), now_ms(), true, true).map_err(|e| format!("{e:?}"))?;
+        let (mut shard, wal) = recover_shard_with(dir, 0, cfg(), now_ms(), true, true)
+            .map_err(|e| format!("{e:?}"))?;
         let now = now_ms();
-        let exact = (1..=total).all(|id| shard.get(id, now).is_ok()) && shard.get(total + 1, now).is_err();
+        let exact =
+            (1..=total).all(|id| shard.get(id, now).is_ok()) && shard.get(total + 1, now).is_err();
         Ok((wal.durable_snapshot_seq(), exact))
     }
 
     fn bytes_of(dir: &Path) -> Vec<(u64, Vec<u8>)> {
-        list(dir, "wal-", ".log").unwrap().into_iter().map(|(f, p)| (f, fs::read(p).unwrap())).collect()
+        list(dir, "wal-", ".log")
+            .unwrap()
+            .into_iter()
+            .map(|(f, p)| (f, fs::read(p).unwrap()))
+            .collect()
     }
 
     // Reopening invariant: after restart, only the last segment is reopened for append; the others stay
@@ -1861,18 +2355,32 @@ mod c1_selection {
                 let (f2, d2) = &after[i];
                 assert_eq!(f, f2);
                 if i < last_before {
-                    assert_eq!(d, d2, "round {round} : segment {f} modifié alors qu'il n'était plus le dernier");
+                    assert_eq!(
+                        d, d2,
+                        "round {round} : segment {f} modifié alors qu'il n'était plus le dernier"
+                    );
                 } else {
-                    assert!(d2.starts_with(d), "round {round} : le dernier segment ne peut que croître");
+                    assert!(
+                        d2.starts_with(d),
+                        "round {round} : le dernier segment ne peut que croître"
+                    );
                 }
             }
             let sel = u64::MAX;
             for walk in [false, true] {
                 let plan = classify(&t.0, sel, walk);
-                println!("C1S S4B3 reopen round={round} walk={walk}: {}", plan_str(&t.0, sel, walk));
+                println!(
+                    "C1S S4B3 reopen round={round} walk={walk}: {}",
+                    plan_str(&t.0, sel, walk)
+                );
                 assert_eq!(plan.last().unwrap().1, Class::Required);
                 if walk {
-                    assert!(plan[..plan.len() - 1].iter().all(|x| x.1 == Class::Skippable), "toutes les bornes issues des successeurs doivent être prouvées");
+                    assert!(
+                        plan[..plan.len() - 1]
+                            .iter()
+                            .all(|x| x.1 == Class::Skippable),
+                        "toutes les bornes issues des successeurs doivent être prouvées"
+                    );
                 }
             }
             assert!(proto_recover(&t.0, true, total).unwrap().1);
@@ -1897,7 +2405,11 @@ mod c1_selection {
             let c = clone_dir(&f.dir.0, "c1s4b3-struct");
             let i = infos.iter().find(|i| i.name_first == 41).unwrap();
             flip(&c.0.join(nm(i)), i.offsets[1].1 + off);
-            assert_eq!(recover_skip(&c.0, f.total).unwrap(), (f.s3, true), "structure cohérente, contenu modifié, off={off}");
+            assert_eq!(
+                recover_skip(&c.0, f.total).unwrap(),
+                (f.s3, true),
+                "structure cohérente, contenu modifié, off={off}"
+            );
         }
         // B2: overlapping / later segment corrupted: explicit failure.
         for i in infos.iter().filter(|i| i.last_rec > f.s3) {
@@ -1910,12 +2422,23 @@ mod c1_selection {
         fs::remove_file(c.0.join(segment_name(52))).unwrap();
         assert!(recover_skip(&c.0, f.total).is_err(), "B4");
         // B7/B8: names modified: never wrongly exact; here recovery stays exact (content intact).
-        for (from, to) in [(41u64, 35u64), (41, 45), (41, 50), (52, 70), (52, 55), (52, 50), (52, 30)] {
+        for (from, to) in [
+            (41u64, 35u64),
+            (41, 45),
+            (41, 50),
+            (52, 70),
+            (52, 55),
+            (52, 50),
+            (52, 30),
+        ] {
             let c = clone_dir(&f.dir.0, "c1s4b3-names");
             fs::rename(c.0.join(segment_name(from)), c.0.join(segment_name(to))).unwrap();
             let r = recover_skip(&c.0, f.total);
             println!("C1S S4B3 B7/B8 {from}->{to}: {r:?}");
-            assert!(matches!(r, Ok((_, true)) | Err(_)), "jamais un état silencieusement faux");
+            assert!(
+                matches!(r, Ok((_, true)) | Err(_)),
+                "jamais un état silencieusement faux"
+            );
         }
         // B9: successor's first record corrupted: 41 becomes Unknown, 52 stays validated.
         let c = clone_dir(&f.dir.0, "c1s4b3-b9");
@@ -1924,7 +2447,10 @@ mod c1_selection {
         assert!(recover_skip(&c.0, f.total).is_err(), "B9");
         // B10: record beyond the announced bound: exact (41 Unknown, strictly validated).
         let c = clone_dir(&f.dir.0, "c1s4b3-b10");
-        let (a, b) = (infos.iter().find(|i| i.name_first == 41).unwrap(), infos.iter().find(|i| i.name_first == 52).unwrap());
+        let (a, b) = (
+            infos.iter().find(|i| i.name_first == 41).unwrap(),
+            infos.iter().find(|i| i.name_first == 52).unwrap(),
+        );
         let (da, db) = (fs::read(&a.path).unwrap(), fs::read(&b.path).unwrap());
         let cut = b.offsets.iter().find(|o| o.0 == 61).unwrap().1;
         let mut merged = da.clone();
@@ -1961,7 +2487,11 @@ mod c1_selection {
             d.extend_from_slice(&hdr);
             d.extend_from_slice(&[0u8; CRC_LEN]);
         }
-        assert_eq!(walk_segment_bounds(&d, 0, 1 << 20), None, "u64::MAX + 1 : pas de dépassement, séquences non consécutives");
+        assert_eq!(
+            walk_segment_bounds(&d, 0, 1 << 20),
+            None,
+            "u64::MAX + 1 : pas de dépassement, séquences non consécutives"
+        );
         assert_eq!(walk_segment_bounds(&SEGMENT_MAGIC[..4], 0, 1 << 20), None);
     }
 
@@ -1970,10 +2500,22 @@ mod c1_selection {
     #[test]
     #[ignore]
     fn s4b4_recovery_time_on_large_wal_skip_off_vs_on() {
-        let seg_bytes: u64 = std::env::var("S4B4_SEG_BYTES").ok().and_then(|v| v.parse().ok()).unwrap_or(1 << 20);
-        let min_segs: usize = std::env::var("S4B4_SEGS").ok().and_then(|v| v.parse().ok()).unwrap_or(40);
-        let payload: usize = std::env::var("S4B4_PAYLOAD").ok().and_then(|v| v.parse().ok()).unwrap_or(0);
-        let reps: usize = std::env::var("S4B4_REPS").ok().and_then(|v| v.parse().ok()).unwrap_or(5);
+        let seg_bytes: u64 = std::env::var("S4B4_SEG_BYTES")
+            .ok()
+            .and_then(|v| v.parse().ok())
+            .unwrap_or(1 << 20);
+        let min_segs: usize = std::env::var("S4B4_SEGS")
+            .ok()
+            .and_then(|v| v.parse().ok())
+            .unwrap_or(40);
+        let payload: usize = std::env::var("S4B4_PAYLOAD")
+            .ok()
+            .and_then(|v| v.parse().ok())
+            .unwrap_or(0);
+        let reps: usize = std::env::var("S4B4_REPS")
+            .ok()
+            .and_then(|v| v.parse().ok())
+            .unwrap_or(5);
         let t = TempDir::new("c1s4b4");
         let mut total = 0u128;
         {
@@ -2003,28 +2545,46 @@ mod c1_selection {
             batch(&mut shard, &mut wal, 2000, &mut total);
         }
         let segs = list(&t.0, "wal-", ".log").unwrap();
-        let wal_mb: u64 = segs.iter().map(|(_, p)| fs::metadata(p).unwrap().len()).sum::<u64>() >> 20;
+        let wal_mb: u64 = segs
+            .iter()
+            .map(|(_, p)| fs::metadata(p).unwrap().len())
+            .sum::<u64>()
+            >> 20;
         let snaps = list(&t.0, "snap-", ".snap").unwrap();
-        println!("C1S S4B4 fixture: segments={} wal_mb={wal_mb} snapshots={:?} jobs={total}", segs.len(), snaps.iter().map(|s| s.0).collect::<Vec<_>>());
+        println!(
+            "C1S S4B4 fixture: segments={} wal_mb={wal_mb} snapshots={:?} jobs={total}",
+            segs.len(),
+            snaps.iter().map(|s| s.0).collect::<Vec<_>>()
+        );
         assert!(segs.len() >= 32);
         let infos = seg_infos(&t.0);
         let sel = snaps.last().unwrap().0;
         let old: Vec<_> = infos.iter().filter(|i| i.last_rec <= sel).collect();
-        println!("C1S S4B4 segments entièrement antérieurs au snapshot sélectionné ({sel}): {}", old.len());
+        println!(
+            "C1S S4B4 segments entièrement antérieurs au snapshot sélectionné ({sel}): {}",
+            old.len()
+        );
         for variant in ["propre", "8 anciens corrompus"] {
             let src = if variant == "propre" {
                 clone_dir(&t.0, "c1s4b4v")
             } else {
                 let c = clone_dir(&t.0, "c1s4b4v");
                 for i in old.iter().take(8) {
-                    flip(&c.0.join(i.path.file_name().unwrap()), i.offsets[i.offsets.len() / 2].1 + 33);
+                    flip(
+                        &c.0.join(i.path.file_name().unwrap()),
+                        i.offsets[i.offsets.len() / 2].1 + 33,
+                    );
                 }
                 c
             };
             let mut res: [Vec<f64>; 2] = [vec![], vec![]];
             let mut outcome = ["".to_string(), "".to_string()];
             for rep in 0..reps {
-                for skip in if rep % 2 == 0 { [false, true] } else { [true, false] } {
+                for skip in if rep % 2 == 0 {
+                    [false, true]
+                } else {
+                    [true, false]
+                } {
                     let d = clone_dir(&src.0, "c1s4b4r");
                     let t0 = Instant::now();
                     let r = recover_shard_with(&d.0, 0, cfg(), now_ms(), true, skip);
@@ -2032,10 +2592,14 @@ mod c1_selection {
                     outcome[skip as usize] = match r {
                         Ok((mut sh, w)) => {
                             let now = now_ms();
-                            let exact = (1..=total).all(|id| sh.get(id, now).is_ok()) && sh.get(total + 1, now).is_err();
+                            let exact = (1..=total).all(|id| sh.get(id, now).is_ok())
+                                && sh.get(total + 1, now).is_err();
                             format!("ok sel={} exact={exact}", w.durable_snapshot_seq())
                         }
-                        Err(e) => format!("échec {}", format!("{e:?}").chars().take(70).collect::<String>()),
+                        Err(e) => format!(
+                            "échec {}",
+                            format!("{e:?}").chars().take(70).collect::<String>()
+                        ),
                     };
                     res[skip as usize].push(ms);
                 }
@@ -2043,7 +2607,15 @@ mod c1_selection {
             for skip in [false, true] {
                 let v = &mut res[skip as usize];
                 v.sort_by(|a, b| a.partial_cmp(b).unwrap());
-                println!("C1S S4B4 {variant} skip={}: médiane={:.1} ms min={:.1} max={:.1} (n={}) -> {}", skip as u8, v[v.len() / 2], v[0], v[v.len() - 1], v.len(), outcome[skip as usize]);
+                println!(
+                    "C1S S4B4 {variant} skip={}: médiane={:.1} ms min={:.1} max={:.1} (n={}) -> {}",
+                    skip as u8,
+                    v[v.len() / 2],
+                    v[0],
+                    v[v.len() - 1],
+                    v.len(),
+                    outcome[skip as usize]
+                );
             }
         }
     }
@@ -2063,10 +2635,24 @@ mod c1_selection {
             let before = fs::read(&last).unwrap();
             let names_before: Vec<_> = list(&c.0, "wal-", ".log").unwrap();
             let r = recover_shard_with(&c.0, 0, cfg(), now_ms(), true, false);
-            assert!(r.is_err(), "keep={keep} : la récupération doit être refusée");
-            assert_eq!(fs::read(&last).unwrap(), before, "keep={keep} : octets inchangés");
-            assert_eq!(list(&c.0, "wal-", ".log").unwrap(), names_before, "keep={keep} : aucun segment supprimé ni créé");
-            println!("WAL03 keep={keep} refus={:?}", r.err().map(|e| format!("{e:?}")));
+            assert!(
+                r.is_err(),
+                "keep={keep} : la récupération doit être refusée"
+            );
+            assert_eq!(
+                fs::read(&last).unwrap(),
+                before,
+                "keep={keep} : octets inchangés"
+            );
+            assert_eq!(
+                list(&c.0, "wal-", ".log").unwrap(),
+                names_before,
+                "keep={keep} : aucun segment supprimé ni créé"
+            );
+            println!(
+                "WAL03 keep={keep} refus={:?}",
+                r.err().map(|e| format!("{e:?}"))
+            );
         }
     }
 }

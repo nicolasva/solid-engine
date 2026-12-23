@@ -14,7 +14,15 @@ use std::process::{Child, Command, Stdio};
 use std::time::{Duration, Instant};
 
 fn push(id: u128) -> Request {
-    Request::PushJob(PushRequest { job_id: id, channel_id: 1, priority: 0, max_attempts: 0, delay_ms: 0, partition_key: vec![], payload: id.to_le_bytes().to_vec() })
+    Request::PushJob(PushRequest {
+        job_id: id,
+        channel_id: 1,
+        priority: 0,
+        max_attempts: 0,
+        delay_ms: 0,
+        partition_key: vec![],
+        payload: id.to_le_bytes().to_vec(),
+    })
 }
 
 struct Daemon {
@@ -35,14 +43,21 @@ impl Daemon {
         std::fs::write(&cfg_path, toml).unwrap();
         let err = std::fs::File::create(dir.join(format!("stderr-{gen}.log"))).unwrap();
         let mut cmd = Command::new(env!("CARGO_BIN_EXE_solid-engine-server"));
-        cmd.arg("--config").arg(&cfg_path).env("SOLID_ENGINE_SNAPSHOT_WORKER", "1").stderr(Stdio::from(err));
+        cmd.arg("--config")
+            .arg(&cfg_path)
+            .env("SOLID_ENGINE_SNAPSHOT_WORKER", "1")
+            .stderr(Stdio::from(err));
         if let Some((n, skip)) = crash {
-            cmd.env("SOLID_ENGINE_TEST_SNAPSHOT_CRASH_AT", n.to_string()).env("SOLID_ENGINE_TEST_SNAPSHOT_CRASH_SKIP", skip.to_string());
+            cmd.env("SOLID_ENGINE_TEST_SNAPSHOT_CRASH_AT", n.to_string())
+                .env("SOLID_ENGINE_TEST_SNAPSHOT_CRASH_SKIP", skip.to_string());
         }
         let child = cmd.spawn().unwrap();
         let deadline = Instant::now() + Duration::from_secs(20);
         while Client::connect_unix(&sock).is_err() {
-            assert!(Instant::now() < deadline, "server did not start (voir stderr-{gen}.log)");
+            assert!(
+                Instant::now() < deadline,
+                "server did not start (voir stderr-{gen}.log)"
+            );
             std::thread::sleep(Duration::from_millis(5));
         }
         Self { child, sock }
@@ -78,14 +93,20 @@ fn crc_table() -> [u32; 256] {
     for (i, t) in table.iter_mut().enumerate() {
         let mut c = i as u32;
         for _ in 0..8 {
-            c = if c & 1 == 1 { 0xEDB8_8320 ^ (c >> 1) } else { c >> 1 };
+            c = if c & 1 == 1 {
+                0xEDB8_8320 ^ (c >> 1)
+            } else {
+                c >> 1
+            };
         }
         *t = c;
     }
     table
 }
 fn crc32(table: &[u32; 256], data: &[u8]) -> u32 {
-    !data.iter().fold(!0u32, |c, &x| table[((c ^ x as u32) & 0xff) as usize] ^ (c >> 8))
+    !data.iter().fold(!0u32, |c, &x| {
+        table[((c ^ x as u32) & 0xff) as usize] ^ (c >> 8)
+    })
 }
 fn bit_set(bits: &mut [u64], id: u128) {
     bits[(id >> 6) as usize] |= 1 << (id & 63);
@@ -104,9 +125,15 @@ struct Recoverable {
 /// then WAL records of consecutive seq up to the first invalid or truncated record or sequence break.
 fn recoverable_from_disk(data: &Path) -> Recoverable {
     let table = crc_table();
-    let mut r = Recoverable { ids: vec![0; ORACLE_WORDS], unexpected: 0, bad_records: 0 };
+    let mut r = Recoverable {
+        ids: vec![0; ORACLE_WORDS],
+        unexpected: 0,
+        bad_records: 0,
+    };
     for sh in 0..ORACLE_SHARDS {
-        let Ok(rd) = std::fs::read_dir(data.join(format!("shard-{sh}"))) else { continue };
+        let Ok(rd) = std::fs::read_dir(data.join(format!("shard-{sh}"))) else {
+            continue;
+        };
         let (mut snaps, mut logs) = (Vec::new(), Vec::new());
         for p in rd.flatten().map(|e| e.path()) {
             let name = p.file_name().unwrap().to_string_lossy().into_owned();
@@ -152,7 +179,8 @@ fn recoverable_from_disk(data: &Path) -> Recoverable {
             let Ok(b) = std::fs::read(p) else { continue };
             let mut off = 8;
             while off + 36 <= b.len() {
-                let total = 32 + u32::from_le_bytes(b[off..off + 4].try_into().unwrap()) as usize + 4;
+                let total =
+                    32 + u32::from_le_bytes(b[off..off + 4].try_into().unwrap()) as usize + 4;
                 if off + total > b.len() {
                     break;
                 }
@@ -197,9 +225,14 @@ fn shard_disk(data: &Path) -> Vec<ShardDisk> {
             if let Ok(rd) = std::fs::read_dir(&dir) {
                 for p in rd.flatten().map(|e| e.path()) {
                     let n = p.file_name().unwrap().to_string_lossy().into_owned();
-                    if let Some(s) = n.strip_prefix("snap-").and_then(|s| s.strip_suffix(".snap")) {
+                    if let Some(s) = n
+                        .strip_prefix("snap-")
+                        .and_then(|s| s.strip_suffix(".snap"))
+                    {
                         snaps.push((s.parse::<u64>().unwrap_or(0), p.clone()));
-                    } else if let Some(s) = n.strip_prefix("wal-").and_then(|s| s.strip_suffix(".log")) {
+                    } else if let Some(s) =
+                        n.strip_prefix("wal-").and_then(|s| s.strip_suffix(".log"))
+                    {
                         logs.push((s.parse::<u64>().unwrap_or(0), p.clone()));
                     }
                 }
@@ -209,7 +242,10 @@ fn shard_disk(data: &Path) -> Vec<ShardDisk> {
             let (snap_seq, snap_jobs) = snaps
                 .last()
                 .map(|(s, p)| {
-                    let jobs = std::fs::read(p).ok().filter(|b| b.len() >= 34 + 24).map(|b| u64::from_le_bytes(b[26 + 16..26 + 24].try_into().unwrap()));
+                    let jobs = std::fs::read(p)
+                        .ok()
+                        .filter(|b| b.len() >= 34 + 24)
+                        .map(|b| u64::from_le_bytes(b[26 + 16..26 + 24].try_into().unwrap()));
                     (*s, jobs)
                 })
                 .unwrap_or((0, None));
@@ -219,8 +255,15 @@ fn shard_disk(data: &Path) -> Vec<ShardDisk> {
                     let b = std::fs::read(p).unwrap_or_default();
                     let (mut off, mut last) = (8usize, None);
                     while off + 36 <= b.len() {
-                        let total = 32 + u32::from_le_bytes(b[off..off + 4].try_into().unwrap()) as usize + 4;
-                        if off + total > b.len() || crc32(&table, &b[off..off + total - 4]) != u32::from_le_bytes(b[off + total - 4..off + total].try_into().unwrap()) {
+                        let total = 32
+                            + u32::from_le_bytes(b[off..off + 4].try_into().unwrap()) as usize
+                            + 4;
+                        if off + total > b.len()
+                            || crc32(&table, &b[off..off + total - 4])
+                                != u32::from_le_bytes(
+                                    b[off + total - 4..off + total].try_into().unwrap(),
+                                )
+                        {
                             break;
                         }
                         last = Some(u64::from_le_bytes(b[off + 8..off + 16].try_into().unwrap()));
@@ -229,7 +272,11 @@ fn shard_disk(data: &Path) -> Vec<ShardDisk> {
                     (*first, last)
                 })
                 .collect();
-            ShardDisk { snap_seq, snap_jobs, segs }
+            ShardDisk {
+                snap_seq,
+                snap_jobs,
+                segs,
+            }
         })
         .collect()
 }
@@ -249,7 +296,10 @@ fn disk_violations(disk: &[ShardDisk], durable: u64) -> Vec<String> {
             }
         }
         match d.segs.first() {
-            Some((f0, _)) if *f0 > d.snap_seq + 1 => v.push(format!("s{sh}:trou_avant_premier_segment(first={f0},snap={})", d.snap_seq)),
+            Some((f0, _)) if *f0 > d.snap_seq + 1 => v.push(format!(
+                "s{sh}:trou_avant_premier_segment(first={f0},snap={})",
+                d.snap_seq
+            )),
             None if d.snap_seq == 0 => {}
             None => v.push(format!("s{sh}:aucun_segment")),
             _ => {}
@@ -257,10 +307,19 @@ fn disk_violations(disk: &[ShardDisk], durable: u64) -> Vec<String> {
         for w in d.segs.windows(2) {
             match w[0].1 {
                 Some(last) if last + 1 == w[1].0 => {}
-                other => v.push(format!("s{sh}:discontinuite(seg {}..{other:?} -> seg {})", w[0].0, w[1].0)),
+                other => v.push(format!(
+                    "s{sh}:discontinuite(seg {}..{other:?} -> seg {})",
+                    w[0].0, w[1].0
+                )),
             }
         }
-        let end = d.segs.iter().filter_map(|s| s.1).max().unwrap_or(0).max(d.snap_seq);
+        let end = d
+            .segs
+            .iter()
+            .filter_map(|s| s.1)
+            .max()
+            .unwrap_or(0)
+            .max(d.snap_seq);
         end_sum += end;
     }
     if end_sum != durable {
@@ -272,7 +331,12 @@ fn disk_violations(disk: &[ShardDisk], durable: u64) -> Vec<String> {
 fn describe(disk: &[ShardDisk]) -> String {
     disk.iter()
         .enumerate()
-        .map(|(sh, d)| format!("s{sh}[snap={}({:?}j) wal={:?}]", d.snap_seq, d.snap_jobs, d.segs))
+        .map(|(sh, d)| {
+            format!(
+                "s{sh}[snap={}({:?}j) wal={:?}]",
+                d.snap_seq, d.snap_jobs, d.segs
+            )
+        })
         .collect::<Vec<_>>()
         .join(" ")
 }
@@ -291,7 +355,12 @@ struct Verdict {
     kept: Vec<u128>,
 }
 
-fn verify(c: &mut Client<std::os::unix::net::UnixStream>, confirmed: &[u128], oracle: &Recoverable, durable: u64) -> Verdict {
+fn verify(
+    c: &mut Client<std::os::unix::net::UnixStream>,
+    confirmed: &[u128],
+    oracle: &Recoverable,
+    durable: u64,
+) -> Verdict {
     let mut r = Verdict::default();
     let mut conf_bits = vec![0u64; ORACLE_WORDS];
     for id in confirmed {
@@ -304,7 +373,11 @@ fn verify(c: &mut Client<std::os::unix::net::UnixStream>, confirmed: &[u128], or
             Response::Job(v) => {
                 r.recovered_acked += 1;
                 r.kept.push(*id);
-                let exact = v.job_id == *id && v.channel_id == 1 && v.state == JobState::Ready && v.attempts == 0 && v.payload_length == 16;
+                let exact = v.job_id == *id
+                    && v.channel_id == 1
+                    && v.state == JobState::Ready
+                    && v.attempts == 0
+                    && v.payload_length == 16;
                 if !on_disk {
                     r.i3 += 1;
                 } else if !exact {
@@ -332,7 +405,14 @@ fn verify(c: &mut Client<std::os::unix::net::UnixStream>, confirmed: &[u128], or
             }
         }
     }
-    let Response::Stats(s) = c.call(&Request::GetQueueStats { channel_id: Some(1) }).unwrap() else { panic!() };
+    let Response::Stats(s) = c
+        .call(&Request::GetQueueStats {
+            channel_id: Some(1),
+        })
+        .unwrap()
+    else {
+        panic!()
+    };
     r.total = s.ready + s.claimed + s.completed;
     r.i4 += r.total.abs_diff(durable);
     r
@@ -340,7 +420,10 @@ fn verify(c: &mut Client<std::os::unix::net::UnixStream>, confirmed: &[u128], or
 
 fn run_one(mode: &str, boundary: u8, seed: u64, keep: &Path) -> (String, bool) {
     let label = format!("e5_{mode}_b{boundary}_s{seed}");
-    let dir = std::env::temp_dir().join(format!("se-e5-{}-{mode}{boundary}{seed}", std::process::id()));
+    let dir = std::env::temp_dir().join(format!(
+        "se-e5-{}-{mode}{boundary}{seed}",
+        std::process::id()
+    ));
     let _ = std::fs::remove_dir_all(&dir);
     std::fs::create_dir_all(&dir).unwrap();
     let data = dir.join("data");
@@ -396,7 +479,11 @@ fn run_one(mode: &str, boundary: u8, seed: u64, keep: &Path) -> (String, bool) {
     let disk2 = shard_disk(&data);
     let oracle2 = recoverable_from_disk(&data);
     let durable2: u64 = oracle2.ids.iter().map(|w| w.count_ones() as u64).sum();
-    dv.extend(disk_violations(&disk2, durable2).into_iter().map(|s| format!("apres_reprise:{s}")));
+    dv.extend(
+        disk_violations(&disk2, durable2)
+            .into_iter()
+            .map(|s| format!("apres_reprise:{s}")),
+    );
     let d2 = Daemon::start(&dir, mode, 2, None);
     let mut c = d2.client();
     let v2 = verify(&mut c, &confirmed2, &oracle2, durable2);
@@ -409,14 +496,19 @@ fn run_one(mode: &str, boundary: u8, seed: u64, keep: &Path) -> (String, bool) {
                 .lines()
                 .filter(|l| {
                     let l = l.to_lowercase();
-                    l.contains("error") || l.contains("corrupt") || l.contains("panic") || l.contains("invalid")
+                    l.contains("error")
+                        || l.contains("corrupt")
+                        || l.contains("panic")
+                        || l.contains("invalid")
                 })
                 .count()
         })
         .sum();
     // Contract: strict = every ACK survives; balanced = loss allowed only if the record is missing on disk (I2).
     let strict_viol = u64::from(mode == "strict" && (v1.lost > 0 || v2.lost > 0));
-    let bad = |v: &Verdict| v.i1 + v.i3 + v.i4 + v.dup + u64::from(v.lost != v.i2) + u64::from(v.unacked > 4);
+    let bad = |v: &Verdict| {
+        v.i1 + v.i3 + v.i4 + v.dup + u64::from(v.lost != v.i2) + u64::from(v.unacked > 4)
+    };
     let ok = crashed
         && bad(&v1) == 0
         && bad(&v2) == 0
@@ -461,9 +553,18 @@ fn e5_matrix() {
     let out = std::env::var("E5_OUT").unwrap_or_else(|_| "/tmp/e5.out".into());
     let keep = PathBuf::from(std::env::var("E5_KEEP").unwrap_or_else(|_| "/tmp/e5_keep".into()));
     std::fs::create_dir_all(&keep).unwrap();
-    let seeds: u64 = std::env::var("E5_SEEDS").ok().and_then(|v| v.parse().ok()).unwrap_or(5);
-    let only: Option<Vec<u8>> = std::env::var("E5_ONLY").ok().map(|v| v.split(',').filter_map(|x| x.parse().ok()).collect());
-    let mut f = std::fs::OpenOptions::new().create(true).append(true).open(&out).unwrap();
+    let seeds: u64 = std::env::var("E5_SEEDS")
+        .ok()
+        .and_then(|v| v.parse().ok())
+        .unwrap_or(5);
+    let only: Option<Vec<u8>> = std::env::var("E5_ONLY")
+        .ok()
+        .map(|v| v.split(',').filter_map(|x| x.parse().ok()).collect());
+    let mut f = std::fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(&out)
+        .unwrap();
     for boundary in [7u8, 5, 6, 8, 9, 10, 4] {
         if only.as_ref().is_some_and(|o| !o.contains(&boundary)) {
             continue;

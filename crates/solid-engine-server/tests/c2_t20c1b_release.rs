@@ -10,7 +10,15 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 fn req(id: u128) -> PushRequest {
-    PushRequest { job_id: id, channel_id: 1, priority: 0, max_attempts: 0, delay_ms: 0, partition_key: vec![], payload: vec![1; 32] }
+    PushRequest {
+        job_id: id,
+        channel_id: 1,
+        priority: 0,
+        max_attempts: 0,
+        delay_ms: 0,
+        partition_key: vec![],
+        payload: vec![1; 32],
+    }
 }
 
 fn dir(tag: &str) -> PathBuf {
@@ -31,7 +39,11 @@ fn start(root: &Path, mode: Durability, cap: u64, snap_every: u64) -> Arc<Engine
 }
 
 fn p_wal(root: &Path) -> u64 {
-    files(&root.join("shard-0")).iter().filter(|(n, _)| n.starts_with("wal-")).map(|(_, l)| *l).sum()
+    files(&root.join("shard-0"))
+        .iter()
+        .filter(|(n, _)| n.starts_with("wal-"))
+        .map(|(_, l)| *l)
+        .sum()
 }
 
 fn diag(e: &Engine) -> Diag {
@@ -40,7 +52,15 @@ fn diag(e: &Engine) -> Diag {
 
 /// Waits until the writer has drained its backlog: the diag must stay identical across several samples.
 fn settle(e: &Engine) {
-    let key = |d: &Diag| (d.used, d.credited_live, d.released_bytes, d.pending_sync_bytes, d.u_push);
+    let key = |d: &Diag| {
+        (
+            d.used,
+            d.credited_live,
+            d.released_bytes,
+            d.pending_sync_bytes,
+            d.u_push,
+        )
+    };
     let (mut last, mut stable) = (key(&diag(e)), 0);
     let t = std::time::Instant::now();
     while stable < 5 {
@@ -55,7 +75,11 @@ fn settle(e: &Engine) {
 struct EnvGuard;
 impl Drop for EnvGuard {
     fn drop(&mut self) {
-        for k in ["SOLID_ENGINE_WAL_ROTATE_BYTES", "SOLID_ENGINE_WAL_SEGMENT_HARD_BYTES", "SOLID_ENGINE_WAL_CAPACITY_RELEASE"] {
+        for k in [
+            "SOLID_ENGINE_WAL_ROTATE_BYTES",
+            "SOLID_ENGINE_WAL_SEGMENT_HARD_BYTES",
+            "SOLID_ENGINE_WAL_CAPACITY_RELEASE",
+        ] {
             std::env::remove_var(k);
         }
     }
@@ -93,14 +117,42 @@ fn b1_release_tracks_physical_bytes_exactly_once() {
                 d.used, d.released_bytes, d.pending_sync_bytes, d.quarantined_bytes, d.sync_proof_count, d.release_rejected,
                 d.double_release_rejected, d.illegal_transition
             );
-            println!("credited_live {} rot {} u_push {} frozen {} refunded {} files {:?}", d.credited_live, d.rotation_consumed, d.u_push, d.frozen_margin, d.refunded_margin, files(&root.join("shard-0")));
-            assert!(d.released_bytes > 0, "{mode:?} : des octets doivent être restitués");
-            assert!(d.released_bytes <= init + total_pushed + d.rotation_consumed, "I6");
-            assert_eq!(d.release_rejected + d.double_release_rejected + d.illegal_transition, 0);
+            println!(
+                "credited_live {} rot {} u_push {} frozen {} refunded {} files {:?}",
+                d.credited_live,
+                d.rotation_consumed,
+                d.u_push,
+                d.frozen_margin,
+                d.refunded_margin,
+                files(&root.join("shard-0"))
+            );
+            assert!(
+                d.released_bytes > 0,
+                "{mode:?} : des octets doivent être restitués"
+            );
+            assert!(
+                d.released_bytes <= init + total_pushed + d.rotation_consumed,
+                "I6"
+            );
+            assert_eq!(
+                d.release_rejected + d.double_release_rejected + d.illegal_transition,
+                0
+            );
             // used = physical + credits pending proof (removed but not yet durable); never below.
-            assert!(d.used >= phys, "I7 : used ({}) ne peut être inférieur au physique ({phys})", d.used);
-            assert_eq!(d.used, phys + d.pending_sync_bytes + d.quarantined_bytes, "{mode:?} : conservation U = P + en attente");
-            assert_eq!(d.released_bytes + phys + d.pending_sync_bytes + d.quarantined_bytes, init + total_pushed + d.rotation_consumed);
+            assert!(
+                d.used >= phys,
+                "I7 : used ({}) ne peut être inférieur au physique ({phys})",
+                d.used
+            );
+            assert_eq!(
+                d.used,
+                phys + d.pending_sync_bytes + d.quarantined_bytes,
+                "{mode:?} : conservation U = P + en attente"
+            );
+            assert_eq!(
+                d.released_bytes + phys + d.pending_sync_bytes + d.quarantined_bytes,
+                init + total_pushed + d.rotation_consumed
+            );
             e.shutdown();
             let _ = std::fs::remove_dir_all(&root);
         }
@@ -118,7 +170,11 @@ fn b2_release_disabled_by_default_never_releases() {
         }
         let d = diag(&e);
         assert_eq!(d.released_bytes, 0);
-        assert_eq!(d.used, d.initial + 300 * 95 + d.rotation_consumed, "aucune restitution : used ne fait que croître");
+        assert_eq!(
+            d.used,
+            d.initial + 300 * 95 + d.rotation_consumed,
+            "aucune restitution : used ne fait que croître"
+        );
         e.shutdown();
         let _ = std::fs::remove_dir_all(&root);
     });
@@ -146,8 +202,14 @@ fn b3_tight_cap_reuses_released_capacity_without_overshoot() {
             }
             assert!(diag(&e).used <= limit, "used <= L à tout instant");
         }
-        println!("limite {limit} : admis {ok} refusés {refused} released {}", diag(&e).released_bytes);
-        assert!(ok > 60, "la capacité restituée a été réutilisée ({ok} admis)");
+        println!(
+            "limite {limit} : admis {ok} refusés {refused} released {}",
+            diag(&e).released_bytes
+        );
+        assert!(
+            ok > 60,
+            "la capacité restituée a été réutilisée ({ok} admis)"
+        );
         e.shutdown();
         let _ = std::fs::remove_dir_all(&root);
     });
@@ -181,7 +243,10 @@ fn b4_restart_rebuilds_counters_from_physical_files() {
         let phys = p_wal(&root);
         let e2 = start(&root, Durability::Strict, 1 << 30, 20);
         let d = diag(&e2);
-        assert_eq!((d.initial, d.used, d.released_bytes, d.pending_sync_bytes), (phys, phys, 0, 0));
+        assert_eq!(
+            (d.initial, d.used, d.released_bytes, d.pending_sync_bytes),
+            (phys, phys, 0, 0)
+        );
         e2.shutdown();
         let _ = std::fs::remove_dir_all(&root);
     });
@@ -207,9 +272,15 @@ fn v1_failed_unlink_in_writer_releases_nothing_for_that_segment() {
         settle(&e);
         let (d, phys) = (diag(&e), p_wal(&root));
         println!("unlink injecté : admis {ok}/300 used {} P_WAL {phys} released {} pending {} rejets {}/{}", d.used, d.released_bytes, d.pending_sync_bytes, d.release_rejected, d.double_release_rejected);
-        assert!(ok < 300, "l'échec injecté doit avoir été atteint (fail-stop)");
+        assert!(
+            ok < 300,
+            "l'échec injecté doit avoir été atteint (fail-stop)"
+        );
         assert!(d.used >= phys, "jamais de sous-comptabilisation");
-        assert_eq!(d.release_rejected + d.double_release_rejected + d.illegal_transition, 0);
+        assert_eq!(
+            d.release_rejected + d.double_release_rejected + d.illegal_transition,
+            0
+        );
         // No credit released beyond what was actually removed and proven.
         assert!(d.released_bytes + phys <= d.initial + d.u_push + d.rotation_consumed);
         e.shutdown();
@@ -231,8 +302,19 @@ fn v2_failed_sync_dir_never_releases() {
         DIR_SYNC_FAIL.store(false, Ordering::SeqCst);
         settle(&e);
         let (d, phys) = (diag(&e), p_wal(&root));
-        println!("sync_dir en échec : released {} -> {} pending {} -> {} preuves {} -> {}", before.released_bytes, d.released_bytes, before.pending_sync_bytes, d.pending_sync_bytes, before.sync_proof_count, d.sync_proof_count);
-        assert_eq!(d.released_bytes, before.released_bytes, "aucune restitution sans preuve");
+        println!(
+            "sync_dir en échec : released {} -> {} pending {} -> {} preuves {} -> {}",
+            before.released_bytes,
+            d.released_bytes,
+            before.pending_sync_bytes,
+            d.pending_sync_bytes,
+            before.sync_proof_count,
+            d.sync_proof_count
+        );
+        assert_eq!(
+            d.released_bytes, before.released_bytes,
+            "aucune restitution sans preuve"
+        );
         assert_eq!(d.sync_proof_count, before.sync_proof_count);
         assert!(d.used >= phys);
         e.shutdown();

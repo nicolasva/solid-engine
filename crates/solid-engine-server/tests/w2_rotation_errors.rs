@@ -13,14 +13,26 @@ use std::sync::Mutex;
 use std::time::{Duration, Instant};
 
 static SERIAL: Mutex<()> = Mutex::new(());
-const ROT: [(&str, &str); 2] = [("SOLID_ENGINE_WAL_ROTATE_BYTES", "1500"), ("SOLID_ENGINE_WAL_SEGMENT_HARD_BYTES", "3000")];
+const ROT: [(&str, &str); 2] = [
+    ("SOLID_ENGINE_WAL_ROTATE_BYTES", "1500"),
+    ("SOLID_ENGINE_WAL_SEGMENT_HARD_BYTES", "3000"),
+];
 
 fn push_req(id: u128, ch: u32) -> Request {
-    Request::PushJob(PushRequest { job_id: id, channel_id: ch as u16, priority: 0, max_attempts: 0, delay_ms: 0, partition_key: vec![], payload: vec![9; 32] })
+    Request::PushJob(PushRequest {
+        job_id: id,
+        channel_id: ch as u16,
+        priority: 0,
+        max_attempts: 0,
+        delay_ms: 0,
+        partition_key: vec![],
+        payload: vec![9; 32],
+    })
 }
 
 fn fresh_dir(tag: &str) -> PathBuf {
-    let dir = std::env::temp_dir().join(format!("se-w2e-{tag}-{}-{}", std::process::id(), now_ms()));
+    let dir =
+        std::env::temp_dir().join(format!("se-w2e-{tag}-{}-{}", std::process::id(), now_ms()));
     let _ = std::fs::remove_dir_all(&dir);
     std::fs::create_dir_all(&dir).unwrap();
     dir
@@ -63,10 +75,15 @@ fn connect(sock: &Path) -> Client<std::os::unix::net::UnixStream> {
 fn inventory(dir: &Path) -> BTreeMap<String, Vec<u8>> {
     let mut m = BTreeMap::new();
     for s in 0..2 {
-        let Ok(rd) = std::fs::read_dir(dir.join("data").join(format!("shard-{s}"))) else { continue };
+        let Ok(rd) = std::fs::read_dir(dir.join("data").join(format!("shard-{s}"))) else {
+            continue;
+        };
         for e in rd {
             let e = e.unwrap();
-            m.insert(format!("{s}/{}", e.file_name().to_string_lossy()), std::fs::read(e.path()).unwrap_or_default());
+            m.insert(
+                format!("{s}/{}", e.file_name().to_string_lossy()),
+                std::fs::read(e.path()).unwrap_or_default(),
+            );
         }
     }
     m
@@ -79,9 +96,19 @@ fn recover(dir: &Path, mode: Durability, ids: &[(u128, u32)], tag: &str) -> Vec<
     cfg.storage.durability = mode;
     cfg.storage.data_dir = Some(dir.join("data").to_string_lossy().into());
     cfg.storage.snapshot_every_records = 20;
-    let server = Server::start(cfg).unwrap_or_else(|e| panic!("{tag}: la récupération échoue : {e:?}"));
+    let server =
+        Server::start(cfg).unwrap_or_else(|e| panic!("{tag}: la récupération échoue : {e:?}"));
     let mut c = Client::connect_tcp(server.tcp_addr().unwrap()).unwrap();
-    let present = ids.iter().filter(|(id, _)| matches!(c.call(&Request::GetJob { job_id: *id }).unwrap(), Response::Job(_))).map(|(id, _)| *id).collect();
+    let present = ids
+        .iter()
+        .filter(|(id, _)| {
+            matches!(
+                c.call(&Request::GetJob { job_id: *id }).unwrap(),
+                Response::Job(_)
+            )
+        })
+        .map(|(id, _)| *id)
+        .collect();
     server.shutdown();
     present
 }
@@ -146,7 +173,10 @@ fn one(mode_s: &str, mode: Durability, n: u8, errno: u32) -> String {
     let inv = inventory(&dir);
     for (name, b) in &inv {
         if name.contains("wal-") && name.ends_with(".log") {
-            assert!(b.len() >= 8 && &b[..8] == b"SEWAL\0\0\x01", "{tag}: définitif {name} sans en-tête complet");
+            assert!(
+                b.len() >= 8 && &b[..8] == b"SEWAL\0\0\x01",
+                "{tag}: définitif {name} sans en-tête complet"
+            );
         }
     }
     let first_fail = log.iter().position(|(_, _, ok)| !ok);
@@ -173,8 +203,16 @@ fn one(mode_s: &str, mode: Durability, n: u8, errno: u32) -> String {
     let present = recover(&dir, mode, &ids, &tag);
     std::env::remove_var(ROT[0].0);
     std::env::remove_var(ROT[1].0);
-    let acked: Vec<u128> = log.iter().filter(|(_, _, ok)| *ok).map(|(i, _, _)| *i).collect();
-    let lost: Vec<u128> = acked.iter().filter(|i| !present.contains(i)).cloned().collect();
+    let acked: Vec<u128> = log
+        .iter()
+        .filter(|(_, _, ok)| *ok)
+        .map(|(i, _, _)| *i)
+        .collect();
+    let lost: Vec<u128> = acked
+        .iter()
+        .filter(|i| !present.contains(i))
+        .cloned()
+        .collect();
     let mut tl: Vec<(bool, usize)> = vec![];
     for (_, _, ok) in &log {
         match tl.last_mut() {
@@ -182,12 +220,25 @@ fn one(mode_s: &str, mode: Durability, n: u8, errno: u32) -> String {
             _ => tl.push((*ok, 1)),
         }
     }
-    let tl: String = tl.iter().take(12).map(|(o, n)| format!("{}{n}", if *o { 'A' } else { 'E' })).collect::<Vec<_>>().join(",");
+    let tl: String = tl
+        .iter()
+        .take(12)
+        .map(|(o, n)| format!("{}{n}", if *o { 'A' } else { 'E' }))
+        .collect::<Vec<_>>()
+        .join(",");
     let init = inv.keys().filter(|k| k.ends_with(".log.init")).count();
     if mode == Durability::Strict {
-        assert_eq!(reopen, 0, "{tag}: réouverture automatique d'admissions du shard en échec");
+        assert_eq!(
+            reopen, 0,
+            "{tag}: réouverture automatique d'admissions du shard en échec"
+        );
         assert!(healthy_after > 0, "{tag}: le shard sain doit continuer");
-        assert!(lost.is_empty(), "{tag}: ACK strict perdu : {} (ex. {:?})", lost.len(), &lost[..lost.len().min(5)]);
+        assert!(
+            lost.is_empty(),
+            "{tag}: ACK strict perdu : {} (ex. {:?})",
+            lost.len(),
+            &lost[..lost.len().min(5)]
+        );
     }
     let _ = std::fs::remove_dir_all(&dir);
     format!(

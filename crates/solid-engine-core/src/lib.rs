@@ -114,7 +114,11 @@ impl PartialEq for EngineError {
 impl EngineError {
     /// Error without proof of non-execution: `Indeterminate` effect.
     pub fn new(code: ErrorCode, message: impl Into<String>) -> Self {
-        Self { code, message: message.into(), effect: Effect::Indeterminate }
+        Self {
+            code,
+            message: message.into(),
+            effect: Effect::Indeterminate,
+        }
     }
 
     /// Error for which the producer establishes that no effect took place.
@@ -172,7 +176,9 @@ impl IdentityError {
         if e.code != ErrorCode::BadRequest {
             return None;
         }
-        [Self::IdConflict, Self::Ambiguous, Self::IdentityChanged].into_iter().find(|k| e.message.starts_with(k.prefix()))
+        [Self::IdConflict, Self::Ambiguous, Self::IdentityChanged]
+            .into_iter()
+            .find(|k| e.message.starts_with(k.prefix()))
     }
 }
 
@@ -361,12 +367,20 @@ pub fn shard_for(channel_id: u16, partition_key: &[u8], shard_count: usize) -> u
 /// C2.4-c3 / D130: routing by reference. Legacy: strictly `shard_for` (historical placement unchanged). Exact: FNV-1a hash
 /// separated by domain (tag byte, 31-bit identifier, key); two distinct identities may share a shard (placement collision)
 /// without ever merging: identity remains carried by the `ChannelRef` stored with the job, not by the shard.
-pub fn shard_for_ref(channel: channel_ref::ChannelRef, partition_key: &[u8], shard_count: usize) -> usize {
+pub fn shard_for_ref(
+    channel: channel_ref::ChannelRef,
+    partition_key: &[u8],
+    shard_count: usize,
+) -> usize {
     match channel.kind() {
         channel_ref::ChannelKind::Legacy(id) => shard_for(id, partition_key, shard_count),
         channel_ref::ChannelKind::Exact(id) => {
             let mut h: u64 = 0xcbf29ce484222325;
-            for b in [0xE1u8].iter().chain(id.to_le_bytes().iter()).chain(partition_key) {
+            for b in [0xE1u8]
+                .iter()
+                .chain(id.to_le_bytes().iter())
+                .chain(partition_key)
+            {
                 h ^= *b as u64;
                 h = h.wrapping_mul(0x100000001b3);
             }
@@ -390,7 +404,9 @@ pub struct PerShard<T: 'static> {
 
 impl<T: Default + Send + Sync + 'static> PerShard<T> {
     pub const fn new() -> Self {
-        Self { slots: [const { std::sync::atomic::AtomicPtr::new(std::ptr::null_mut()) }; MAX_SHARDS] }
+        Self {
+            slots: [const { std::sync::atomic::AtomicPtr::new(std::ptr::null_mut()) }; MAX_SHARDS],
+        }
     }
 
     /// Shard entry, created if needed. Panics only if `shard >= MAX_SHARDS`.
@@ -418,7 +434,10 @@ impl<T: Default + Send + Sync + 'static> PerShard<T> {
     /// Shard entry if it already exists (no allocation); `None` also when out of bounds.
     #[inline]
     pub fn peek(&self, shard: usize) -> Option<&T> {
-        let p = self.slots.get(shard)?.load(std::sync::atomic::Ordering::Acquire);
+        let p = self
+            .slots
+            .get(shard)?
+            .load(std::sync::atomic::Ordering::Acquire);
         // SAFETY: voir `get`.
         (!p.is_null()).then(|| unsafe { &*p })
     }

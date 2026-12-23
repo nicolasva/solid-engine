@@ -6,8 +6,14 @@ use solid_engine_server::Engine;
 use std::time::{Duration, Instant};
 
 fn main() {
-    let mut a = std::env::args().skip(1).map(|x| x.parse::<usize>().unwrap());
-    let (shards, batch, jobs) = (a.next().unwrap_or(1), a.next().unwrap_or(100), a.next().unwrap_or(2_000_000));
+    let mut a = std::env::args()
+        .skip(1)
+        .map(|x| x.parse::<usize>().unwrap());
+    let (shards, batch, jobs) = (
+        a.next().unwrap_or(1),
+        a.next().unwrap_or(100),
+        a.next().unwrap_or(2_000_000),
+    );
     let mut cfg = Config::default();
     cfg.engine.shards = shards;
     cfg.limits.max_jobs_per_shard = 10_000_000;
@@ -45,7 +51,11 @@ fn main() {
         let t = Instant::now();
         let rs = claimed
             .iter()
-            .map(|c| Reservation { job_id: c.job_id, reservation_id: c.reservation_id, fencing_token: c.fencing_token })
+            .map(|c| Reservation {
+                job_id: c.job_id,
+                reservation_id: c.reservation_id,
+                fencing_token: c.fencing_token,
+            })
             .collect();
         for r in engine.ack_many(rs) {
             assert!(r.is_none());

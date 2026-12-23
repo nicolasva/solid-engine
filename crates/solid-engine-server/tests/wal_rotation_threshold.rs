@@ -13,11 +13,20 @@ use std::time::{Duration, Instant};
 static SERIAL: Mutex<()> = Mutex::new(());
 
 fn push_req(id: u128) -> Request {
-    Request::PushJob(PushRequest { job_id: id, channel_id: 1, priority: 0, max_attempts: 0, delay_ms: 0, partition_key: vec![], payload: vec![9; 32] })
+    Request::PushJob(PushRequest {
+        job_id: id,
+        channel_id: 1,
+        priority: 0,
+        max_attempts: 0,
+        delay_ms: 0,
+        partition_key: vec![],
+        payload: vec![9; 32],
+    })
 }
 
 fn fresh_dir(tag: &str) -> std::path::PathBuf {
-    let dir = std::env::temp_dir().join(format!("se-rot-{tag}-{}-{}", std::process::id(), now_ms()));
+    let dir =
+        std::env::temp_dir().join(format!("se-rot-{tag}-{}-{}", std::process::id(), now_ms()));
     let _ = std::fs::remove_dir_all(&dir);
     std::fs::create_dir_all(&dir).unwrap();
     dir
@@ -63,23 +72,39 @@ fn recover(dir: &Path, max: u128, tag: &str) -> u128 {
     cfg.storage.durability = Durability::Strict;
     cfg.storage.data_dir = Some(dir.join("data").to_string_lossy().into());
     cfg.storage.snapshot_every_records = 20;
-    let server = Server::start(cfg).unwrap_or_else(|e| panic!("{tag}: la récupération échoue : {e:?}"));
+    let server =
+        Server::start(cfg).unwrap_or_else(|e| panic!("{tag}: la récupération échoue : {e:?}"));
     let mut c = Client::connect_tcp(server.tcp_addr().unwrap()).unwrap();
     let (mut present, mut gap) = (0u128, None);
     for id in 1..=max {
-        if matches!(c.call(&Request::GetJob { job_id: id }).unwrap(), Response::Job(_)) {
-            assert!(gap.is_none(), "{tag}: job {id} présent après le trou {gap:?}");
+        if matches!(
+            c.call(&Request::GetJob { job_id: id }).unwrap(),
+            Response::Job(_)
+        ) {
+            assert!(
+                gap.is_none(),
+                "{tag}: job {id} présent après le trou {gap:?}"
+            );
             present += 1;
         } else if gap.is_none() {
             gap = Some(id);
         }
     }
-    assert!(matches!(c.call(&push_req(max + 1_000_000)).unwrap(), Response::Push(_)), "{tag}: push après récupération");
+    assert!(
+        matches!(
+            c.call(&push_req(max + 1_000_000)).unwrap(),
+            Response::Push(_)
+        ),
+        "{tag}: push après récupération"
+    );
     server.shutdown();
     present
 }
 
-const ROT: [(&str, &str); 2] = [("SOLID_ENGINE_WAL_ROTATE_BYTES", "1500"), ("SOLID_ENGINE_WAL_SEGMENT_HARD_BYTES", "3000")];
+const ROT: [(&str, &str); 2] = [
+    ("SOLID_ENGINE_WAL_ROTATE_BYTES", "1500"),
+    ("SOLID_ENGINE_WAL_SEGMENT_HARD_BYTES", "3000"),
+];
 
 #[test]
 fn strict_abort_at_rotation_boundaries_loses_no_acked_push() {
@@ -103,7 +128,10 @@ fn strict_abort_at_rotation_boundaries_loses_no_acked_push() {
                 acked += 1;
             }
             std::thread::sleep(Duration::from_millis(300));
-            assert!(child.try_wait().unwrap().is_some(), "frontière {boundary} worker {worker} : processus non arrêté (acked={acked})");
+            assert!(
+                child.try_wait().unwrap().is_some(),
+                "frontière {boundary} worker {worker} : processus non arrêté (acked={acked})"
+            );
             let _ = child.wait();
             let tag = format!("abort@{boundary} worker={worker}");
             std::env::set_var(ROT[0].0, ROT[0].1);
@@ -111,7 +139,10 @@ fn strict_abort_at_rotation_boundaries_loses_no_acked_push() {
             let present = recover(&dir, acked + 50, &tag);
             std::env::remove_var(ROT[0].0);
             std::env::remove_var(ROT[1].0);
-            assert!(present >= acked, "{tag}: ACK strict perdu (acked={acked}, présents={present})");
+            assert!(
+                present >= acked,
+                "{tag}: ACK strict perdu (acked={acked}, présents={present})"
+            );
             println!("{tag}: acked={acked} présents={present}");
             let _ = std::fs::remove_dir_all(&dir);
         }
@@ -132,7 +163,10 @@ fn strict_sigkill_with_threshold_matches_between_worker_off_and_on() {
             let (mut child, sock) = spawn(&dir, &envs);
             let mut c = connect(&sock);
             for id in 1..=1500u128 {
-                assert!(matches!(c.call(&push_req(id)), Ok(Response::Push(_))), "{label} worker={worker}: push {id}");
+                assert!(
+                    matches!(c.call(&push_req(id)), Ok(Response::Push(_))),
+                    "{label} worker={worker}: push {id}"
+                );
             }
             child.kill().unwrap();
             let _ = child.wait();
@@ -141,6 +175,9 @@ fn strict_sigkill_with_threshold_matches_between_worker_off_and_on() {
             present_by_worker.push(present);
             let _ = std::fs::remove_dir_all(&dir);
         }
-        assert_eq!(present_by_worker[0], present_by_worker[1], "{label}: état récupéré identique worker OFF/ON");
+        assert_eq!(
+            present_by_worker[0], present_by_worker[1],
+            "{label}: état récupéré identique worker OFF/ON"
+        );
     }
 }

@@ -25,7 +25,15 @@ fn cfg(root: &Path) -> Config {
 }
 
 fn req(id: u128) -> PushRequest {
-    PushRequest { job_id: id, channel_id: 0, priority: 0, max_attempts: 2, delay_ms: 0, partition_key: b"k".to_vec(), payload: vec![1; 5] }
+    PushRequest {
+        job_id: id,
+        channel_id: 0,
+        priority: 0,
+        max_attempts: 2,
+        delay_ms: 0,
+        partition_key: b"k".to_vec(),
+        payload: vec![1; 5],
+    }
 }
 
 /// Writes a shard-0 WAL containing PushExact to channels 1 and `extra`, with a registry publishing `published` names.
@@ -38,11 +46,20 @@ fn build(root: &Path, published: &[&str], extra: u32) {
         first.get_or_insert(r);
     }
     let ids = [1u32, extra];
-    let v: ExactValidator = Arc::new(move |c| ids.iter().any(|&i| ChannelRef::exact(i).unwrap() == c));
-    let (mut s, mut w) = recover_shard_durable_exact(&lock.authority(), &root.join("shard-0"), 0, Arc::new(cfg(root)), v).unwrap();
+    let v: ExactValidator =
+        Arc::new(move |c| ids.iter().any(|&i| ChannelRef::exact(i).unwrap() == c));
+    let (mut s, mut w) = recover_shard_durable_exact(
+        &lock.authority(),
+        &root.join("shard-0"),
+        0,
+        Arc::new(cfg(root)),
+        v,
+    )
+    .unwrap();
     s.set_logging(true);
     s.push_ref(first.unwrap(), req(1), now_ms()).unwrap();
-    s.push_ref(ChannelRef::exact(extra).unwrap(), req(2), now_ms()).unwrap();
+    s.push_ref(ChannelRef::exact(extra).unwrap(), req(2), now_ms())
+        .unwrap();
     let recs = s.take_log();
     w.append(&recs).unwrap();
     w.sync().unwrap();
@@ -54,7 +71,8 @@ fn build(root: &Path, published: &[&str], extra: u32) {
 fn server_recovers_exact_wal_when_every_reference_is_published() {
     let root = tmp("ok");
     build(&root, &["a", "b"], 2);
-    let e = Engine::start(cfg(&root)).expect("toutes les références sont publiées : démarrage accepté");
+    let e =
+        Engine::start(cfg(&root)).expect("toutes les références sont publiées : démarrage accepté");
     assert_eq!(e.channel_registry().unwrap().len(), 2);
     e.shutdown();
     let _ = std::fs::remove_dir_all(&root);
@@ -64,7 +82,9 @@ fn server_recovers_exact_wal_when_every_reference_is_published() {
 fn server_refuses_wal_referencing_an_unpublished_channel() {
     let root = tmp("unpub");
     build(&root, &["a"], 2);
-    let err = Engine::start(cfg(&root)).err().expect("référence Exact 2 non publiée : refus");
+    let err = Engine::start(cfg(&root))
+        .err()
+        .expect("référence Exact 2 non publiée : refus");
     assert!(err.contains("absente du registre CHANNELS"), "{err}");
     let _ = std::fs::remove_dir_all(&root);
 }
@@ -82,7 +102,10 @@ fn legacy_directory_keeps_working_without_registry_marker() {
 fn resolve_channel_is_durable_bijective_and_survives_restart() {
     let root = tmp("resolve");
     let e = Engine::start(cfg(&root)).unwrap();
-    assert!(e.resolve_channel("billing", false).is_err(), "résolution seule : jamais de création");
+    assert!(
+        e.resolve_channel("billing", false).is_err(),
+        "résolution seule : jamais de création"
+    );
     let a = e.resolve_channel("billing", true).unwrap();
     let b = e.resolve_channel("emails", true).unwrap();
     assert_ne!(a, b);
@@ -109,9 +132,18 @@ fn memory_mode_has_volatile_registry_without_files() {
     let e = Engine::start(c).unwrap();
     let a = e.resolve_channel("x", true).unwrap();
     let b = e.resolve_channel("y", true).unwrap();
-    assert!(a != b && e.resolve_channel("x", true).unwrap() == a && e.resolve_channel("z", false).is_err());
+    assert!(
+        a != b
+            && e.resolve_channel("x", true).unwrap() == a
+            && e.resolve_channel("z", false).is_err()
+    );
     let reg = e.channel_registry().unwrap();
-    assert!(reg.is_published(a) && reg.is_published(b) && !reg.is_published(ChannelRef::exact(3).unwrap()) && !reg.is_published(ChannelRef::legacy(1)));
+    assert!(
+        reg.is_published(a)
+            && reg.is_published(b)
+            && !reg.is_published(ChannelRef::exact(3).unwrap())
+            && !reg.is_published(ChannelRef::legacy(1))
+    );
     e.shutdown();
 }
 

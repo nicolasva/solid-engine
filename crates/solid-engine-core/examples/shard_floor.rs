@@ -7,8 +7,14 @@ use std::sync::Arc;
 use std::time::Instant;
 
 fn main() {
-    let jobs: u64 = std::env::args().nth(1).and_then(|v| v.parse().ok()).unwrap_or(2_000_000);
-    let window: usize = std::env::args().nth(2).and_then(|v| v.parse().ok()).unwrap_or(8 * 8);
+    let jobs: u64 = std::env::args()
+        .nth(1)
+        .and_then(|v| v.parse().ok())
+        .unwrap_or(2_000_000);
+    let window: usize = std::env::args()
+        .nth(2)
+        .and_then(|v| v.parse().ok())
+        .unwrap_or(8 * 8);
     let mut cfg = Config::default();
     cfg.limits.max_jobs_per_shard = 10_000_000;
     let mut shard = Shard::new(0, Arc::new(cfg));
@@ -32,8 +38,15 @@ fn main() {
             shard.push(req, now).unwrap();
         }
         for _ in 0..window {
-            let c = shard.claim(1, 30_000, now).unwrap().expect("job disponible");
-            held.push(Reservation { job_id: c.job_id, reservation_id: c.reservation_id, fencing_token: c.fencing_token });
+            let c = shard
+                .claim(1, 30_000, now)
+                .unwrap()
+                .expect("job disponible");
+            held.push(Reservation {
+                job_id: c.job_id,
+                reservation_id: c.reservation_id,
+                fencing_token: c.fencing_token,
+            });
         }
         for r in held.drain(..) {
             shard.ack(r, now).unwrap();
@@ -41,5 +54,10 @@ fn main() {
         }
     }
     let el = start.elapsed();
-    println!("{} jobs, fenêtre {}, {:.3} µs/job (push+claim+ack, un thread)", done, window, el.as_secs_f64() * 1e6 / done as f64);
+    println!(
+        "{} jobs, fenêtre {}, {:.3} µs/job (push+claim+ack, un thread)",
+        done,
+        window,
+        el.as_secs_f64() * 1e6 / done as f64
+    );
 }

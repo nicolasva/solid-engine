@@ -23,7 +23,15 @@ fn dir(tag: &str) -> PathBuf {
 }
 
 fn req(id: u128) -> PushRequest {
-    PushRequest { job_id: id, channel_id: 1, priority: 0, max_attempts: 0, delay_ms: 0, partition_key: vec![], payload: vec![1; 32] }
+    PushRequest {
+        job_id: id,
+        channel_id: 1,
+        priority: 0,
+        max_attempts: 0,
+        delay_ms: 0,
+        partition_key: vec![],
+        payload: vec![1; 32],
+    }
 }
 
 fn start(root: &std::path::Path, mode: Durability) -> Arc<Engine> {
@@ -40,7 +48,11 @@ type Log = Arc<Mutex<Vec<(u128, std::result::Result<(), String>)>>>;
 
 fn submit(e: &Engine, log: &Log, id: u128) {
     let l = log.clone();
-    e.push_async(req(id), move |r| l.lock().unwrap().push((id, r.map(|_| ()).map_err(|e| e.message))));
+    e.push_async(req(id), move |r| {
+        l.lock()
+            .unwrap()
+            .push((id, r.map(|_| ()).map_err(|e| e.message)))
+    });
 }
 
 fn count(log: &Log, id: u128) -> usize {
@@ -57,7 +69,11 @@ fn wait_for(log: &Log, ids: &[u128], max: Duration) {
 }
 
 fn result_of(log: &Log, id: u128) -> Option<std::result::Result<(), String>> {
-    log.lock().unwrap().iter().find(|(i, _)| *i == id).map(|(_, r)| r.clone())
+    log.lock()
+        .unwrap()
+        .iter()
+        .find(|(i, _)| *i == id)
+        .map(|(_, r)| r.clone())
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -69,7 +85,11 @@ struct Cap {
 
 fn cap(e: &Engine) -> Cap {
     let d = e.capacity_diag().expect("contrôleur actif");
-    Cap { frozen: d.frozen_margin, resolved: d.refunded_margin + d.rotation_consumed, bad: d.double_release_rejected + d.illegal_transition + d.release_rejected }
+    Cap {
+        frozen: d.frozen_margin,
+        resolved: d.refunded_margin + d.rotation_consumed,
+        bad: d.double_release_rejected + d.illegal_transition + d.release_rejected,
+    }
 }
 
 fn settle(e: &Engine) -> Cap {
@@ -78,7 +98,11 @@ fn settle(e: &Engine) -> Cap {
     while stable < 4 && t.elapsed() < Duration::from_secs(10) {
         std::thread::sleep(Duration::from_millis(60));
         let c = cap(e);
-        stable = if (c.frozen, c.resolved) == (last.frozen, last.resolved) { stable + 1 } else { 0 };
+        stable = if (c.frozen, c.resolved) == (last.frozen, last.resolved) {
+            stable + 1
+        } else {
+            0
+        };
         last = c;
     }
     last
@@ -121,11 +145,16 @@ fn credit_case(mode: Durability, f: F) -> bool {
     wait_for(&log, &(1..=6).collect::<Vec<_>>(), Duration::from_secs(8));
     let pre_ok = (1..=6u128).all(|i| count(&log, i) == 1 && result_of(&log, i) == Some(Ok(())));
     let c0 = settle(&e);
-    let (se0, late0) = (fault::SEND_ERROR_RECOVERED.load(SeqCst), WRITER_LATE_ORPHANS.load(SeqCst));
+    let (se0, late0) = (
+        fault::SEND_ERROR_RECOVERED.load(SeqCst),
+        WRITER_LATE_ORPHANS.load(SeqCst),
+    );
     match f {
         F::None => {}
         F::AppendBefore => levelc::arm(Rule::new(0, Op::Append, 1, Kind::Panic, Phase::Before)),
-        F::AppendPartial => levelc::arm(Rule::new(0, Op::Append, 1, Kind::Panic, Phase::Partial(40))),
+        F::AppendPartial => {
+            levelc::arm(Rule::new(0, Op::Append, 1, Kind::Panic, Phase::Partial(40)))
+        }
         F::AppendFull => levelc::arm(Rule::new(0, Op::Append, 1, Kind::Panic, Phase::AfterFull)),
         F::SyncAfterFull => levelc::arm(Rule::new(0, Op::Sync, 1, Kind::Panic, Phase::AfterFull)),
         F::AfterSyncOk => fault::WRITER_PANIC_AFTER_SYNC_OK.store(true, SeqCst),
@@ -140,7 +169,10 @@ fn credit_case(mode: Durability, f: F) -> bool {
     let c1 = settle(&e);
     let victim = result_of(&log, 50);
     let once = (50..=50u128).chain(60..63).all(|i| count(&log, i) == 1);
-    let (se, late) = (fault::SEND_ERROR_RECOVERED.load(SeqCst) - se0, WRITER_LATE_ORPHANS.load(SeqCst) - late0);
+    let (se, late) = (
+        fault::SEND_ERROR_RECOVERED.load(SeqCst) - se0,
+        WRITER_LATE_ORPHANS.load(SeqCst) - late0,
+    );
     let fired = match f {
         F::None => true,
         F::AppendBefore | F::AppendPartial | F::AppendFull => levelc::fired(0, Op::Append),
@@ -154,7 +186,9 @@ fn credit_case(mode: Durability, f: F) -> bool {
     let (d_frozen, d_resolved) = (c1.frozen - c0.frozen, c1.resolved - c0.resolved);
     let victim_ok = match (mode, f) {
         (_, F::None) | (_, F::AfterSyncOk) | (Durability::Balanced, _) => victim == Some(Ok(())),
-        (_, F::SendError) => matches!(&victim, Some(Err(m)) if m.contains("stopped before receipt") && m.contains("outcome unknown")),
+        (_, F::SendError) => {
+            matches!(&victim, Some(Err(m)) if m.contains("stopped before receipt") && m.contains("outcome unknown"))
+        }
         _ => unknown(&victim),
     };
     let credit_ok = c0.frozen == 0
@@ -162,14 +196,24 @@ fn credit_case(mode: Durability, f: F) -> bool {
         && c1.bad == 0
         && match f {
             // Each admitted margin is resolved exactly once: 6 + victim + 3 followers applied by the shard.
-            F::None => d_frozen == 0 && d_resolved == 4 * MARGIN && c1.frozen + c1.resolved == 10 * MARGIN,
+            F::None => {
+                d_frozen == 0 && d_resolved == 4 * MARGIN && c1.frozen + c1.resolved == 10 * MARGIN
+            }
             // The shard already refused the followers (failure published before their admission): only the victim is admitted.
-            F::SendError => d_resolved == 0 && d_frozen == MARGIN && c1.frozen + c1.resolved == 7 * MARGIN,
-            F::AppendBefore | F::AppendPartial | F::AppendFull | F::SyncAfterFull if matches!(mode, Durability::Strict | Durability::Balanced) => {
+            F::SendError => {
+                d_resolved == 0 && d_frozen == MARGIN && c1.frozen + c1.resolved == 7 * MARGIN
+            }
+            F::AppendBefore | F::AppendPartial | F::AppendFull | F::SyncAfterFull
+                if matches!(mode, Durability::Strict | Durability::Balanced) =>
+            {
                 d_resolved == 0 && d_frozen == 4 * MARGIN && c1.frozen + c1.resolved == 10 * MARGIN
             }
             // Append proof obtained for the victim alone: refunded; the followers are frozen.
-            F::AfterSyncOk => d_resolved == MARGIN && d_frozen == 3 * MARGIN && c1.frozen + c1.resolved == 10 * MARGIN,
+            F::AfterSyncOk => {
+                d_resolved == MARGIN
+                    && d_frozen == 3 * MARGIN
+                    && c1.frozen + c1.resolved == 10 * MARGIN
+            }
             _ => false,
         };
     // `SendError`: recovered by the shard (one pass), never by the late fallback.
@@ -191,7 +235,15 @@ fn credit_case(mode: Durability, f: F) -> bool {
 fn c23b_credit_conservation() {
     use Durability::*;
     let mut all = true;
-    for f in [F::None, F::AppendBefore, F::AppendPartial, F::AppendFull, F::SyncAfterFull, F::AfterSyncOk, F::SendError] {
+    for f in [
+        F::None,
+        F::AppendBefore,
+        F::AppendPartial,
+        F::AppendFull,
+        F::SyncAfterFull,
+        F::AfterSyncOk,
+        F::SendError,
+    ] {
         all &= credit_case(Strict, f);
     }
     for f in [F::None, F::AppendBefore, F::AppendPartial, F::AppendFull] {
@@ -226,7 +278,9 @@ fn c23b_multiple_pending_lots() {
         submit(&e, &log, *i);
         std::thread::sleep(Duration::from_millis(15));
     }
-    let early = std::iter::once(10u128).chain(ids.iter().copied()).any(|i| count(&log, i) > 0);
+    let early = std::iter::once(10u128)
+        .chain(ids.iter().copied())
+        .any(|i| count(&log, i) > 0);
     HOLD_SYNC.store(0, SeqCst);
     let all: Vec<u128> = std::iter::once(10u128).chain(ids.iter().copied()).collect();
     wait_for(&log, &all, Duration::from_secs(8));
@@ -237,7 +291,16 @@ fn c23b_multiple_pending_lots() {
     let late = WRITER_LATE_ORPHANS.load(SeqCst);
     let clean = stop(e);
     levelc::reset();
-    let ok = blocked && !early && fired && once && unknown && c1.bad == 0 && c1.resolved == c0.resolved && c1.frozen >= c0.frozen + MARGIN && c1.frozen + c1.resolved <= 4 * MARGIN + 7 * MARGIN && clean;
+    let ok = blocked
+        && !early
+        && fired
+        && once
+        && unknown
+        && c1.bad == 0
+        && c1.resolved == c0.resolved
+        && c1.frozen >= c0.frozen + MARGIN
+        && c1.frozen + c1.resolved <= 4 * MARGIN + 7 * MARGIN
+        && clean;
     println!(
         "RESULT c23b multiple_lots barriere={blocked} reponses_avant_liberation={early} faute={fired} reponses_uniques={once} toutes_unknown_ou_echec={unknown} \
          d_gele={} d_resolu={} anomalies_ledger={} repli_tardif_cumule={late} arret_propre={clean} conforme={ok}",
@@ -286,7 +349,9 @@ fn c23b_callbacks_panicking_and_reentrant() {
             let (l2, n2) = (l.clone(), n.clone());
             e2.push_async(req(7), move |r| {
                 *n2.lock().unwrap() += 1;
-                l2.lock().unwrap().push((7, r.map(|_| ()).map_err(|e| e.message)));
+                l2.lock()
+                    .unwrap()
+                    .push((7, r.map(|_| ()).map_err(|e| e.message)));
             });
         });
     }

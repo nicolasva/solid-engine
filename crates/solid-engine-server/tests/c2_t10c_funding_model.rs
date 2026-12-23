@@ -56,7 +56,22 @@ struct Model {
 
 impl Model {
     fn new(l: u64, shards: usize, credit_on: bool) -> Model {
-        Model { l, credit_on, p: 0, w: 0, o: 0, r: 0, per_shard: vec![0; shards], jobs: vec![], log_bytes: 0, released_p: 0, surplus_released: 0, violations: 0, max_used: 0, refusals: 0 }
+        Model {
+            l,
+            credit_on,
+            p: 0,
+            w: 0,
+            o: 0,
+            r: 0,
+            per_shard: vec![0; shards],
+            jobs: vec![],
+            log_bytes: 0,
+            released_p: 0,
+            surplus_released: 0,
+            violations: 0,
+            max_used: 0,
+            refusals: 0,
+        }
     }
     fn used(&self) -> u64 {
         self.p + self.w + self.o + self.r
@@ -67,7 +82,11 @@ impl Model {
         if u > self.l {
             self.violations += 1;
         }
-        assert_eq!(self.per_shard.iter().fold(0u64, |a, b| a.wrapping_add(*b)), u, "ventilation par shard");
+        assert_eq!(
+            self.per_shard.iter().fold(0u64, |a, b| a.wrapping_add(*b)),
+            u,
+            "ventilation par shard"
+        );
     }
     fn snapshot(&self) -> (u64, u64, u64, u64, Vec<Job>) {
         (self.p, self.w, self.o, self.r, self.jobs.clone())
@@ -144,13 +163,25 @@ impl Model {
         self.reserve(PUSH, shard)?;
         self.commit(PUSH);
         self.written(PUSH, PUSH, shard);
-        self.jobs.push(Job { st: St::Ready, attempts: 0, max, fencing: 0, deadline: 0, credit: 0, shard });
+        self.jobs.push(Job {
+            st: St::Ready,
+            attempts: 0,
+            max,
+            fencing: 0,
+            deadline: 0,
+            credit: 0,
+            shard,
+        });
         Ok(self.jobs.len() - 1)
     }
     fn claim(&mut self, id: usize) -> Result<(), Overloaded> {
         let sh = self.jobs[id].shard;
         assert_eq!(self.jobs[id].st, St::Ready);
-        let need = if self.credit_on { CLAIM + CREDIT } else { CLAIM };
+        let need = if self.credit_on {
+            CLAIM + CREDIT
+        } else {
+            CLAIM
+        };
         self.reserve(need, sh)?; // before any mutation
         self.commit(CLAIM);
         self.written(CLAIM, CLAIM, sh);
@@ -216,8 +247,17 @@ impl Model {
     }
     // Independent oracle at rest: P, O rebuilt from the jobs and the journal.
     fn oracle(&self) -> bool {
-        let o: u64 = self.jobs.iter().filter(|j| j.st == St::Claimed).map(|j| j.credit).sum();
-        self.w == 0 && self.r == 0 && self.o == o && self.p == self.log_bytes - self.released_p && self.used() == self.p + o
+        let o: u64 = self
+            .jobs
+            .iter()
+            .filter(|j| j.st == St::Claimed)
+            .map(|j| j.credit)
+            .sum();
+        self.w == 0
+            && self.r == 0
+            && self.o == o
+            && self.p == self.log_bytes - self.released_p
+            && self.used() == self.p + o
     }
 }
 
@@ -267,7 +307,10 @@ fn c2_t10c2_c3_claim_threshold_112() {
     // T10-c4 simple: expiration at saturation, funded
     m.expire(id);
     assert_eq!(m.violations, 0);
-    assert_eq!((m.jobs[id].st, m.o, m.used()), (St::Ready, 0, PUSH + CLAIM + RETRY));
+    assert_eq!(
+        (m.jobs[id].st, m.o, m.used()),
+        (St::Ready, 0, PUSH + CLAIM + RETRY)
+    );
     // the Ready job carries no credit: new claim refused (used = 207, need 112)
     assert_eq!(m.claim(id), Err(Overloaded));
     assert!(m.oracle());
@@ -321,7 +364,11 @@ fn c2_t10c5_extend_until_cap() {
         match m.extend(id) {
             Ok(()) => n += 1,
             Err(Overloaded) => {
-                assert_eq!(s, m.snapshot(), "I4 : échéance, fencing, compteurs inchangés");
+                assert_eq!(
+                    s,
+                    m.snapshot(),
+                    "I4 : échéance, fencing, compteurs inchangés"
+                );
                 break;
             }
         }
@@ -384,7 +431,11 @@ fn c8(credit_on: bool) -> (u64, u64, u64, bool) {
                 for _ in 0..60_000 {
                     let mut g = m.lock().unwrap();
                     let r = rnd(&mut seed) % 100;
-                    let pick = if mine.is_empty() { None } else { Some(mine[(rnd(&mut seed) as usize) % mine.len()]) };
+                    let pick = if mine.is_empty() {
+                        None
+                    } else {
+                        Some(mine[(rnd(&mut seed) as usize) % mine.len()])
+                    };
                     match (r, pick) {
                         (0..=24, _) => {
                             if let Ok(id) = g.push(s, 1 + (rnd(&mut seed) % 4) as u32) {
@@ -433,6 +484,8 @@ fn c2_t10c8_four_shards_concurrent() {
     println!("C2T10c8 4 shards × 60 000 opérations (push/claim/expire/ack/extend/cancel/release) : violations={v}, max used={mx} ≤ L=200000, refus={refusals}, oracle (P,O,W=R=0)={} : {}", oracle, exp_ok(v == 0 && oracle && mx <= 200_000 && refusals > 0));
     assert!(v == 0 && oracle && mx <= 200_000 && refusals > 0);
     let (v2, mx2, _, _) = c8(false);
-    println!("C2T10c8 contrôle négatif (sans crédit) : violations={v2}, max used={mx2} > L : détecté");
+    println!(
+        "C2T10c8 contrôle négatif (sans crédit) : violations={v2}, max used={mx2} > L : détecté"
+    );
     assert!(v2 > 0);
 }

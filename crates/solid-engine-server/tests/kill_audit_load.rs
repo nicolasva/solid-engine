@@ -48,7 +48,14 @@ struct Daemon {
 }
 
 impl Daemon {
-    fn start(dir: &Path, durability: &str, every: u64, sf: bool, delay_ms: u64, lag_on: bool) -> Self {
+    fn start(
+        dir: &Path,
+        durability: &str,
+        every: u64,
+        sf: bool,
+        delay_ms: u64,
+        lag_on: bool,
+    ) -> Self {
         let sock = dir.join("e.sock");
         let cfg = dir.join("engine.toml");
         std::fs::write(
@@ -63,7 +70,10 @@ impl Daemon {
         )
         .unwrap();
         let mut cmd = Command::new(env!("CARGO_BIN_EXE_solid-engine-server"));
-        cmd.arg("--config").arg(&cfg).env("SOLID_ENGINE_TEST_SNAPSHOT_DELAY_MS", delay_ms.to_string()).stderr(Stdio::piped());
+        cmd.arg("--config")
+            .arg(&cfg)
+            .env("SOLID_ENGINE_TEST_SNAPSHOT_DELAY_MS", delay_ms.to_string())
+            .stderr(Stdio::piped());
         if lag_on {
             cmd.env("SOLID_ENGINE_WAL_LAG", "1");
         }
@@ -72,20 +82,37 @@ impl Daemon {
         let (l2, err) = (lag.clone(), child.stderr.take().unwrap());
         let reader = std::thread::spawn(move || {
             for line in BufReader::new(err).lines().map_while(|l| l.ok()) {
-                let Some(rest) = line.strip_prefix("wal_lag ") else { continue };
-                let bp = rest.split(' ').find_map(|t| t.strip_prefix("bp=")).and_then(|v| v.parse().ok()).unwrap_or(0);
-                let tok = |k: &str| rest.split(' ').find_map(|t| t.strip_prefix(k)).and_then(|v| v.parse().ok()).unwrap_or(0u64);
+                let Some(rest) = line.strip_prefix("wal_lag ") else {
+                    continue;
+                };
+                let bp = rest
+                    .split(' ')
+                    .find_map(|t| t.strip_prefix("bp="))
+                    .and_then(|v| v.parse().ok())
+                    .unwrap_or(0);
+                let tok = |k: &str| {
+                    rest.split(' ')
+                        .find_map(|t| t.strip_prefix(k))
+                        .and_then(|v| v.parse().ok())
+                        .unwrap_or(0u64)
+                };
                 let (pbmax, bbmax, bw) = (tok("pbmax="), tok("bbmax="), tok("bw="));
                 let mut last = Vec::new();
                 for tok in rest.split(' ').skip(1) {
-                    let Some((_, v)) = tok.split_once(':') else { continue };
+                    let Some((_, v)) = tok.split_once(':') else {
+                        continue;
+                    };
                     let v: Vec<u64> = v.split(',').filter_map(|x| x.parse().ok()).collect();
                     if v.len() == 4 {
                         last.push([v[0], v[1], v[2], v[3]]);
                     }
                 }
                 let mut g = l2.lock().unwrap();
-                let total: u64 = last.iter().take(SHARDS).map(|s| s[0].saturating_sub(s[1])).sum();
+                let total: u64 = last
+                    .iter()
+                    .take(SHARDS)
+                    .map(|s| s[0].saturating_sub(s[1]))
+                    .sum();
                 g.samples += 1;
                 g.sum += total;
                 g.max = g.max.max(total);
@@ -99,7 +126,12 @@ impl Daemon {
             assert!(Instant::now() < deadline, "server did not start");
             std::thread::sleep(Duration::from_millis(50));
         }
-        Self { child, sock, lag, reader: Some(reader) }
+        Self {
+            child,
+            sock,
+            lag,
+            reader: Some(reader),
+        }
     }
     fn client(&self) -> Client<UnixStream> {
         Client::connect_unix(&self.sock).unwrap()
@@ -155,12 +187,18 @@ fn read_disk(data: &Path) -> Disk {
     for (i, t) in table.iter_mut().enumerate() {
         let mut c = i as u32;
         for _ in 0..8 {
-            c = if c & 1 == 1 { 0xEDB8_8320 ^ (c >> 1) } else { c >> 1 };
+            c = if c & 1 == 1 {
+                0xEDB8_8320 ^ (c >> 1)
+            } else {
+                c >> 1
+            };
         }
         *t = c;
     }
     for sh in 0..SHARDS {
-        let Ok(rd) = std::fs::read_dir(data.join(format!("shard-{sh}"))) else { continue };
+        let Ok(rd) = std::fs::read_dir(data.join(format!("shard-{sh}"))) else {
+            continue;
+        };
         for e in rd.flatten() {
             let p = e.path();
             let name = p.file_name().unwrap().to_string_lossy().into_owned();
@@ -168,7 +206,8 @@ fn read_disk(data: &Path) -> Disk {
             d.bytes += b.len() as u64;
             if name.ends_with(".snap") {
                 if b.len() >= 18 {
-                    d.snap_seq[sh] = d.snap_seq[sh].max(u64::from_le_bytes(b[10..18].try_into().unwrap()));
+                    d.snap_seq[sh] =
+                        d.snap_seq[sh].max(u64::from_le_bytes(b[10..18].try_into().unwrap()));
                 }
                 for i in 0..b.len().saturating_sub(16) {
                     if b[i + 4..i + 16].iter().all(|&x| x == 0) {
@@ -186,7 +225,8 @@ fn read_disk(data: &Path) -> Disk {
                     if off + total > b.len() {
                         break;
                     }
-                    let crc = u32::from_le_bytes(b[off + total - 4..off + total].try_into().unwrap());
+                    let crc =
+                        u32::from_le_bytes(b[off + total - 4..off + total].try_into().unwrap());
                     if crc32(&table, &b[off..off + total - 4]) != crc {
                         d.bad_records += 1;
                         break;
@@ -216,7 +256,10 @@ fn fetch(c: &mut Client<UnixStream>, ids: &[u32]) -> Vec<Option<JobState>> {
     let mut out = Vec::with_capacity(ids.len());
     for chunk in ids.chunks(1000) {
         for id in chunk {
-            c.send(&Request::GetJob { job_id: *id as u128 }).unwrap();
+            c.send(&Request::GetJob {
+                job_id: *id as u128,
+            })
+            .unwrap();
         }
         for _ in chunk {
             out.push(match c.recv().unwrap().1 {
@@ -277,11 +320,20 @@ fn run(label: &str, durability: &str, every: u64, sf: bool, delay_ms: u64, run_m
         std::thread::spawn(move || {
             let mut done: Vec<u32> = Vec::new();
             loop {
-                match c.call(&Request::ClaimBatch { channel_id: 1, lease_ms: 600_000, max: BATCH, wait_ms: 0 }) {
+                match c.call(&Request::ClaimBatch {
+                    channel_id: 1,
+                    lease_ms: 600_000,
+                    max: BATCH,
+                    wait_ms: 0,
+                }) {
                     Ok(Response::ClaimBatch(js)) if !js.is_empty() => {
                         let rs: Vec<_> = js
                             .iter()
-                            .map(|j| Reservation { job_id: j.job_id, reservation_id: j.reservation_id, fencing_token: j.fencing_token })
+                            .map(|j| Reservation {
+                                job_id: j.job_id,
+                                reservation_id: j.reservation_id,
+                                fencing_token: j.fencing_token,
+                            })
                             .collect();
                         match c.call(&Request::AckBatch(rs)) {
                             Ok(Response::AckBatch(res)) => {
@@ -304,7 +356,11 @@ fn run(label: &str, durability: &str, every: u64, sf: bool, delay_ms: u64, run_m
     std::thread::sleep(Duration::from_millis(run_ms));
     let hwm = std::fs::read_to_string(format!("/proc/{}/status", daemon.child.id()))
         .ok()
-        .and_then(|s| s.lines().find(|l| l.starts_with("VmHWM")).and_then(|l| l.split_whitespace().nth(1)?.parse::<u64>().ok()))
+        .and_then(|s| {
+            s.lines()
+                .find(|l| l.starts_with("VmHWM"))
+                .and_then(|l| l.split_whitespace().nth(1)?.parse::<u64>().ok())
+        })
         .unwrap_or(0);
     daemon.sigkill();
     let elapsed = t0.elapsed().as_secs_f64();
@@ -318,7 +374,12 @@ fn run(label: &str, durability: &str, every: u64, sf: bool, delay_ms: u64, run_m
         lats.extend(l);
     }
     lats.sort_unstable();
-    let q = |p: f64| lats.get(((lats.len() as f64 * p) as usize).min(lats.len().saturating_sub(1))).copied().unwrap_or(0) as f64 / 1000.0;
+    let q = |p: f64| {
+        lats.get(((lats.len() as f64 * p) as usize).min(lats.len().saturating_sub(1)))
+            .copied()
+            .unwrap_or(0) as f64
+            / 1000.0
+    };
     let acked_ack = consumer.join().unwrap();
     let total: usize = acked.iter().map(Vec::len).sum();
     let lag = daemon.lag.lock().unwrap();
@@ -334,14 +395,27 @@ fn run(label: &str, durability: &str, every: u64, sf: bool, delay_ms: u64, run_m
     let ready_s = t1.elapsed().as_secs_f64();
     let mut c = daemon2.client();
     let first_op_s = {
-        let Response::Stats(_) = c.call(&Request::GetQueueStats { channel_id: Some(1) }).unwrap() else { panic!() };
+        let Response::Stats(_) = c
+            .call(&Request::GetQueueStats {
+                channel_id: Some(1),
+            })
+            .unwrap()
+        else {
+            panic!()
+        };
         t1.elapsed().as_secs_f64()
     };
     // lost = acknowledged push absent after recovery, classified by what the disk contained.
-    let (mut lost, mut lost_valid_rec, mut lost_snap_pat, mut max_tail) = (0usize, 0usize, 0usize, 0usize);
+    let (mut lost, mut lost_valid_rec, mut lost_snap_pat, mut max_tail) =
+        (0usize, 0usize, 0usize, 0usize);
     for ids in &acked {
         let st = fetch(&mut c, ids);
-        let miss: Vec<usize> = st.iter().enumerate().filter(|(_, s)| s.is_none()).map(|(i, _)| i).collect();
+        let miss: Vec<usize> = st
+            .iter()
+            .enumerate()
+            .filter(|(_, s)| s.is_none())
+            .map(|(i, _)| i)
+            .collect();
         lost += miss.len();
         for &i in &miss {
             if has(&disk.push, ids[i]) {
@@ -356,13 +430,23 @@ fn run(label: &str, durability: &str, every: u64, sf: bool, delay_ms: u64, run_m
     }
     let st = fetch(&mut c, &acked_ack);
     let ack_absent = st.iter().filter(|s| s.is_none()).count();
-    let ack_other = st.iter().filter(|s| matches!(s, Some(x) if *x != JobState::Completed)).count();
+    let ack_other = st
+        .iter()
+        .filter(|s| matches!(s, Some(x) if *x != JobState::Completed))
+        .count();
     let ack_valid_rec_not_done = acked_ack
         .iter()
         .zip(&st)
         .filter(|(id, s)| !matches!(s, Some(JobState::Completed)) && has(&disk.ack, **id))
         .count();
-    let Response::Stats(s) = c.call(&Request::GetQueueStats { channel_id: Some(1) }).unwrap() else { panic!() };
+    let Response::Stats(s) = c
+        .call(&Request::GetQueueStats {
+            channel_id: Some(1),
+        })
+        .unwrap()
+    else {
+        panic!()
+    };
     let recovered = (s.ready + s.claimed + s.completed) as usize;
     daemon2.sigkill();
     let _ = std::fs::remove_dir_all(&dir);
@@ -372,7 +456,10 @@ fn run(label: &str, durability: &str, every: u64, sf: bool, delay_ms: u64, run_m
     for (i, l) in last.iter().take(SHARDS).enumerate() {
         let disk_seq = disk.last_seq[i].max(disk.snap_seq[i]);
         unwritten += l[0].saturating_sub(disk_seq);
-        frontier += &format!(" s{i}[sent={} written={} synced={} snap={} disk={}]", l[0], l[1], l[2], l[3], disk_seq);
+        frontier += &format!(
+            " s{i}[sent={} written={} synced={} snap={} disk={}]",
+            l[0], l[1], l[2], l[3], disk_seq
+        );
     }
     let rate_real = total as f64 / elapsed;
     println!(
@@ -401,19 +488,40 @@ fn run(label: &str, durability: &str, every: u64, sf: bool, delay_ms: u64, run_m
 #[test]
 #[ignore]
 fn kill_audit_load() {
-    let env = |k: &str, d: u64| std::env::var(k).ok().and_then(|v| v.parse().ok()).unwrap_or(d);
-    let (run_ms, rate, reps) = (env("AUDIT_RUN_MS", 30_000), env("AUDIT_RATE", 500_000), env("AUDIT_REPS", 3));
+    let env = |k: &str, d: u64| {
+        std::env::var(k)
+            .ok()
+            .and_then(|v| v.parse().ok())
+            .unwrap_or(d)
+    };
+    let (run_ms, rate, reps) = (
+        env("AUDIT_RUN_MS", 30_000),
+        env("AUDIT_RATE", 500_000),
+        env("AUDIT_REPS", 3),
+    );
     let delay = env("AUDIT_DELAY_MS", 0);
     let only = std::env::var("AUDIT_ONLY").unwrap_or_default();
     for rep in 1..=reps {
-        for (label, dur, sf) in [("balanced sf=on ", "balanced", true), ("balanced sf=off", "balanced", false), ("strict   sf=on ", "strict", true)] {
+        for (label, dur, sf) in [
+            ("balanced sf=on ", "balanced", true),
+            ("balanced sf=off", "balanced", false),
+            ("strict   sf=on ", "strict", true),
+        ] {
             if !only.is_empty() && !label.contains(&only) {
                 continue;
             }
             if dur == "strict" && rep > 2 {
                 continue;
             }
-            run(&format!("{label} r{rep}"), dur, 100_000, sf, delay, run_ms, rate);
+            run(
+                &format!("{label} r{rep}"),
+                dur,
+                100_000,
+                sf,
+                delay,
+                run_ms,
+                rate,
+            );
         }
     }
 }

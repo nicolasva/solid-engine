@@ -21,7 +21,9 @@
 //! `Memory` mode: [`ChannelRegistry::in_memory`], no disk dependency, ids not stable across instances.
 
 use crate::{meta, sync_dir, testfault::fault, DataDirLock, StorageError};
-use solid_engine_core::channel_name::{escape_for_log, validate_channel_name, NameError, CHANNEL_NAME_MAX_BYTES};
+use solid_engine_core::channel_name::{
+    escape_for_log, validate_channel_name, NameError, CHANNEL_NAME_MAX_BYTES,
+};
 use solid_engine_core::channel_ref::{ChannelRef, EXACT_MAX};
 use std::collections::HashMap;
 use std::fs::{self, File, OpenOptions};
@@ -44,7 +46,9 @@ pub const MAX_RECORD_BYTES: usize = REC_HEAD_LEN + CHANNEL_NAME_MAX_BYTES + CRC_
 #[derive(Debug)]
 pub enum ChannelError {
     Name(NameError),
-    QuotaExhausted { quota: u32 },
+    QuotaExhausted {
+        quota: u32,
+    },
     IdSpaceExhausted,
     /// Creation closed for this process after a persistence error (uncertain assignment not recycled).
     Closed(String),
@@ -98,7 +102,12 @@ struct Maps {
 
 enum Backend {
     Memory,
-    File { dir: PathBuf, shards: usize, marker: bool, file: Option<File> },
+    File {
+        dir: PathBuf,
+        shards: usize,
+        marker: bool,
+        file: Option<File>,
+    },
 }
 
 struct Writer {
@@ -151,7 +160,10 @@ fn corrupt<T>(m: String) -> Result<T, ChannelError> {
 /// it is signaled by `valid_len < data.len()`.
 fn parse(data: &[u8]) -> Result<Parsed, ChannelError> {
     if data.len() < HEADER_LEN || &data[..8] != MAGIC {
-        return corrupt(format!("{FILE}: en-tête absent, tronqué ou magic invalide ({} octets)", data.len()));
+        return corrupt(format!(
+            "{FILE}: en-tête absent, tronqué ou magic invalide ({} octets)",
+            data.len()
+        ));
     }
     if crc32fast::hash(&data[..12]) != u32::from_le_bytes(data[12..16].try_into().unwrap()) {
         return corrupt(format!("{FILE}: CRC d'en-tête invalide"));
@@ -174,14 +186,20 @@ fn parse(data: &[u8]) -> Result<Parsed, ChannelError> {
         let id = u32::from_le_bytes(rest[..4].try_into().unwrap());
         let nlen = u16::from_le_bytes(rest[4..6].try_into().unwrap()) as usize;
         if nlen == 0 || nlen > CHANNEL_NAME_MAX_BYTES {
-            return corrupt(format!("{FILE}: longueur de nom {nlen} invalide à l'offset {off}"));
+            return corrupt(format!(
+                "{FILE}: longueur de nom {nlen} invalide à l'offset {off}"
+            ));
         }
         let total = REC_HEAD_LEN + nlen + CRC_LEN;
         if rest.len() < total {
             break;
         }
-        if crc32fast::hash(&rest[..total - CRC_LEN]) != u32::from_le_bytes(rest[total - CRC_LEN..total].try_into().unwrap()) {
-            return corrupt(format!("{FILE}: enregistrement complet au CRC invalide à l'offset {off} : refus"));
+        if crc32fast::hash(&rest[..total - CRC_LEN])
+            != u32::from_le_bytes(rest[total - CRC_LEN..total].try_into().unwrap())
+        {
+            return corrupt(format!(
+                "{FILE}: enregistrement complet au CRC invalide à l'offset {off} : refus"
+            ));
         }
         let expected = names.len() as u64 + 1;
         if id as u64 != expected || id > EXACT_MAX {
@@ -191,27 +209,47 @@ fn parse(data: &[u8]) -> Result<Parsed, ChannelError> {
             return corrupt(format!("{FILE}: nom non UTF-8 pour l'id {id}"));
         };
         if let Err(e) = validate_channel_name(name) {
-            return corrupt(format!("{FILE}: nom de l'id {id} refusé par la validation Unicode 16.0.0 ({e})"));
+            return corrupt(format!(
+                "{FILE}: nom de l'id {id} refusé par la validation Unicode 16.0.0 ({e})"
+            ));
         }
         if let Some(prev) = seen.insert(name, id as usize) {
-            return corrupt(format!("{FILE}: le nom {} est attribué deux fois (ids {prev} et {id})", escape_for_log(name)));
+            return corrupt(format!(
+                "{FILE}: le nom {} est attribué deux fois (ids {prev} et {id})",
+                escape_for_log(name)
+            ));
         }
         names.push(name.into());
         off += total;
     }
-    Ok(Parsed { names, valid_len: off })
+    Ok(Parsed {
+        names,
+        valid_len: off,
+    })
 }
 
 impl ChannelRegistry {
     fn from_names(names: Vec<Box<str>>, backend: Backend, quota: u32) -> Self {
         let mut maps = Maps::default();
         for (i, n) in names.iter().enumerate() {
-            maps.by_name.insert(n.clone(), ChannelRef::exact(i as u32 + 1).expect("id <= EXACT_MAX vérifié par parse"));
+            maps.by_name.insert(
+                n.clone(),
+                ChannelRef::exact(i as u32 + 1).expect("id <= EXACT_MAX vérifié par parse"),
+            );
         }
         let names_len = names.len() as u32;
         let next = names_len + 1;
         maps.names = names;
-        Self { published: std::sync::atomic::AtomicU32::new(names_len), maps: RwLock::new(maps), writer: Mutex::new(Writer { backend, next, closed: None }), quota: quota.min(EXACT_MAX) }
+        Self {
+            published: std::sync::atomic::AtomicU32::new(names_len),
+            maps: RwLock::new(maps),
+            writer: Mutex::new(Writer {
+                backend,
+                next,
+                closed: None,
+            }),
+            quota: quota.min(EXACT_MAX),
+        }
     }
 
     /// Volatile registry (Memory mode): no disk dependency; identifiers are not stable across instances.
@@ -220,11 +258,21 @@ impl ChannelRegistry {
     }
 
     /// Opens the durable registry. Writes **nothing** (neither `META` nor `CHANNELS`): legacy usage never modifies the persistent format.
-    pub fn open(lock: &DataDirLock, dir: &Path, shards: usize, quota: u32) -> Result<Self, ChannelError> {
+    pub fn open(
+        lock: &DataDirLock,
+        dir: &Path,
+        shards: usize,
+        quota: u32,
+    ) -> Result<Self, ChannelError> {
         Self::open_with(lock, dir, shards, quota)
     }
 
-    pub fn open_with(_lock: &DataDirLock, dir: &Path, shards: usize, quota: u32) -> Result<Self, ChannelError> {
+    pub fn open_with(
+        _lock: &DataDirLock,
+        dir: &Path,
+        shards: usize,
+        quota: u32,
+    ) -> Result<Self, ChannelError> {
         let state = meta::read_state(dir, shards)?;
         let path = dir.join(FILE);
         let data = match fs::read(&path) {
@@ -233,7 +281,12 @@ impl ChannelRegistry {
             Err(e) => return Err(e.into()),
         };
         let marker = state == meta::MetaState::ExactRequired;
-        let backend = |file: Option<File>| Backend::File { dir: dir.to_path_buf(), shards, marker, file };
+        let backend = |file: Option<File>| Backend::File {
+            dir: dir.to_path_buf(),
+            shards,
+            marker,
+            file,
+        };
         match (state, data) {
             (meta::MetaState::Legacy, None) => Ok(Self::from_names(Vec::new(), backend(None), quota)),
             (meta::MetaState::Legacy, Some(_)) => corrupt(format!(
@@ -275,7 +328,9 @@ impl ChannelRegistry {
     /// True if the Exact reference is published (identifiers assigned `1..=len`, never reused).
     pub fn is_published(&self, r: ChannelRef) -> bool {
         match r.kind() {
-            solid_engine_core::channel_ref::ChannelKind::Exact(id) => id <= self.published.load(std::sync::atomic::Ordering::Acquire),
+            solid_engine_core::channel_ref::ChannelKind::Exact(id) => {
+                id <= self.published.load(std::sync::atomic::Ordering::Acquire)
+            }
             _ => false,
         }
     }
@@ -285,7 +340,12 @@ impl ChannelRegistry {
             solid_engine_core::channel_ref::ChannelKind::Exact(id) => id,
             _ => return None,
         };
-        self.maps.read().unwrap().names.get(id as usize - 1).map(|n| n.to_string())
+        self.maps
+            .read()
+            .unwrap()
+            .names
+            .get(id as usize - 1)
+            .map(|n| n.to_string())
     }
 
     pub fn len(&self) -> usize {
@@ -330,12 +390,21 @@ impl ChannelRegistry {
         m.by_name.insert(name.into(), r);
         m.names.push(name.into());
         w.next = id + 1;
-        self.published.store(id, std::sync::atomic::Ordering::Release);
+        self.published
+            .store(id, std::sync::atomic::Ordering::Release);
         Ok(Resolved::Created(r))
     }
 
     fn persist(backend: &mut Backend, id: u32, name: &str) -> Result<(), ChannelError> {
-        let Backend::File { dir, shards, marker, file } = backend else { return Ok(()) };
+        let Backend::File {
+            dir,
+            shards,
+            marker,
+            file,
+        } = backend
+        else {
+            return Ok(());
+        };
         if !*marker {
             meta::install_exact_marker(dir, *shards)?;
             *marker = true;

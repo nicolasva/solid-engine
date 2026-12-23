@@ -7,8 +7,8 @@
 mod v3c1_common;
 use solid_engine_server::engine::fault;
 use solid_engine_server::Engine;
-use std::sync::Arc;
 use std::sync::atomic::Ordering::SeqCst;
+use std::sync::Arc;
 use v3c1_common::*;
 
 fn l4(direct: bool) {
@@ -24,10 +24,20 @@ fn l4(direct: bool) {
     });
     wait("jeton libéré", 5, || diag(&e).pressure_token == 0);
     let d1 = diag(&e);
-    assert_eq!((d1.pressure_token_acquired, d1.pressure_token_released), (1, 1));
-    assert_eq!((d1.pressure_failed, d1.capacity_snapshots_completed), (1, 0), "aucun snapshot n'a eu lieu");
+    assert_eq!(
+        (d1.pressure_token_acquired, d1.pressure_token_released),
+        (1, 1)
+    );
+    assert_eq!(
+        (d1.pressure_failed, d1.capacity_snapshots_completed),
+        (1, 0),
+        "aucun snapshot n'a eu lieu"
+    );
     assert_eq!(d1.released_bytes, d0.released_bytes, "aucune restitution");
-    assert_eq!(d1.pressure_wanted_timeout, 0, "libéré par finish, jamais par timeout");
+    assert_eq!(
+        d1.pressure_wanted_timeout, 0,
+        "libéré par finish, jamais par timeout"
+    );
 
     healthy_donor_serves_c_ex(&e, 2, true);
     assert_eq!(diag(&e).pressure_failed, 1);
@@ -51,16 +61,32 @@ fn c12(direct: bool) {
     std::thread::spawn(move || {
         let _ = tx.send(e2.push(req(9997, 1, 8)).is_err());
     });
-    assert!(rx.recv_timeout(std::time::Duration::from_secs(10)).expect("Push sur B sans réponse"), "B en échec");
-    assert_eq!(fault::PANIC_AT_APPEND.load(SeqCst), usize::MAX, "panique injectée");
+    assert!(
+        rx.recv_timeout(std::time::Duration::from_secs(10))
+            .expect("Push sur B sans réponse"),
+        "B en échec"
+    );
+    assert_eq!(
+        fault::PANIC_AT_APPEND.load(SeqCst),
+        usize::MAX,
+        "panique injectée"
+    );
 
     healthy_donor_serves_c_ex(&e, 1, true);
     let d = diag(&e);
-    assert_eq!((d.pressure_failed, d.pressure_donor_terminal), (0, 0), "B n'a jamais été sélectionné");
+    assert_eq!(
+        (d.pressure_failed, d.pressure_donor_terminal),
+        (0, 0),
+        "B n'a jamais été sélectionné"
+    );
     e.shutdown();
 
     let e = reopen(&root, cap);
-    assert_eq!(jobs_present(&e), 43, "jobs acquittés conservés (le Push non acquitté de B n'existe pas)");
+    assert_eq!(
+        jobs_present(&e),
+        43,
+        "jobs acquittés conservés (le Push non acquitté de B n'existe pas)"
+    );
     e.shutdown();
     let _ = std::fs::remove_dir_all(&root);
     env_off();
@@ -82,9 +108,15 @@ fn l5(tag: &str, hook: &std::sync::atomic::AtomicBool, direct: bool, reactor_dea
     wait("jeton libéré", 5, || diag(&e).pressure_token == 0);
     let d = diag(&e);
     assert!(!hook.load(SeqCst), "panique injectée");
-    assert_eq!((d.pressure_token_acquired, d.pressure_token_released), (1, 1));
+    assert_eq!(
+        (d.pressure_token_acquired, d.pressure_token_released),
+        (1, 1)
+    );
     assert_eq!((d.pressure_failed, d.capacity_snapshots_completed), (1, 0));
-    assert_eq!(d.pressure_wanted_timeout, 0, "libéré par finish, jamais par timeout");
+    assert_eq!(
+        d.pressure_wanted_timeout, 0,
+        "libéré par finish, jamais par timeout"
+    );
     // Owning reactor dead (direct L6): a push to B never responds (reactor panic, out of C1-3B scope).
     healthy_donor_serves_c_ex(&e, 2, !reactor_dead);
     e.shutdown();

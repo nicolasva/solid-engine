@@ -29,16 +29,30 @@ fn cfg(d: &std::path::Path) -> Config {
 }
 
 fn key_for(shard: usize) -> Vec<u8> {
-    (0u32..).map(|i| i.to_le_bytes().to_vec()).find(|k| shard_for(1, k, SH) == shard).unwrap()
+    (0u32..)
+        .map(|i| i.to_le_bytes().to_vec())
+        .find(|k| shard_for(1, k, SH) == shard)
+        .unwrap()
 }
 
 fn push(c: &mut Client, id: u128, shard: usize, len: usize) {
-    let r = Request::PushJob(PushRequest { job_id: id, channel_id: 1, priority: 0, max_attempts: 5, delay_ms: 0, partition_key: key_for(shard), payload: vec![9; len] });
+    let r = Request::PushJob(PushRequest {
+        job_id: id,
+        channel_id: 1,
+        priority: 0,
+        max_attempts: 5,
+        delay_ms: 0,
+        partition_key: key_for(shard),
+        payload: vec![9; len],
+    });
     assert!(matches!(c.call(&r).unwrap(), Response::Push(_)));
 }
 
 fn cost(j: &[ClaimedJob]) -> usize {
-    CLAIM_BODY_HEADER_BYTES + j.iter().map(|x| claimed_job_cost(x.payload.len()).unwrap()).sum::<usize>()
+    CLAIM_BODY_HEADER_BYTES
+        + j.iter()
+            .map(|x| claimed_job_cost(x.payload.len()).unwrap())
+            .sum::<usize>()
 }
 
 fn rig(tag: &str, layout: &[(usize, &[usize])], dead: usize) -> (Server, std::path::PathBuf) {
@@ -79,7 +93,16 @@ fn show(r: &solid_engine_core::Result<Vec<ClaimedJob>>) -> String {
 #[test]
 fn ff_dead_shard_scenarios() {
     // FF1: s0 dead; s1..s3 healthy with representable jobs: valid partial result, no error.
-    let (s, _) = rig("a", &[(0, &[10, 10]), (1, &[10, 10, 10]), (2, &[10, 10, 10]), (3, &[10, 10, 10])], 0);
+    let (s, _) = rig(
+        "a",
+        &[
+            (0, &[10, 10]),
+            (1, &[10, 10, 10]),
+            (2, &[10, 10, 10]),
+            (3, &[10, 10, 10]),
+        ],
+        0,
+    );
     let r = s.engine().try_claim_fanout(1, 60_000, 8);
     println!("FF FF1 {}", show(&r));
     let j = r.expect("partiel valide attendu");
@@ -113,7 +136,10 @@ fn ff_dead_shard_scenarios() {
     println!("FF FF4 {}", show(&r));
     let j = r.expect("partiel légitime");
     assert!(cost(&j) <= CAP, "dépassement {}", cost(&j));
-    assert!(j.iter().all(|x| x.payload.len() != 1001), "réservation hors budget résiduel");
+    assert!(
+        j.iter().all(|x| x.payload.len() != 1001),
+        "réservation hors budget résiduel"
+    );
     s.shutdown();
 
     // FF4b: same layout, job of 1000 (cost 1048 == residual budget): reserved, body exactly at the ceiling.

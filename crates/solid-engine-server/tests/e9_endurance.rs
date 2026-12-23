@@ -18,7 +18,10 @@ use std::time::{Duration, Instant};
 type SlowLog = Arc<Mutex<Vec<(u64, u32, u8)>>>;
 
 fn envn(k: &str, d: u64) -> u64 {
-    std::env::var(k).ok().and_then(|v| v.parse().ok()).unwrap_or(d)
+    std::env::var(k)
+        .ok()
+        .and_then(|v| v.parse().ok())
+        .unwrap_or(d)
 }
 
 fn payload(id: u128, len: usize) -> Vec<u8> {
@@ -33,7 +36,15 @@ fn payload_ok(id: u128, p: &[u8]) -> bool {
 }
 
 fn push_req(id: u128, ch: u16, len: usize) -> Request {
-    Request::PushJob(PushRequest { job_id: id, channel_id: ch, priority: 0, max_attempts: 0, delay_ms: 0, partition_key: vec![], payload: payload(id, len) })
+    Request::PushJob(PushRequest {
+        job_id: id,
+        channel_id: ch,
+        priority: 0,
+        max_attempts: 0,
+        delay_ms: 0,
+        partition_key: vec![],
+        payload: payload(id, len),
+    })
 }
 
 struct Daemon {
@@ -67,16 +78,34 @@ impl Daemon {
             .env("SOLID_ENGINE_WAL_LAG", "1")
             .env("SOLID_ENGINE_MEM_STATS", "1")
             .env("SOLID_ENGINE_MEM_STATS_MS", "10000")
-            .envs(std::env::var("E9_TRACE").ok().filter(|v| v == "1").map(|_| ("SOLID_ENGINE_DISPATCH_TRACE", "/dev/null")))
+            .envs(
+                std::env::var("E9_TRACE")
+                    .ok()
+                    .filter(|v| v == "1")
+                    .map(|_| ("SOLID_ENGINE_DISPATCH_TRACE", "/dev/null")),
+            )
             .stderr(Stdio::from(std::fs::File::create(&err).unwrap()))
             .spawn()
             .unwrap();
         let deadline = Instant::now() + Duration::from_secs(300);
         while Client::connect_unix(&sock).is_err() {
-            assert!(Instant::now() < deadline, "server did not start (voir {})", err.display());
+            assert!(
+                Instant::now() < deadline,
+                "server did not start (voir {})",
+                err.display()
+            );
             std::thread::sleep(Duration::from_millis(5));
         }
-        (Self { child, sock, err, pos: 0, last: Default::default() }, t0.elapsed())
+        (
+            Self {
+                child,
+                sock,
+                err,
+                pos: 0,
+                last: Default::default(),
+            },
+            t0.elapsed(),
+        )
     }
     fn client(&self) -> Client<UnixStream> {
         Client::connect_unix(&self.sock).unwrap()
@@ -108,32 +137,60 @@ impl Daemon {
 }
 
 fn kv(line: &str, key: &str) -> u64 {
-    line.split(' ').find_map(|t| t.strip_prefix(key)?.strip_prefix('=')).and_then(|v| v.split(',').next()?.parse().ok()).unwrap_or(0)
+    line.split(' ')
+        .find_map(|t| t.strip_prefix(key)?.strip_prefix('='))
+        .and_then(|v| v.split(',').next()?.parse().ok())
+        .unwrap_or(0)
 }
 
 fn kv_sum(line: &str, key: &str) -> u64 {
-    line.split(' ').find_map(|t| t.strip_prefix(key)?.strip_prefix('=')).map(|v| v.split('/').filter_map(|x| x.parse::<u64>().ok()).sum()).unwrap_or(0)
+    line.split(' ')
+        .find_map(|t| t.strip_prefix(key)?.strip_prefix('='))
+        .map(|v| v.split('/').filter_map(|x| x.parse::<u64>().ok()).sum())
+        .unwrap_or(0)
 }
 
 fn proc_ctx(pid: u32) -> (u64, u64) {
     let st = std::fs::read_to_string(format!("/proc/{pid}/status")).unwrap_or_default();
-    let g = |k: &str| st.lines().find_map(|l| l.strip_prefix(k)).and_then(|v| v.split_whitespace().next()?.parse().ok()).unwrap_or(0u64);
-    (g("voluntary_ctxt_switches:"), g("nonvoluntary_ctxt_switches:"))
+    let g = |k: &str| {
+        st.lines()
+            .find_map(|l| l.strip_prefix(k))
+            .and_then(|v| v.split_whitespace().next()?.parse().ok())
+            .unwrap_or(0u64)
+    };
+    (
+        g("voluntary_ctxt_switches:"),
+        g("nonvoluntary_ctxt_switches:"),
+    )
 }
 
 fn proc_utime_stime(pid: u32) -> (u64, u64) {
     let stat = std::fs::read_to_string(format!("/proc/{pid}/stat")).unwrap_or_default();
-    let f: Vec<&str> = stat.rsplit_once(')').map(|x| x.1).unwrap_or("").split_whitespace().collect();
-    (f.get(11).and_then(|x| x.parse().ok()).unwrap_or(0), f.get(12).and_then(|x| x.parse().ok()).unwrap_or(0))
+    let f: Vec<&str> = stat
+        .rsplit_once(')')
+        .map(|x| x.1)
+        .unwrap_or("")
+        .split_whitespace()
+        .collect();
+    (
+        f.get(11).and_then(|x| x.parse().ok()).unwrap_or(0),
+        f.get(12).and_then(|x| x.parse().ok()).unwrap_or(0),
+    )
 }
 
 fn proc_status(pid: u32) -> (u64, u64, u64) {
     let st = std::fs::read_to_string(format!("/proc/{pid}/status")).unwrap_or_default();
-    let g = |k: &str| st.lines().find_map(|l| l.strip_prefix(k)).and_then(|v| v.split_whitespace().next()?.parse().ok()).unwrap_or(0u64);
+    let g = |k: &str| {
+        st.lines()
+            .find_map(|l| l.strip_prefix(k))
+            .and_then(|v| v.split_whitespace().next()?.parse().ok())
+            .unwrap_or(0u64)
+    };
     let stat = std::fs::read_to_string(format!("/proc/{pid}/stat")).unwrap_or_default();
     let after = stat.rsplit_once(')').map(|x| x.1).unwrap_or("");
     let f: Vec<&str> = after.split_whitespace().collect();
-    let ticks = f.get(11).and_then(|x| x.parse::<u64>().ok()).unwrap_or(0) + f.get(12).and_then(|x| x.parse::<u64>().ok()).unwrap_or(0);
+    let ticks = f.get(11).and_then(|x| x.parse::<u64>().ok()).unwrap_or(0)
+        + f.get(12).and_then(|x| x.parse::<u64>().ok()).unwrap_or(0);
     (g("VmRSS:"), g("Threads:"), ticks)
 }
 
@@ -178,7 +235,9 @@ struct Ctr {
 }
 
 fn stats_of(c: &mut Client<UnixStream>, ch: u16) -> Stats {
-    match c.call(&Request::GetQueueStats { channel_id: Some(ch) }) {
+    match c.call(&Request::GetQueueStats {
+        channel_id: Some(ch),
+    }) {
         Ok(Response::Stats(s)) => s,
         _ => Stats::default(),
     }
@@ -210,11 +269,19 @@ fn verify_get(c: &mut Client<UnixStream>, ids: &[u128], len: usize) -> Verify {
 }
 
 /// Consumes channel 2: (jobs read, duplicates, corrupted payloads, ids absent from `acked`, acknowledged ids not found).
-fn drain_ch2(c: &mut Client<UnixStream>, acked: &HashSet<u128>) -> (usize, usize, usize, usize, usize) {
+fn drain_ch2(
+    c: &mut Client<UnixStream>,
+    acked: &HashSet<u128>,
+) -> (usize, usize, usize, usize, usize) {
     let (mut seen, mut dups, mut bad) = (HashSet::new(), 0, 0);
     let mut empties = 0;
     while empties < 3 {
-        match c.call(&Request::ClaimBatch { channel_id: 2, lease_ms: 600_000, max: 500, wait_ms: 0 }) {
+        match c.call(&Request::ClaimBatch {
+            channel_id: 2,
+            lease_ms: 600_000,
+            max: 500,
+            wait_ms: 0,
+        }) {
             Ok(Response::ClaimBatch(js)) if !js.is_empty() => {
                 empties = 0;
                 for j in js {
@@ -238,12 +305,21 @@ fn drain_ch2(c: &mut Client<UnixStream>, acked: &HashSet<u128>) -> (usize, usize
 #[ignore]
 fn e9_endurance() {
     let dur = std::env::var("E9_DUR").unwrap_or_else(|_| "balanced".into());
-    let (snap, secs, rate, plen) = (envn("E9_SNAP", 0), envn("E9_SECS", 1800), envn("E9_RATE", 2000), envn("E9_PAYLOAD", 256) as usize);
-    let bounded = std::env::var("E9_SENT").map(|v| v == "bounded").unwrap_or(false);
+    let (snap, secs, rate, plen) = (
+        envn("E9_SNAP", 0),
+        envn("E9_SECS", 1800),
+        envn("E9_RATE", 2000),
+        envn("E9_PAYLOAD", 256) as usize,
+    );
+    let bounded = std::env::var("E9_SENT")
+        .map(|v| v == "bounded")
+        .unwrap_or(false);
     let sent_pop = envn("E9_SENT_POP", 2000);
     let out = PathBuf::from(std::env::var("E9_OUT").expect("E9_OUT"));
     std::fs::create_dir_all(&out).unwrap();
-    let data = PathBuf::from(std::env::var("E9_DATA").unwrap_or_else(|_| out.join("data").display().to_string()));
+    let data = PathBuf::from(
+        std::env::var("E9_DATA").unwrap_or_else(|_| out.join("data").display().to_string()),
+    );
     let _ = std::fs::remove_dir_all(&data);
     let mut res = std::fs::File::create(out.join("result.txt")).unwrap();
     let mut csv = std::fs::File::create(out.join("windows.csv")).unwrap();
@@ -257,10 +333,17 @@ fn e9_endurance() {
     let wstop = Arc::new(AtomicBool::new(false));
     let aborted = Arc::new(AtomicBool::new(false));
     const PUSHERS: u64 = 4;
-    let lats: Vec<Arc<Mutex<Vec<u32>>>> = (0..PUSHERS).map(|_| Arc::new(Mutex::new(Vec::new()))).collect();
+    let lats: Vec<Arc<Mutex<Vec<u32>>>> = (0..PUSHERS)
+        .map(|_| Arc::new(Mutex::new(Vec::new())))
+        .collect();
     // E9-B6B: slow pushes (start in µs of wall clock, duration, channel); disabled if E9_SLOW_US is not defined.
-    let slow_us: u64 = std::env::var("E9_SLOW_US").ok().and_then(|v| v.parse().ok()).unwrap_or(0);
-    let slows: Vec<SlowLog> = (0..PUSHERS).map(|_| Arc::new(Mutex::new(Vec::new()))).collect();
+    let slow_us: u64 = std::env::var("E9_SLOW_US")
+        .ok()
+        .and_then(|v| v.parse().ok())
+        .unwrap_or(0);
+    let slows: Vec<SlowLog> = (0..PUSHERS)
+        .map(|_| Arc::new(Mutex::new(Vec::new())))
+        .collect();
     let mut slow_log = (slow_us > 0).then(|| {
         let mut f = std::fs::File::create(out.join("slow_acks.csv")).unwrap();
         writeln!(f, "start_wall_us,lat_us,channel,pusher,shard").unwrap();
@@ -271,7 +354,12 @@ fn e9_endurance() {
     let pushers: Vec<_> = (0..PUSHERS)
         .map(|t| {
             let mut c = d.client();
-            let (ctr, stop, aborted, lat) = (ctr.clone(), stop.clone(), aborted.clone(), lats[t as usize].clone());
+            let (ctr, stop, aborted, lat) = (
+                ctr.clone(),
+                stop.clone(),
+                aborted.clone(),
+                lats[t as usize].clone(),
+            );
             let slow = slows[t as usize].clone();
             std::thread::spawn(move || {
                 let mut sentinels: Vec<u128> = Vec::new();
@@ -292,7 +380,9 @@ fn e9_endurance() {
                             let l_us = t1.elapsed().as_micros().min(u32::MAX as u128) as u32;
                             lat.lock().unwrap().push(l_us);
                             if slow_us > 0 && l_us as u64 >= slow_us {
-                                let end = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_micros() as u64);
+                                let end = std::time::SystemTime::now()
+                                    .duration_since(std::time::UNIX_EPOCH)
+                                    .map_or(0, |d| d.as_micros() as u64);
                                 let mut sv = slow.lock().unwrap();
                                 if sv.len() < 500_000 {
                                     sv.push((end.saturating_sub(l_us as u64), l_us, ch as u8));
@@ -320,7 +410,8 @@ fn e9_endurance() {
     let rotated: Arc<Mutex<HashSet<u128>>> = Arc::new(Mutex::new(HashSet::new()));
     let rot_ops = Arc::new(AtomicU64::new(0));
     let rotator = bounded.then(|| {
-        let (mut c, stop, rotated, rot_ops) = (d.client(), stop.clone(), rotated.clone(), rot_ops.clone());
+        let (mut c, stop, rotated, rot_ops) =
+            (d.client(), stop.clone(), rotated.clone(), rot_ops.clone());
         std::thread::spawn(move || {
             while !stop.load(Relaxed) {
                 std::thread::sleep(Duration::from_millis(500));
@@ -329,11 +420,23 @@ fn e9_endurance() {
                     continue;
                 }
                 let n = (ready - sent_pop).min(500) as u32;
-                if let Ok(Response::ClaimBatch(js)) = c.call(&Request::ClaimBatch { channel_id: 2, lease_ms: 30_000, max: n, wait_ms: 0 }) {
+                if let Ok(Response::ClaimBatch(js)) = c.call(&Request::ClaimBatch {
+                    channel_id: 2,
+                    lease_ms: 30_000,
+                    max: n,
+                    wait_ms: 0,
+                }) {
                     if js.is_empty() {
                         continue;
                     }
-                    let rs: Vec<_> = js.iter().map(|j| Reservation { job_id: j.job_id, reservation_id: j.reservation_id, fencing_token: j.fencing_token }).collect();
+                    let rs: Vec<_> = js
+                        .iter()
+                        .map(|j| Reservation {
+                            job_id: j.job_id,
+                            reservation_id: j.reservation_id,
+                            fencing_token: j.fencing_token,
+                        })
+                        .collect();
                     if let Ok(Response::AckBatch(r)) = c.call(&Request::AckBatch(rs)) {
                         let mut g = rotated.lock().unwrap();
                         for (j, x) in js.iter().zip(r.iter()) {
@@ -353,7 +456,12 @@ fn e9_endurance() {
             let (ctr, stop) = (ctr.clone(), wstop.clone());
             std::thread::spawn(move || {
                 while !stop.load(Relaxed) {
-                    match c.call(&Request::ClaimBatch { channel_id: 1, lease_ms: 30_000, max: 100, wait_ms: 20 }) {
+                    match c.call(&Request::ClaimBatch {
+                        channel_id: 1,
+                        lease_ms: 30_000,
+                        max: 100,
+                        wait_ms: 20,
+                    }) {
                         Ok(Response::ClaimBatch(js)) if !js.is_empty() => {
                             ctr.claimed.fetch_add(js.len() as u64, Relaxed);
                             let mut rs = Vec::with_capacity(js.len());
@@ -361,7 +469,11 @@ fn e9_endurance() {
                                 if !payload_ok(j.job_id, &j.payload) {
                                     ctr.bad_payload.fetch_add(1, Relaxed);
                                 }
-                                rs.push(Reservation { job_id: j.job_id, reservation_id: j.reservation_id, fencing_token: j.fencing_token });
+                                rs.push(Reservation {
+                                    job_id: j.job_id,
+                                    reservation_id: j.reservation_id,
+                                    fencing_token: j.fencing_token,
+                                });
                             }
                             match c.call(&Request::AckBatch(rs)) {
                                 Ok(Response::AckBatch(r)) => {
@@ -387,7 +499,8 @@ fn e9_endurance() {
 
     // Sampling: t=10 s ("initial"), then every 60 s.
     let mut mon = d.client();
-    let (mut last_push, mut last_ack, mut last_t, mut last_ticks) = (0u64, 0u64, Instant::now(), proc_status(pid).2);
+    let (mut last_push, mut last_ack, mut last_t, mut last_ticks) =
+        (0u64, 0u64, Instant::now(), proc_status(pid).2);
     let step = envn("E9_STEP", 60);
     let mut next_sample = 10u64;
     let (mut rss_first, mut rss_max, mut rss_last) = (0u64, 0u64, 0u64);
@@ -401,7 +514,11 @@ fn e9_endurance() {
         if el < next_sample {
             continue;
         }
-        next_sample = if next_sample == 10 { step } else { next_sample + step };
+        next_sample = if next_sample == 10 {
+            step
+        } else {
+            next_sample + step
+        };
         let now = Instant::now();
         let dt = now.duration_since(last_t).as_secs_f64();
         let (pk, ak) = (ctr.push_ok.load(Relaxed), ctr.acked.load(Relaxed));
@@ -515,10 +632,21 @@ fn e9_endurance() {
         loop {
             let s = stats_of(&mut mon, 1);
             if s.ready == 0 && s.claimed == 0 {
-                break (true, format!("ready=0 claimed=0 in {} ms", drain_t0.elapsed().as_millis()));
+                break (
+                    true,
+                    format!("ready=0 claimed=0 in {} ms", drain_t0.elapsed().as_millis()),
+                );
             }
             if drain_t0.elapsed() >= drain_max {
-                break (false, format!("TIMEOUT after {} s ready={} claimed={}", drain_max.as_secs(), s.ready, s.claimed));
+                break (
+                    false,
+                    format!(
+                        "TIMEOUT after {} s ready={} claimed={}",
+                        drain_max.as_secs(),
+                        s.ready,
+                        s.claimed
+                    ),
+                );
             }
             std::thread::sleep(Duration::from_millis(20));
         }
@@ -538,27 +666,42 @@ fn e9_endurance() {
     let mut put = |k: &str, v: String| o += &format!("{k}={v}\n");
     put("mode", dur.clone());
     put("snap_every", snap.to_string());
-    put("worker", std::env::var("SOLID_ENGINE_SNAPSHOT_WORKER").unwrap_or_default());
-    put("max_concurrent", std::env::var("SOLID_ENGINE_SNAPSHOT_MAX_CONCURRENT").unwrap_or_default());
+    put(
+        "worker",
+        std::env::var("SOLID_ENGINE_SNAPSHOT_WORKER").unwrap_or_default(),
+    );
+    put(
+        "max_concurrent",
+        std::env::var("SOLID_ENGINE_SNAPSHOT_MAX_CONCURRENT").unwrap_or_default(),
+    );
     put("retention_ms", envn("E9_RET", 0).to_string());
     put("secs_target", secs.to_string());
     put("secs_actual", format!("{load_secs:.0}"));
     put("rate_target", rate.to_string());
     put("abort_reason", abort_reason.clone());
-    put("start_ready_ms", format!("{:.0}", ready0.as_secs_f64() * 1000.0));
+    put(
+        "start_ready_ms",
+        format!("{:.0}", ready0.as_secs_f64() * 1000.0),
+    );
     put("pushed_acked", total_push.to_string());
     put("push_err", ctr.push_err.load(Relaxed).to_string());
     put("claimed", ctr.claimed.load(Relaxed).to_string());
     put("acked_by_workers", ctr.acked.load(Relaxed).to_string());
     put("ack_err", ctr.ack_err.load(Relaxed).to_string());
     put("claim_err", ctr.claim_err.load(Relaxed).to_string());
-    put("bad_payload_live", ctr.bad_payload.load(Relaxed).to_string());
+    put(
+        "bad_payload_live",
+        ctr.bad_payload.load(Relaxed).to_string(),
+    );
     put("rate_first_window", format!("{rate_first:.0}"));
     put("rate_last_window", format!("{rate_last:.0}"));
     put("p99_first_us", p99_first.to_string());
     put("p99_last_us", p99_last.to_string());
     all_p99.sort_unstable();
-    put("p99_max_window_us", all_p99.last().copied().unwrap_or(0).to_string());
+    put(
+        "p99_max_window_us",
+        all_p99.last().copied().unwrap_or(0).to_string(),
+    );
     put("rss_first_mb", (rss_first / 1024).to_string());
     put("rss_max_mb", (rss_max / 1024).to_string());
     put("rss_last_mb", (rss_last / 1024).to_string());
@@ -568,11 +711,30 @@ fn e9_endurance() {
     put("final_trace_line", mp.clone());
     put("snap_started", kv(&mp, "snap_n").to_string());
     put("snap_done", kv_sum(&mp, "snap_done_by_shard").to_string());
-    put("snap_gate_deferred", kv(&mp, "snap_gate_deferred").to_string());
-    put("snap_inflight_max", kv(&mp, "snap_inflight_max").to_string());
+    put(
+        "snap_gate_deferred",
+        kv(&mp, "snap_gate_deferred").to_string(),
+    );
+    put(
+        "snap_inflight_max",
+        kv(&mp, "snap_inflight_max").to_string(),
+    );
     put("drain", drain_diag.clone());
-    put("pending_c1_end", format!("ready={} claimed={} completed={}", final_s1.ready, final_s1.claimed, final_s1.completed));
-    put("sentinel_mode", if bounded { format!("bounded pop={sent_pop}") } else { "growing".into() });
+    put(
+        "pending_c1_end",
+        format!(
+            "ready={} claimed={} completed={}",
+            final_s1.ready, final_s1.claimed, final_s1.completed
+        ),
+    );
+    put(
+        "sentinel_mode",
+        if bounded {
+            format!("bounded pop={sent_pop}")
+        } else {
+            "growing".into()
+        },
+    );
     put("rotation_ops", rot_ops.load(Relaxed).to_string());
     put("sentinels_rotated", rot.len().to_string());
     put("sentinels_acked_phase1", s1_ids.len().to_string());
@@ -580,10 +742,19 @@ fn e9_endurance() {
 
     if dur == "memory" {
         let t = Instant::now();
-        let _ = Command::new("kill").arg("-TERM").arg(pid.to_string()).status();
+        let _ = Command::new("kill")
+            .arg("-TERM")
+            .arg(pid.to_string())
+            .status();
         let _ = d.child.wait();
-        put("sigterm_exit_ms", format!("{:.0}", t.elapsed().as_secs_f64() * 1000.0));
-        put("recovery", "sans objet (mode memory : rien n'est persisté)".into());
+        put(
+            "sigterm_exit_ms",
+            format!("{:.0}", t.elapsed().as_secs_f64() * 1000.0),
+        );
+        put(
+            "recovery",
+            "sans objet (mode memory : rien n'est persisté)".into(),
+        );
         res.write_all(o.as_bytes()).unwrap();
         println!("E9DONE {dur} {abort_reason}");
         return;
@@ -591,9 +762,15 @@ fn e9_endurance() {
 
     // E9-H2: diagnostic run (durability not guaranteed): no crash or recovery, WAL inventory.
     if std::env::var("E9_DIAG").is_ok_and(|v| v == "1") {
-        let _ = Command::new("kill").arg("-TERM").arg(pid.to_string()).status();
+        let _ = Command::new("kill")
+            .arg("-TERM")
+            .arg(pid.to_string())
+            .status();
         let _ = d.child.wait();
-        put("diag_marker_present", data.join("DIAG_NO_DURABILITY").exists().to_string());
+        put(
+            "diag_marker_present",
+            data.join("DIAG_NO_DURABILITY").exists().to_string(),
+        );
         for sh in 0..4 {
             let dir = data.join(format!("shard-{sh}"));
             let mut wal: Vec<String> = Vec::new();
@@ -609,7 +786,14 @@ fn e9_endurance() {
                 }
             }
             wal.sort();
-            put(&format!("diag_shard{sh}"), format!("wal_segments={} first={} snaps={snaps} tmps={tmps}", wal.len(), wal.first().cloned().unwrap_or_default()));
+            put(
+                &format!("diag_shard{sh}"),
+                format!(
+                    "wal_segments={} first={} snaps={snaps} tmps={tmps}",
+                    wal.len(),
+                    wal.first().cloned().unwrap_or_default()
+                ),
+            );
         }
         res.write_all(o.as_bytes()).unwrap();
         println!("E9DONE {dur} {abort_reason} diag");
@@ -620,7 +804,10 @@ fn e9_endurance() {
     std::thread::sleep(Duration::from_secs(3));
     d.sigkill();
     let (mut d2, ready1) = Daemon::start(&out, &data, &dur, snap, 1);
-    put("recovery1_ready_ms", format!("{:.0}", ready1.as_secs_f64() * 1000.0));
+    put(
+        "recovery1_ready_ms",
+        format!("{:.0}", ready1.as_secs_f64() * 1000.0),
+    );
     let mut c = d2.client();
     let r1 = stats_of(&mut c, 1);
     let tmp_list = |data: &Path| -> String {
@@ -632,19 +819,49 @@ fn e9_endurance() {
                         let n = e.file_name().to_string_lossy().to_string();
                         if n.ends_with(".tmp") {
                             let m = e.metadata().ok();
-                            let age = m.as_ref().and_then(|m| m.modified().ok()).and_then(|t| t.elapsed().ok()).map(|d| d.as_millis()).unwrap_or(0);
-                            v.push(format!("{}/{n}:{}B:age_ms={age}", sh.file_name().to_string_lossy(), m.map(|m| m.len()).unwrap_or(0)));
+                            let age = m
+                                .as_ref()
+                                .and_then(|m| m.modified().ok())
+                                .and_then(|t| t.elapsed().ok())
+                                .map(|d| d.as_millis())
+                                .unwrap_or(0);
+                            v.push(format!(
+                                "{}/{n}:{}B:age_ms={age}",
+                                sh.file_name().to_string_lossy(),
+                                m.map(|m| m.len()).unwrap_or(0)
+                            ));
                         }
                     }
                 }
             }
         }
-        if v.is_empty() { "none".into() } else { v.join(";") }
+        if v.is_empty() {
+            "none".into()
+        } else {
+            v.join(";")
+        }
     };
-    let tmp_n = |data: &Path| std::fs::read_dir(data).map(|rd| rd.flatten().filter_map(|sh| std::fs::read_dir(sh.path()).ok()).flatten().flatten().filter(|e| e.file_name().to_string_lossy().ends_with(".tmp")).count()).unwrap_or(0);
+    let tmp_n = |data: &Path| {
+        std::fs::read_dir(data)
+            .map(|rd| {
+                rd.flatten()
+                    .filter_map(|sh| std::fs::read_dir(sh.path()).ok())
+                    .flatten()
+                    .flatten()
+                    .filter(|e| e.file_name().to_string_lossy().ends_with(".tmp"))
+                    .count()
+            })
+            .unwrap_or(0)
+    };
     put("tmp_after_open1", tmp_list(&data));
     put("tmp_files_after_recovery1", tmp_n(&data).to_string());
-    put("c1_after_recovery1", format!("ready={} claimed={} completed={}", r1.ready, r1.claimed, r1.completed));
+    put(
+        "c1_after_recovery1",
+        format!(
+            "ready={} claimed={} completed={}",
+            r1.ready, r1.claimed, r1.completed
+        ),
+    );
     let v1 = verify_get(&mut c, &s1_ids, plen);
     put("crash1_idle_verify", format!("{v1:?}"));
 
@@ -675,15 +892,24 @@ fn e9_endurance() {
     }
     d2.sigkill();
     let (mut d3, ready2) = Daemon::start(&out, &data, &dur, snap, 2);
-    put("recovery2_ready_ms", format!("{:.0}", ready2.as_secs_f64() * 1000.0));
+    put(
+        "recovery2_ready_ms",
+        format!("{:.0}", ready2.as_secs_f64() * 1000.0),
+    );
     put("tmp_after_open2", tmp_list(&data));
     let mut c = d3.client();
     let mut all: Vec<u128> = s1_ids.clone();
     all.extend(&s2_ids);
     put("burst_acked", s2_ids.len().to_string());
     put("burst_err", burst_err.to_string());
-    put("crash2_phase1_ids_verify", format!("{:?}", verify_get(&mut c, &s1_ids, plen)));
-    put("crash2_burst_ids_verify", format!("{:?}", verify_get(&mut c, &s2_ids, plen)));
+    put(
+        "crash2_phase1_ids_verify",
+        format!("{:?}", verify_get(&mut c, &s1_ids, plen)),
+    );
+    put(
+        "crash2_burst_ids_verify",
+        format!("{:?}", verify_get(&mut c, &s2_ids, plen)),
+    );
     let acked: HashSet<u128> = all.iter().copied().collect();
     let (seen, dups, bad, extra, lost) = drain_ch2(&mut c, &acked);
     put("tmp_files_after_recovery2", tmp_n(&data).to_string());
@@ -710,9 +936,15 @@ fn e9_endurance() {
     put("tmp_samples_with_tmp_of_50", samples_with_tmp.to_string());
     put("tmp_distinct_names_seen", names.len().to_string());
     let t = Instant::now();
-    let _ = Command::new("kill").arg("-TERM").arg(d3.child.id().to_string()).status();
+    let _ = Command::new("kill")
+        .arg("-TERM")
+        .arg(d3.child.id().to_string())
+        .status();
     let _ = d3.child.wait();
-    put("sigterm_exit_ms", format!("{:.0}", t.elapsed().as_secs_f64() * 1000.0));
+    put(
+        "sigterm_exit_ms",
+        format!("{:.0}", t.elapsed().as_secs_f64() * 1000.0),
+    );
     put("tmp_after_sigterm", tmp_list(&data));
     res.write_all(o.as_bytes()).unwrap();
     println!("E9DONE {dur} {abort_reason}");

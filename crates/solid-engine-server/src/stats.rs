@@ -56,7 +56,11 @@ pub fn enabled() -> bool {
 }
 
 pub fn snapshot() -> Vec<(&'static str, u64)> {
-    NAMES.iter().zip(TOTALS.iter()).map(|(n, t)| (*n, t.load(Relaxed))).collect()
+    NAMES
+        .iter()
+        .zip(TOTALS.iter())
+        .map(|(n, t)| (*n, t.load(Relaxed)))
+        .collect()
 }
 
 pub struct Tally {
@@ -68,7 +72,12 @@ pub struct Tally {
 
 impl Default for Tally {
     fn default() -> Self {
-        Tally { on: enabled(), v: [0; 18], ticks: 0, cpu: None }
+        Tally {
+            on: enabled(),
+            v: [0; 18],
+            ticks: 0,
+            cpu: None,
+        }
     }
 }
 
@@ -89,7 +98,10 @@ const CLOCK_THREAD_CPUTIME_ID: i32 = 3;
 
 /// CPU time (user + kernel) consumed by the calling thread, in ns.
 pub fn thread_cpu_ns() -> u64 {
-    let mut ts = Timespec { tv_sec: 0, tv_nsec: 0 };
+    let mut ts = Timespec {
+        tv_sec: 0,
+        tv_nsec: 0,
+    };
     // SAFETY: `ts` is valid for writing during the call.
     if unsafe { clock_gettime(CLOCK_THREAD_CPUTIME_ID, &mut ts) } == 0 {
         ts.tv_sec as u64 * 1_000_000_000 + ts.tv_nsec as u64
@@ -160,7 +172,10 @@ pub struct CountingReader<R> {
 
 impl<R> CountingReader<R> {
     pub fn new(inner: R) -> Self {
-        CountingReader { inner, tally: Tally::default().with_cpu_role(C::CpuReaderNs) }
+        CountingReader {
+            inner,
+            tally: Tally::default().with_cpu_role(C::CpuReaderNs),
+        }
     }
 }
 
@@ -169,7 +184,8 @@ impl<R: Read> Read for CountingReader<R> {
         let t0 = if self.tally.on { thread_cpu_ns() } else { 0 };
         let n = self.inner.read(buf)?;
         if self.tally.on {
-            self.tally.add(C::CpuReadSysNs, thread_cpu_ns().saturating_sub(t0));
+            self.tally
+                .add(C::CpuReadSysNs, thread_cpu_ns().saturating_sub(t0));
         }
         self.tally.add(C::NetReads, 1);
         self.tally.add(C::NetReadBytes, n as u64);
@@ -206,7 +222,14 @@ const TRIM_MIN_INTERVAL: std::time::Duration = std::time::Duration::from_secs(1)
 /// Interval of memory diagnostics (`SOLID_ENGINE_MEM_STATS_MS`, 5000 ms by default).
 pub fn mem_stats_interval() -> std::time::Duration {
     static V: std::sync::OnceLock<std::time::Duration> = std::sync::OnceLock::new();
-    *V.get_or_init(|| std::time::Duration::from_millis(std::env::var("SOLID_ENGINE_MEM_STATS_MS").ok().and_then(|v| v.parse().ok()).unwrap_or(5000)))
+    *V.get_or_init(|| {
+        std::time::Duration::from_millis(
+            std::env::var("SOLID_ENGINE_MEM_STATS_MS")
+                .ok()
+                .and_then(|v| v.parse().ok())
+                .unwrap_or(5000),
+        )
+    })
 }
 
 pub static TRIMS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
@@ -251,7 +274,11 @@ pub fn trim_memory() {}
 fn rss_bytes() -> usize {
     std::fs::read_to_string("/proc/self/statm")
         .ok()
-        .and_then(|s| s.split_whitespace().nth(1).and_then(|v| v.parse::<usize>().ok()))
+        .and_then(|s| {
+            s.split_whitespace()
+                .nth(1)
+                .and_then(|v| v.parse::<usize>().ok())
+        })
         .map_or(0, |pages| pages * 4096)
 }
 

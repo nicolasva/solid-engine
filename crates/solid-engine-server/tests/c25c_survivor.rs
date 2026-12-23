@@ -17,14 +17,27 @@ fn c25c_connection_survivor_after_shutdown_admits_nothing() {
     cfg.server.tcp_addr = Some("127.0.0.1:0".into());
     cfg.storage.durability = Durability::Strict;
     cfg.storage.data_dir = Some(dir.to_string_lossy().into_owned());
-    if let Some(n) = std::env::var("C25_SHARDS").ok().and_then(|v| v.parse().ok()) {
+    if let Some(n) = std::env::var("C25_SHARDS")
+        .ok()
+        .and_then(|v| v.parse().ok())
+    {
         cfg.engine.shards = n;
     } else if std::env::var("SOLID_ENGINE_REACTOR_DIRECT").is_ok() {
         cfg.engine.shards = 2;
     }
     let server = Server::start(cfg.clone()).unwrap();
     let addr = server.tcp_addr().unwrap().to_string();
-    let push = |id: u128| Request::PushJob(PushRequest { job_id: id, channel_id: 1, priority: 0, max_attempts: 0, delay_ms: 0, partition_key: vec![], payload: vec![1] });
+    let push = |id: u128| {
+        Request::PushJob(PushRequest {
+            job_id: id,
+            channel_id: 1,
+            priority: 0,
+            max_attempts: 0,
+            delay_ms: 0,
+            partition_key: vec![],
+            payload: vec![1],
+        })
+    };
     let mut s = TcpStream::connect(&addr).unwrap();
     s.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
     write_frame(&mut s, &push(1).to_frame(1)).unwrap();
@@ -45,7 +58,12 @@ fn c25c_connection_survivor_after_shutdown_admits_nothing() {
         Ok(f) => {
             f.set_read_timeout(Some(Duration::from_secs(2))).unwrap();
             let _ = write_frame(f, &push(3).to_frame(1));
-            format!("acceptée, lecture: {}", read_frame(f, 1 << 20).map(|x| format!("type={}", x.msg_type)).unwrap_or_else(|e| format!("{e:?}")))
+            format!(
+                "acceptée, lecture: {}",
+                read_frame(f, 1 << 20)
+                    .map(|x| format!("type={}", x.msg_type))
+                    .unwrap_or_else(|e| format!("{e:?}"))
+            )
         }
         Err(e) => format!("refusée: {e}"),
     };
@@ -63,8 +81,14 @@ fn c25c_connection_survivor_after_shutdown_admits_nothing() {
     };
     println!("C25C-SURVIVOR survivante[{outcome}] nouvelle[{fresh_out}] présents job1={} job2={} job3={}", present(1), present(2), present(3));
     assert!(present(1), "job admis et répondu avant fermeture perdu");
-    assert!(!present(2), "opération admise après la fermeture contractuelle");
-    assert!(!present(3), "opération admise sur une nouvelle connexion après la fermeture");
+    assert!(
+        !present(2),
+        "opération admise après la fermeture contractuelle"
+    );
+    assert!(
+        !present(3),
+        "opération admise sur une nouvelle connexion après la fermeture"
+    );
     e.shutdown();
     let _ = std::fs::remove_dir_all(&dir);
 }

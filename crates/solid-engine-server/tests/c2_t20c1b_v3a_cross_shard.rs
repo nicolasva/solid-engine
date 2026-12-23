@@ -7,11 +7,22 @@ use std::sync::Arc;
 
 /// The engine routes by `partition_key` when it is non-empty: the shard is pinned with a chosen key.
 fn pk_for(shard: usize) -> Vec<u8> {
-    (0..=255u8).map(|n| vec![n]).find(|k| shard_for(1, k, 2) == shard).unwrap()
+    (0..=255u8)
+        .map(|n| vec![n])
+        .find(|k| shard_for(1, k, 2) == shard)
+        .unwrap()
 }
 
 fn req(id: u128, shard: usize) -> PushRequest {
-    PushRequest { job_id: id, channel_id: 1, priority: 0, max_attempts: 0, delay_ms: 0, partition_key: pk_for(shard), payload: vec![1; 32] }
+    PushRequest {
+        job_id: id,
+        channel_id: 1,
+        priority: 0,
+        max_attempts: 0,
+        delay_ms: 0,
+        partition_key: pk_for(shard),
+        payload: vec![1; 32],
+    }
 }
 
 fn start(root: &std::path::Path, cap: u64) -> Arc<Engine> {
@@ -32,7 +43,12 @@ fn settle() {
 struct EnvGuard;
 impl Drop for EnvGuard {
     fn drop(&mut self) {
-        for k in ["SOLID_ENGINE_WAL_ROTATE_BYTES", "SOLID_ENGINE_WAL_SEGMENT_HARD_BYTES", "SOLID_ENGINE_WAL_CAPACITY_RELEASE", "SOLID_ENGINE_WAL_CAPACITY_EXPLICIT_SYNC"] {
+        for k in [
+            "SOLID_ENGINE_WAL_ROTATE_BYTES",
+            "SOLID_ENGINE_WAL_SEGMENT_HARD_BYTES",
+            "SOLID_ENGINE_WAL_CAPACITY_RELEASE",
+            "SOLID_ENGINE_WAL_CAPACITY_EXPLICIT_SYNC",
+        ] {
             std::env::remove_var(k);
         }
     }
@@ -74,19 +90,35 @@ fn v3a_pending_on_idle_b_is_released_by_refusal_on_a() {
     settle();
     let before = e.capacity_pending_by_shard();
     let d0 = e.capacity_diag().unwrap();
-    println!("V3A avant : vu={seen} pending {:?} used {} released {} refusés {}", before, d0.used, d0.released_bytes, d0.refused);
+    println!(
+        "V3A avant : vu={seen} pending {:?} used {} released {} refusés {}",
+        before, d0.used, d0.released_bytes, d0.refused
+    );
     assert_eq!(seen, 1, "B doit détenir du pending");
-    assert!(before.iter().any(|(sh, b)| *sh == 1 && *b > 0), "B reste inactif avec du pending");
-    assert_eq!(before.iter().find(|(sh, _)| *sh == 0).map(|x| x.1), Some(0), "A n'a aucun pending");
+    assert!(
+        before.iter().any(|(sh, b)| *sh == 1 && *b > 0),
+        "B reste inactif avec du pending"
+    );
+    assert_eq!(
+        before.iter().find(|(sh, _)| *sh == 0).map(|x| x.1),
+        Some(0),
+        "A n'a aucun pending"
+    );
     // A Push from A whose deficit (300 B) is covered by B's pending alone.
     let free = d0.limit - d0.used;
     let big = (free + 300 - solid_engine_core::capacity::push_cost(0)) as usize;
     let mut r = req(id, cha);
     r.payload = vec![1; big];
-    assert!(e.push(r.clone()).is_err(), "refusé sur A : capacité globale saturée");
+    assert!(
+        e.push(r.clone()).is_err(),
+        "refusé sur A : capacité globale saturée"
+    );
     let t = std::time::Instant::now();
     while e.capacity_pending_by_shard().iter().any(|(_, b)| *b > 0) {
-        assert!(t.elapsed().as_secs() < 5, "le pending de B n'a pas été restitué");
+        assert!(
+            t.elapsed().as_secs() < 5,
+            "le pending de B n'a pas été restitué"
+        );
         std::thread::sleep(std::time::Duration::from_millis(20));
     }
     let d1 = e.capacity_diag().unwrap();
@@ -95,9 +127,19 @@ fn v3a_pending_on_idle_b_is_released_by_refusal_on_a() {
         e.capacity_pending_by_shard(), d1.explicit_sync_requests, d1.sync_requests_foreign, d1.explicit_syncs, d0.released_bytes, d1.released_bytes, d1.stale_proof, d1.double_release_rejected
     );
     assert!(d1.sync_requests_foreign >= 1 && d1.released_bytes >= d0.released_bytes + before[1].1);
-    assert_eq!((d1.stale_proof, d1.double_release_rejected, d1.release_rejected), (0, 0, 0));
+    assert_eq!(
+        (
+            d1.stale_proof,
+            d1.double_release_rejected,
+            d1.release_rejected
+        ),
+        (0, 0, 0)
+    );
     r.job_id = id + 1;
-    assert!(e.push(r).is_ok(), "admis après la restitution du pending de B");
+    assert!(
+        e.push(r).is_ok(),
+        "admis après la restitution du pending de B"
+    );
     e.shutdown();
     let _ = std::fs::remove_dir_all(&root);
 }

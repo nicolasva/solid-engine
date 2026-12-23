@@ -10,7 +10,10 @@ use std::sync::atomic::Ordering;
 use std::sync::Arc;
 
 fn wal_names(dir: &std::path::Path) -> HashSet<String> {
-    files(dir).into_keys().filter(|n| n.starts_with("wal-")).collect()
+    files(dir)
+        .into_keys()
+        .filter(|n| n.starts_with("wal-"))
+        .collect()
 }
 
 #[test]
@@ -25,16 +28,35 @@ fn rotations_match_created_segments_by_origin() {
     let dir = root.clone();
     let start = wal_names(&dir);
     let r0 = wal.rotations();
-    assert_eq!((r0.append, r0.snapshot), (0, 0), "la création initiale n'est pas une rotation");
+    assert_eq!(
+        (r0.append, r0.snapshot),
+        (0, 0),
+        "la création initiale n'est pas une rotation"
+    );
 
     let mut per_call_delta = 0;
     for i in 1..=60u128 {
-        sh.push(PushRequest { job_id: i, channel_id: 1, priority: 0, max_attempts: 0, delay_ms: 0, partition_key: vec![], payload: vec![1; 32] }, 1_000_000).unwrap();
+        sh.push(
+            PushRequest {
+                job_id: i,
+                channel_id: 1,
+                priority: 0,
+                max_attempts: 0,
+                delay_ms: 0,
+                partition_key: vec![],
+                payload: vec![1; 32],
+            },
+            1_000_000,
+        )
+        .unwrap();
         let (names_before, r_before) = (wal_names(&dir), wal.rotations());
         wal.append(&sh.take_log()).unwrap();
         let d = wal.rotations().append - r_before.append;
         let created = wal_names(&dir).difference(&names_before).count() as u64;
-        assert_eq!(d, created, "append {i} : delta de compteur = segments créés par cet append");
+        assert_eq!(
+            d, created,
+            "append {i} : delta de compteur = segments créés par cet append"
+        );
         assert!(d <= 1, "au plus une rotation par append (T19 Q1)");
         per_call_delta += d;
     }
@@ -45,7 +67,19 @@ fn rotations_match_created_segments_by_origin() {
     assert_eq!(wal.rotations().snapshot, 0);
 
     // An append error (injected before any write) does not change the counters.
-    sh.push(PushRequest { job_id: 100, channel_id: 1, priority: 0, max_attempts: 0, delay_ms: 0, partition_key: vec![], payload: vec![1; 32] }, 1_000_000).unwrap();
+    sh.push(
+        PushRequest {
+            job_id: 100,
+            channel_id: 1,
+            priority: 0,
+            max_attempts: 0,
+            delay_ms: 0,
+            partition_key: vec![],
+            payload: vec![1; 32],
+        },
+        1_000_000,
+    )
+    .unwrap();
     let recs = sh.take_log();
     let before = (wal.rotations(), wal_names(&dir));
     INJECT_IO_ERROR.store(true, Ordering::SeqCst);
@@ -65,8 +99,14 @@ fn rotations_match_created_segments_by_origin() {
     wal.snapshot_finish(seq).unwrap();
     let r_b = wal.rotations();
     let created = wal_names(&dir).difference(&names_a).count() as u64;
-    println!("snapshot_finish : rotation snapshot +{} (segments créés {created})", r_b.snapshot - r_a.snapshot);
-    assert_eq!(r_b.append, r_a.append, "snapshot_finish n'incrémente pas `append`");
+    println!(
+        "snapshot_finish : rotation snapshot +{} (segments créés {created})",
+        r_b.snapshot - r_a.snapshot
+    );
+    assert_eq!(
+        r_b.append, r_a.append,
+        "snapshot_finish n'incrémente pas `append`"
+    );
     assert_eq!(r_b.snapshot - r_a.snapshot, created);
     assert_eq!(created, 1, "une rotation de snapshot a bien eu lieu");
     let _ = std::fs::remove_dir_all(&root);

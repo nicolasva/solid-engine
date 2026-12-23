@@ -94,7 +94,14 @@ fn scan(dir: &Path) -> (u64, u64) {
 pub fn rebase(shard: u16, dir: &Path) {
     let (bytes, n) = scan(dir);
     with(shard, |o| {
-        *o = ShardObs { next_batch: o.next_batch, base_bytes: bytes, base_segments: n, physical: bytes, dir: Some(dir.to_path_buf()), ..Default::default() };
+        *o = ShardObs {
+            next_batch: o.next_batch,
+            base_bytes: bytes,
+            base_segments: n,
+            physical: bytes,
+            dir: Some(dir.to_path_buf()),
+            ..Default::default()
+        };
     });
 }
 
@@ -199,13 +206,19 @@ pub fn reconcile(shard: u16, dir: &Path) -> Report {
         let in_flight: u64 = o.queue.iter().map(|(_, b)| b).sum();
         let written = o.in_writer + o.physical.saturating_sub(o.base_bytes);
         // Segments removed by snapshots: their bytes leave the expected value, but they did receive a header at creation.
-        let (rm_n, rm_bytes) = o.removed.iter().filter(|(n, _)| n.starts_with("wal-")).fold((0u64, 0u64), |(c, b), (_, v)| (c + 1, b + v));
+        let (rm_n, rm_bytes) = o
+            .removed
+            .iter()
+            .filter(|(n, _)| n.starts_with("wal-"))
+            .fold((0u64, 0u64), |(c, b), (_, v)| (c + 1, b + v));
         let created = (file_segments + rm_n).saturating_sub(o.base_segments);
         let headers = SEGMENT_HEADER * created;
         let expected_min = (o.base_bytes + written + headers).saturating_sub(rm_bytes);
         let expected_max = expected_min + o.uncertain;
         let mut divergences = vec![];
-        if o.sealed + o.dropped_unsealed != in_flight + o.in_writer + o.physical.saturating_sub(o.base_bytes) + o.frozen {
+        if o.sealed + o.dropped_unsealed
+            != in_flight + o.in_writer + o.physical.saturating_sub(o.base_bytes) + o.frozen
+        {
             divergences.push(format!(
                 "conservation : scellé {} + jeté {} != in_flight {} + writer {} + durable {} + gelé {}",
                 o.sealed,
@@ -282,7 +295,12 @@ pub fn snapshot_published(shard: u16) {
     let Some(d) = dir_of(shard) else { return };
     let f = files(&d);
     let total: u64 = f.values().sum();
-    let newest = f.iter().filter(|(n, _)| n.ends_with(".snap")).map(|(_, b)| *b).max().unwrap_or(0);
+    let newest = f
+        .iter()
+        .filter(|(n, _)| n.ends_with(".snap"))
+        .map(|(_, b)| *b)
+        .max()
+        .unwrap_or(0);
     with(shard, |o| {
         o.snap_published += 1;
         o.peak_total = o.peak_total.max(total);
@@ -299,13 +317,29 @@ pub fn snapshot_finished(shard: u16, inline_before: Option<HashMap<String, u64>>
     let total: u64 = after.values().sum();
     with(shard, |o| {
         if let Some(b) = inline_before {
-            let created: u64 = after.iter().filter(|(n, _)| !b.contains_key(*n)).map(|(_, v)| *v).sum();
+            let created: u64 = after
+                .iter()
+                .filter(|(n, _)| !b.contains_key(*n))
+                .map(|(_, v)| *v)
+                .sum();
             let before_total: u64 = b.values().sum();
             o.peak_total = o.peak_total.max(before_total + created);
-            o.snap_file_max = o.snap_file_max.max(after.iter().filter(|(n, _)| n.ends_with(".snap")).map(|(_, v)| *v).max().unwrap_or(0));
+            o.snap_file_max = o.snap_file_max.max(
+                after
+                    .iter()
+                    .filter(|(n, _)| n.ends_with(".snap"))
+                    .map(|(_, v)| *v)
+                    .max()
+                    .unwrap_or(0),
+            );
             o.before_finish = b;
         }
-        let mut gone: Vec<(String, u64)> = o.before_finish.iter().filter(|(n, _)| !after.contains_key(*n)).map(|(n, b)| (n.clone(), *b)).collect();
+        let mut gone: Vec<(String, u64)> = o
+            .before_finish
+            .iter()
+            .filter(|(n, _)| !after.contains_key(*n))
+            .map(|(n, b)| (n.clone(), *b))
+            .collect();
         gone.sort();
         o.removed.extend(gone);
         o.steady_total = total;
@@ -384,7 +418,11 @@ pub struct Full {
 pub fn reconcile_full(shard: u16, dir: &Path, claimed_exact: Option<u64>) -> Full {
     let wal = reconcile(shard, dir);
     let f = files(dir);
-    let sum = |p: fn(&str) -> bool| -> (u64, u64) { f.iter().filter(|(n, _)| p(n)).fold((0, 0), |(b, c), (_, v)| (b + v, c + 1)) };
+    let sum = |p: fn(&str) -> bool| -> (u64, u64) {
+        f.iter()
+            .filter(|(n, _)| p(n))
+            .fold((0, 0), |(b, c), (_, v)| (b + v, c + 1))
+    };
     let (wal_bytes, _) = sum(|n| n.starts_with("wal-"));
     let (snap_bytes, snap_files) = sum(|n| n.ends_with(".snap"));
     let (tmp_bytes, tmp_files) = sum(|n| n.ends_with(".tmp"));
@@ -393,14 +431,32 @@ pub fn reconcile_full(shard: u16, dir: &Path, claimed_exact: Option<u64>) -> Ful
     let mut divergences = vec![];
     divergences.extend(wal.divergences.iter().cloned());
     if wal_bytes + snap_bytes + tmp_bytes != physical_total {
-        divergences.push(format!("fichiers non classés : {} + {} + {} != {physical_total}", wal_bytes, snap_bytes, tmp_bytes));
+        divergences.push(format!(
+            "fichiers non classés : {} + {} + {} != {physical_total}",
+            wal_bytes, snap_bytes, tmp_bytes
+        ));
     }
     let obligation_heap = m.lease_obligation_now;
     let obligation_exact = claimed_exact.map(|n| n * LEASE_OBLIGATION);
     if let Some(x) = obligation_exact {
         if obligation_heap < x {
-            divergences.push(format!("sous-estimation des obligations : tas {obligation_heap} < exact {x}"));
+            divergences.push(format!(
+                "sous-estimation des obligations : tas {obligation_heap} < exact {x}"
+            ));
         }
     }
-    Full { wal, wal_bytes, snap_bytes, snap_files, tmp_bytes, tmp_files, physical_total, lease_heap: m.leases_now, claimed_exact, obligation_heap, obligation_exact, divergences }
+    Full {
+        wal,
+        wal_bytes,
+        snap_bytes,
+        snap_files,
+        tmp_bytes,
+        tmp_files,
+        physical_total,
+        lease_heap: m.leases_now,
+        claimed_exact,
+        obligation_heap,
+        obligation_exact,
+        divergences,
+    }
 }

@@ -1,6 +1,8 @@
 //! C1c-V3-B1/B2 (experimental, non-default): donor selection and `PressureWake` wake-up, at the controller level.
 //! Only the public API is used; the wake emitter is simulated (journal + imposed result).
-use solid_engine_core::capacity::{push_cost, select_donor, CapacityController, DonorView, ShardPressure, WakeResult};
+use solid_engine_core::capacity::{
+    push_cost, select_donor, CapacityController, DonorView, ShardPressure, WakeResult,
+};
 use std::sync::atomic::{AtomicU8, Ordering::SeqCst};
 use std::sync::{Arc, Mutex};
 
@@ -52,20 +54,45 @@ fn need() -> u64 {
 }
 
 fn view(shard: u16, ready: bool, new_record: bool, reclaimable: u64) -> DonorView {
-    DonorView { shard, ready, new_record, reclaimable }
+    DonorView {
+        shard,
+        ready,
+        new_record,
+        reclaimable,
+    }
 }
 
 #[test]
 fn b1_select_donor_is_argmax_among_eligible_with_stable_ties() {
-    let v = [view(0, true, true, 100), view(1, true, true, 500), view(2, true, true, 300)];
+    let v = [
+        view(0, true, true, 100),
+        view(1, true, true, 500),
+        view(2, true, true, 300),
+    ];
     assert_eq!(select_donor(&v, 200), Some(1));
     assert_eq!(select_donor(&v, 600), None, "aucun donneur suffisant");
     assert_eq!(select_donor(&v, 0), None, "rien à récupérer");
     let tie = [view(2, true, true, 500), view(1, true, true, 500)];
-    assert_eq!(select_donor(&tie, 100), Some(1), "égalité : plus petit shard");
-    let excl = [view(0, false, true, 900), view(1, true, false, 900), view(2, true, true, 400)];
-    assert_eq!(select_donor(&excl, 100), Some(2), "non prêt ou sans record neuf : exclus");
-    assert_eq!(select_donor(&[view(0, true, true, 50)], 100), None, "reclaimable < need");
+    assert_eq!(
+        select_donor(&tie, 100),
+        Some(1),
+        "égalité : plus petit shard"
+    );
+    let excl = [
+        view(0, false, true, 900),
+        view(1, true, false, 900),
+        view(2, true, true, 400),
+    ];
+    assert_eq!(
+        select_donor(&excl, 100),
+        Some(2),
+        "non prêt ou sans record neuf : exclus"
+    );
+    assert_eq!(
+        select_donor(&[view(0, true, true, 50)], 100),
+        None,
+        "reclaimable < need"
+    );
 }
 
 #[test]
@@ -74,7 +101,10 @@ fn b1_refusal_on_a_selects_b_when_only_b_can_donate() {
     r.c.on_refusal(0, LEN);
     assert!(r.p[1].wanted() && !r.p[0].wanted());
     let d = r.c.diag();
-    assert_eq!((d.pressure_foreign_requests, d.capacity_snapshot_requests), (1, 1));
+    assert_eq!(
+        (d.pressure_foreign_requests, d.capacity_snapshot_requests),
+        (1, 1)
+    );
     assert_eq!(r.log.lock().unwrap().len(), 1);
     assert_eq!(r.log.lock().unwrap()[0].0, 1, "le réveil part vers B");
 }
@@ -83,7 +113,10 @@ fn b1_refusal_on_a_selects_b_when_only_b_can_donate() {
 fn b1_largest_reclaimable_wins_and_single_donor() {
     let r = rig(3, true, &[1_000, 5_000, 3_000]);
     r.c.on_refusal(0, LEN);
-    assert_eq!((r.p[0].wanted(), r.p[1].wanted(), r.p[2].wanted()), (false, true, false));
+    assert_eq!(
+        (r.p[0].wanted(), r.p[1].wanted(), r.p[2].wanted()),
+        (false, true, false)
+    );
     assert_eq!(r.c.diag().capacity_snapshot_requests, 1);
 }
 
@@ -92,7 +125,10 @@ fn b1_no_sufficient_donor_is_counted_and_nothing_is_woken() {
     let r = rig(2, true, &[need() - 1, need() - 1]);
     r.c.on_refusal(0, LEN);
     let d = r.c.diag();
-    assert_eq!((d.pressure_insufficient, d.capacity_snapshot_requests), (1, 0));
+    assert_eq!(
+        (d.pressure_insufficient, d.capacity_snapshot_requests),
+        (1, 0)
+    );
     assert!(r.log.lock().unwrap().is_empty() && !r.p[0].wanted() && !r.p[1].wanted());
 }
 
@@ -102,8 +138,14 @@ fn b1_donor_is_the_refused_shard_needs_no_wake() {
     r.c.on_refusal(0, LEN);
     assert!(r.p[0].wanted());
     let d = r.c.diag();
-    assert_eq!((d.pressure_foreign_requests, d.capacity_snapshot_requests), (0, 1));
-    assert!(r.log.lock().unwrap().is_empty(), "le thread courant est celui du donneur");
+    assert_eq!(
+        (d.pressure_foreign_requests, d.capacity_snapshot_requests),
+        (0, 1)
+    );
+    assert!(
+        r.log.lock().unwrap().is_empty(),
+        "le thread courant est celui du donneur"
+    );
 }
 
 #[test]
@@ -111,7 +153,14 @@ fn b1_multi_off_keeps_the_local_decision() {
     let r = rig(2, false, &[0, 10_000]);
     r.c.on_refusal(0, LEN);
     let d = r.c.diag();
-    assert_eq!((d.pressure_insufficient, d.capacity_snapshot_requests, d.pressure_foreign_requests), (1, 0, 0));
+    assert_eq!(
+        (
+            d.pressure_insufficient,
+            d.capacity_snapshot_requests,
+            d.pressure_foreign_requests
+        ),
+        (1, 0, 0)
+    );
     assert!(!r.p[1].wanted() && r.log.lock().unwrap().is_empty());
 }
 
@@ -122,8 +171,19 @@ fn b2_a_storm_of_refusals_posts_a_single_wake() {
         r.c.on_refusal(0, LEN);
     }
     let d = r.c.diag();
-    assert_eq!(r.log.lock().unwrap().len(), 1, "au plus un réveil par cycle");
-    assert_eq!((d.capacity_snapshot_requests, d.pressure_wake_sent, d.pressure_coalesced), (1, 1, 99));
+    assert_eq!(
+        r.log.lock().unwrap().len(),
+        1,
+        "au plus un réveil par cycle"
+    );
+    assert_eq!(
+        (
+            d.capacity_snapshot_requests,
+            d.pressure_wake_sent,
+            d.pressure_coalesced
+        ),
+        (1, 1, 99)
+    );
 }
 
 #[test]
@@ -132,7 +192,10 @@ fn b2_full_counts_as_delivered_and_keeps_the_cycle() {
     r.mode.store(FULL, SeqCst);
     r.c.on_refusal(0, LEN);
     let d = r.c.diag();
-    assert!(r.p[1].wanted(), "file pleine : le shard va tourner, le cycle reste demandé");
+    assert!(
+        r.p[1].wanted(),
+        "file pleine : le shard va tourner, le cycle reste demandé"
+    );
     assert_eq!((d.pressure_wake_full, d.pressure_wake_gone), (1, 0));
 }
 
@@ -177,13 +240,24 @@ fn b2_a_stale_wake_is_recognised_and_never_starts_anything() {
     let id = r.p[1].begin(&r.c).expect("Wanted -> InFlight");
     assert!(r.p[1].inflight_cycle().is_some());
     r.c.on_wake_applied(&r.p[1], epoch);
-    assert_eq!(r.c.diag().pressure_wake_stale, 0, "même epoch, cycle InFlight : toujours le cycle courant");
+    assert_eq!(
+        r.c.diag().pressure_wake_stale,
+        0,
+        "même epoch, cycle InFlight : toujours le cycle courant"
+    );
     r.p[1].finish(&r.c, id, true);
     r.c.on_wake_applied(&r.p[1], epoch);
-    assert_eq!(r.c.diag().pressure_wake_stale, 1, "cycle terminé : réveil tardif");
+    assert_eq!(
+        r.c.diag().pressure_wake_stale,
+        1,
+        "cycle terminé : réveil tardif"
+    );
     r.c.on_wake_applied(&r.p[1], epoch + 99);
     assert_eq!(r.c.diag().pressure_wake_stale, 2, "epoch inconnu");
-    assert!(!r.p[1].wanted() && r.p[1].inflight_cycle().is_none(), "un réveil ne démarre jamais de snapshot");
+    assert!(
+        !r.p[1].wanted() && r.p[1].inflight_cycle().is_none(),
+        "un réveil ne démarre jamais de snapshot"
+    );
 }
 
 /// R1-A P2: `Gone` (dead reactor) received while the cycle is InFlight releases nothing: the token stays held.
@@ -193,12 +267,22 @@ fn r1a_p2_gone_on_inflight_cycle_never_releases_the_ticket() {
     r.c.on_refusal(0, LEN);
     let epoch = r.log.lock().unwrap()[0].1;
     let id = r.p[1].begin(&r.c).expect("Wanted -> InFlight");
-    assert!(!r.p[1].abort_cycle(&r.c, epoch), "InFlight : abandon refusé");
+    assert!(
+        !r.p[1].abort_cycle(&r.c, epoch),
+        "InFlight : abandon refusé"
+    );
     assert_eq!(r.p[1].inflight_cycle(), Some(id));
     let d = r.c.diag();
-    assert_eq!((d.pressure_token_acquired, d.pressure_token_released), (1, 0));
+    assert_eq!(
+        (d.pressure_token_acquired, d.pressure_token_released),
+        (1, 0)
+    );
     r.p[1].finish(&r.c, id, true);
-    assert_eq!(r.c.diag().pressure_token_released, 1, "libéré par finish seulement");
+    assert_eq!(
+        r.c.diag().pressure_token_released,
+        1,
+        "libéré par finish seulement"
+    );
 }
 
 /// R1-A P3: a late `Gone` from an old cycle does not modify the next cycle.

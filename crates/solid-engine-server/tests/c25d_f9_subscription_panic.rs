@@ -19,15 +19,30 @@ const SH: usize = 2;
 const LEASE_MS: u32 = 600;
 
 fn key_for(shard: usize) -> Vec<u8> {
-    (0u32..).map(|i| i.to_le_bytes().to_vec()).find(|k| shard_for(1, k, SH) == shard).unwrap()
+    (0u32..)
+        .map(|i| i.to_le_bytes().to_vec())
+        .find(|k| shard_for(1, k, SH) == shard)
+        .unwrap()
 }
 
 fn try_subscribe(addr: &str, credits: u32, wait: Duration) -> Option<TcpStream> {
     let mut s = TcpStream::connect(addr).ok()?;
-    write_frame(&mut s, &Request::Subscribe { channel_id: 1, lease_ms: LEASE_MS, credits }.to_frame(1)).ok()?;
+    write_frame(
+        &mut s,
+        &Request::Subscribe {
+            channel_id: 1,
+            lease_ms: LEASE_MS,
+            credits,
+        }
+        .to_frame(1),
+    )
+    .ok()?;
     s.set_read_timeout(Some(wait)).unwrap();
     let f = read_frame(&mut s, 1 << 20).ok()?;
-    assert_eq!(Response::decode(f.msg_type, &f.body).unwrap(), Response::Subscribed);
+    assert_eq!(
+        Response::decode(f.msg_type, &f.body).unwrap(),
+        Response::Subscribed
+    );
     s.set_read_timeout(Some(Duration::from_millis(50))).unwrap();
     Some(s)
 }
@@ -91,7 +106,15 @@ fn run(dead: usize, round: usize) -> (bool, usize, usize) {
     fault::REACTOR_PANIC_NEEDS_CMD.store(false, SeqCst);
     for i in 0..n {
         let shard = (i % 2) as usize;
-        let r = Request::PushJob(PushRequest { job_id: base + i, channel_id: 1, priority: 0, max_attempts: 0, delay_ms: 0, partition_key: key_for(shard), payload: vec![7; 16] });
+        let r = Request::PushJob(PushRequest {
+            job_id: base + i,
+            channel_id: 1,
+            priority: 0,
+            max_attempts: 0,
+            delay_ms: 0,
+            partition_key: key_for(shard),
+            payload: vec![7; 16],
+        });
         // Only acknowledged pushes carry responsibility; an error (dead reactor's connection) is a refusal.
         match c.call(&r) {
             Ok(Response::Push(_)) => {
@@ -135,7 +158,11 @@ fn run(dead: usize, round: usize) -> (bool, usize, usize) {
         drain(&mut f, Duration::from_secs(3), &mut fresh);
     }
     let delivered: HashSet<u128> = old.union(&fresh).copied().collect();
-    let lost: Vec<u128> = healthy_ids.iter().copied().filter(|id| !delivered.contains(id)).collect();
+    let lost: Vec<u128> = healthy_ids
+        .iter()
+        .copied()
+        .filter(|id| !delivered.contains(id))
+        .collect();
     let (mut ready, mut claimed, mut other) = (0, 0, 0);
     for id in &lost {
         match c.call(&Request::GetJob { job_id: *id }) {
@@ -155,7 +182,10 @@ fn run(dead: usize, round: usize) -> (bool, usize, usize) {
         lost.len()
     );
     assert!(reconnected, "aucune reconnexion ne répond après la panique (disponibilité, non-conclusif pour la perte)");
-    assert!(lost.is_empty(), "jobs de shards sains perdus après panique du reactor {dead} : {lost:?}");
+    assert!(
+        lost.is_empty(),
+        "jobs de shards sains perdus après panique du reactor {dead} : {lost:?}"
+    );
     drop(sub);
     server.shutdown();
     (eof, old.len(), fresh.len())
@@ -171,6 +201,11 @@ fn f9_reactor_panic_with_active_subscription_loses_no_healthy_job() {
             manifested += (eof && old > 0 && fresh > 0) as usize;
         }
     }
-    println!("C25D-F9SUB-BILAN activations={activated}/6 manifestations(ancien+nouveau>0)={manifested}");
-    assert!(activated > 0, "aucune activation : le témoin ne qualifie rien");
+    println!(
+        "C25D-F9SUB-BILAN activations={activated}/6 manifestations(ancien+nouveau>0)={manifested}"
+    );
+    assert!(
+        activated > 0,
+        "aucune activation : le témoin ne qualifie rien"
+    );
 }

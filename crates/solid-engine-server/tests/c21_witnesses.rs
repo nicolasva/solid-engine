@@ -39,7 +39,15 @@ fn conn(s: &Server) -> C {
 }
 
 fn pr(id: u128, payload: &[u8]) -> PushRequest {
-    PushRequest { job_id: id, channel_id: 1, priority: 0, max_attempts: 5, delay_ms: 0, partition_key: vec![], payload: payload.to_vec() }
+    PushRequest {
+        job_id: id,
+        channel_id: 1,
+        priority: 0,
+        max_attempts: 5,
+        delay_ms: 0,
+        partition_key: vec![],
+        payload: payload.to_vec(),
+    }
 }
 
 fn push(c: &mut C, p: PushRequest) -> PushOutcome {
@@ -50,14 +58,25 @@ fn push(c: &mut C, p: PushRequest) -> PushOutcome {
 }
 
 fn claim(c: &mut C) -> Option<ClaimedJob> {
-    match c.call(&Request::ClaimNextJob { channel_id: 1, lease_ms: 600_000, wait_ms: 0 }).unwrap() {
+    match c
+        .call(&Request::ClaimNextJob {
+            channel_id: 1,
+            lease_ms: 600_000,
+            wait_ms: 0,
+        })
+        .unwrap()
+    {
         Response::Claim(j) => j,
         r => panic!("{r:?}"),
     }
 }
 
 fn res(j: &ClaimedJob) -> Reservation {
-    Reservation { job_id: j.job_id, reservation_id: j.reservation_id, fencing_token: j.fencing_token }
+    Reservation {
+        job_id: j.job_id,
+        reservation_id: j.reservation_id,
+        fencing_token: j.fencing_token,
+    }
 }
 
 fn state(c: &mut C, id: u128) -> String {
@@ -81,7 +100,11 @@ fn crc32(d: &[u8]) -> u32 {
     for b in d {
         c ^= *b as u32;
         for _ in 0..8 {
-            c = if c & 1 != 0 { (c >> 1) ^ 0xEDB8_8320 } else { c >> 1 };
+            c = if c & 1 != 0 {
+                (c >> 1) ^ 0xEDB8_8320
+            } else {
+                c >> 1
+            };
         }
     }
     !c
@@ -131,7 +154,10 @@ fn start_err(d: &Path, mode: Durability) -> Option<String> {
 
 #[test]
 fn c21_lifecycle_and_old_reservations_durable() {
-    for (name, mode) in [("balanced", Durability::Balanced), ("strict", Durability::Strict)] {
+    for (name, mode) in [
+        ("balanced", Durability::Balanced),
+        ("strict", Durability::Strict),
+    ] {
         let w = format!("LIFE.{name}");
         for op in 0..4 {
             let d = dir("life");
@@ -148,16 +174,41 @@ fn c21_lifecycle_and_old_reservations_durable() {
             let r = res(&t1);
             let old = match op {
                 0 => code(c.call(&Request::AckJob(r)).unwrap()),
-                1 => code(c.call(&Request::NackJob { reservation: r, kind: NackKind::Retry { delay_ms: Some(0) } }).unwrap()),
-                2 => code(c.call(&Request::NackJob { reservation: r, kind: NackKind::Fail }).unwrap()),
-                _ => code(c.call(&Request::ExtendLease { reservation: r, lease_ms: 120_000 }).unwrap()),
+                1 => code(
+                    c.call(&Request::NackJob {
+                        reservation: r,
+                        kind: NackKind::Retry { delay_ms: Some(0) },
+                    })
+                    .unwrap(),
+                ),
+                2 => code(
+                    c.call(&Request::NackJob {
+                        reservation: r,
+                        kind: NackKind::Fail,
+                    })
+                    .unwrap(),
+                ),
+                _ => code(
+                    c.call(&Request::ExtendLease {
+                        reservation: r,
+                        lease_ms: 120_000,
+                    })
+                    .unwrap(),
+                ),
             };
             let after = state(&mut c, 7);
-            out(&w, &format!("op{op}.inc={inc}.before/old_result/after"), (&before, &old, &after));
+            out(
+                &w,
+                &format!("op{op}.inc={inc}.before/old_result/after"),
+                (&before, &old, &after),
+            );
             assert_eq!(old, "StaleReservation");
             let t2 = t2.expect("job reclaimable");
             assert_eq!(t2.fencing_token >> 32, inc as u64);
-            assert_ne!((t2.reservation_id, t2.fencing_token), (t1.reservation_id, t1.fencing_token));
+            assert_ne!(
+                (t2.reservation_id, t2.fencing_token),
+                (t1.reservation_id, t1.fencing_token)
+            );
             // valid current reservation
             assert_eq!(code(c.call(&Request::AckJob(res(&t2))).unwrap()), "OK");
             drop(c);
@@ -165,7 +216,11 @@ fn c21_lifecycle_and_old_reservations_durable() {
             for _ in 0..3 {
                 Server::start(cfg(&d, mode)).unwrap().shutdown();
             }
-            out(&w, &format!("op{op}.incarnation_after_3_more_restarts"), read_inc(&d));
+            out(
+                &w,
+                &format!("op{op}.incarnation_after_3_more_restarts"),
+                read_inc(&d),
+            );
             assert_eq!(read_inc(&d), Some(inc + 3));
         }
     }
@@ -186,10 +241,25 @@ fn c21_memory_old_reservation() {
         if let Some(o) = &old {
             let r: Reservation = res(o);
             let a = code(c.call(&Request::AckJob(r)).unwrap());
-            let n = code(c.call(&Request::NackJob { reservation: r, kind: NackKind::Fail }).unwrap());
-            let e = code(c.call(&Request::ExtendLease { reservation: r, lease_ms: 1000 }).unwrap());
+            let n = code(
+                c.call(&Request::NackJob {
+                    reservation: r,
+                    kind: NackKind::Fail,
+                })
+                .unwrap(),
+            );
+            let e = code(
+                c.call(&Request::ExtendLease {
+                    reservation: r,
+                    lease_ms: 1000,
+                })
+                .unwrap(),
+            );
             out("MEM", &format!("run{i}.old_ack/nack/extend"), (&a, &n, &e));
-            assert_eq!((a.as_str(), n.as_str(), e.as_str()), ("StaleReservation", "StaleReservation", "StaleReservation"));
+            assert_eq!(
+                (a.as_str(), n.as_str(), e.as_str()),
+                ("StaleReservation", "StaleReservation", "StaleReservation")
+            );
             assert!(state(&mut c, 7).starts_with("Claimed"));
             assert_eq!(code(c.call(&Request::AckJob(res(&t))).unwrap()), "OK");
         }
@@ -205,7 +275,11 @@ fn c21_memory_old_reservation() {
 
 #[test]
 fn c21_auto_ids_single_and_batch() {
-    for (name, mode) in [("memory", Durability::Memory), ("balanced", Durability::Balanced), ("strict", Durability::Strict)] {
+    for (name, mode) in [
+        ("memory", Durability::Memory),
+        ("balanced", Durability::Balanced),
+        ("strict", Durability::Strict),
+    ] {
         let d = dir("auto");
         let s = Server::start(cfg(&d, mode)).unwrap();
         let mut c = conn(&s);
@@ -215,7 +289,9 @@ fn c21_auto_ids_single_and_batch() {
             assert!(!o.duplicate, "auto id jamais duplicate");
             assert!(ids.insert(o.job_id));
         }
-        let batch: Vec<_> = (0..100).map(|i| pr(0, format!("b{i}").as_bytes())).collect();
+        let batch: Vec<_> = (0..100)
+            .map(|i| pr(0, format!("b{i}").as_bytes()))
+            .collect();
         match c.call(&Request::PushBatch(batch)).unwrap() {
             Response::PushBatch(rs) => {
                 assert_eq!(rs.len(), 100);
@@ -256,7 +332,10 @@ fn c21_incarnation_file_anomalies() {
         ("bitflip", flipped),
         ("unknown_version", forged(1, 2)),
         ("zero_incarnation", forged(0, 1)),
-        ("wrong_shard", solid_engine_storage::incarnation::encode(5, 1).to_vec()),
+        (
+            "wrong_shard",
+            solid_engine_storage::incarnation::encode(5, 1).to_vec(),
+        ),
         ("extended", [good.clone(), vec![0]].concat()),
     ];
     for (n, bytes) in cases {
@@ -266,7 +345,11 @@ fn c21_incarnation_file_anomalies() {
         let e = start_err(&d, mode);
         out("ANOM", n, &e);
         assert!(e.is_some(), "{n}: doit être refusé");
-        assert_eq!(std::fs::read(inc_path(&d)).unwrap(), bytes, "{n}: fichier préservé");
+        assert_eq!(
+            std::fs::read(inc_path(&d)).unwrap(),
+            bytes,
+            "{n}: fichier préservé"
+        );
     }
     // first initialization: empty directory
     let d = dir("anom3");
@@ -315,7 +398,11 @@ fn c21_incarnation_file_anomalies() {
 // ---------------------------------------------------------------------------------------------------------
 // Injected failures and order oracle (child process: environment variables are specific to the child).
 fn free_port() -> u16 {
-    std::net::TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap().port()
+    std::net::TcpListener::bind("127.0.0.1:0")
+        .unwrap()
+        .local_addr()
+        .unwrap()
+        .port()
 }
 
 fn spawn(d: &Path, mode: &str, port: u16, fault: Option<&str>) -> std::process::Child {
@@ -326,7 +413,13 @@ fn spawn(d: &Path, mode: &str, port: u16, fault: Option<&str>) -> std::process::
     let f = d.join("cfg.toml");
     std::fs::write(&f, toml).unwrap();
     let mut cmd = std::process::Command::new(env!("CARGO_BIN_EXE_solid-engine-server"));
-    cmd.args(["--config", f.to_str().unwrap()]).stderr(std::fs::OpenOptions::new().create(true).append(true).open(d.join("stderr.log")).unwrap());
+    cmd.args(["--config", f.to_str().unwrap()]).stderr(
+        std::fs::OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(d.join("stderr.log"))
+            .unwrap(),
+    );
     if let Some(f) = fault {
         cmd.env("SOLID_ENGINE_TEST_INC_FAULT", f);
     }
@@ -361,7 +454,11 @@ fn c21_injected_faults_close_admissions() {
             for action in ["err", "crash"] {
                 let k = format!("{mode}.{point}.{action}");
                 let d = dir("flt");
-                let m = if mode == "balanced" { Durability::Balanced } else { Durability::Strict };
+                let m = if mode == "balanced" {
+                    Durability::Balanced
+                } else {
+                    Durability::Strict
+                };
                 seed(&d, m);
                 let prev = read_inc(&d);
                 let port = free_port();
@@ -407,15 +504,28 @@ fn c21_order_oracle_admissions_after_incarnation_and_before_wal_repair() {
     let inc_mid = read_inc(&d);
     let len_mid = std::fs::metadata(&last).unwrap().len();
     let listening_mid = TcpStream::connect(("127.0.0.1", port)).is_ok();
-    out("ORD", "during_window(inc, wal_len_torn/mid, listening)", (inc_mid, len_torn, len_mid, listening_mid));
-    println!("C21 ORD child_stderr={:?}", std::fs::read_to_string(d.join("stderr.log")).unwrap_or_default());
+    out(
+        "ORD",
+        "during_window(inc, wal_len_torn/mid, listening)",
+        (inc_mid, len_torn, len_mid, listening_mid),
+    );
+    println!(
+        "C21 ORD child_stderr={:?}",
+        std::fs::read_to_string(d.join("stderr.log")).unwrap_or_default()
+    );
     assert_eq!(inc_mid, Some(prev + 1), "INCARNATION publié et valide");
-    assert_eq!(len_mid, len_torn, "aucune écriture de récupération avant l'incarnation");
+    assert_eq!(
+        len_mid, len_torn,
+        "aucune écriture de récupération avant l'incarnation"
+    );
     assert!(!listening_mid, "admissions fermées pendant l'établissement");
     assert!(wait_listen(port, Duration::from_secs(10)));
     let len_end = std::fs::metadata(&last).unwrap().len();
     out("ORD", "after_open(wal_len)", len_end);
-    assert!(len_end > len_torn, "précondition : écriture de récupération observée après ouverture");
+    assert!(
+        len_end > len_torn,
+        "précondition : écriture de récupération observée après ouverture"
+    );
     let _ = ch.kill();
     let _ = ch.wait();
 }

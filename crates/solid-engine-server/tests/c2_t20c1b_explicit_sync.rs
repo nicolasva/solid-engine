@@ -10,7 +10,15 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 fn req(id: u128) -> PushRequest {
-    PushRequest { job_id: id, channel_id: 1, priority: 0, max_attempts: 0, delay_ms: 0, partition_key: vec![], payload: vec![1; 32] }
+    PushRequest {
+        job_id: id,
+        channel_id: 1,
+        priority: 0,
+        max_attempts: 0,
+        delay_ms: 0,
+        partition_key: vec![],
+        payload: vec![1; 32],
+    }
 }
 
 fn dir(tag: &str) -> PathBuf {
@@ -31,7 +39,11 @@ fn start(root: &Path, mode: Durability, cap: u64, snap_every: u64) -> Arc<Engine
 }
 
 fn p_wal(root: &Path) -> u64 {
-    files(&root.join("shard-0")).iter().filter(|(n, _)| n.starts_with("wal-")).map(|(_, l)| *l).sum()
+    files(&root.join("shard-0"))
+        .iter()
+        .filter(|(n, _)| n.starts_with("wal-"))
+        .map(|(_, l)| *l)
+        .sum()
 }
 
 fn diag(e: &Engine) -> Diag {
@@ -40,7 +52,15 @@ fn diag(e: &Engine) -> Diag {
 
 /// Waits until the writer has drained its backlog: the diag must stay identical over several samples.
 fn settle(e: &Engine) {
-    let key = |d: &Diag| (d.used, d.credited_live, d.released_bytes, d.pending_sync_bytes, d.u_push);
+    let key = |d: &Diag| {
+        (
+            d.used,
+            d.credited_live,
+            d.released_bytes,
+            d.pending_sync_bytes,
+            d.u_push,
+        )
+    };
     let (mut last, mut stable) = (key(&diag(e)), 0);
     let t = std::time::Instant::now();
     while stable < 5 {
@@ -55,7 +75,12 @@ fn settle(e: &Engine) {
 struct EnvGuard;
 impl Drop for EnvGuard {
     fn drop(&mut self) {
-        for k in ["SOLID_ENGINE_WAL_ROTATE_BYTES", "SOLID_ENGINE_WAL_SEGMENT_HARD_BYTES", "SOLID_ENGINE_WAL_CAPACITY_RELEASE", "SOLID_ENGINE_WAL_CAPACITY_EXPLICIT_SYNC"] {
+        for k in [
+            "SOLID_ENGINE_WAL_ROTATE_BYTES",
+            "SOLID_ENGINE_WAL_SEGMENT_HARD_BYTES",
+            "SOLID_ENGINE_WAL_CAPACITY_RELEASE",
+            "SOLID_ENGINE_WAL_CAPACITY_EXPLICIT_SYNC",
+        ] {
             std::env::remove_var(k);
         }
     }
@@ -124,19 +149,40 @@ fn e1_e2_ceilings_recovery_and_no_useless_sync() {
                 on.3.sync_coalesced, on.3.refused_recoverable_by_sync, on.3.refused_with_pending, on.3.refused_still_exhausted_after_sync
             );
             let d = &on.3;
-            assert_eq!(d.release_rejected + d.double_release_rejected + d.illegal_transition, 0);
+            assert_eq!(
+                d.release_rejected + d.double_release_rejected + d.illegal_transition,
+                0
+            );
             assert!(d.explicit_sync_failures == 0);
-            assert_eq!(off.3.explicit_syncs + off.3.explicit_sync_requests, 0, "flag off : aucune I/O explicite");
+            assert_eq!(
+                off.3.explicit_syncs + off.3.explicit_sync_requests,
+                0,
+                "flag off : aucune I/O explicite"
+            );
             // E2: no sync_dir without a recoverable refusal (enough pending to cover the deficit).
             assert!(d.explicit_sync_requests <= d.refused_recoverable_by_sync);
             if d.refused_recoverable_by_sync == 0 {
-                assert_eq!(d.explicit_syncs + d.explicit_sync_requests, 0, "E2 : aucun sync_dir inutile");
+                assert_eq!(
+                    d.explicit_syncs + d.explicit_sync_requests,
+                    0,
+                    "E2 : aucun sync_dir inutile"
+                );
             }
             // E1: never worse than without C1b-B; the blocking by pending must disappear when it exists.
             // Balanced: the burst depends on the timing of the async snapshot (OFF/OFF noise measured, see noise_balanced_260).
-            assert!(mode == Durability::Balanced || on.0 + on.2 >= off.0 + off.2, "E1 : régression ({}+{} vs {}+{})", on.0, on.2, off.0, off.2);
+            assert!(
+                mode == Durability::Balanced || on.0 + on.2 >= off.0 + off.2,
+                "E1 : régression ({}+{} vs {}+{})",
+                on.0,
+                on.2,
+                off.0,
+                off.2
+            );
             // After recovery, what remains blocked no longer comes from pending: the remainder belongs to C1c.
-            println!("   ON final : pending {} refus restants récupérables {}", d.pending_sync_bytes, d.refused_recoverable_by_sync);
+            println!(
+                "   ON final : pending {} refus restants récupérables {}",
+                d.pending_sync_bytes, d.refused_recoverable_by_sync
+            );
             if mode == Durability::Strict && off.2 == 0 && off.1.pending_sync_bytes > 0 {
                 assert!(on.0 > off.0, "E1 : blocage par pending non levé");
             }
@@ -174,8 +220,14 @@ fn e3_storm_of_refusals_is_coalesced() {
         settle(e);
         let d = diag(e);
         let barriers = d.explicit_syncs;
-        println!("E3 : barriers {barriers} requêtes {} coalescées {} refus récupérables {}", d.explicit_sync_requests, d.sync_coalesced, d.refused_recoverable_by_sync);
-        assert!(barriers <= 2, "≤ 2 barriers pour 1000 refus (obtenu {barriers})");
+        println!(
+            "E3 : barriers {barriers} requêtes {} coalescées {} refus récupérables {}",
+            d.explicit_sync_requests, d.sync_coalesced, d.refused_recoverable_by_sync
+        );
+        assert!(
+            barriers <= 2,
+            "≤ 2 barriers pour 1000 refus (obtenu {barriers})"
+        );
         e.shutdown();
         let _ = std::fs::remove_dir_all(&root);
     });
@@ -194,7 +246,10 @@ fn e5_failed_explicit_sync_never_releases_and_backs_off() {
         }
         settle(&e);
         let before = diag(&e);
-        println!("E5 avant : pending {} used {} refus {}", before.pending_sync_bytes, before.used, before.refused_with_pending);
+        println!(
+            "E5 avant : pending {} used {} refus {}",
+            before.pending_sync_bytes, before.used, before.refused_with_pending
+        );
         DIR_SYNC_FAIL.store(true, Ordering::SeqCst);
         let t = std::time::Instant::now();
         let mut i = 20_000u128;
@@ -205,21 +260,43 @@ fn e5_failed_explicit_sync_never_releases_and_backs_off() {
         settle(&e);
         DIR_SYNC_FAIL.store(false, Ordering::SeqCst);
         let d = diag(&e);
-        println!("E5 dbg : pending {} used {} refus_pending {} recov {} proofs {}", d.pending_sync_bytes, d.used, d.refused_with_pending, d.refused_recoverable_by_sync, d.sync_proof_count);
-        println!("E5 : échecs {} requêtes {} back-off {} released {} -> {}", d.explicit_sync_failures, d.explicit_sync_requests, d.sync_backoff_skips, before.released_bytes, d.released_bytes);
+        println!(
+            "E5 dbg : pending {} used {} refus_pending {} recov {} proofs {}",
+            d.pending_sync_bytes,
+            d.used,
+            d.refused_with_pending,
+            d.refused_recoverable_by_sync,
+            d.sync_proof_count
+        );
+        println!(
+            "E5 : échecs {} requêtes {} back-off {} released {} -> {}",
+            d.explicit_sync_failures,
+            d.explicit_sync_requests,
+            d.sync_backoff_skips,
+            before.released_bytes,
+            d.released_bytes
+        );
         assert!(d.explicit_sync_failures >= 1);
-        assert!(d.explicit_sync_failures <= 400 / 50 + 2, "back-off 50 ms : ≤ ~10 tentatives en 400 ms");
-        assert_eq!(d.released_bytes, before.released_bytes, "aucune restitution sans preuve");
+        assert!(
+            d.explicit_sync_failures <= 400 / 50 + 2,
+            "back-off 50 ms : ≤ ~10 tentatives en 400 ms"
+        );
+        assert_eq!(
+            d.released_bytes, before.released_bytes,
+            "aucune restitution sans preuve"
+        );
         assert_eq!(d.sync_proof_count, before.sync_proof_count);
         // reprise
         std::thread::sleep(std::time::Duration::from_millis(80));
-        let ok = (50_000..50_200u128).filter(|i| {
-            let r = e.push(req(*i)).is_ok();
-            if !r {
-                std::thread::sleep(std::time::Duration::from_millis(60));
-            }
-            r
-        }).count();
+        let ok = (50_000..50_200u128)
+            .filter(|i| {
+                let r = e.push(req(*i)).is_ok();
+                if !r {
+                    std::thread::sleep(std::time::Duration::from_millis(60));
+                }
+                r
+            })
+            .count();
         println!("E5 reprise : {ok} admis");
         assert!(ok > 0);
         e.shutdown();
@@ -241,9 +318,15 @@ fn e6_fail_stop_releases_nothing_more() {
         GLOBAL_REMOVE_FAIL.store(0, Ordering::SeqCst);
         settle(&e);
         let (d, phys) = (diag(&e), p_wal(&root));
-        println!("E6 : used {} P_WAL {phys} released {} syncs {}", d.used, d.released_bytes, d.explicit_syncs);
+        println!(
+            "E6 : used {} P_WAL {phys} released {} syncs {}",
+            d.used, d.released_bytes, d.explicit_syncs
+        );
         assert!(d.used >= phys);
-        assert_eq!(d.release_rejected + d.double_release_rejected + d.illegal_transition, 0);
+        assert_eq!(
+            d.release_rejected + d.double_release_rejected + d.illegal_transition,
+            0
+        );
         e.shutdown();
         let _ = std::fs::remove_dir_all(&root);
     });
@@ -282,7 +365,9 @@ fn e10_diag_is_consistent_under_explicit_sync() {
 
 fn pct(v: &mut [u64], q: usize) -> u64 {
     v.sort_unstable();
-    v.get(v.len().saturating_sub(1) * q / 100).copied().unwrap_or(0)
+    v.get(v.len().saturating_sub(1) * q / 100)
+        .copied()
+        .unwrap_or(0)
 }
 
 /// Paired bench, 20 alternating pairs (flag off/on), raw latencies in µs: p50/p95/p99 pooled per arm and median
@@ -297,7 +382,11 @@ fn p99_paired_explicit_sync_vs_off() {
             let mut p99s: [Vec<u64>; 2] = [Vec::new(), Vec::new()];
             let (mut tput, mut syncs) = ([Vec::new(), Vec::new()], [0u64; 2]);
             for pair in 0..20 {
-                for explicit in if pair % 2 == 0 { [false, true] } else { [true, false] } {
+                for explicit in if pair % 2 == 0 {
+                    [false, true]
+                } else {
+                    [true, false]
+                } {
                     let k = explicit as usize;
                     let init = init_bytes("p99i");
                     let (mut l, secs, sy) = with_env_ret(true, explicit, || {
@@ -329,7 +418,10 @@ fn p99_paired_explicit_sync_vs_off() {
                     us(pct(&mut pool[k], 50)), us(pct(&mut pool[k], 95)), us(pct(&mut pool[k], 99)),
                     us(med(&mut p99s[k])), us(*p99s[k].iter().min().unwrap()), us(*p99s[k].iter().max().unwrap()))
             };
-            let tm = |v: &mut Vec<f64>| { v.sort_by(|a, b| a.partial_cmp(b).unwrap()); v[v.len() / 2] };
+            let tm = |v: &mut Vec<f64>| {
+                v.sort_by(|a, b| a.partial_cmp(b).unwrap());
+                v[v.len() / 2]
+            };
             let delta = med(&mut p99s[1]) as f64 / med(&mut p99s[0]) as f64 - 1.0;
             println!("P99 {mode:?} {label}\n  OFF {} | {:.0} ops/s\n  ON  {} | {:.0} ops/s | barriers {}\n  Δ médiane p99/paire {:+.1} %",
                 row(0, &mut pool, &mut p99s), tm(&mut tput[0]), row(1, &mut pool, &mut p99s), tm(&mut tput[1]), syncs[1], delta * 100.0);

@@ -23,11 +23,23 @@ fn wal_bytes(dir: &Path) -> u64 {
 }
 
 fn push_req(id: u128) -> PushRequest {
-    PushRequest { job_id: id, channel_id: 1, priority: 0, max_attempts: 10, delay_ms: 0, partition_key: vec![], payload: vec![9; PAYLOAD] }
+    PushRequest {
+        job_id: id,
+        channel_id: 1,
+        priority: 0,
+        max_attempts: 10,
+        delay_ms: 0,
+        partition_key: vec![],
+        payload: vec![9; PAYLOAD],
+    }
 }
 
 fn rsv(j: &ClaimedJob) -> Reservation {
-    Reservation { job_id: j.job_id, reservation_id: j.reservation_id, fencing_token: j.fencing_token }
+    Reservation {
+        job_id: j.job_id,
+        reservation_id: j.reservation_id,
+        fencing_token: j.fencing_token,
+    }
 }
 
 type C = Client<std::net::TcpStream>;
@@ -37,7 +49,15 @@ fn claim_n(c: &mut C, n: u128, lease_ms: u32) -> Vec<ClaimedJob> {
     let mut out = Vec::new();
     for _ in 0..50 {
         let want = n as usize - out.len();
-        match c.call(&Request::ClaimBatch { channel_id: 1, lease_ms, max: (want as u32).min(250), wait_ms: 0 }).unwrap() {
+        match c
+            .call(&Request::ClaimBatch {
+                channel_id: 1,
+                lease_ms,
+                max: (want as u32).min(250),
+                wait_ms: 0,
+            })
+            .unwrap()
+        {
             Response::ClaimBatch(mut v) => out.append(&mut v),
             r => panic!("{r:?}"),
         }
@@ -121,7 +141,14 @@ fn c2_t0_wal_cost_per_command() {
     let b = wal_bytes(&root);
     let mut claimed = Vec::new();
     for _ in 0..N {
-        match c.call(&Request::ClaimNextJob { channel_id: 1, lease_ms: 60_000, wait_ms: 0 }).unwrap() {
+        match c
+            .call(&Request::ClaimNextJob {
+                channel_id: 1,
+                lease_ms: 60_000,
+                wait_ms: 0,
+            })
+            .unwrap()
+        {
             Response::Claim(Some(j)) => claimed.push(j),
             x => panic!("{x:?}"),
         }
@@ -131,7 +158,11 @@ fn c2_t0_wal_cost_per_command() {
     // extend
     let b = wal_bytes(&root);
     for j in &claimed {
-        c.call(&Request::ExtendLease { reservation: rsv(j), lease_ms: 60_000 }).unwrap();
+        c.call(&Request::ExtendLease {
+            reservation: rsv(j),
+            lease_ms: 60_000,
+        })
+        .unwrap();
     }
     r.row(&root, "extend", N, b);
 
@@ -163,13 +194,21 @@ fn c2_t0_wal_cost_per_command() {
     let cl = claim_n(&mut c, N, 60_000);
     let b = wal_bytes(&root);
     for j in &cl {
-        c.call(&Request::NackJob { reservation: rsv(j), kind: NackKind::Retry { delay_ms: Some(0) } }).unwrap();
+        c.call(&Request::NackJob {
+            reservation: rsv(j),
+            kind: NackKind::Retry { delay_ms: Some(0) },
+        })
+        .unwrap();
     }
     r.row(&root, "nack_retry", N, b);
     let cl = claim_n(&mut c, N, 60_000);
     let b = wal_bytes(&root);
     for j in &cl {
-        c.call(&Request::NackJob { reservation: rsv(j), kind: NackKind::Fail }).unwrap();
+        c.call(&Request::NackJob {
+            reservation: rsv(j),
+            kind: NackKind::Fail,
+        })
+        .unwrap();
     }
     r.row(&root, "nack_fail(dead)", N, b);
 
@@ -192,11 +231,24 @@ fn c2_t0_wal_cost_per_command() {
     r.row(&root, "expiration_lease(N jobs, lease 2 s)", N, b);
     // Does a later claim (60 B per job) force further expirations (52 B)?
     let b = wal_bytes(&root);
-    let n_claimed = match c.call(&Request::ClaimBatch { channel_id: 1, lease_ms: 60_000, max: 250, wait_ms: 0 }).unwrap() {
+    let n_claimed = match c
+        .call(&Request::ClaimBatch {
+            channel_id: 1,
+            lease_ms: 60_000,
+            max: 250,
+            wait_ms: 0,
+        })
+        .unwrap()
+    {
         Response::ClaimBatch(v) => v.len() as u128,
         x => panic!("{x:?}"),
     };
-    r.row(&root, "claim_apres_expiration(250 max)", n_claimed.max(1), b);
+    r.row(
+        &root,
+        "claim_apres_expiration(250 max)",
+        n_claimed.max(1),
+        b,
+    );
     eprintln!("C2T0 claimés après expiration = {n_claimed}");
 
     // reads and refusals
@@ -207,17 +259,32 @@ fn c2_t0_wal_cost_per_command() {
     r.row(&root, "get_job", N, b);
     let b = wal_bytes(&root);
     for _ in 0..N {
-        let _ = c.call(&Request::GetQueueStats { channel_id: Some(1) }).unwrap();
+        let _ = c
+            .call(&Request::GetQueueStats {
+                channel_id: Some(1),
+            })
+            .unwrap();
     }
     r.row(&root, "get_queue_stats", N, b);
     let b = wal_bytes(&root);
     for _ in 0..N {
-        let _ = c.call(&Request::WaitForJob { channel_id: 1, timeout_ms: 0 }).unwrap();
+        let _ = c
+            .call(&Request::WaitForJob {
+                channel_id: 1,
+                timeout_ms: 0,
+            })
+            .unwrap();
     }
     r.row(&root, "wait_for_job", N, b);
     let b = wal_bytes(&root);
     for _ in 0..N {
-        let _ = c.call(&Request::ClaimNextJob { channel_id: 2, lease_ms: 1000, wait_ms: 0 }).unwrap();
+        let _ = c
+            .call(&Request::ClaimNextJob {
+                channel_id: 2,
+                lease_ms: 1000,
+                wait_ms: 0,
+            })
+            .unwrap();
     }
     r.row(&root, "claim_file_vide", N, b);
     let b = wal_bytes(&root);
@@ -227,7 +294,11 @@ fn c2_t0_wal_cost_per_command() {
     r.row(&root, "push_duplique(refuse/idempotent)", N, b);
     let b = wal_bytes(&root);
     for i in 1..=N {
-        let _ = c.call(&Request::CancelJob { job_id: 1_000_000 + i }).unwrap();
+        let _ = c
+            .call(&Request::CancelJob {
+                job_id: 1_000_000 + i,
+            })
+            .unwrap();
     }
     r.row(&root, "cancel_inconnu(refuse)", N, b);
 

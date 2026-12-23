@@ -13,19 +13,28 @@ use std::sync::atomic::Ordering::SeqCst;
 use std::time::Duration;
 
 fn dir(tag: &str) -> PathBuf {
-    let d = std::env::temp_dir().join(format!("solid-levelc-{tag}-{}-{}", std::process::id(), now_ms()));
+    let d = std::env::temp_dir().join(format!(
+        "solid-levelc-{tag}-{}-{}",
+        std::process::id(),
+        now_ms()
+    ));
     let _ = std::fs::remove_dir_all(&d);
     d
 }
 
-fn start(mode: Durability, d: &std::path::Path) -> std::result::Result<(Server, TcpStream), String> {
+fn start(
+    mode: Durability,
+    d: &std::path::Path,
+) -> std::result::Result<(Server, TcpStream), String> {
     let mut cfg = Config::default();
     cfg.engine.shards = 1;
     cfg.server.tcp_addr = Some("127.0.0.1:0".into());
     cfg.storage.durability = mode;
     cfg.storage.sync_interval_ms = 5;
     cfg.storage.data_dir = Some(d.to_string_lossy().into());
-    let server = std::panic::catch_unwind(|| Server::start(cfg)).map_err(|_| "panic".to_string())?.map_err(|e| e.to_string())?;
+    let server = std::panic::catch_unwind(|| Server::start(cfg))
+        .map_err(|_| "panic".to_string())?
+        .map_err(|e| e.to_string())?;
     let s = TcpStream::connect(server.tcp_addr().unwrap()).unwrap();
     Ok((server, s))
 }
@@ -87,7 +96,10 @@ fn s1_strict_crc_flip_in_last_record_is_silently_truncated() {
         Ok((server, mut s)) => {
             let mut found = 0;
             for i in 1..=n {
-                if matches!(rt(&mut s, 100 + i as u64, &Request::GetJob { job_id: i }), Response::Job(_)) {
+                if matches!(
+                    rt(&mut s, 100 + i as u64, &Request::GetJob { job_id: i }),
+                    Response::Job(_)
+                ) {
                     found += 1;
                 }
             }
@@ -108,15 +120,23 @@ fn s2_balanced_claim_is_not_confirmed_while_fsync_is_held() {
     assert!(matches!(rt(&mut s, 1, &push(1)), Response::Push(_)));
     std::thread::sleep(Duration::from_millis(100));
     HOLD_SYNC.store(1, SeqCst);
-    let claim = Request::ClaimNextJob { channel_id: 1, lease_ms: 60_000, wait_ms: 0 };
+    let claim = Request::ClaimNextJob {
+        channel_id: 1,
+        lease_ms: 60_000,
+        wait_ms: 0,
+    };
     write_frame(&mut s, &claim.to_frame(2)).unwrap();
-    s.set_read_timeout(Some(Duration::from_millis(1500))).unwrap();
+    s.set_read_timeout(Some(Duration::from_millis(1500)))
+        .unwrap();
     let early = read_frame(&mut s, 1 << 20).is_ok();
     let blocked = SYNC_BLOCKED.load(SeqCst) & 1 != 0;
     HOLD_SYNC.store(0, SeqCst);
     s.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
     let f = read_frame(&mut s, 1 << 20).unwrap();
-    let got = matches!(Response::decode(f.msg_type, &f.body).unwrap(), Response::Claim(Some(_)));
+    let got = matches!(
+        Response::decode(f.msg_type, &f.body).unwrap(),
+        Response::Claim(Some(_))
+    );
     println!("S2 RESULT reponse_avant_liberation={early} sync_bloque={blocked} claim_recu_apres_liberation={got}");
     assert!(!early && blocked && got);
     server.shutdown();

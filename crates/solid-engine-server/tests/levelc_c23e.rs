@@ -6,8 +6,8 @@
 use solid_engine_core::config::{Config, Durability};
 use solid_engine_core::*;
 use solid_engine_server::engine::{
-    fault, CALLBACK_FROM_DROP, CALLBACK_WHILE_PANICKING, ORPHANS_LOST, REPLY_DROPPED_UNOWNED, REPLY_RECOVERED, REPLY_TRANSFERRED,
-    REPLY_TRANSFER_FAILED,
+    fault, CALLBACK_FROM_DROP, CALLBACK_WHILE_PANICKING, ORPHANS_LOST, REPLY_DROPPED_UNOWNED,
+    REPLY_RECOVERED, REPLY_TRANSFERRED, REPLY_TRANSFER_FAILED,
 };
 use solid_engine_server::Engine;
 use std::path::PathBuf;
@@ -20,7 +20,15 @@ type Log = Arc<Mutex<Vec<(u128, std::result::Result<(), String>)>>>;
 static SERIAL: Mutex<()> = Mutex::new(());
 
 fn req(id: u128) -> PushRequest {
-    PushRequest { job_id: id, channel_id: 1, priority: 0, max_attempts: 0, delay_ms: 0, partition_key: vec![], payload: vec![1; 32] }
+    PushRequest {
+        job_id: id,
+        channel_id: 1,
+        priority: 0,
+        max_attempts: 0,
+        delay_ms: 0,
+        partition_key: vec![],
+        payload: vec![1; 32],
+    }
 }
 
 fn start(tag: &str, shards: usize) -> (Arc<Engine>, PathBuf) {
@@ -39,21 +47,36 @@ fn start_cap(tag: &str, shards: usize, mailbox: Option<usize>) -> (Arc<Engine>, 
     cfg.storage.sync_interval_ms = 5;
     cfg.storage.data_dir = Some(root.to_string_lossy().into());
     cfg.jobs.retry.jitter = 0.0;
-    (Engine::start_with_capacity(cfg, Some(1 << 30)).unwrap(), root)
+    (
+        Engine::start_with_capacity(cfg, Some(1 << 30)).unwrap(),
+        root,
+    )
 }
 
 fn ids_for(shard: usize, n_shards: usize, count: usize, from: u128) -> Vec<u128> {
-    (from..).filter(|id| shard_for(1, &id.to_le_bytes(), n_shards) == shard).take(count).collect()
+    (from..)
+        .filter(|id| shard_for(1, &id.to_le_bytes(), n_shards) == shard)
+        .take(count)
+        .collect()
 }
 
 fn submit(e: &Engine, log: &Log, id: u128) -> bool {
     let l = log.clone();
-    e.push_async(req(id), move |r| l.lock().unwrap().push((id, r.map(|_| ()).map_err(|e| e.message))));
+    e.push_async(req(id), move |r| {
+        l.lock()
+            .unwrap()
+            .push((id, r.map(|_| ()).map_err(|e| e.message)))
+    });
     !log.lock().unwrap().iter().any(|(j, _)| *j == id)
 }
 
 fn responses(log: &Log, id: u128) -> Vec<std::result::Result<(), String>> {
-    log.lock().unwrap().iter().filter(|(j, _)| *j == id).map(|(_, r)| r.clone()).collect()
+    log.lock()
+        .unwrap()
+        .iter()
+        .filter(|(j, _)| *j == id)
+        .map(|(_, r)| r.clone())
+        .collect()
 }
 
 fn settle(ms: u64) {
@@ -62,7 +85,9 @@ fn settle(ms: u64) {
 
 fn wait_for(log: &Log, ids: &[u128]) {
     let t = Instant::now();
-    while t.elapsed() < Duration::from_secs(10) && !ids.iter().all(|i| !responses(log, *i).is_empty()) {
+    while t.elapsed() < Duration::from_secs(10)
+        && !ids.iter().all(|i| !responses(log, *i).is_empty())
+    {
         settle(2);
     }
 }
@@ -137,7 +162,10 @@ struct Window {
 fn panic_window(tag: &str, n: usize, sync_callers: bool) -> Window {
     let (e, root) = start(tag, 2);
     let log: Log = Default::default();
-    let warm: Vec<u128> = ids_for(0, 2, 4, 1).into_iter().chain(ids_for(1, 2, 4, 1)).collect();
+    let warm: Vec<u128> = ids_for(0, 2, 4, 1)
+        .into_iter()
+        .chain(ids_for(1, 2, 4, 1))
+        .collect();
     for i in &warm {
         submit(&e, &log, *i);
     }
@@ -175,20 +203,37 @@ fn panic_window(tag: &str, n: usize, sync_callers: bool) -> Window {
             })
             .collect();
         for h in handles {
-            assert!(h.join().unwrap(), "émetteur refusé de façon synchrone : fenêtre non exercée");
+            assert!(
+                h.join().unwrap(),
+                "émetteur refusé de façon synchrone : fenêtre non exercée"
+            );
         }
         go.wait();
     }
     settle(1500);
     let got: Vec<Vec<std::result::Result<(), String>>> = if sync_callers {
-        ids.iter().map(|i| sync_results.iter().filter(|(j, _)| j == i).map(|(_, r)| r.clone()).collect()).collect()
+        ids.iter()
+            .map(|i| {
+                sync_results
+                    .iter()
+                    .filter(|(j, _)| j == i)
+                    .map(|(_, r)| r.clone())
+                    .collect()
+            })
+            .collect()
     } else {
         ids.iter().map(|i| responses(&log, *i)).collect()
     };
     let per_id: Vec<usize> = got.iter().map(Vec::len).collect();
     let flat: Vec<&std::result::Result<(), String>> = got.iter().flatten().collect();
-    let all_unknown = flat.iter().all(|r| r.as_ref().err().is_some_and(|m| is_unknown(m)));
-    let any_not_executed = flat.iter().any(|r| r.as_ref().err().is_some_and(|m| m.contains("command not executed")));
+    let all_unknown = flat
+        .iter()
+        .all(|r| r.as_ref().err().is_some_and(|m| is_unknown(m)));
+    let any_not_executed = flat.iter().any(|r| {
+        r.as_ref()
+            .err()
+            .is_some_and(|m| m.contains("command not executed"))
+    });
     let warm_known_once = warm.iter().all(|i| responses(&log, *i) == vec![Ok(())]);
     let control = ids_for(0, 2, 1, 5000)[0];
     submit(&e, &log, control);
@@ -208,51 +253,99 @@ fn panic_window(tag: &str, n: usize, sync_callers: bool) -> Window {
          oracles_avant={before:?} oracles_apres={after:?}"
     );
     let _ = std::fs::remove_dir_all(&root);
-    Window { ids, per_id, all_unknown, any_not_executed, warm_known_once, control_ok_once, healthy_ok, clean, before, after }
+    Window {
+        ids,
+        per_id,
+        all_unknown,
+        any_not_executed,
+        warm_known_once,
+        control_ok_once,
+        healthy_ok,
+        clean,
+        before,
+        after,
+    }
 }
 
 fn assert_window(w: &Window, n: usize) {
     assert_eq!(w.ids.len(), n);
-    assert!(w.per_id.iter().all(|c| *c == 1), "chaque identité exactement une réponse : {:?}", w.per_id);
-    assert!(w.all_unknown, "résultat Unknown attendu pour une commande admise détruite");
-    assert!(!w.any_not_executed, "jamais NotExecuted sur la seule base d'une destruction");
-    assert!(w.warm_known_once, "Known déjà publié préservé, une seule fois");
+    assert!(
+        w.per_id.iter().all(|c| *c == 1),
+        "chaque identité exactement une réponse : {:?}",
+        w.per_id
+    );
+    assert!(
+        w.all_unknown,
+        "résultat Unknown attendu pour une commande admise détruite"
+    );
+    assert!(
+        !w.any_not_executed,
+        "jamais NotExecuted sur la seule base d'une destruction"
+    );
+    assert!(
+        w.warm_known_once,
+        "Known déjà publié préservé, une seule fois"
+    );
     assert!(w.control_ok_once && w.healthy_ok && w.clean);
-    assert_eq!((w.after.from_drop, w.after.while_panicking, w.after.orphans_lost), (w.before.from_drop, w.before.while_panicking, w.before.orphans_lost));
-    assert_eq!((w.after.unowned, w.after.transfer_failed), (w.before.unowned, w.before.transfer_failed));
+    assert_eq!(
+        (
+            w.after.from_drop,
+            w.after.while_panicking,
+            w.after.orphans_lost
+        ),
+        (
+            w.before.from_drop,
+            w.before.while_panicking,
+            w.before.orphans_lost
+        )
+    );
+    assert_eq!(
+        (w.after.unowned, w.after.transfer_failed),
+        (w.before.unowned, w.before.transfer_failed)
+    );
     assert!(w.after.recovered - w.before.recovered >= n as u64);
 }
 
 #[test]
 fn wdb_panic_window_async_single() {
-    let _g = SERIAL.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+    let _g = SERIAL
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
     assert_window(&panic_window("a1", 1, false), 1);
 }
 
 #[test]
 fn wdb_panic_window_async_multi8() {
-    let _g = SERIAL.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+    let _g = SERIAL
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
     assert_window(&panic_window("a8", 8, false), 8);
 }
 
 /// Several late transfers (32 senders): all recovered exactly once.
 #[test]
 fn wdb_panic_window_late_transfers_32() {
-    let _g = SERIAL.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+    let _g = SERIAL
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
     assert_window(&panic_window("a32", 32, false), 32);
 }
 
 /// Synchronous calls: the caller receives the Unknown finalization from the owner (no longer a mere channel disconnection).
 #[test]
 fn wdb_panic_window_sync_callers_get_finalization() {
-    let _g = SERIAL.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+    let _g = SERIAL
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
     assert_window(&panic_window("s4", 4, true), 4);
 }
 
 /// Normal shutdown: a command admitted during shutdown (after the last drain, before `drop(rx)`) is finalized Unknown.
 #[test]
 fn wdb_normal_shutdown_window() {
-    let _g = SERIAL.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+    let _g = SERIAL
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
     let (e, root) = start("norm", 2);
     let log: Log = Default::default();
     let warm = ids_for(0, 2, 4, 1);
@@ -272,19 +365,40 @@ fn wdb_normal_shutdown_window() {
     settle(300);
     let after = oracles();
     let per_id: Vec<usize> = ids.iter().map(|i| responses(&log, *i).len()).collect();
-    let unknown = ids.iter().all(|i| responses(&log, *i).iter().all(|r| r.as_ref().err().is_some_and(|m| is_unknown(m))));
+    let unknown = ids.iter().all(|i| {
+        responses(&log, *i)
+            .iter()
+            .all(|r| r.as_ref().err().is_some_and(|m| is_unknown(m)))
+    });
     clear_hook();
     println!("RESULT wdB normal_shutdown admis={admitted} reponses_par_id={per_id:?} tous_unknown={unknown} oracles_avant={before:?} oracles_apres={after:?}");
     drop(e);
     let _ = std::fs::remove_dir_all(&root);
     assert!(admitted == 3 && per_id.iter().all(|c| *c == 1) && unknown);
-    assert_eq!((after.from_drop, after.while_panicking, after.orphans_lost, after.unowned, after.transfer_failed), (before.from_drop, before.while_panicking, before.orphans_lost, before.unowned, before.transfer_failed));
+    assert_eq!(
+        (
+            after.from_drop,
+            after.while_panicking,
+            after.orphans_lost,
+            after.unowned,
+            after.transfer_failed
+        ),
+        (
+            before.from_drop,
+            before.while_panicking,
+            before.orphans_lost,
+            before.unowned,
+            before.transfer_failed
+        )
+    );
 }
 
 /// Refusal after close and command without admission: synchronous refusal exactly once, no spurious Unknown response.
 #[test]
 fn wdb_refusal_after_close_is_exactly_once() {
-    let _g = SERIAL.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+    let _g = SERIAL
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
     let w = panic_window("ctl", 1, false);
     assert!(w.control_ok_once);
 }
@@ -294,7 +408,9 @@ fn wdb_refusal_after_close_is_exactly_once() {
 /// (Unknown). This does NOT qualify the real capacity (4,096).
 #[test]
 fn wdb_reduced_capacity_saturation() {
-    let _g = SERIAL.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+    let _g = SERIAL
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
     let (e, root) = start_cap("sat", 1, Some(64));
     let log: Log = Default::default();
     let warm = ids_for(0, 1, 2, 1);
@@ -308,8 +424,16 @@ fn wdb_reduced_capacity_saturation() {
     submit(&e, &log, ids_for(0, 1, 1, 1000)[0]);
     reach.wait();
     let ids = ids_for(0, 1, 70, 2000);
-    let admitted: Vec<u128> = ids.iter().copied().filter(|i| submit(&e, &log, *i)).collect();
-    let refused: Vec<u128> = ids.iter().copied().filter(|i| !admitted.contains(i)).collect();
+    let admitted: Vec<u128> = ids
+        .iter()
+        .copied()
+        .filter(|i| submit(&e, &log, *i))
+        .collect();
+    let refused: Vec<u128> = ids
+        .iter()
+        .copied()
+        .filter(|i| !admitted.contains(i))
+        .collect();
     go.wait();
     settle(1500);
     let adm_once = admitted.iter().all(|i| {
@@ -318,7 +442,11 @@ fn wdb_reduced_capacity_saturation() {
     });
     let ref_once = refused.iter().all(|i| {
         let r = responses(&log, *i);
-        r.len() == 1 && r[0].as_ref().err().is_some_and(|m| m.contains("full") && !is_unknown(m))
+        r.len() == 1
+            && r[0]
+                .as_ref()
+                .err()
+                .is_some_and(|m| m.contains("full") && !is_unknown(m))
     });
     let known = warm.iter().all(|i| responses(&log, *i) == vec![Ok(())]);
     clear_hook();
@@ -335,6 +463,23 @@ fn wdb_reduced_capacity_saturation() {
     let _ = std::fs::remove_dir_all(&root);
     assert_eq!(admitted.len(), 64);
     assert!(adm_once && ref_once && known && clean);
-    assert_eq!(after.recovered - before.recovered, 64, "les 64 admises (le déclencheur est finalisé par `pending`/writer, pas par la garde)");
-    assert_eq!((after.unowned, after.transfer_failed, after.from_drop, after.while_panicking), (before.unowned, before.transfer_failed, before.from_drop, before.while_panicking));
+    assert_eq!(
+        after.recovered - before.recovered,
+        64,
+        "les 64 admises (le déclencheur est finalisé par `pending`/writer, pas par la garde)"
+    );
+    assert_eq!(
+        (
+            after.unowned,
+            after.transfer_failed,
+            after.from_drop,
+            after.while_panicking
+        ),
+        (
+            before.unowned,
+            before.transfer_failed,
+            before.from_drop,
+            before.while_panicking
+        )
+    );
 }

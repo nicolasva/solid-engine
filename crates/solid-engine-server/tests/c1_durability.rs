@@ -22,7 +22,10 @@ fn strict() -> bool {
 }
 
 fn gens() -> usize {
-    std::env::var("SOLID_ENGINE_SNAPSHOT_RETAIN_GENERATIONS").ok().and_then(|v| v.parse().ok()).unwrap_or(1)
+    std::env::var("SOLID_ENGINE_SNAPSHOT_RETAIN_GENERATIONS")
+        .ok()
+        .and_then(|v| v.parse().ok())
+        .unwrap_or(1)
 }
 
 fn fresh_dir(tag: &str) -> PathBuf {
@@ -36,14 +39,26 @@ fn config(dir: &Path) -> Config {
     let mut cfg = Config::default();
     cfg.server.tcp_addr = Some("127.0.0.1:0".into());
     cfg.engine.shards = 1;
-    cfg.storage.durability = if strict() { Durability::Strict } else { Durability::Balanced };
+    cfg.storage.durability = if strict() {
+        Durability::Strict
+    } else {
+        Durability::Balanced
+    };
     cfg.storage.data_dir = Some(dir.join("data").to_string_lossy().into());
     cfg.storage.snapshot_every_records = 20;
     cfg
 }
 
 fn push_req(id: u128) -> Request {
-    Request::PushJob(PushRequest { job_id: id, channel_id: 1, priority: 0, max_attempts: 0, delay_ms: 0, partition_key: vec![], payload: vec![9; 32] })
+    Request::PushJob(PushRequest {
+        job_id: id,
+        channel_id: 1,
+        priority: 0,
+        max_attempts: 0,
+        delay_ms: 0,
+        partition_key: vec![],
+        payload: vec![9; 32],
+    })
 }
 
 type State = BTreeMap<u128, String>;
@@ -52,7 +67,13 @@ fn views(c: &mut Client<std::net::TcpStream>, max: u128) -> State {
     let mut out = State::new();
     for id in 1..=max {
         if let Response::Job(v) = c.call(&Request::GetJob { job_id: id }).unwrap() {
-            out.insert(id, format!("{:?}/{}/{}/{}/{}", v.state, v.attempts, v.channel_id, v.priority, v.payload_length));
+            out.insert(
+                id,
+                format!(
+                    "{:?}/{}/{}/{}/{}",
+                    v.state, v.attempts, v.channel_id, v.priority, v.payload_length
+                ),
+            );
         }
     }
     out
@@ -63,10 +84,28 @@ fn workload(c: &mut Client<std::net::TcpStream>, from: u128, to: u128) {
     for id in from..=to {
         assert!(matches!(c.call(&push_req(id)).unwrap(), Response::Push(_)));
         if id % 7 == 0 {
-            if let Response::ClaimBatch(jobs) = c.call(&Request::ClaimBatch { channel_id: 1, lease_ms: 60_000, max: 3, wait_ms: 0 }).unwrap() {
-                let rs: Vec<Reservation> = jobs.iter().map(|j| Reservation { job_id: j.job_id, reservation_id: j.reservation_id, fencing_token: j.fencing_token }).collect();
+            if let Response::ClaimBatch(jobs) = c
+                .call(&Request::ClaimBatch {
+                    channel_id: 1,
+                    lease_ms: 60_000,
+                    max: 3,
+                    wait_ms: 0,
+                })
+                .unwrap()
+            {
+                let rs: Vec<Reservation> = jobs
+                    .iter()
+                    .map(|j| Reservation {
+                        job_id: j.job_id,
+                        reservation_id: j.reservation_id,
+                        fencing_token: j.fencing_token,
+                    })
+                    .collect();
                 if !rs.is_empty() {
-                    assert!(matches!(c.call(&Request::AckBatch(rs)).unwrap(), Response::AckBatch(_)));
+                    assert!(matches!(
+                        c.call(&Request::AckBatch(rs)).unwrap(),
+                        Response::AckBatch(_)
+                    ));
                 }
             }
         }
@@ -95,9 +134,16 @@ fn snaps(dir: &Path) -> Vec<u64> {
 
 fn assert_chain(dir: &Path, tag: &str) {
     let (s, w) = (snaps(dir), seqs(&shard_dir(dir), "wal-", ".log"));
-    assert!(!s.is_empty() && !w.is_empty(), "{tag}: snapshots={s:?} segments={w:?}");
+    assert!(
+        !s.is_empty() && !w.is_empty(),
+        "{tag}: snapshots={s:?} segments={w:?}"
+    );
     // 2 generations: the WAL covers the oldest; historical policy: only the most recent.
-    let reference = if gens() >= 2 { s[0] } else { *s.last().unwrap() };
+    let reference = if gens() >= 2 {
+        s[0]
+    } else {
+        *s.last().unwrap()
+    };
     assert!(w[0] <= reference + 1, "{tag}: le WAL ne couvre pas la génération de référence {reference} (S={s:?}, segments={w:?})");
 }
 
@@ -121,7 +167,13 @@ fn restart_views(dir: &Path, max: u128) -> std::result::Result<State, String> {
     let server = Server::start(config(dir)).map_err(|e| format!("{e:?}"))?;
     let mut c = Client::connect_tcp(server.tcp_addr().unwrap()).unwrap();
     let v = views(&mut c, max);
-    assert!(matches!(c.call(&push_req(max + 1_000_000)).unwrap(), Response::Push(_)), "push après récupération");
+    assert!(
+        matches!(
+            c.call(&push_req(max + 1_000_000)).unwrap(),
+            Response::Push(_)
+        ),
+        "push après récupération"
+    );
     server.shutdown();
     Ok(v)
 }
@@ -143,7 +195,11 @@ fn s1_clean_run_keeps_expected_generations_and_recovers_exactly() {
     let dir = fresh_dir("s1");
     let before = first_run(&dir, 400);
     let s = snaps(&dir);
-    assert!(s.len() >= gens().min(2) && s.len() <= gens() + 1, "générations présentes : {s:?} (option={})", gens());
+    assert!(
+        s.len() >= gens().min(2) && s.len() <= gens() + 1,
+        "générations présentes : {s:?} (option={})",
+        gens()
+    );
     assert_chain(&dir, "s1");
     assert_eq!(restart_views(&dir, 400).unwrap(), before);
     let _ = std::fs::remove_dir_all(&dir);
@@ -164,7 +220,10 @@ fn s2_sync_dir_failure_then_next_publication() {
         std::thread::sleep(Duration::from_millis(300));
         snaps_before = snaps(&dir);
         files_before = seqs(&shard_dir(&dir), "wal-", ".log");
-        assert!(snaps_before.len() >= gens(), "au moins deux générations avant l'injection : {snaps_before:?}");
+        assert!(
+            snaps_before.len() >= gens(),
+            "au moins deux générations avant l'injection : {snaps_before:?}"
+        );
         SNAPSHOT_FAIL_AT.store(9, Ordering::SeqCst);
         for id in 71..=400u128 {
             match c.call(&push_req(id)) {
@@ -178,10 +237,19 @@ fn s2_sync_dir_failure_then_next_publication() {
     }
     // No deletion based on S3: the old snapshots and the pre-injection segments remain.
     let after = snaps(&dir);
-    assert!(snaps_before.iter().all(|s| after.contains(s)), "snapshots avant {snaps_before:?} après {after:?}");
+    assert!(
+        snaps_before.iter().all(|s| after.contains(s)),
+        "snapshots avant {snaps_before:?} après {after:?}"
+    );
     let wal_after = seqs(&shard_dir(&dir), "wal-", ".log");
-    assert!(files_before.iter().all(|s| wal_after.contains(s)), "segments supprimés : {files_before:?} -> {wal_after:?}");
-    assert!(after.len() > snaps_before.len(), "S3 visible mais non confirmé");
+    assert!(
+        files_before.iter().all(|s| wal_after.contains(s)),
+        "segments supprimés : {files_before:?} -> {wal_after:?}"
+    );
+    assert!(
+        after.len() > snaps_before.len(),
+        "S3 visible mais non confirmé"
+    );
     let backup = fresh_dir("s2-b");
     copy_dir(&dir, &backup);
     // Resume: all ACKs present; in strict, no ACK lost.
@@ -211,7 +279,11 @@ fn s2_sync_dir_failure_then_next_publication() {
     std::fs::remove_file(snap_path(&backup, s3)).unwrap();
     let st = restart_views(&backup, acked + 20).unwrap();
     if strict() {
-        assert_eq!((1..=acked).filter(|i| st.contains_key(i)).count() as u128, acked, "sans S3 : ACK strict perdu");
+        assert_eq!(
+            (1..=acked).filter(|i| st.contains_key(i)).count() as u128,
+            acked,
+            "sans S3 : ACK strict perdu"
+        );
     }
     let _ = std::fs::remove_dir_all(&dir);
     let _ = std::fs::remove_dir_all(&backup);
@@ -253,7 +325,10 @@ fn s3_corrupt_newest_snapshot_falls_back_exactly() {
         if gens() >= 2 && s.len() >= 2 {
             assert_eq!(res.unwrap(), before, "{tag} : repli exact attendu");
         } else {
-            assert!(res.is_err(), "{tag} : une seule génération, pas de repli attendu");
+            assert!(
+                res.is_err(),
+                "{tag} : une seule génération, pas de repli attendu"
+            );
         }
         let _ = std::fs::remove_dir_all(&d);
     }
@@ -316,7 +391,8 @@ fn s4_sigkill_after_each_deletion_keeps_a_complete_chain() {
         let s = snaps(&dir);
         let backup = fresh_dir(&format!("s4b-{nth}"));
         copy_dir(&dir, &backup);
-        let st = restart_views(&dir, acked + 20).unwrap_or_else(|e| panic!("nth={nth} : récupération impossible : {e}"));
+        let st = restart_views(&dir, acked + 20)
+            .unwrap_or_else(|e| panic!("nth={nth} : récupération impossible : {e}"));
         let present = (1..=acked).filter(|i| st.contains_key(i)).count() as u128;
         if strict() {
             assert_eq!(present, acked, "nth={nth} : ACK strict perdu");
@@ -331,9 +407,14 @@ fn s4_sigkill_after_each_deletion_keeps_a_complete_chain() {
             let mid = data.len() / 2;
             data[mid] ^= 0xFF;
             std::fs::write(&p, data).unwrap();
-            let st2 = restart_views(&backup, acked + 20).unwrap_or_else(|e| panic!("nth={nth} : repli impossible : {e}"));
+            let st2 = restart_views(&backup, acked + 20)
+                .unwrap_or_else(|e| panic!("nth={nth} : repli impossible : {e}"));
             if strict() {
-                assert_eq!((1..=acked).filter(|i| st2.contains_key(i)).count() as u128, acked, "nth={nth} : repli, ACK strict perdu");
+                assert_eq!(
+                    (1..=acked).filter(|i| st2.contains_key(i)).count() as u128,
+                    acked,
+                    "nth={nth} : repli, ACK strict perdu"
+                );
             }
         }
         println!("nth={nth}: acked={acked} présents={present} snapshots={s:?}");
@@ -341,5 +422,8 @@ fn s4_sigkill_after_each_deletion_keeps_a_complete_chain() {
         let _ = std::fs::remove_dir_all(&backup);
     }
     println!("rangs non atteints : {skipped:?}");
-    assert!(skipped.iter().all(|n| *n > 10), "rangs 1 à 10 tous requis : non atteints {skipped:?}");
+    assert!(
+        skipped.iter().all(|n| *n > 10),
+        "rangs 1 à 10 tous requis : non atteints {skipped:?}"
+    );
 }

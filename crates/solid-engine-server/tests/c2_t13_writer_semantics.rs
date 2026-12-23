@@ -31,7 +31,15 @@ fn start(mode: Durability, tag: &str) -> (Server, TcpStream, PathBuf) {
 }
 
 fn push(id: u128) -> Request {
-    Request::PushJob(PushRequest { job_id: id, channel_id: 1, priority: 0, max_attempts: 0, delay_ms: 0, partition_key: vec![], payload: vec![1] })
+    Request::PushJob(PushRequest {
+        job_id: id,
+        channel_id: 1,
+        priority: 0,
+        max_attempts: 0,
+        delay_ms: 0,
+        partition_key: vec![],
+        payload: vec![1],
+    })
 }
 
 fn send(s: &mut TcpStream, rid: u64, req: &Request) {
@@ -47,7 +55,10 @@ fn recv(s: &mut TcpStream, wait: Duration) -> Option<(u64, Response)> {
 fn wait_blocked() {
     let deadline = Instant::now() + Duration::from_secs(5);
     while SYNC_BLOCKED.load(SeqCst) & 1 == 0 {
-        assert!(Instant::now() < deadline, "le writer n'a pas atteint le fsync");
+        assert!(
+            Instant::now() < deadline,
+            "le writer n'a pas atteint le fsync"
+        );
         std::thread::sleep(Duration::from_millis(1));
     }
 }
@@ -87,7 +98,10 @@ fn c2_t13_writer_semantics() {
         );
         assert!(ack_held, "ACK strict envoyé avant fsync");
         HOLD_SYNC.store(0, SeqCst);
-        assert!(matches!(recv(&mut w, PATIENCE), Some((_, Response::Push(_)))));
+        assert!(matches!(
+            recv(&mut w, PATIENCE),
+            Some((_, Response::Push(_)))
+        ));
         server.shutdown();
         let _ = std::fs::remove_dir_all(&dir);
     }
@@ -124,7 +138,10 @@ fn c2_t13_writer_semantics() {
         let mut errors = 0;
         for _ in 0..20 {
             let (_, r) = recv(&mut s, PATIENCE).expect("réponse après échec");
-            assert!(matches!(&r, Response::Error(e) if e.code == ErrorCode::Internal), "faux succès : {r:?}");
+            assert!(
+                matches!(&r, Response::Error(e) if e.code == ErrorCode::Internal),
+                "faux succès : {r:?}"
+            );
             errors += 1;
         }
         INJECT_IO_ERROR.store(false, SeqCst);

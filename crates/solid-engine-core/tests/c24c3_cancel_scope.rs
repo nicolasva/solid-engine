@@ -15,7 +15,15 @@ fn forged_channel_with_the_right_birth_is_refused_without_mutation() {
     c.storage.durability = Durability::Memory;
     let mut shard = Shard::new(0, Arc::new(c));
     let (a, b) = (ChannelRef::exact(1).unwrap(), ChannelRef::exact(2).unwrap());
-    let req = PushRequest { job_id: 7, channel_id: 0, priority: 0, max_attempts: 2, delay_ms: 0, partition_key: vec![], payload: vec![] };
+    let req = PushRequest {
+        job_id: 7,
+        channel_id: 0,
+        priority: 0,
+        max_attempts: 2,
+        delay_ms: 0,
+        partition_key: vec![],
+        payload: vec![],
+    };
     shard.push_ref(a, req, 1_000).unwrap();
     let mut obs = shard.observe_ref(a, 7, 1_000).unwrap();
     assert_ne!(obs.birth, 0);

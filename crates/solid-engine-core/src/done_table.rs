@@ -14,10 +14,10 @@ pub struct TableStats {
     pub shrink_max_us: u64,
 }
 
-#[cfg(not(feature = "dense-done"))]
-pub(crate) use std_table::DoneTable;
 #[cfg(feature = "dense-done")]
 pub(crate) use dense::DoneTable;
+#[cfg(not(feature = "dense-done"))]
+pub(crate) use std_table::DoneTable;
 
 #[cfg(not(feature = "dense-done"))]
 mod std_table {
@@ -83,7 +83,10 @@ mod dense {
         val: Done,
     }
 
-    const EMPTY: Slot = Slot { key: Id([0, 0]), val: Done::EMPTY };
+    const EMPTY: Slot = Slot {
+        key: Id([0, 0]),
+        val: Done::EMPTY,
+    };
 
     #[derive(Default)]
     struct Part {
@@ -101,7 +104,11 @@ mod dense {
 
     impl Default for DoneTable {
         fn default() -> Self {
-            DoneTable { parts: (0..PARTS).map(|_| Part::default()).collect(), zero: None, stats: TableStats::default() }
+            DoneTable {
+                parts: (0..PARTS).map(|_| Part::default()).collect(),
+                zero: None,
+                stats: TableStats::default(),
+            }
         }
     }
 
@@ -179,10 +186,16 @@ mod dense {
             self.parts.iter().map(|p| p.len).sum::<usize>() + self.zero.is_some() as usize
         }
         pub fn capacity(&self) -> usize {
-            self.parts.iter().map(|p| p.slots.len() * MAX_LOAD_NUM / MAX_LOAD_DEN).sum()
+            self.parts
+                .iter()
+                .map(|p| p.slots.len() * MAX_LOAD_NUM / MAX_LOAD_DEN)
+                .sum()
         }
         pub fn table_bytes(&self) -> usize {
-            self.parts.iter().map(|p| p.slots.capacity() * std::mem::size_of::<Slot>()).sum()
+            self.parts
+                .iter()
+                .map(|p| p.slots.capacity() * std::mem::size_of::<Slot>())
+                .sum()
         }
         pub fn stats(&self) -> TableStats {
             self.stats
@@ -243,7 +256,11 @@ mod dense {
                 }
                 let k = home(hash(&p.slots[j].key), n);
                 // The entry at `j` can fill `i` if its original position `k` is not in ]i, j] (circular).
-                let movable = if i <= j { k <= i || k > j } else { k <= i && k > j };
+                let movable = if i <= j {
+                    k <= i || k > j
+                } else {
+                    k <= i && k > j
+                };
                 if movable {
                     p.slots[i] = p.slots[j];
                     i = j;
@@ -283,14 +300,16 @@ mod dense {
         }
     }
 
-
     #[cfg(test)]
     mod tests {
         use super::*;
         use std::collections::HashMap;
 
         fn d(n: u64) -> Done {
-            Done { fencing_token: n, ..Done::EMPTY }
+            Done {
+                fencing_token: n,
+                ..Done::EMPTY
+            }
         }
 
         /// Comparison with `HashMap` on a pseudo-random sequence of insertions and deletions,
@@ -301,7 +320,9 @@ mod dense {
             let mut m: HashMap<Id, u64> = HashMap::new();
             let mut x = 12345u64;
             for step in 0..200_000u64 {
-                x = x.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+                x = x
+                    .wrapping_mul(6364136223846793005)
+                    .wrapping_add(1442695040888963407);
                 let k = Id([(x >> 33) % 3000, 0]);
                 if (x >> 20) & 3 == 0 {
                     assert_eq!(t.remove(&k).map(|v| v.fencing_token), m.remove(&k));
@@ -326,7 +347,9 @@ mod dense {
             let mut t = DoneTable::default();
             let mut ids = Vec::new();
             let mut i = 1u64;
-            while t.parts[0].slots.len() < 4096 || t.parts[0].len < t.parts[0].slots.len() * 3 / 4 - 1 {
+            while t.parts[0].slots.len() < 4096
+                || t.parts[0].len < t.parts[0].slots.len() * 3 / 4 - 1
+            {
                 let k = Id([i.wrapping_mul(0x9E37_79B9_7F4A_7C15), 0]);
                 t.insert(k, d(i));
                 ids.push((k, i));
@@ -338,14 +361,22 @@ mod dense {
                 }
             }
             for (n, (k, v)) in ids.iter().enumerate() {
-                assert_eq!(t.get(k).map(|x| x.fencing_token), (n % 3 != 0).then_some(*v));
+                assert_eq!(
+                    t.get(k).map(|x| x.fencing_token),
+                    (n % 3 != 0).then_some(*v)
+                );
             }
         }
 
         /// Sub-tables stay balanced for sequential identifiers, with constant high bits or constant low bits.
         #[test]
         fn parts_are_balanced_for_structured_ids() {
-            let gens: [fn(u64) -> Id; 4] = [|i| Id([i, 0]), |i| Id([i, 1]), |i| Id([i << 20, 7]), |i| Id([1 << 40, i])];
+            let gens: [fn(u64) -> Id; 4] = [
+                |i| Id([i, 0]),
+                |i| Id([i, 1]),
+                |i| Id([i << 20, 7]),
+                |i| Id([1 << 40, i]),
+            ];
             for g in gens {
                 let mut t = DoneTable::default();
                 for i in 1..=200_000u64 {
@@ -385,7 +416,10 @@ mod latency {
     use std::time::Instant;
 
     fn d(n: u64) -> Done {
-        Done { fencing_token: n, ..Done::EMPTY }
+        Done {
+            fencing_token: n,
+            ..Done::EMPTY
+        }
     }
 
     /// Run by hand: `cargo test --release -p solid-engine-core latency -- --ignored --nocapture`
@@ -415,8 +449,21 @@ mod latency {
             v[((v.len() as f64 * p) as usize).min(v.len() - 1)]
         };
         for (name, v) in [("insert", &mut ins), ("remove", &mut rem)] {
-            println!("{name} ns: p50={} p99={} p99.9={} p99.99={} max={}", q(v, 0.5), q(v, 0.99), q(v, 0.999), q(v, 0.9999), v.last().unwrap());
+            println!(
+                "{name} ns: p50={} p99={} p99.9={} p99.99={} max={}",
+                q(v, 0.5),
+                q(v, 0.99),
+                q(v, 0.999),
+                q(v, 0.9999),
+                v.last().unwrap()
+            );
         }
-        println!("table_bytes={} capacity={} len={} stats={:?}", t.table_bytes(), t.capacity(), t.len(), t.stats());
+        println!(
+            "table_bytes={} capacity={} len={} stats={:?}",
+            t.table_bytes(),
+            t.capacity(),
+            t.len(),
+            t.stats()
+        );
     }
 }

@@ -2,9 +2,9 @@
 //! command routing and event-driven wakeup of waiting workers.
 
 use crate::wal_observer;
-use solid_engine_core::config::{Config, Durability};
 use solid_engine_core::capacity::CapacityController;
 use solid_engine_core::channel_ref::ChannelRef;
+use solid_engine_core::config::{Config, Durability};
 use solid_engine_core::shard::{AutoPush, Shard, AUTO_ID_ATTEMPTS};
 use solid_engine_core::*;
 use solid_engine_storage::{lock_data_dir, DataDirLock, Wal};
@@ -89,16 +89,21 @@ pub static REPLY_TRANSFER_FAILED: AtomicU64 = AtomicU64::new(0);
 
 #[cfg(not(feature = "snapshot-fault-injection"))]
 #[inline(always)]
-fn reserve_one(items: &mut Vec<Box<dyn Fail>>) -> std::result::Result<(), std::collections::TryReserveError> {
+fn reserve_one(
+    items: &mut Vec<Box<dyn Fail>>,
+) -> std::result::Result<(), std::collections::TryReserveError> {
     items.try_reserve(1)
 }
 
 /// Deterministic injection of a reservation failure (Q-OOM validation, never a real OOM); absent from ordinary binaries.
 #[cfg(feature = "snapshot-fault-injection")]
-fn reserve_one(items: &mut Vec<Box<dyn Fail>>) -> std::result::Result<(), std::collections::TryReserveError> {
+fn reserve_one(
+    items: &mut Vec<Box<dyn Fail>>,
+) -> std::result::Result<(), std::collections::TryReserveError> {
     use std::io::Write;
     if fault::FAIL_TRANSFER_RESERVE.load(Ordering::SeqCst) {
-        let _ = std::io::stderr().write_all(b"Q-OOM injection active: try_reserve(1) failure simulated\n");
+        let _ = std::io::stderr()
+            .write_all(b"Q-OOM injection active: try_reserve(1) failure simulated\n");
         // Real `try_reserve` error obtained without allocating: requested capacity is impossible.
         return Vec::<u8>::new().try_reserve(usize::MAX);
     }
@@ -155,9 +160,12 @@ fn drain_recovery(unknown: &EngineError) {
             }
             REPLY_RECOVERED.fetch_add(1, Ordering::SeqCst);
             let e = unknown.clone();
-            if let Err(payload) = std::panic::catch_unwind(std::panic::AssertUnwindSafe(move || f.fail(e))) {
+            if let Err(payload) =
+                std::panic::catch_unwind(std::panic::AssertUnwindSafe(move || f.fail(e)))
+            {
                 WRITER_CALLBACK_PANICS.fetch_add(1, Ordering::Relaxed);
-                let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(move || drop(payload)));
+                let _ =
+                    std::panic::catch_unwind(std::panic::AssertUnwindSafe(move || drop(payload)));
             }
         }
     }
@@ -175,8 +183,17 @@ pub(crate) enum Cmd {
     PushMany(Vec<(PushRequest, bool)>, Reply<Vec<Result<AutoPush>>>),
     /// C2.4-c3: push to an Exact reference (already validated as published by the engine before sending). Distinct variant: no
     /// change to the Legacy path.
-    PushManyRef(solid_engine_core::channel_ref::ChannelRef, Vec<(PushRequest, bool)>, Reply<Vec<Result<AutoPush>>>),
-    PushRef(solid_engine_core::channel_ref::ChannelRef, PushRequest, bool, Reply<AutoPush>),
+    PushManyRef(
+        solid_engine_core::channel_ref::ChannelRef,
+        Vec<(PushRequest, bool)>,
+        Reply<Vec<Result<AutoPush>>>,
+    ),
+    PushRef(
+        solid_engine_core::channel_ref::ChannelRef,
+        PushRequest,
+        bool,
+        Reply<AutoPush>,
+    ),
     ClaimManyRef {
         channel: solid_engine_core::channel_ref::ChannelRef,
         lease_ms: u32,
@@ -231,7 +248,11 @@ pub(crate) enum Cmd {
     /// Experimental SPSC: shard wakeup token (no reply, no business effect).
     LaneWake,
     /// Experimental SPSC (D2): the shard applies lane `lane` (cycle `epoch`) up to `frontier` publications before continuing.
-    Barrier { lane: u32, epoch: u64, frontier: u64 },
+    Barrier {
+        lane: u32,
+        epoch: u64,
+        frontier: u64,
+    },
     /// Validation only: blocks the shard thread until the gate is released.
     #[cfg(feature = "snapshot-fault-injection")]
     TestStall(Arc<StallGate>),
@@ -259,9 +280,11 @@ pub mod fault {
     /// AN-C-WD-01: shard thread panics at the end of the next `flush` (after the send), only once.
     pub static SHARD_PANIC_AFTER_FLUSH: AtomicBool = AtomicBool::new(false);
     /// Number of completed writer finalizers (after `drop(rx)` and draining of `Orphans`).
-    pub static WRITER_FINALIZED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    pub static WRITER_FINALIZED: std::sync::atomic::AtomicU64 =
+        std::sync::atomic::AtomicU64::new(0);
     /// Number of real passes through the `SendError` recovery of `flush`.
-    pub static SEND_ERROR_RECOVERED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    pub static SEND_ERROR_RECOVERED: std::sync::atomic::AtomicU64 =
+        std::sync::atomic::AtomicU64::new(0);
     pub static WORKER_PANIC_IN_PUBLISH: AtomicBool = AtomicBool::new(false);
     /// Same, but after a successful `publish` (the file is published, the result is lost by the panic).
     pub static WORKER_PANIC_AFTER_PUBLISH: AtomicBool = AtomicBool::new(false);
@@ -270,7 +293,8 @@ pub mod fault {
     /// L5: the writer (with worker) panics right after successfully sending the job to the worker, before any local update.
     pub static WRITER_PANIC_AFTER_WORKER_SEND: AtomicBool = AtomicBool::new(false);
     /// L5: delay (ms) before this panic, to let the worker queue a `SnapDone` that the writer will never consume.
-    pub static WRITER_PANIC_AFTER_WORKER_SEND_DELAY_MS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    pub static WRITER_PANIC_AFTER_WORKER_SEND_DELAY_MS: std::sync::atomic::AtomicU64 =
+        std::sync::atomic::AtomicU64::new(0);
     /// L5: the writer panics as soon as it receives a `SnapDone`, before taking its ticket.
     pub static WRITER_PANIC_ON_SNAPDONE: AtomicBool = AtomicBool::new(false);
     /// L6: the shard panics right after the ticket is created (`begin` done), before the snapshot is sent.
@@ -293,14 +317,17 @@ pub mod fault {
     /// Temporary threads whose `join` succeeded (termination observed): the release follows.
     pub static TEMP_JOINED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
     /// Refusals by local quota, refusals by global cap.
-    pub static TEMP_REFUSED_LOCAL: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
-    pub static TEMP_REFUSED_GLOBAL: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    pub static TEMP_REFUSED_LOCAL: std::sync::atomic::AtomicU64 =
+        std::sync::atomic::AtomicU64::new(0);
+    pub static TEMP_REFUSED_GLOBAL: std::sync::atomic::AtomicU64 =
+        std::sync::atomic::AtomicU64::new(0);
     pub static REACTOR_PANIC_NEEDS_CMD: AtomicBool = AtomicBool::new(true);
     /// C-2.3 Linux: the reactor panics during `apply`, before the command of index k of the batch; value = (shard << 32) | k, usize::MAX = none.
     pub static REACTOR_APPLY_PANIC: AtomicUsize = AtomicUsize::new(usize::MAX);
     /// C-2.3 Linux: the reactor panics right after `apply` if `pending` is not empty, before any finalization; value = shard.
     pub static REACTOR_PANIC_AFTER_APPLY: AtomicUsize = AtomicUsize::new(usize::MAX);
-    pub static FAIL_TRANSFER_RESERVE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+    pub static FAIL_TRANSFER_RESERVE: std::sync::atomic::AtomicBool =
+        std::sync::atomic::AtomicBool::new(false);
     /// Q-START: reactor panic before `open` (failed startup).
     pub static START_PANIC_BEFORE_OPEN: AtomicBool = AtomicBool::new(false);
     /// Q-START: reactor panic after `open`, before `ready`; waits (bounded) until a command has been admitted in the window.
@@ -316,7 +343,9 @@ pub mod fault {
         }
         if START_PANIC_AFTER_OPEN.swap(false, SeqCst) {
             let t = std::time::Instant::now();
-            while !START_WINDOW_ADMITTED.load(SeqCst) && t.elapsed() < std::time::Duration::from_secs(10) {
+            while !START_WINDOW_ADMITTED.load(SeqCst)
+                && t.elapsed() < std::time::Duration::from_secs(10)
+            {
                 std::thread::sleep(std::time::Duration::from_millis(1));
             }
             panic!("Q-START injected reactor panic after open, before ready");
@@ -330,13 +359,17 @@ pub mod fault {
     pub type DrainHook = std::sync::Arc<dyn Fn(usize, u8) + Send + Sync>;
     pub static SHARD_DRAIN_HOOK: std::sync::Mutex<Option<DrainHook>> = std::sync::Mutex::new(None);
     pub(crate) fn drain_hook(shard: usize, stage: u8) {
-        let h = SHARD_DRAIN_HOOK.lock().unwrap_or_else(std::sync::PoisonError::into_inner).clone();
+        let h = SHARD_DRAIN_HOOK
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone();
         if let Some(h) = h {
             h(shard, stage);
         }
     }
     /// C-2.3 (M-NC-1): holds the writer for that many ms after writing a `Commit` batch (only once), before sync and release.
-    pub static WRITER_COMMIT_DELAY_MS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    pub static WRITER_COMMIT_DELAY_MS: std::sync::atomic::AtomicU64 =
+        std::sync::atomic::AtomicU64::new(0);
     /// C-2.3 (bound): writer channel capacity and maximum group size, for a reduced-capacity harness (0 = real value).
     pub static WAL_CHANNEL_CAP_OVERRIDE: AtomicUsize = AtomicUsize::new(0);
     pub static WAL_BATCH_CAP_OVERRIDE: AtomicUsize = AtomicUsize::new(0);
@@ -379,7 +412,10 @@ pub mod spsc_hooks {
     pub fn wait_reached() {
         let t = Instant::now();
         while !REACHED.load(Ordering::SeqCst) {
-            assert!(t.elapsed() < Duration::from_secs(10), "le shard n'a pas atteint la fenêtre");
+            assert!(
+                t.elapsed() < Duration::from_secs(10),
+                "le shard n'a pas atteint la fenêtre"
+            );
             std::thread::sleep(Duration::from_millis(1));
         }
     }
@@ -391,7 +427,11 @@ pub mod spsc_hooks {
     /// (source, kind, job_id) in the actual application order on the shard thread.
     pub fn journal() -> Vec<(u8, u8, u128)> {
         // A saturation would make applications disappear: the witness then fails, never conclusive.
-        assert_eq!(OVERFLOW.load(Ordering::SeqCst), 0, "journal saturé ({JOURNAL_CAP} entrées) : témoin non concluant");
+        assert_eq!(
+            OVERFLOW.load(Ordering::SeqCst),
+            0,
+            "journal saturé ({JOURNAL_CAP} entrées) : témoin non concluant"
+        );
         JOURNAL.lock().unwrap().clone()
     }
 
@@ -400,7 +440,10 @@ pub mod spsc_hooks {
             REACHED.store(true, Ordering::SeqCst);
             let t = Instant::now();
             while !RELEASED.load(Ordering::SeqCst) {
-                assert!(t.elapsed() < Duration::from_secs(30), "fenêtre jamais libérée");
+                assert!(
+                    t.elapsed() < Duration::from_secs(30),
+                    "fenêtre jamais libérée"
+                );
                 std::thread::sleep(Duration::from_micros(200));
             }
         }
@@ -429,7 +472,10 @@ pub mod spsc_hooks {
     pub fn consumer_wait_held(shard: usize) {
         let t = Instant::now();
         while !CONS_HELD[shard].load(Ordering::SeqCst) {
-            assert!(t.elapsed() < Duration::from_secs(10), "le consommateur du shard {shard} n'est jamais suspendu");
+            assert!(
+                t.elapsed() < Duration::from_secs(10),
+                "le consommateur du shard {shard} n'est jamais suspendu"
+            );
             std::thread::sleep(Duration::from_millis(1));
         }
     }
@@ -439,7 +485,10 @@ pub mod spsc_hooks {
             CONS_HELD[shard].store(true, Ordering::SeqCst);
             let t = Instant::now();
             while CONS_HOLD[shard].load(Ordering::SeqCst) {
-                assert!(t.elapsed() < Duration::from_secs(60), "suspension du consommateur jamais levée");
+                assert!(
+                    t.elapsed() < Duration::from_secs(60),
+                    "suspension du consommateur jamais levée"
+                );
                 std::thread::sleep(Duration::from_micros(200));
             }
             CONS_HELD[shard].store(false, Ordering::SeqCst);
@@ -475,7 +524,11 @@ pub mod spsc_hooks {
 
     /// An overflow makes the witness inconclusive: never a silent loss.
     pub fn events() -> Vec<Event> {
-        assert_eq!(EVENTS_OVERFLOW.load(Ordering::SeqCst), 0, "journal d'événements saturé ({EVENTS_CAP}) : témoin non concluant");
+        assert_eq!(
+            EVENTS_OVERFLOW.load(Ordering::SeqCst),
+            0,
+            "journal d'événements saturé ({EVENTS_CAP}) : témoin non concluant"
+        );
         EVENTS.lock().unwrap().clone()
     }
 
@@ -487,7 +540,13 @@ pub mod spsc_hooks {
     pub(crate) fn record_at(seq: u64, stage: u8, src: u8, kind: u8, id: u128) {
         let mut e = EVENTS.lock().unwrap();
         if e.len() < EVENTS_CAP {
-            e.push(Event { seq, stage, src, kind, id });
+            e.push(Event {
+                seq,
+                stage,
+                src,
+                kind,
+                id,
+            });
         } else {
             EVENTS_OVERFLOW.fetch_add(1, Ordering::SeqCst);
         }
@@ -520,7 +579,9 @@ pub mod spsc_hooks {
             C::Claim { channel_id, .. } => (K_CLAIM, *channel_id as u128),
             C::Get(id, _) => (K_GET, *id),
             C::Stats(..) | C::StatsRef(..) => (K_STATS, 0),
-            C::ClaimMany { .. } | C::ClaimManyRef { .. } | C::ClaimDispatch { .. } => (K_CLAIM_BATCH, 0),
+            C::ClaimMany { .. } | C::ClaimManyRef { .. } | C::ClaimDispatch { .. } => {
+                (K_CLAIM_BATCH, 0)
+            }
             C::PushMany(..) | C::PushManyRef(..) | C::PushRef(..) => (K_PUSH_BATCH, 0),
             C::AckMany(..) => (K_ACK_BATCH, 0),
             C::Barrier { .. } => (K_BARRIER, 0),
@@ -565,7 +626,10 @@ impl StallGate {
     pub fn wait_started(&self) {
         let t = Instant::now();
         while !self.started.load(Ordering::SeqCst) {
-            assert!(t.elapsed() < Duration::from_secs(10), "le shard n'a pas atteint la porte");
+            assert!(
+                t.elapsed() < Duration::from_secs(10),
+                "le shard n'a pas atteint la porte"
+            );
             std::thread::sleep(Duration::from_millis(1));
         }
     }
@@ -629,7 +693,13 @@ pub(crate) type Mailbox = solid_mpsc::Receiver<Cmd>;
 
 /// Executes the commands received on the shard; returns true if a shutdown was requested.
 #[cfg(any(test, target_os = "linux"))]
-pub(crate) fn apply_mailbox(mailbox: &Mailbox, shard: &mut Shard, pending: &mut Pending, failed: &Option<EngineError>, now: u64) -> bool {
+pub(crate) fn apply_mailbox(
+    mailbox: &Mailbox,
+    shard: &mut Shard,
+    pending: &mut Pending,
+    failed: &Option<EngineError>,
+    now: u64,
+) -> bool {
     // Poisoning: explicit shutdown, picked up by the reactor boundary (like the former `unwrap`).
     let cmds = mailbox.take().expect("shard mailbox poisoned");
     #[cfg(not(feature = "snapshot-fault-injection"))]
@@ -645,8 +715,15 @@ pub(crate) fn apply_mailbox(mailbox: &Mailbox, shard: &mut Shard, pending: &mut 
     let stop = cmds.into_iter().enumerate().fold(false, |stop, (i, cmd)| {
         let v = fault::REACTOR_APPLY_PANIC.load(Ordering::SeqCst);
         let want = ((shard.id() as usize) << 32) | i;
-        if v == want && fault::REACTOR_APPLY_PANIC.compare_exchange(v, usize::MAX, Ordering::SeqCst, Ordering::SeqCst).is_ok() {
-            panic!("C-2.3 injected reactor panic inside apply (shard {}, command {i})", shard.id());
+        if v == want
+            && fault::REACTOR_APPLY_PANIC
+                .compare_exchange(v, usize::MAX, Ordering::SeqCst, Ordering::SeqCst)
+                .is_ok()
+        {
+            panic!(
+                "C-2.3 injected reactor panic inside apply (shard {}, command {i})",
+                shard.id()
+            );
         }
         apply_cmd(shard, pending, failed, cmd, now) || stop
     });
@@ -654,9 +731,9 @@ pub(crate) fn apply_mailbox(mailbox: &Mailbox, shard: &mut Shard, pending: &mut 
 }
 
 mod spsc;
-pub use spsc::SpscOpts;
 #[cfg(feature = "spsc-stats")]
 pub use spsc::stats as spsc_stats;
+pub use spsc::SpscOpts;
 
 /// Bounded conservative drain when the epoch of a lane does not match that of the frontier (lifecycle).
 const SPSC_STALE_EPOCH_BOUND: usize = 1024;
@@ -700,7 +777,9 @@ impl ShardTx {
         match self {
             ShardTx::Channel(_, busy) => {
                 let since = busy.load(Ordering::Relaxed);
-                since != 0 && mono_ms().saturating_sub(since) >= CLAIM_STALL_SKIP_MS.load(Ordering::Relaxed)
+                since != 0
+                    && mono_ms().saturating_sub(since)
+                        >= CLAIM_STALL_SKIP_MS.load(Ordering::Relaxed)
             }
             #[cfg(any(test, target_os = "linux"))]
             ShardTx::Mailbox(_) => false,
@@ -735,7 +814,8 @@ impl<T> Sweep<T> {
         match self {
             Sweep::Absent => Err(EngineError::new(ErrorCode::NotFound, "job not found")),
             Sweep::One(i, o) => Ok((i, o)),
-            Sweep::Many(v) => Err(IdentityError::Ambiguous.into_engine_error(&format!("job_id present on shards {v:?}"))),
+            Sweep::Many(v) => Err(IdentityError::Ambiguous
+                .into_engine_error(&format!("job_id present on shards {v:?}"))),
             Sweep::Incomplete(e) => Err(e),
         }
     }
@@ -781,12 +861,17 @@ fn spsc_opts_from_env() -> std::result::Result<Option<SpscOpts>, String> {
     if direct_enabled() {
         return Err("SOLID_ENGINE_SPSC=1 incompatible avec SOLID_ENGINE_REACTOR_DIRECT".into());
     }
-    let producers = std::env::var("SOLID_ENGINE_REACTORS").ok().and_then(|v| v.parse::<usize>().ok()).unwrap_or(0);
+    let producers = std::env::var("SOLID_ENGINE_REACTORS")
+        .ok()
+        .and_then(|v| v.parse::<usize>().ok())
+        .unwrap_or(0);
     if producers == 0 {
         return Err("SOLID_ENGINE_SPSC=1 requiert SOLID_ENGINE_REACTORS>0 (le réacteur est le producteur exclusif)".into());
     }
     let slots = match std::env::var("SOLID_ENGINE_SPSC_SLOTS") {
-        Ok(v) => v.parse::<usize>().map_err(|_| format!("SOLID_ENGINE_SPSC_SLOTS invalide: {v}"))?,
+        Ok(v) => v
+            .parse::<usize>()
+            .map_err(|_| format!("SOLID_ENGINE_SPSC_SLOTS invalide: {v}"))?,
         Err(_) => solid_spsc::DEFAULT_SLOTS,
     };
     Ok(Some(SpscOpts { producers, slots }))
@@ -809,51 +894,82 @@ impl Engine {
     /// `SOLID_ENGINE_WAL_CAPACITY_BYTES=<limit>` enables the experimental control of Push admission (disabled
     /// otherwise). This is NOT a global WAL cap: other writes are not funded.
     /// Validated CHANNELS registry (read-only; no creation is exposed before c3-operations).
-    pub fn channel_registry(&self) -> Option<&Arc<solid_engine_storage::channels::ChannelRegistry>> {
+    pub fn channel_registry(
+        &self,
+    ) -> Option<&Arc<solid_engine_storage::channels::ChannelRegistry>> {
         self.registry.as_ref()
     }
 
     /// C2.4-c3 / D131: durable resolution or creation of an Exact channel name. Cold path, outside Push/Claim/Ack: the registry
     /// lock is never taken by a job command. The return only happens after proof of persistence
     /// (META marker, header and CHANNELS record synchronized); in Memory or without a registry: explicit refusal.
-    pub fn resolve_channel(&self, name: &str, create: bool) -> std::result::Result<solid_engine_core::channel_ref::ChannelRef, EngineError> {
+    pub fn resolve_channel(
+        &self,
+        name: &str,
+        create: bool,
+    ) -> std::result::Result<solid_engine_core::channel_ref::ChannelRef, EngineError> {
         self.resolve_channel_flag(name, create).map(|(r, _)| r)
     }
 
     /// Like `resolve_channel`, with the "created by this call" indication. `create = false` never creates a mapping. An
     /// `Internal` error after `create = true` is indeterminate (persistence may have succeeded): repeating is safe because creation
     /// is idempotent by name and touches no job; the registry closes after such an error (no identity reuse).
-    pub fn resolve_channel_flag(&self, name: &str, create: bool) -> std::result::Result<(solid_engine_core::channel_ref::ChannelRef, bool), EngineError> {
+    pub fn resolve_channel_flag(
+        &self,
+        name: &str,
+        create: bool,
+    ) -> std::result::Result<(solid_engine_core::channel_ref::ChannelRef, bool), EngineError> {
         use solid_engine_storage::channels::{ChannelError, Resolved};
-        let reg = self.registry.as_ref().ok_or_else(|| EngineError::new(ErrorCode::BadRequest, "channels Exact indisponibles (registre absent)"))?;
+        let reg = self.registry.as_ref().ok_or_else(|| {
+            EngineError::new(
+                ErrorCode::BadRequest,
+                "channels Exact indisponibles (registre absent)",
+            )
+        })?;
         if !create {
-            return reg.lookup(name).map(|r| (r, false)).ok_or_else(|| EngineError::new(ErrorCode::NotFound, format!("channel {name:?} inconnu")));
+            return reg.lookup(name).map(|r| (r, false)).ok_or_else(|| {
+                EngineError::new(ErrorCode::NotFound, format!("channel {name:?} inconnu"))
+            });
         }
         match reg.resolve_or_create(name) {
             Ok(Resolved::Created(r)) => Ok((r, true)),
             Ok(Resolved::Existing(r)) => Ok((r, false)),
-            Err(e @ (ChannelError::QuotaExhausted { .. } | ChannelError::IdSpaceExhausted)) => Err(EngineError::new(ErrorCode::Overloaded, e.to_string())),
-            Err(ChannelError::Name(e)) => Err(EngineError::new(ErrorCode::BadRequest, format!("{e:?}"))),
+            Err(e @ (ChannelError::QuotaExhausted { .. } | ChannelError::IdSpaceExhausted)) => {
+                Err(EngineError::new(ErrorCode::Overloaded, e.to_string()))
+            }
+            Err(ChannelError::Name(e)) => {
+                Err(EngineError::new(ErrorCode::BadRequest, format!("{e:?}")))
+            }
             Err(e) => Err(EngineError::new(ErrorCode::Internal, e.to_string())),
         }
     }
 
     /// D174: validation of a reference BEFORE any mutation or command send. Legacy: always accepted (historical
     /// behavior). Exact: must be published; a single atomic read, no lock or allocation.
-    pub(crate) fn check_ref(&self, channel: solid_engine_core::channel_ref::ChannelRef) -> Result<()> {
+    pub(crate) fn check_ref(
+        &self,
+        channel: solid_engine_core::channel_ref::ChannelRef,
+    ) -> Result<()> {
         use solid_engine_core::channel_ref::ChannelKind;
         match channel.kind() {
             ChannelKind::Legacy(_) => Ok(()),
             ChannelKind::Exact(_) => match &self.registry {
                 Some(r) if r.is_published(channel) => Ok(()),
-                _ => Err(EngineError::new(ErrorCode::BadRequest, "channel Exact non publié")),
+                _ => Err(EngineError::new(
+                    ErrorCode::BadRequest,
+                    "channel Exact non publié",
+                )),
             },
         }
     }
 
     /// C2.4-c3: push to a Legacy or Exact reference. Legacy: strictly the historical path (`push`). Exact: routing
     /// `shard_for_ref`, no effect if the reference is not published; the identity is carried by the command up to the shard.
-    pub fn push_ref(&self, channel: solid_engine_core::channel_ref::ChannelRef, mut req: PushRequest) -> Result<PushOutcome> {
+    pub fn push_ref(
+        &self,
+        channel: solid_engine_core::channel_ref::ChannelRef,
+        mut req: PushRequest,
+    ) -> Result<PushOutcome> {
         use solid_engine_core::channel_ref::ChannelKind;
         self.check_ref(channel)?;
         if let ChannelKind::Legacy(id) = channel.kind() {
@@ -861,14 +977,23 @@ impl Engine {
             return self.push(req);
         }
         let (tx, rx) = std::sync::mpsc::channel();
-        self.arc().push_attempt_ref(channel, req, 1, Box::new(move |r| {
-            let _ = tx.send(r);
-        }));
+        self.arc().push_attempt_ref(
+            channel,
+            req,
+            1,
+            Box::new(move |r| {
+                let _ = tx.send(r);
+            }),
+        );
         rx.recv().unwrap_or_else(|_| Err(response_lost()))
     }
 
     /// Exact batch: the whole request is refused before mutation if the reference is not published; otherwise one result per job.
-    pub fn push_many_ref(&self, channel: solid_engine_core::channel_ref::ChannelRef, mut reqs: Vec<PushRequest>) -> Result<Vec<Result<PushOutcome>>> {
+    pub fn push_many_ref(
+        &self,
+        channel: solid_engine_core::channel_ref::ChannelRef,
+        mut reqs: Vec<PushRequest>,
+    ) -> Result<Vec<Result<PushOutcome>>> {
         self.check_ref(channel)?;
         if let Some(id) = channel.legacy_id() {
             reqs.iter_mut().for_each(|r| r.channel_id = id);
@@ -882,29 +1007,61 @@ impl Engine {
     }
 
     /// Reservation of a job with waiting (`wait_ms`), Exact or Legacy; a single job, subject to the reply budget.
-    pub fn claim_ref(&self, channel: solid_engine_core::channel_ref::ChannelRef, lease_ms: u32, wait_ms: u32) -> Result<Option<ClaimedJob>> {
+    pub fn claim_ref(
+        &self,
+        channel: solid_engine_core::channel_ref::ChannelRef,
+        lease_ms: u32,
+        wait_ms: u32,
+    ) -> Result<Option<ClaimedJob>> {
         self.claim_ref_gated(channel, lease_ms, wait_ms, None)
     }
 
-    pub(crate) fn claim_ref_gated(&self, channel: solid_engine_core::channel_ref::ChannelRef, lease_ms: u32, wait_ms: u32, gate: Option<Arc<CancelGate>>) -> Result<Option<ClaimedJob>> {
+    pub(crate) fn claim_ref_gated(
+        &self,
+        channel: solid_engine_core::channel_ref::ChannelRef,
+        lease_ms: u32,
+        wait_ms: u32,
+        gate: Option<Arc<CancelGate>>,
+    ) -> Result<Option<ClaimedJob>> {
         if let Some(id) = channel.legacy_id() {
             self.check_ref(channel)?;
             return self.claim_gated(id, lease_ms, wait_ms, gate);
         }
-        Ok(self.claim_batch_wait_ref_gated(channel, lease_ms, 1, wait_ms, gate)?.pop())
+        Ok(self
+            .claim_batch_wait_ref_gated(channel, lease_ms, 1, wait_ms, gate)?
+            .pop())
     }
 
     /// Exact `ClaimBatch`: same waiting loop as `claim_batch_wait`, same byte budget.
-    pub fn claim_batch_wait_ref(&self, channel: solid_engine_core::channel_ref::ChannelRef, lease_ms: u32, max: usize, wait_ms: u32) -> Result<Vec<ClaimedJob>> {
+    pub fn claim_batch_wait_ref(
+        &self,
+        channel: solid_engine_core::channel_ref::ChannelRef,
+        lease_ms: u32,
+        max: usize,
+        wait_ms: u32,
+    ) -> Result<Vec<ClaimedJob>> {
         self.claim_batch_wait_ref_gated(channel, lease_ms, max, wait_ms, None)
     }
 
-    pub(crate) fn claim_batch_wait_ref_gated(&self, channel: solid_engine_core::channel_ref::ChannelRef, lease_ms: u32, max: usize, wait_ms: u32, gate: Option<Arc<CancelGate>>) -> Result<Vec<ClaimedJob>> {
+    pub(crate) fn claim_batch_wait_ref_gated(
+        &self,
+        channel: solid_engine_core::channel_ref::ChannelRef,
+        lease_ms: u32,
+        max: usize,
+        wait_ms: u32,
+        gate: Option<Arc<CancelGate>>,
+    ) -> Result<Vec<ClaimedJob>> {
         self.check_ref(channel)?;
         let deadline = Instant::now() + Duration::from_millis(wait_ms as u64);
         loop {
             let seen = self.notifier.generation();
-            match self.try_claim_many_ref_gated(channel, lease_ms, max, self.claim_budget(), gate.clone()) {
+            match self.try_claim_many_ref_gated(
+                channel,
+                lease_ms,
+                max,
+                self.claim_budget(),
+                gate.clone(),
+            ) {
                 Ok(jobs) if !jobs.is_empty() => return Ok(jobs),
                 Ok(_) => {}
                 Err(e) if e.code == ErrorCode::Overloaded => std::thread::yield_now(),
@@ -913,7 +1070,10 @@ impl Engine {
             if self.is_shutting_down() {
                 return Err(shutting_down().into_not_executed());
             }
-            let Some(mut left) = deadline.checked_duration_since(Instant::now()).filter(|d| !d.is_zero()) else {
+            let Some(mut left) = deadline
+                .checked_duration_since(Instant::now())
+                .filter(|d| !d.is_zero())
+            else {
                 return Ok(Vec::new());
             };
             if let Some(g) = &gate {
@@ -927,11 +1087,24 @@ impl Engine {
     }
 
     /// C2.4-c3: grouped reservation on a reference. Exact: shard sweep identical to Legacy (`try_claim_many_within`).
-    pub fn try_claim_many_ref(&self, channel: solid_engine_core::channel_ref::ChannelRef, lease_ms: u32, max: usize, budget: usize) -> Result<Vec<ClaimedJob>> {
+    pub fn try_claim_many_ref(
+        &self,
+        channel: solid_engine_core::channel_ref::ChannelRef,
+        lease_ms: u32,
+        max: usize,
+        budget: usize,
+    ) -> Result<Vec<ClaimedJob>> {
         self.try_claim_many_ref_gated(channel, lease_ms, max, budget, None)
     }
 
-    pub(crate) fn try_claim_many_ref_gated(&self, channel: solid_engine_core::channel_ref::ChannelRef, lease_ms: u32, max: usize, budget: usize, gate: Option<Arc<CancelGate>>) -> Result<Vec<ClaimedJob>> {
+    pub(crate) fn try_claim_many_ref_gated(
+        &self,
+        channel: solid_engine_core::channel_ref::ChannelRef,
+        lease_ms: u32,
+        max: usize,
+        budget: usize,
+        gate: Option<Arc<CancelGate>>,
+    ) -> Result<Vec<ClaimedJob>> {
         use solid_engine_core::channel_ref::ChannelKind;
         self.check_ref(channel)?;
         if let ChannelKind::Legacy(id) = channel.kind() {
@@ -947,7 +1120,14 @@ impl Engine {
                 break;
             }
             let grant = left.saturating_sub(held.bytes);
-            match self.claim_call((start + i) % n, |reply| Cmd::ClaimManyRef { channel, lease_ms, max: want, budget: grant, gate: gate.clone(), reply }) {
+            match self.claim_call((start + i) % n, |reply| Cmd::ClaimManyRef {
+                channel,
+                lease_ms,
+                max: want,
+                budget: grant,
+                gate: gate.clone(),
+                reply,
+            }) {
                 Ok(mut got) => {
                     left = left.saturating_sub(claimed_cost_sum(&got));
                     jobs.append(&mut got)
@@ -958,7 +1138,9 @@ impl Engine {
                 }
                 Err(e) if e.code == ErrorCode::Overloaded => note_claim_error(&mut first_err, e),
                 Err(_) if !jobs.is_empty() => break,
-                Err(e) if e.code == ErrorCode::Internal || is_claim_too_large(&e) => note_claim_error(&mut first_err, e),
+                Err(e) if e.code == ErrorCode::Internal || is_claim_too_large(&e) => {
+                    note_claim_error(&mut first_err, e)
+                }
                 Err(e) => return Err(merge_claim_terminal(first_err.take(), e)),
             }
         }
@@ -969,12 +1151,17 @@ impl Engine {
     }
 
     pub fn start(cfg: Config) -> std::result::Result<Arc<Self>, String> {
-        let cap = std::env::var("SOLID_ENGINE_WAL_CAPACITY_BYTES").ok().and_then(|v| v.parse::<u64>().ok());
+        let cap = std::env::var("SOLID_ENGINE_WAL_CAPACITY_BYTES")
+            .ok()
+            .and_then(|v| v.parse::<u64>().ok());
         Self::start_with_capacity(cfg, cap)
     }
 
     /// Like `start`, with the limit supplied by the caller. No effect in Memory mode (no WAL).
-    pub fn start_with_capacity(cfg: Config, capacity: Option<u64>) -> std::result::Result<Arc<Self>, String> {
+    pub fn start_with_capacity(
+        cfg: Config,
+        capacity: Option<u64>,
+    ) -> std::result::Result<Arc<Self>, String> {
         let spsc = spsc_opts_from_env()?;
         Self::start_inner(cfg, capacity, spsc)
     }
@@ -982,7 +1169,10 @@ impl Engine {
     /// Explicit experimental activation of SPSC lanes (G3-b2), fixed for the whole life of the engine. Reserved for
     /// qualifications: the default path (`start`) enables nothing without `SOLID_ENGINE_SPSC=1`.
     #[doc(hidden)]
-    pub fn start_experimental_spsc(cfg: Config, opts: SpscOpts) -> std::result::Result<Arc<Self>, String> {
+    pub fn start_experimental_spsc(
+        cfg: Config,
+        opts: SpscOpts,
+    ) -> std::result::Result<Arc<Self>, String> {
         if direct_enabled() {
             return Err("SPSC: incompatible avec SOLID_ENGINE_REACTOR_DIRECT".into());
         }
@@ -992,7 +1182,13 @@ impl Engine {
     /// Installs the lanes of producer `index` (reactor) on the current thread. Only once per producer.
     #[doc(hidden)]
     pub fn install_lane_producers(&self, index: usize) -> bool {
-        match self.lane_prods.lock().unwrap().get_mut(index).and_then(|s| s.take()) {
+        match self
+            .lane_prods
+            .lock()
+            .unwrap()
+            .get_mut(index)
+            .and_then(|s| s.take())
+        {
             Some(side) => {
                 spsc::install(side);
                 true
@@ -1010,15 +1206,26 @@ impl Engine {
     /// Qualification only: non-eligible MPSC command (Cancel) submitted without waiting, from the current thread.
     #[cfg(feature = "spsc-test-hooks")]
     #[doc(hidden)]
-    pub fn test_cancel_async(&self, shard: usize, job_id: u128, done: impl FnOnce(Result<()>) + Send + 'static) {
+    pub fn test_cancel_async(
+        &self,
+        shard: usize,
+        job_id: u128,
+        done: impl FnOnce(Result<()>) + Send + 'static,
+    ) {
         self.call_async(shard, |r| Cmd::Cancel(job_id, r), done);
     }
 
     /// Qualification only: planned size (headers + slots) of the lanes, and size of `Cmd`.
     #[cfg(feature = "spsc-test-hooks")]
     #[doc(hidden)]
-    pub fn spsc_plan_bytes(producers: usize, shards: usize, slots: usize) -> std::result::Result<(usize, usize), String> {
-        solid_spsc::plan::<Cmd>(producers, shards, slots).map(|b| (b, std::mem::size_of::<Cmd>())).map_err(|e| format!("{e:?}"))
+    pub fn spsc_plan_bytes(
+        producers: usize,
+        shards: usize,
+        slots: usize,
+    ) -> std::result::Result<(usize, usize), String> {
+        solid_spsc::plan::<Cmd>(producers, shards, slots)
+            .map(|b| (b, std::mem::size_of::<Cmd>()))
+            .map_err(|e| format!("{e:?}"))
     }
 
     /// Covers the SPSC publications of the current thread before a multi-shard request or a temporary thread (D2).
@@ -1026,22 +1233,31 @@ impl Engine {
     #[doc(hidden)]
     pub fn lane_fence(&self) -> Result<()> {
         spsc::fence_all().map_err(|e| match e {
-            TrySendError::Full(()) => EngineError::not_executed(ErrorCode::Overloaded, "shard mailbox is full"),
+            TrySendError::Full(()) => {
+                EngineError::not_executed(ErrorCode::Overloaded, "shard mailbox is full")
+            }
             TrySendError::Disconnected(()) => self.shard_gone(),
         })
     }
 
-    fn start_inner(cfg: Config, capacity: Option<u64>, spsc_opts: Option<SpscOpts>) -> std::result::Result<Arc<Self>, String> {
+    fn start_inner(
+        cfg: Config,
+        capacity: Option<u64>,
+        spsc_opts: Option<SpscOpts>,
+    ) -> std::result::Result<Arc<Self>, String> {
         if spsc_opts.is_some() && direct_enabled() {
             return Err("SPSC: incompatible avec SOLID_ENGINE_REACTOR_DIRECT".into());
         }
         cfg.validate()?;
-        let capacity = capacity.filter(|_| cfg.storage.durability != Durability::Memory).map(CapacityController::new);
+        let capacity = capacity
+            .filter(|_| cfg.storage.durability != Durability::Memory)
+            .map(CapacityController::new);
         if let Some(c) = capacity.as_ref().filter(|c| c.pressure_enabled()) {
             // The controller is global: a request local to one shard cannot prove that it frees capacity
             // for another. Snapshot under pressure is therefore inactive beyond one shard, and without its prerequisites.
             let multi = cfg.engine.shards != 1
-                && std::env::var("SOLID_ENGINE_WAL_CAPACITY_PRESSURE_MULTISHARD").is_ok_and(|v| v == "1");
+                && std::env::var("SOLID_ENGINE_WAL_CAPACITY_PRESSURE_MULTISHARD")
+                    .is_ok_and(|v| v == "1");
             c.set_pressure_multi(multi);
             let reason = if cfg.engine.shards != 1 && !multi {
                 Some("plus d'un shard")
@@ -1065,13 +1281,19 @@ impl Engine {
         let lock = match (&cfg.storage.durability, &cfg.storage.data_dir) {
             // D176: volatile registry (bijection, quota, non-reuse during the session), no META/CHANNELS file.
             (Durability::Memory, _) | (_, None) => {
-                registry = Some(Arc::new(solid_engine_storage::channels::ChannelRegistry::in_memory(solid_engine_storage::channels::DEFAULT_QUOTA)));
+                registry = Some(Arc::new(
+                    solid_engine_storage::channels::ChannelRegistry::in_memory(
+                        solid_engine_storage::channels::DEFAULT_QUOTA,
+                    ),
+                ));
                 None
             }
             (_, Some(dir)) => {
-                let l = lock_data_dir(Path::new(dir), cfg.engine.shards).map_err(|e| e.to_string())?;
-                publish_gen = solid_engine_storage::engine_gen::precheck(Path::new(dir), cfg.engine.shards)
-                    .map_err(|e| e.to_string())?;
+                let l =
+                    lock_data_dir(Path::new(dir), cfg.engine.shards).map_err(|e| e.to_string())?;
+                publish_gen =
+                    solid_engine_storage::engine_gen::precheck(Path::new(dir), cfg.engine.shards)
+                        .map_err(|e| e.to_string())?;
                 // C2.4-c1: CHANNELS validation before any admission. Without a META marker: no access (legacy usage unchanged).
                 let reg = Arc::new(
                     solid_engine_storage::channels::ChannelRegistry::open(
@@ -1084,7 +1306,9 @@ impl Engine {
                 );
                 // C2.4-c3: the validated registry governs recovery (Exact references of the WALs/snapshots).
                 let r = reg.clone();
-                validator = Some(Arc::new(move |c| r.is_published(c)) as solid_engine_storage::ExactValidator);
+                validator =
+                    Some(Arc::new(move |c| r.is_published(c))
+                        as solid_engine_storage::ExactValidator);
                 registry = Some(reg);
                 authority = Some(l.authority());
                 Some(l)
@@ -1098,11 +1322,22 @@ impl Engine {
         #[cfg(any(test, target_os = "linux"))]
         let spawned = if direct_enabled() {
             for id in 0..cfg.engine.shards {
-                let (shard, durable) = open_shard(id, &cfg, capacity.clone(), validator.clone(), authority.as_deref())?;
+                let (shard, durable) = open_shard(
+                    id,
+                    &cfg,
+                    capacity.clone(),
+                    validator.clone(),
+                    authority.as_deref(),
+                )?;
                 let (tx, mailbox) = solid_mpsc::channel(cfg.engine.mailbox_capacity);
                 if let Some(c) = capacity.as_ref() {
                     let tx = tx.clone();
-                    c.register_wake_sender(id as u16, Box::new(move |epoch| wake_result(tx.push(Cmd::PressureWake(epoch)).map_err(Box::new))));
+                    c.register_wake_sender(
+                        id as u16,
+                        Box::new(move |epoch| {
+                            wake_result(tx.push(Cmd::PressureWake(epoch)).map_err(Box::new))
+                        }),
+                    );
                 }
                 senders.push(ShardTx::Mailbox(tx));
                 direct.push(Some((shard, durable, Arc::new(mailbox))));
@@ -1115,7 +1350,9 @@ impl Engine {
         let spawned = cfg.engine.shards;
         // SPSC: lanes created before any shard thread; capacity refused before admission. The mailboxes are created here
         // so that producers carry the same `SyncSender` as `ShardTx::Channel`.
-        let mut chans: Vec<(SyncSender<Cmd>, Receiver<Cmd>)> = (0..spawned).map(|_| sync_channel(cfg.engine.mailbox_capacity)).collect();
+        let mut chans: Vec<(SyncSender<Cmd>, Receiver<Cmd>)> = (0..spawned)
+            .map(|_| sync_channel(cfg.engine.mailbox_capacity))
+            .collect();
         let mut lane_sets: Vec<Option<spsc::LaneSet>> = (0..spawned).map(|_| None).collect();
         let mut lane_prods = Vec::new();
         if let Some(o) = spsc_opts {
@@ -1145,7 +1382,9 @@ impl Engine {
             let spawned_thread = if injected {
                 Err(std::io::Error::other("injected shard thread spawn failure"))
             } else {
-                std::thread::Builder::new().name(format!("shard-{id}")).spawn(move || shard_thread(params))
+                std::thread::Builder::new()
+                    .name(format!("shard-{id}"))
+                    .spawn(move || shard_thread(params))
             };
             let t = match spawned_thread {
                 Ok(t) => t,
@@ -1157,7 +1396,12 @@ impl Engine {
             };
             senders.push(ShardTx::Channel(tx.clone(), busy));
             if let Some(c) = capacity.as_ref() {
-                c.register_wake_sender(id as u16, Box::new(move |epoch| wake_result(tx.try_send(Cmd::PressureWake(epoch)).map_err(Box::new))));
+                c.register_wake_sender(
+                    id as u16,
+                    Box::new(move |epoch| {
+                        wake_result(tx.try_send(Cmd::PressureWake(epoch)).map_err(Box::new))
+                    }),
+                );
             }
             threads.push(t);
         }
@@ -1175,11 +1419,16 @@ impl Engine {
         }
         if publish_gen {
             if let Some(dir) = cfg.storage.data_dir.as_deref() {
-                if let Err(e) = solid_engine_storage::engine_gen::publish(Path::new(dir), cfg.engine.shards) {
+                if let Err(e) =
+                    solid_engine_storage::engine_gen::publish(Path::new(dir), cfg.engine.shards)
+                {
                     abort_start(&senders, &notifier, std::mem::take(&mut threads));
                     return Err(e.to_string());
                 }
-                eprintln!("ENGINE_GEN publié durablement ({} shard(s))", cfg.engine.shards);
+                eprintln!(
+                    "ENGINE_GEN publié durablement ({} shard(s))",
+                    cfg.engine.shards
+                );
             }
         }
         Ok(Arc::new_cyclic(|me| Self {
@@ -1213,12 +1462,17 @@ impl Engine {
 
     /// Credits awaiting sync per shard (diagnostic).
     pub fn capacity_pending_by_shard(&self) -> Vec<(u16, u64)> {
-        self.capacity.as_ref().map(|c| c.pending_by_shard()).unwrap_or_default()
+        self.capacity
+            .as_ref()
+            .map(|c| c.pending_by_shard())
+            .unwrap_or_default()
     }
 
     /// Capacity controller (validation only: feature `snapshot-fault-injection`).
     #[cfg(feature = "snapshot-fault-injection")]
-    pub fn capacity_controller(&self) -> Option<Arc<solid_engine_core::capacity::CapacityController>> {
+    pub fn capacity_controller(
+        &self,
+    ) -> Option<Arc<solid_engine_core::capacity::CapacityController>> {
         self.capacity.clone()
     }
 
@@ -1226,7 +1480,12 @@ impl Engine {
     #[cfg(feature = "snapshot-fault-injection")]
     pub fn stall_shard(&self, shard: usize) -> Arc<StallGate> {
         let gate = Arc::new(StallGate::default());
-        assert!(self.shards[shard].try_send(Cmd::TestStall(gate.clone())).is_ok(), "file du shard pleine");
+        assert!(
+            self.shards[shard]
+                .try_send(Cmd::TestStall(gate.clone()))
+                .is_ok(),
+            "file du shard pleine"
+        );
         gate
     }
 
@@ -1287,9 +1546,16 @@ impl Engine {
     /// Call of a synchronous reservation sweep: a shard whose thread has been in the same batch since `CLAIM_STALL_SKIP_MS`
     /// is not solicited. Proven non-admission (nothing is sent): no responsibility engaged, no budget consumed;
     /// the caller treats the refusal like that of a saturated shard. Already admitted commands are never abandoned.
-    fn claim_call<T: Send + 'static>(&self, shard: usize, make: impl FnOnce(Reply<T>) -> Cmd) -> Result<T> {
+    fn claim_call<T: Send + 'static>(
+        &self,
+        shard: usize,
+        make: impl FnOnce(Reply<T>) -> Cmd,
+    ) -> Result<T> {
         if self.shards[shard].stalled() {
-            return Err(EngineError::not_executed(ErrorCode::Overloaded, "shard busy: not admitted"));
+            return Err(EngineError::not_executed(
+                ErrorCode::Overloaded,
+                "shard busy: not admitted",
+            ));
         }
         self.call(shard, make)
     }
@@ -1303,7 +1569,10 @@ impl Engine {
         let reply = Reply::new(move |r| {
             let _ = tx.send(r);
         });
-        match self.shards[shard].send_routed(shard, make(reply)).map_err(|e| *e) {
+        match self.shards[shard]
+            .send_routed(shard, make(reply))
+            .map_err(|e| *e)
+        {
             Ok(()) => {}
             // Refusal = non-admission: the returned command is defused (error reply to the caller), never destroyed armed.
             Err(TrySendError::Full(c)) => {
@@ -1336,9 +1605,15 @@ impl Engine {
                 done(r);
             }
         });
-        let (cmd, error) = match self.shards[shard].send_routed(shard, make(reply)).map_err(|e| *e) {
+        let (cmd, error) = match self.shards[shard]
+            .send_routed(shard, make(reply))
+            .map_err(|e| *e)
+        {
             Ok(()) => return,
-            Err(TrySendError::Full(c)) => (c, EngineError::not_executed(ErrorCode::Overloaded, "shard mailbox is full")),
+            Err(TrySendError::Full(c)) => (
+                c,
+                EngineError::not_executed(ErrorCode::Overloaded, "shard mailbox is full"),
+            ),
             Err(TrySendError::Disconnected(c)) => (c, self.shard_gone()),
         };
         // Non-admission: the returned command is defused by its own error reply (only once, via `slot`).
@@ -1376,11 +1651,13 @@ impl Engine {
         for cmd in cmds {
             // A drained `PressureWake` releases nothing here: its cycle is already abandoned by `mark_terminal` (panic);
             // outside a panic, the reactor's last turn applied the whole queue.
-            let r = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| refuse_cmd(cmd, &error)));
+            let r =
+                std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| refuse_cmd(cmd, &error)));
             if let Err(payload) = r {
                 failed += 1;
                 // Destroying the payload may itself panic.
-                let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(move || drop(payload)));
+                let _ =
+                    std::panic::catch_unwind(std::panic::AssertUnwindSafe(move || drop(payload)));
             }
         }
         R1_PANICS.fetch_add(panicked as u64, Ordering::Relaxed);
@@ -1406,13 +1683,21 @@ impl Engine {
     }
 
     /// Routing of an Exact push; same identifier generation as `push_shard`, `shard_for_ref` placement.
-    pub(crate) fn push_shard_ref(&self, channel: solid_engine_core::channel_ref::ChannelRef, req: &mut PushRequest) -> (usize, bool) {
+    pub(crate) fn push_shard_ref(
+        &self,
+        channel: solid_engine_core::channel_ref::ChannelRef,
+        req: &mut PushRequest,
+    ) -> (usize, bool) {
         let auto = req.job_id == 0;
         if auto {
             req.job_id = self.generate_id();
         }
         let id_bytes = req.job_id.to_le_bytes();
-        let key: &[u8] = if req.partition_key.is_empty() { &id_bytes } else { &req.partition_key };
+        let key: &[u8] = if req.partition_key.is_empty() {
+            &id_bytes
+        } else {
+            &req.partition_key
+        };
         (shard_for_ref(channel, key, self.shards.len()), auto)
     }
 
@@ -1426,18 +1711,25 @@ impl Engine {
     ) -> usize {
         let (shard, auto) = self.push_shard_ref(channel, &mut req);
         let engine = self.clone();
-        self.call_async(shard, |r| Cmd::PushRef(channel, req, auto, r), move |res| match res {
-            Ok(AutoPush::Done(o)) => done(Ok(o)),
-            Ok(AutoPush::Collision(mut req)) => {
-                if attempt >= AUTO_ID_ATTEMPTS {
-                    done(Err(EngineError::new(ErrorCode::Internal, "auto_id_collisions")));
-                } else {
-                    req.job_id = 0;
-                    engine.push_attempt_ref(channel, req, attempt + 1, done);
+        self.call_async(
+            shard,
+            |r| Cmd::PushRef(channel, req, auto, r),
+            move |res| match res {
+                Ok(AutoPush::Done(o)) => done(Ok(o)),
+                Ok(AutoPush::Collision(mut req)) => {
+                    if attempt >= AUTO_ID_ATTEMPTS {
+                        done(Err(EngineError::new(
+                            ErrorCode::Internal,
+                            "auto_id_collisions",
+                        )));
+                    } else {
+                        req.job_id = 0;
+                        engine.push_attempt_ref(channel, req, attempt + 1, done);
+                    }
                 }
-            }
-            Err(e) => done(Err(e)),
-        });
+                Err(e) => done(Err(e)),
+            },
+        );
         shard
     }
 
@@ -1451,18 +1743,25 @@ impl Engine {
     ) -> usize {
         let (shard, auto) = self.push_shard(&mut req);
         let engine = self.clone();
-        self.call_async(shard, |r| Cmd::Push(req, auto, r), move |res| match res {
-            Ok(AutoPush::Done(o)) => done(Ok(o)),
-            Ok(AutoPush::Collision(mut req)) => {
-                if attempt >= AUTO_ID_ATTEMPTS {
-                    done(Err(EngineError::new(ErrorCode::Internal, "auto_id_collisions")));
-                } else {
-                    req.job_id = 0;
-                    engine.push_attempt(req, attempt + 1, done);
+        self.call_async(
+            shard,
+            |r| Cmd::Push(req, auto, r),
+            move |res| match res {
+                Ok(AutoPush::Done(o)) => done(Ok(o)),
+                Ok(AutoPush::Collision(mut req)) => {
+                    if attempt >= AUTO_ID_ATTEMPTS {
+                        done(Err(EngineError::new(
+                            ErrorCode::Internal,
+                            "auto_id_collisions",
+                        )));
+                    } else {
+                        req.job_id = 0;
+                        engine.push_attempt(req, attempt + 1, done);
+                    }
                 }
-            }
-            Err(e) => done(Err(e)),
-        });
+                Err(e) => done(Err(e)),
+            },
+        );
         shard
     }
 
@@ -1473,9 +1772,13 @@ impl Engine {
 
     pub fn push(&self, req: PushRequest) -> Result<PushOutcome> {
         let (tx, rx) = std::sync::mpsc::channel();
-        self.arc().push_attempt(req, 1, Box::new(move |r| {
-            let _ = tx.send(r);
-        }));
+        self.arc().push_attempt(
+            req,
+            1,
+            Box::new(move |r| {
+                let _ = tx.send(r);
+            }),
+        );
         rx.recv().unwrap_or_else(|_| Err(response_lost()))
     }
 
@@ -1525,7 +1828,12 @@ impl Engine {
             done: Option<Done>,
         }
         type Shared = Arc<Mutex<Gather>>;
-        fn settle(gather: &Shared, sets: Vec<(usize, Result<PushOutcome>)>, extra: usize, finished_units: usize) {
+        fn settle(
+            gather: &Shared,
+            sets: Vec<(usize, Result<PushOutcome>)>,
+            extra: usize,
+            finished_units: usize,
+        ) {
             let finished = {
                 let mut g = gather.lock().unwrap();
                 for (i, r) in sets {
@@ -1541,15 +1849,19 @@ impl Engine {
                 }
             };
             if let Some((done, results)) = finished {
-                done(results.into_iter().map(|r| r.unwrap_or_else(|| Err(response_lost()))).collect());
+                done(
+                    results
+                        .into_iter()
+                        .map(|r| r.unwrap_or_else(|| Err(response_lost())))
+                        .collect(),
+                );
             }
         }
         let n = reqs.len();
         if n == 0 {
             return done(Vec::new());
         }
-        let mut groups: Vec<Group> =
-            (0..self.shards.len()).map(|_| Default::default()).collect();
+        let mut groups: Vec<Group> = (0..self.shards.len()).map(|_| Default::default()).collect();
         for (i, mut req) in reqs.into_iter().enumerate() {
             let (shard, auto) = match channel {
                 None => self.push_shard(&mut req),
@@ -1627,7 +1939,12 @@ impl Engine {
     }
 
     /// Like `try_claim`, with a cancellation gate arbitrated by each shard within the reservation turn (C3, D441).
-    pub(crate) fn try_claim_gated(&self, channel_id: u16, lease_ms: u32, gate: Option<Arc<CancelGate>>) -> Result<Option<ClaimedJob>> {
+    pub(crate) fn try_claim_gated(
+        &self,
+        channel_id: u16,
+        lease_ms: u32,
+        gate: Option<Arc<CancelGate>>,
+    ) -> Result<Option<ClaimedJob>> {
         let n = self.shards.len();
         let start = self.next_claim_shard.fetch_add(1, Ordering::Relaxed);
         let mut first_err = None;
@@ -1663,7 +1980,10 @@ impl Engine {
 
     /// Bytes available for the jobs of a `ClaimBatch` reply (body cap minus the counter).
     pub(crate) fn claim_budget(&self) -> usize {
-        self.config().limits.claim_response_max_bytes.saturating_sub(CLAIM_BODY_HEADER_BYTES)
+        self.config()
+            .limits
+            .claim_response_max_bytes
+            .saturating_sub(CLAIM_BODY_HEADER_BYTES)
     }
 
     /// Like `try_claim_many`, under a byte budget specific to the request, passed from shard to shard.
@@ -1865,7 +2185,9 @@ impl Engine {
         }
         let open = max.saturating_sub(got.saturating_add(held.count));
         if full && open > 0 {
-            if let Ok(more) = self.try_claim_dispatch_gated(channel_id, lease_ms, open, usize::MAX, gate.clone()) {
+            if let Ok(more) =
+                self.try_claim_dispatch_gated(channel_id, lease_ms, open, usize::MAX, gate.clone())
+            {
                 bodies.extend(more);
             }
         }
@@ -1896,9 +2218,16 @@ impl Engine {
         loop {
             let seen = self.notifier.generation();
             static FANOUT: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-            let fanout = *FANOUT.get_or_init(|| std::env::var_os("SOLID_ENGINE_CLAIM_FANOUT").is_some());
+            let fanout =
+                *FANOUT.get_or_init(|| std::env::var_os("SOLID_ENGINE_CLAIM_FANOUT").is_some());
             let claimed = if fanout {
-                self.try_claim_dispatch_fanout_gated(channel_id, lease_ms, max, budget, gate.clone())
+                self.try_claim_dispatch_fanout_gated(
+                    channel_id,
+                    lease_ms,
+                    max,
+                    budget,
+                    gate.clone(),
+                )
             } else {
                 self.try_claim_dispatch_gated(channel_id, lease_ms, max, budget, gate.clone())
             };
@@ -2010,7 +2339,9 @@ impl Engine {
         }
         let open = max.saturating_sub(jobs.len().saturating_add(held.count));
         if (full || local_over) && open > 0 {
-            let left = budget.saturating_sub(claimed_cost_sum(&jobs)).saturating_sub(held.bytes);
+            let left = budget
+                .saturating_sub(claimed_cost_sum(&jobs))
+                .saturating_sub(held.bytes);
             if let Ok(mut more) = self.try_claim_many_within(channel_id, lease_ms, open, left) {
                 jobs.append(&mut more);
             }
@@ -2041,7 +2372,13 @@ impl Engine {
         let deadline = Instant::now() + Duration::from_millis(wait_ms as u64);
         loop {
             let seen = self.notifier.generation();
-            match self.try_claim_many_within_gated(channel_id, lease_ms, max, self.claim_budget(), gate.clone()) {
+            match self.try_claim_many_within_gated(
+                channel_id,
+                lease_ms,
+                max,
+                self.claim_budget(),
+                gate.clone(),
+            ) {
                 Ok(jobs) if !jobs.is_empty() => return Ok(jobs),
                 Ok(_) => {}
                 Err(e) if e.code == ErrorCode::Overloaded => std::thread::yield_now(),
@@ -2186,7 +2523,10 @@ impl Engine {
                 match r {
                     Ok(mut got) => {
                         // The remaining budget follows the request from shard to shard: only one step is in flight.
-                        let a = ClaimManyArgs { budget: a.budget.saturating_sub(claimed_cost_sum(&got)), ..a };
+                        let a = ClaimManyArgs {
+                            budget: a.budget.saturating_sub(claimed_cost_sum(&got)),
+                            ..a
+                        };
                         acc.append(&mut got);
                         me.claim_many_step(a, i + 1, acc, first_err, done)
                     }
@@ -2201,11 +2541,16 @@ impl Engine {
                         note_claim_error(&mut first_err, e);
                         me.claim_many_step(a, i + 1, acc, first_err, done)
                     }
-                    Err(e) if (e.code == ErrorCode::Internal || is_claim_too_large(&e)) && acc.is_empty() => {
+                    Err(e)
+                        if (e.code == ErrorCode::Internal || is_claim_too_large(&e))
+                            && acc.is_empty() =>
+                    {
                         note_claim_error(&mut first_err, e);
                         me.claim_many_step(a, i + 1, acc, first_err, done)
                     }
-                    Err(e) if acc.is_empty() => done(Err(merge_claim_terminal(first_err, e)), a.held.count),
+                    Err(e) if acc.is_empty() => {
+                        done(Err(merge_claim_terminal(first_err, e)), a.held.count)
+                    }
                     Err(_) => done(Ok(acc), a.held.count),
                 }
             },
@@ -2258,7 +2603,10 @@ impl Engine {
             },
             move |r| match r {
                 Ok(None) => me.claim_step(channel_id, lease_ms, start, i + 1, first_err, done),
-                Err(e) if matches!(e.code, ErrorCode::Internal | ErrorCode::Overloaded) || is_claim_too_large(&e) => {
+                Err(e)
+                    if matches!(e.code, ErrorCode::Internal | ErrorCode::Overloaded)
+                        || is_claim_too_large(&e) =>
+                {
                     let mut first_err = first_err;
                     note_sweep_error(&mut first_err, e);
                     me.claim_step(channel_id, lease_ms, start, i + 1, first_err, done)
@@ -2323,7 +2671,10 @@ impl Engine {
     ) {
         // The collector is checked before any acquisition: without it, no capacity could be released after termination.
         let Some(reaper) = reaper().filter(|_| !REAPER_DEAD.load(Ordering::SeqCst)) else {
-            return done(Err(EngineError::not_executed(ErrorCode::Overloaded, "cannot start thread collector")));
+            return done(Err(EngineError::not_executed(
+                ErrorCode::Overloaded,
+                "cannot start thread collector",
+            )));
         };
         let slot = match TempSlot::acquire(conn) {
             Ok(s) => s,
@@ -2354,7 +2705,12 @@ impl Engine {
                     }
                     work(&me)
                 }))
-                .unwrap_or_else(|_| Err(EngineError::new(ErrorCode::Internal, "temporary thread panicked; outcome unknown (effect not proven)")));
+                .unwrap_or_else(|_| {
+                    Err(EngineError::new(
+                        ErrorCode::Internal,
+                        "temporary thread panicked; outcome unknown (effect not proven)",
+                    ))
+                });
                 done(r);
             }
         };
@@ -2380,7 +2736,11 @@ impl Engine {
             Ok(handle) => {
                 let msg = ReaperMsg::Submit(TermCarrier { handle, slot });
                 #[cfg(any(test, feature = "snapshot-fault-injection"))]
-                let sent = if FAIL_TRANSFER.with(|f| f.get()) { Err(std::sync::mpsc::SendError(msg)) } else { reaper.send(msg) };
+                let sent = if FAIL_TRANSFER.with(|f| f.get()) {
+                    Err(std::sync::mpsc::SendError(msg))
+                } else {
+                    reaper.send(msg)
+                };
                 #[cfg(not(any(test, feature = "snapshot-fault-injection")))]
                 let sent = reaper.send(msg);
                 if let Err(std::sync::mpsc::SendError(ReaperMsg::Submit(p))) = sent {
@@ -2394,7 +2754,10 @@ impl Engine {
             Err(_) => {
                 drop(slot);
                 if let Some((_, done)) = cell.lock().unwrap().take() {
-                    done(Err(EngineError::not_executed(ErrorCode::Overloaded, "cannot spawn wait thread")));
+                    done(Err(EngineError::not_executed(
+                        ErrorCode::Overloaded,
+                        "cannot spawn wait thread",
+                    )));
                 }
             }
         }
@@ -2411,7 +2774,11 @@ impl Engine {
         done: impl FnOnce(Result<Option<ClaimedJob>>) + Send + 'static,
     ) {
         let conn = gate.clone();
-        self.spawn_wait(&conn, move |e| e.claim_gated(channel_id, lease_ms, wait_ms, Some(gate)), done);
+        self.spawn_wait(
+            &conn,
+            move |e| e.claim_gated(channel_id, lease_ms, wait_ms, Some(gate)),
+            done,
+        );
     }
 
     /// Waits for a job to be available on the channel, without reserving it.
@@ -2420,7 +2787,12 @@ impl Engine {
     }
 
     /// Pure read: cancellation of the connection's gate frees the temporary thread with no business effect to arbitrate.
-    pub(crate) fn wait_for_job_gated(&self, channel_id: u16, timeout_ms: u32, gate: Option<Arc<CancelGate>>) -> Result<bool> {
+    pub(crate) fn wait_for_job_gated(
+        &self,
+        channel_id: u16,
+        timeout_ms: u32,
+        gate: Option<Arc<CancelGate>>,
+    ) -> Result<bool> {
         let deadline = Instant::now() + Duration::from_millis(timeout_ms as u64);
         loop {
             let seen = self.notifier.generation();
@@ -2438,7 +2810,10 @@ impl Engine {
             };
             if let Some(g) = &gate {
                 if g.is_cancelled() {
-                    return Err(EngineError::not_executed(ErrorCode::InvalidState, "wait cancelled: connection gone"));
+                    return Err(EngineError::not_executed(
+                        ErrorCode::InvalidState,
+                        "wait cancelled: connection gone",
+                    ));
                 }
                 left = left.min(CANCEL_POLL);
             }
@@ -2625,7 +3000,8 @@ impl Engine {
             });
         }
         drop(tx);
-        let deadline = Instant::now() + Duration::from_millis(SWEEP_TIMEOUT_MS.load(Ordering::Relaxed));
+        let deadline =
+            Instant::now() + Duration::from_millis(SWEEP_TIMEOUT_MS.load(Ordering::Relaxed));
         let (mut found, mut error, mut replies) = (Vec::new(), None, 0usize);
         while replies < n {
             let left = deadline.saturating_duration_since(Instant::now());
@@ -2636,7 +3012,10 @@ impl Engine {
                     error.get_or_insert(e);
                 }
                 Err(_) => {
-                    error.get_or_insert(EngineError::new(ErrorCode::Overloaded, "sweep_incomplete: a shard did not answer"));
+                    error.get_or_insert(EngineError::new(
+                        ErrorCode::Overloaded,
+                        "sweep_incomplete: a shard did not answer",
+                    ));
                     break;
                 }
             }
@@ -2657,9 +3036,13 @@ impl Engine {
     pub fn get_ref(&self, channel: ChannelRef, job_id: u128) -> Result<JobViewRef> {
         self.check_ref(channel)?;
         if self.shards.len() == 1 {
-            return self.call(0, |r| Cmd::ObserveRef(channel, job_id, r)).map(|o| o.view);
+            return self
+                .call(0, |r| Cmd::ObserveRef(channel, job_id, r))
+                .map(|o| o.view);
         }
-        self.sweep_with(|r| Cmd::ObserveRef(channel, job_id, r)).into_result().map(|(_, o)| o.view)
+        self.sweep_with(|r| Cmd::ObserveRef(channel, job_id, r))
+            .into_result()
+            .map(|(_, o)| o.view)
     }
 
     /// Exact cancellation: observation within the `(channel, job_id)` scope then conditional cancellation in the owning
@@ -2669,7 +3052,8 @@ impl Engine {
         let (shard, obs) = if self.shards.len() == 1 {
             (0, self.call(0, |r| Cmd::ObserveRef(channel, job_id, r))?)
         } else {
-            self.sweep_with(|r| Cmd::ObserveRef(channel, job_id, r)).into_result()?
+            self.sweep_with(|r| Cmd::ObserveRef(channel, job_id, r))
+                .into_result()?
         };
         self.call(shard, |r| Cmd::CancelIfRef(Box::new(obs), r))
     }
@@ -2711,7 +3095,10 @@ impl Engine {
 /// Reply lost after admission of the command (callback destroyed without sending): the effect is neither established nor excluded.
 /// `Internal`, never `ShuttingDown`: the Rust SDK reads any code other than `Internal` as proof of non-reservation.
 fn response_lost() -> EngineError {
-    EngineError::new(ErrorCode::Internal, "response lost after admission; outcome unknown (effect not proven)")
+    EngineError::new(
+        ErrorCode::Internal,
+        "response lost after admission; outcome unknown (effect not proven)",
+    )
 }
 
 fn shutting_down() -> EngineError {
@@ -2726,11 +3113,18 @@ static R1_CALLBACK_PANICS: AtomicU64 = AtomicU64::new(0);
 #[doc(hidden)]
 pub fn mailbox_close_counters() -> [u64; 3] {
     let l = Ordering::Relaxed;
-    [R1_PANICS.load(l), R1_DRAINED.load(l), R1_CALLBACK_PANICS.load(l)]
+    [
+        R1_PANICS.load(l),
+        R1_DRAINED.load(l),
+        R1_CALLBACK_PANICS.load(l),
+    ]
 }
 
 pub(crate) fn shard_unavailable() -> EngineError {
-    EngineError::not_executed(ErrorCode::ShuttingDown, "shard unavailable: its reactor terminated, command not executed")
+    EngineError::not_executed(
+        ErrorCode::ShuttingDown,
+        "shard unavailable: its reactor terminated, command not executed",
+    )
 }
 
 /// Reply deferred until the WAL records of the batch are durable.
@@ -2764,7 +3158,10 @@ fn sweep_rank(e: &EngineError) -> u8 {
 
 /// Reservation refusal because the next job does not fit in the reply: proof of absence of effect.
 fn claim_too_large() -> EngineError {
-    EngineError::not_executed(ErrorCode::PayloadTooLarge, solid_engine_core::CLAIM_TOO_LARGE_MSG)
+    EngineError::not_executed(
+        ErrorCode::PayloadTooLarge,
+        solid_engine_core::CLAIM_TOO_LARGE_MSG,
+    )
 }
 
 fn is_claim_too_large(e: &EngineError) -> bool {
@@ -2777,7 +3174,9 @@ static CLAIM_REFUSALS: AtomicU64 = AtomicU64::new(0);
 pub(crate) fn note_claim_refusal() {
     let n = CLAIM_REFUSALS.fetch_add(1, Ordering::Relaxed) + 1;
     if n.is_power_of_two() {
-        eprintln!("solid-engine: claim refused, next job exceeds claim_response_max_bytes (refusals={n})");
+        eprintln!(
+            "solid-engine: claim refused, next job exceeds claim_response_max_bytes (refusals={n})"
+        );
     }
 }
 
@@ -2795,11 +3194,18 @@ fn claimed_cost_sum(jobs: &[ClaimedJob]) -> usize {
 /// Rank of a reservation sweep error: an indeterminate-effect error is never masked by a proven
 /// error (the Rust SDK reads any code other than `Internal` as proof of absence of reservation).
 fn claim_rank(e: &EngineError) -> u8 {
-    if e.is_not_executed() { sweep_rank(e) } else { 4 }
+    if e.is_not_executed() {
+        sweep_rank(e)
+    } else {
+        4
+    }
 }
 
 fn note_claim_error(slot: &mut Option<EngineError>, e: EngineError) {
-    if slot.as_ref().is_none_or(|prev| claim_rank(&e) > claim_rank(prev)) {
+    if slot
+        .as_ref()
+        .is_none_or(|prev| claim_rank(&e) > claim_rank(prev))
+    {
         *slot = Some(e);
     }
 }
@@ -2814,7 +3220,10 @@ fn merge_claim_terminal(first: Option<EngineError>, e: EngineError) -> EngineErr
 
 /// Cancellation accepted before reservation: proof of non-execution, never projected to the client (the connection is gone).
 fn claim_cancelled() -> EngineError {
-    EngineError::not_executed(ErrorCode::InvalidState, "claim cancelled before reservation")
+    EngineError::not_executed(
+        ErrorCode::InvalidState,
+        "claim cancelled before reservation",
+    )
 }
 
 const GATE_CANCELLED: u64 = 1 << 63;
@@ -2853,7 +3262,9 @@ impl CancelGate {
 
     pub(crate) fn enter(&self) -> bool {
         self.0
-            .try_update(Ordering::SeqCst, Ordering::SeqCst, |v| (v & GATE_CANCELLED == 0).then(|| v + 1))
+            .try_update(Ordering::SeqCst, Ordering::SeqCst, |v| {
+                (v & GATE_CANCELLED == 0).then(|| v + 1)
+            })
             .is_ok()
     }
 
@@ -2965,11 +3376,16 @@ impl Drop for ExitHint {
 /// Single permanent collector: never blocked by a still-active thread (`join` only after `is_finished`), never on the
 /// nominal command path. Its queue and list are bounded by the engaged capacities (≤ global cap).
 fn reaper() -> Option<std::sync::mpsc::Sender<ReaperMsg>> {
-    static REAPER: std::sync::OnceLock<Option<std::sync::mpsc::Sender<ReaperMsg>>> = std::sync::OnceLock::new();
+    static REAPER: std::sync::OnceLock<Option<std::sync::mpsc::Sender<ReaperMsg>>> =
+        std::sync::OnceLock::new();
     REAPER
         .get_or_init(|| {
             let (tx, rx) = std::sync::mpsc::channel();
-            std::thread::Builder::new().name("solid-temp-reaper".into()).spawn(move || reaper_loop(rx)).ok().map(|_| tx)
+            std::thread::Builder::new()
+                .name("solid-temp-reaper".into())
+                .spawn(move || reaper_loop(rx))
+                .ok()
+                .map(|_| tx)
         })
         .clone()
 }
@@ -3015,14 +3431,21 @@ fn reaper_loop(rx: std::sync::mpsc::Receiver<ReaperMsg>) {
             }
         } else {
             // A hint without a thread yet swept: the thread's end is imminent; otherwise safety sweep.
-            let wait = if hints > reaped { Duration::from_millis(1) } else { Duration::from_millis(100) };
+            let wait = if hints > reaped {
+                Duration::from_millis(1)
+            } else {
+                Duration::from_millis(100)
+            };
             match rx.recv_timeout(wait) {
                 Ok(m) => Some(m),
                 Err(RecvTimeoutError::Timeout) => None,
                 Err(RecvTimeoutError::Disconnected) => return,
             }
         };
-        for m in first.into_iter().chain(std::iter::from_fn(|| rx.try_recv().ok())) {
+        for m in first
+            .into_iter()
+            .chain(std::iter::from_fn(|| rx.try_recv().ok()))
+        {
             match m {
                 ReaperMsg::Submit(p) => live.0.push(p),
                 ReaperMsg::Hint => hints += 1,
@@ -3065,7 +3488,9 @@ struct TlsHold(std::cell::Cell<bool>);
 #[cfg(any(test, feature = "snapshot-fault-injection"))]
 impl TlsHold {
     fn arm() {
-        let one = TLS_ONE.compare_exchange(1, 2, Ordering::SeqCst, Ordering::SeqCst).is_ok();
+        let one = TLS_ONE
+            .compare_exchange(1, 2, Ordering::SeqCst, Ordering::SeqCst)
+            .is_ok();
         TLS_HOLD_GUARD.with(|g| g.0.set(one));
         TLS_ALIVE.fetch_add(1, Ordering::SeqCst);
     }
@@ -3075,7 +3500,9 @@ impl TlsHold {
 impl Drop for TlsHold {
     fn drop(&mut self) {
         if TLS_ALIVE.load(Ordering::SeqCst) > 0 {
-            while TLS_HOLD.load(Ordering::SeqCst) || (self.0.get() && TLS_ONE.load(Ordering::SeqCst) == 2) {
+            while TLS_HOLD.load(Ordering::SeqCst)
+                || (self.0.get() && TLS_ONE.load(Ordering::SeqCst) == 2)
+            {
                 std::thread::sleep(Duration::from_millis(1));
             }
             TLS_ALIVE.fetch_sub(1, Ordering::SeqCst);
@@ -3123,7 +3550,11 @@ struct ConnSlot(Arc<CancelGate>);
 impl ConnSlot {
     fn acquire(gate: &Arc<CancelGate>) -> Option<Self> {
         let limit = conn_wait_limit();
-        gate.1.try_update(Ordering::SeqCst, Ordering::SeqCst, |n| (n < limit).then(|| n + 1)).ok()?;
+        gate.1
+            .try_update(Ordering::SeqCst, Ordering::SeqCst, |n| {
+                (n < limit).then(|| n + 1)
+            })
+            .ok()?;
         Some(Self(gate.clone()))
     }
 }
@@ -3155,7 +3586,10 @@ impl TempSlot {
         };
         #[cfg(feature = "snapshot-fault-injection")]
         fault::TEMP_ACQUIRED.fetch_add(1, Ordering::SeqCst);
-        Ok(Self { _local: local, _global: global })
+        Ok(Self {
+            _local: local,
+            _global: global,
+        })
     }
 }
 
@@ -3171,7 +3605,9 @@ pub(crate) struct WaitSlot(bool);
 impl WaitSlot {
     pub(crate) fn acquire() -> Option<Self> {
         WAIT_THREADS
-            .try_update(Ordering::SeqCst, Ordering::SeqCst, |n| (n < wait_limit()).then(|| n + 1))
+            .try_update(Ordering::SeqCst, Ordering::SeqCst, |n| {
+                (n < wait_limit()).then(|| n + 1)
+            })
             .ok()
             .map(|_| Self(true))
     }
@@ -3201,7 +3637,10 @@ impl Held {
 }
 
 fn note_sweep_error(slot: &mut Option<EngineError>, e: EngineError) {
-    if slot.as_ref().is_none_or(|prev| sweep_rank(&e) > sweep_rank(prev)) {
+    if slot
+        .as_ref()
+        .is_none_or(|prev| sweep_rank(&e) > sweep_rank(prev))
+    {
         *slot = Some(e);
     }
 }
@@ -3370,7 +3809,9 @@ pub(crate) struct Orphans(Mutex<Vec<(Pending, bool)>>);
 
 impl Orphans {
     fn lock(&self) -> std::sync::MutexGuard<'_, Vec<(Pending, bool)>> {
-        self.0.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
+        self.0
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
     }
     /// Takes all transferred responsibilities. No closing: a later transfer stays in the queue
     /// until the next drain (writer finalizer, then `WalWriter::finish` after `join`, outside unwind).
@@ -3473,9 +3914,16 @@ fn finalize_batch(batch: Vec<Responsible>, failure: Option<&EngineError>) {
 }
 
 enum WalMsg {
-    Append(Vec<solid_engine_core::record::Record>, Option<solid_engine_core::capacity::Credit>),
+    Append(
+        Vec<solid_engine_core::record::Record>,
+        Option<solid_engine_core::capacity::Credit>,
+    ),
     /// `strict`: replies are released by the writer once the batch is durable.
-    Commit(Vec<solid_engine_core::record::Record>, Responsible, Option<solid_engine_core::capacity::Credit>),
+    Commit(
+        Vec<solid_engine_core::record::Record>,
+        Responsible,
+        Option<solid_engine_core::capacity::Credit>,
+    ),
     /// State encoded by the shard after sending all the records that precede it: the queue being
     /// FIFO, the writer attaches it to the exact sequence of the state without the shard waiting for I/O.
     Snapshot(Vec<u8>, Option<PressureTicket>),
@@ -3525,7 +3973,11 @@ impl PressureTicket {
         ctl: &Arc<solid_engine_core::capacity::CapacityController>,
         id: u64,
     ) -> Self {
-        Self { id: Some(id), pressure: pressure.clone(), ctl: ctl.clone() }
+        Self {
+            id: Some(id),
+            pressure: pressure.clone(),
+            ctl: ctl.clone(),
+        }
     }
 
     fn finish(mut self, ok: bool) {
@@ -3563,30 +4015,42 @@ fn snapshot_release(shard_id: usize, state: Vec<u8>, flag: Option<&std::sync::at
 
 /// Tests: snapshots sent to the writer and not finished (all shards), and observed maximum.
 #[doc(hidden)]
-pub static SNAPSHOTS_IN_FLIGHT: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+pub static SNAPSHOTS_IN_FLIGHT: std::sync::atomic::AtomicUsize =
+    std::sync::atomic::AtomicUsize::new(0);
 #[doc(hidden)]
 /// Memory diagnostic (camp33): encoded bytes / capacities of the snapshot buffers, in flight and at maximum.
 pub static SNAP_LEN_MAX: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
 pub static SNAP_CAP_MAX: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
 pub static SNAP_LIVE_CAP: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
-pub static SNAP_LIVE_CAP_MAX: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+pub static SNAP_LIVE_CAP_MAX: std::sync::atomic::AtomicUsize =
+    std::sync::atomic::AtomicUsize::new(0);
 pub static SNAP_COPY_LIVE: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
-pub static SNAP_TOTAL_LIVE_MAX: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+pub static SNAP_TOTAL_LIVE_MAX: std::sync::atomic::AtomicUsize =
+    std::sync::atomic::AtomicUsize::new(0);
 pub static SNAP_LEN_SUM: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
 pub static SNAP_COUNT: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
-pub static SNAPSHOTS_IN_FLIGHT_MAX: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+pub static SNAPSHOTS_IN_FLIGHT_MAX: std::sync::atomic::AtomicUsize =
+    std::sync::atomic::AtomicUsize::new(0);
 
 /// Experimental global limit (`SOLID_ENGINE_SNAPSHOT_MAX_CONCURRENT`, 0 = unlimited, default) on simultaneous
 /// snapshots (encoding, writer queue and write) for shards going through the writer.
 /// A shard that gets no slot postpones its snapshot to the next batch, never waiting.
 fn snapshot_gate_limit() -> usize {
     static L: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
-    *L.get_or_init(|| std::env::var("SOLID_ENGINE_SNAPSHOT_MAX_CONCURRENT").ok().and_then(|v| v.parse().ok()).unwrap_or(0))
+    *L.get_or_init(|| {
+        std::env::var("SOLID_ENGINE_SNAPSHOT_MAX_CONCURRENT")
+            .ok()
+            .and_then(|v| v.parse().ok())
+            .unwrap_or(0)
+    })
 }
-pub static SNAP_GATE_ACTIVE: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
-pub static SNAP_GATE_DEFERRED: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+pub static SNAP_GATE_ACTIVE: std::sync::atomic::AtomicUsize =
+    std::sync::atomic::AtomicUsize::new(0);
+pub static SNAP_GATE_DEFERRED: std::sync::atomic::AtomicUsize =
+    std::sync::atomic::AtomicUsize::new(0);
 pub static SNAP_BACKLOG_MAX: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
-pub static SNAP_ENCODING_MAX: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+pub static SNAP_ENCODING_MAX: std::sync::atomic::AtomicUsize =
+    std::sync::atomic::AtomicUsize::new(0);
 pub static SNAP_ENCODING: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
 /// Per-shard counters, allocated on demand for the real number of shards (no fixed limit) and grouped by
 /// producer to avoid false sharing: the shard thread writes `prod`, the WAL writer writes `cons`.
@@ -3635,20 +4099,67 @@ macro_rules! shard_field {
         }
     };
 }
-shard_field!(SNAP_DEFERRED_BY_SHARD, SnapDeferredByShard, std::sync::atomic::AtomicUsize, snap.deferred);
-shard_field!(SNAP_BACKLOG_NOW, SnapBacklogNow, std::sync::atomic::AtomicU64, snap.backlog_now);
-shard_field!(SNAP_DONE_BY_SHARD, SnapDoneByShard, std::sync::atomic::AtomicUsize, snap.done);
-shard_field!(LAG_SENT, LagSent, std::sync::atomic::AtomicU64, prod.lag_sent);
-shard_field!(BYTES_SENT, BytesSent, std::sync::atomic::AtomicU64, prod.bytes_sent);
-shard_field!(LAG_WRITTEN, LagWritten, std::sync::atomic::AtomicU64, cons.lag_written);
-shard_field!(LAG_SYNCED, LagSynced, std::sync::atomic::AtomicU64, cons.lag_synced);
-shard_field!(LAG_SNAP, LagSnap, std::sync::atomic::AtomicU64, cons.lag_snap);
-shard_field!(BYTES_WRITTEN, BytesWritten, std::sync::atomic::AtomicU64, cons.bytes_written);
+shard_field!(
+    SNAP_DEFERRED_BY_SHARD,
+    SnapDeferredByShard,
+    std::sync::atomic::AtomicUsize,
+    snap.deferred
+);
+shard_field!(
+    SNAP_BACKLOG_NOW,
+    SnapBacklogNow,
+    std::sync::atomic::AtomicU64,
+    snap.backlog_now
+);
+shard_field!(
+    SNAP_DONE_BY_SHARD,
+    SnapDoneByShard,
+    std::sync::atomic::AtomicUsize,
+    snap.done
+);
+shard_field!(
+    LAG_SENT,
+    LagSent,
+    std::sync::atomic::AtomicU64,
+    prod.lag_sent
+);
+shard_field!(
+    BYTES_SENT,
+    BytesSent,
+    std::sync::atomic::AtomicU64,
+    prod.bytes_sent
+);
+shard_field!(
+    LAG_WRITTEN,
+    LagWritten,
+    std::sync::atomic::AtomicU64,
+    cons.lag_written
+);
+shard_field!(
+    LAG_SYNCED,
+    LagSynced,
+    std::sync::atomic::AtomicU64,
+    cons.lag_synced
+);
+shard_field!(
+    LAG_SNAP,
+    LagSnap,
+    std::sync::atomic::AtomicU64,
+    cons.lag_snap
+);
+shard_field!(
+    BYTES_WRITTEN,
+    BytesWritten,
+    std::sync::atomic::AtomicU64,
+    cons.bytes_written
+);
 
 fn snapshot_gate_acquire() -> bool {
     use std::sync::atomic::Ordering::SeqCst;
     let limit = snapshot_gate_limit();
-    SNAP_GATE_ACTIVE.try_update(SeqCst, SeqCst, |n| (n < limit).then_some(n + 1)).is_ok()
+    SNAP_GATE_ACTIVE
+        .try_update(SeqCst, SeqCst, |n| (n < limit).then_some(n + 1))
+        .is_ok()
 }
 fn snapshot_gate_release() {
     if snapshot_gate_limit() > 0 {
@@ -3669,7 +4180,10 @@ pub const DEFAULT_MAX_PENDING_WAL_BYTES: u64 = 67_108_864;
 pub fn pending_wal_bytes(shard: usize) -> u64 {
     let l = std::sync::atomic::Ordering::Relaxed;
     SHARD_CTR.peek(shard).map_or(0, |c| {
-        c.prod.bytes_sent.load(l).saturating_sub(c.cons.bytes_written.load(l))
+        c.prod
+            .bytes_sent
+            .load(l)
+            .saturating_sub(c.cons.bytes_written.load(l))
     })
 }
 /// Observed maximum of (bytes sent not written + batch being sent) and maximum batch size.
@@ -3707,7 +4221,8 @@ mod diag {
 
     /// camp35-D: writer event log (shard, kind 0=append 1=sync 2=snapshot, start µs, duration µs).
     /// Appends < 100 µs are not logged (they are counted in the `DIAG_H` histogram).
-    pub static DIAG_EV: std::sync::Mutex<Vec<(u8, u8, u64, u64)>> = std::sync::Mutex::new(Vec::new());
+    pub static DIAG_EV: std::sync::Mutex<Vec<(u8, u8, u64, u64)>> =
+        std::sync::Mutex::new(Vec::new());
     pub static DIAG_H: [[AtomicU64; 24]; 4] = [const { [const { AtomicU64::new(0) }; 24] }; 4];
 
     pub fn diag_epoch() -> Instant {
@@ -3719,7 +4234,10 @@ mod diag {
         DIAG_H[kind][b].fetch_add(1, Relaxed);
         if kind != 0 || dur >= 100 {
             let st = start.duration_since(diag_epoch()).as_micros() as u64;
-            DIAG_EV.lock().unwrap().push((shard as u8, kind as u8, st, dur));
+            DIAG_EV
+                .lock()
+                .unwrap()
+                .push((shard as u8, kind as u8, st, dur));
         }
     }
     pub fn diag_on() -> bool {
@@ -3750,9 +4268,9 @@ mod diag {
     #[inline(always)]
     pub fn diag_max(_shard: usize, _field: usize, _v: u64) {}
 }
+use diag::{diag_add, diag_event, diag_max, diag_on, snap_cnt};
 #[cfg(feature = "wal-diagnostics")]
 use diag::{diag_epoch, Diag, DIAG_EV, DIAG_H, SNAP_CNT};
-use diag::{diag_add, diag_event, diag_max, diag_on, snap_cnt};
 
 fn start_lag_printer(shards: usize) {
     static ONCE: std::sync::Once = std::sync::Once::new();
@@ -3773,7 +4291,14 @@ fn start_lag_printer(shards: usize) {
                 let l = std::sync::atomic::Ordering::Relaxed;
                 let shards = shards.max(WAL_SHARDS_SEEN.load(l));
                 #[cfg(feature = "wal-diagnostics")]
-                let snapc = format!(" snapc={}", SNAP_CNT.iter().map(|c| c.load(l).to_string()).collect::<Vec<_>>().join(","));
+                let snapc = format!(
+                    " snapc={}",
+                    SNAP_CNT
+                        .iter()
+                        .map(|c| c.load(l).to_string())
+                        .collect::<Vec<_>>()
+                        .join(",")
+                );
                 #[cfg(not(feature = "wal-diagnostics"))]
                 let snapc = String::new();
                 let mut line = format!(
@@ -3786,10 +4311,19 @@ fn start_lag_printer(shards: usize) {
                 );
                 for i in 0..shards {
                     let l = std::sync::atomic::Ordering::Relaxed;
-                    line += &format!(" {i}:{},{},{},{}", LAG_SENT[i].load(l), LAG_WRITTEN[i].load(l), LAG_SYNCED[i].load(l), LAG_SNAP[i].load(l));
+                    line += &format!(
+                        " {i}:{},{},{},{}",
+                        LAG_SENT[i].load(l),
+                        LAG_WRITTEN[i].load(l),
+                        LAG_SYNCED[i].load(l),
+                        LAG_SNAP[i].load(l)
+                    );
                 }
                 line += " pwb=";
-                line += &(0..shards).map(|i| pending_wal_bytes(i).to_string()).collect::<Vec<_>>().join(",");
+                line += &(0..shards)
+                    .map(|i| pending_wal_bytes(i).to_string())
+                    .collect::<Vec<_>>()
+                    .join(",");
                 eprintln!("{line}");
                 #[cfg(feature = "wal-diagnostics")]
                 print_diag_counters(shards, t0);
@@ -3809,7 +4343,11 @@ fn start_diag_sampler(shards: usize) {
             let l = std::sync::atomic::Ordering::Relaxed;
             buf += &format!("wal_pend {}", diag_epoch().elapsed().as_micros());
             for i in 0..shards.min(2) {
-                let (sent, w, sy) = (LAG_SENT[i].load(l), LAG_WRITTEN[i].load(l), LAG_SYNCED[i].load(l));
+                let (sent, w, sy) = (
+                    LAG_SENT[i].load(l),
+                    LAG_WRITTEN[i].load(l),
+                    LAG_SYNCED[i].load(l),
+                );
                 buf += &format!(" {},{}", sent.saturating_sub(w), w.saturating_sub(sy));
             }
             buf.push('\n');
@@ -3819,11 +4357,26 @@ fn start_diag_sampler(shards: usize) {
                 for (sh, k, st, d) in ev {
                     buf += &format!("wal_ev {sh} {k} {st} {d}\n");
                 }
-                let sn: Vec<_> = std::mem::take(&mut *solid_engine_storage::DIAG_SNAP.lock().unwrap());
+                let sn: Vec<_> =
+                    std::mem::take(&mut *solid_engine_storage::DIAG_SNAP.lock().unwrap());
                 for (sh, st, p) in sn {
-                    buf += &format!("wal_snap {sh} {st} {}\n", p.iter().map(|x| x.to_string()).collect::<Vec<_>>().join(" "));
+                    buf += &format!(
+                        "wal_snap {sh} {st} {}\n",
+                        p.iter()
+                            .map(|x| x.to_string())
+                            .collect::<Vec<_>>()
+                            .join(" ")
+                    );
                 }
-                let h: Vec<String> = (0..4).map(|k| DIAG_H[k].iter().map(|x| x.load(l).to_string()).collect::<Vec<_>>().join(",")).collect();
+                let h: Vec<String> = (0..4)
+                    .map(|k| {
+                        DIAG_H[k]
+                            .iter()
+                            .map(|x| x.load(l).to_string())
+                            .collect::<Vec<_>>()
+                            .join(",")
+                    })
+                    .collect();
                 buf += &format!("wal_hist {}\n", h.join(" "));
                 eprint!("{buf}");
                 buf.clear();
@@ -3844,7 +4397,16 @@ fn print_diag_counters(shards: usize, t0: Instant) {
         }
         d += &format!(
             " {i}:{},{},{},{},{},{},{},{},{},{},{},{}",
-            v[0], v[1], v[2], v[3], v[4], v[5], v[6], v[7], v[8], v[9],
+            v[0],
+            v[1],
+            v[2],
+            v[3],
+            v[4],
+            v[5],
+            v[6],
+            v[7],
+            v[8],
+            v[9],
             solid_engine_storage::diag_encode_ns(i),
             solid_engine_storage::diag_write_ns(i)
         );
@@ -4003,7 +4565,12 @@ impl Drop for WalWriter {
 }
 
 impl WalWriter {
-    fn spawn(shard_id: usize, mut wal: Wal, sync_interval: Duration, mut ledger: Option<solid_engine_core::capacity::Ledger>) -> Self {
+    fn spawn(
+        shard_id: usize,
+        mut wal: Wal,
+        sync_interval: Duration,
+        mut ledger: Option<solid_engine_core::capacity::Ledger>,
+    ) -> Self {
         // Bounded queue: if the disk lags, the shard is slowed down rather than memory saturated.
         let (tx, rx) = std::sync::mpsc::sync_channel::<WalMsg>(wal_channel_cap());
         let error = Arc::new(std::sync::Mutex::new(None::<String>));
@@ -4013,15 +4580,26 @@ impl WalWriter {
         let orphans_thread = orphans.clone();
         let in_flight = Arc::new(std::sync::atomic::AtomicBool::new(false));
         let writer_flag = in_flight.clone();
-        let terminal_pressure = ledger.as_ref().map(|l| (l.pressure().clone(), l.controller().clone()));
-        let explicit_sync = ledger.as_ref().is_some_and(|l| l.controller().explicit_sync_enabled());
-        let done_slot = Arc::new(std::sync::Mutex::new((snapshot_worker_enabled() || explicit_sync).then(|| tx.clone())));
+        let terminal_pressure = ledger
+            .as_ref()
+            .map(|l| (l.pressure().clone(), l.controller().clone()));
+        let explicit_sync = ledger
+            .as_ref()
+            .is_some_and(|l| l.controller().explicit_sync_enabled());
+        let done_slot = Arc::new(std::sync::Mutex::new(
+            (snapshot_worker_enabled() || explicit_sync).then(|| tx.clone()),
+        ));
         if let (true, Some(l)) = (explicit_sync, ledger.as_ref()) {
             // Non-blocking sender; emptied at shutdown along with `done_slot` so that the queue can disconnect.
             let slot = done_slot.clone();
             l.controller().register_sync_sender(
                 shard_id as u16,
-                Box::new(move |g| slot.lock().unwrap().as_ref().is_some_and(|tx| tx.try_send(WalMsg::DirSync(g)).is_ok())),
+                Box::new(move |g| {
+                    slot.lock()
+                        .unwrap()
+                        .as_ref()
+                        .is_some_and(|tx| tx.try_send(WalMsg::DirSync(g)).is_ok())
+                }),
             );
         }
         let done_slot_thread = done_slot.clone();
@@ -4860,9 +5438,16 @@ impl WalWriter {
         }
         let l = std::sync::atomic::Ordering::Relaxed;
         let over = || {
-            (max_rec > 0 && LAG_SENT[self.shard_id].load(l).saturating_sub(LAG_WRITTEN[self.shard_id].load(l)) > max_rec)
+            (max_rec > 0
+                && LAG_SENT[self.shard_id]
+                    .load(l)
+                    .saturating_sub(LAG_WRITTEN[self.shard_id].load(l))
+                    > max_rec)
                 || (max_bytes > 0
-                    && BYTES_SENT[self.shard_id].load(l).saturating_sub(BYTES_WRITTEN[self.shard_id].load(l)) > max_bytes)
+                    && BYTES_SENT[self.shard_id]
+                        .load(l)
+                        .saturating_sub(BYTES_WRITTEN[self.shard_id].load(l))
+                        > max_bytes)
         };
         if !over() {
             return;
@@ -4892,7 +5477,10 @@ impl WalWriter {
         // The writer is joined and the shard no longer emits: no producer left. Final drain outside unwind, outside lock.
         let late = self.orphans.take_all();
         if !late.is_empty() {
-            let unknown = io_failure("WAL writer", "died or stopped; outcome unknown (shard effect may exist, durability not proven)");
+            let unknown = io_failure(
+                "WAL writer",
+                "died or stopped; outcome unknown (shard effect may exist, durability not proven)",
+            );
             for (items, durable) in late {
                 for p in items {
                     WRITER_LATE_ORPHANS.fetch_add(1, Ordering::Relaxed);
@@ -4929,7 +5517,11 @@ fn spawn_fault_hit(id: usize) -> bool {
     SPAWN_FAIL_AT.load(Ordering::SeqCst) == id
 }
 
-fn abort_start(senders: &[ShardTx], notifier: &Notifier, threads: Vec<std::thread::JoinHandle<()>>) {
+fn abort_start(
+    senders: &[ShardTx],
+    notifier: &Notifier,
+    threads: Vec<std::thread::JoinHandle<()>>,
+) {
     for s in senders {
         let _ = s.try_send(Cmd::Shutdown);
     }
@@ -4950,19 +5542,27 @@ fn open_shard(
     if storage.durability == Durability::Memory {
         // AD-5 (Memory): startup identity drawn only once per shard; failure = shard closed.
         let (grant, base) = solid_engine_core::incarnation::IncarnationGrant::memory(id as u16)
-            .map_err(|e| format!("shard {id}: tirage de l'identité de démarrage impossible : {e}"))?;
+            .map_err(|e| {
+                format!("shard {id}: tirage de l'identité de démarrage impossible : {e}")
+            })?;
         let mut shard = Shard::new(id as u16, cfg.clone());
-        shard.establish_incarnation(grant).map_err(|e| format!("shard {id}: incarnation non établie ({e:?})"))?;
+        shard
+            .establish_incarnation(grant)
+            .map_err(|e| format!("shard {id}: incarnation non établie ({e:?})"))?;
         shard.seed_reservation_counter(base);
         return Ok((shard, None));
     }
     let dir = Path::new(storage.data_dir.as_deref().unwrap()).join(format!("shard-{id}"));
     let started = Instant::now();
     let Some(auth) = authority else {
-        return Err(format!("shard {id}: autorité d'exclusivité du stockage absente (établissement durable refusé)"));
+        return Err(format!(
+            "shard {id}: autorité d'exclusivité du stockage absente (établissement durable refusé)"
+        ));
     };
     let recovered = match validator {
-        Some(v) => solid_engine_storage::recover_shard_durable_exact(auth, &dir, id as u16, cfg.clone(), v),
+        Some(v) => {
+            solid_engine_storage::recover_shard_durable_exact(auth, &dir, id as u16, cfg.clone(), v)
+        }
         None => solid_engine_storage::recover_shard_durable(auth, &dir, id as u16, cfg.clone()),
     };
     let (mut shard, mut wal) = recovered.map_err(|e| format!("shard {id}: {e}"))?;
@@ -4970,7 +5570,9 @@ fn open_shard(
     if let Some(c) = capacity {
         // Bytes already present after recovery, counted before any admission; never truncated. The registry starts from the
         // same measurements: each initial segment is credited with its length (already in `used`).
-        let facts = wal.segment_facts().map_err(|e| format!("shard {id}: {e}"))?;
+        let facts = wal
+            .segment_facts()
+            .map_err(|e| format!("shard {id}: {e}"))?;
         let present: u64 = facts.iter().map(|f| f.len).sum();
         c.add_initial(present);
         let mut l = solid_engine_core::capacity::Ledger::new(c.clone(), id as u16, wal.gen());
@@ -5037,7 +5639,12 @@ fn ledger_step(ledger: &mut Option<solid_engine_core::capacity::Ledger>, wal: &m
         changed = true;
         match ev {
             SegEvent::Created { first_seq, ident } => l.on_created(first_seq, ident),
-            SegEvent::Unlinked { first_seq, stamp, ident, len } => l.on_unlinked(first_seq, stamp, ident, len),
+            SegEvent::Unlinked {
+                first_seq,
+                stamp,
+                ident,
+                len,
+            } => l.on_unlinked(first_seq, stamp, ident, len),
         }
     }
     if l.has_pending() && capacity_release_enabled() {
@@ -5046,7 +5653,13 @@ fn ledger_step(ledger: &mut Option<solid_engine_core::capacity::Ledger>, wal: &m
         changed = true;
     }
     if l.controller().pressure_enabled() {
-        l.publish_pressure(wal.last_seq(), wal.durable_snapshot_seq(), wal.reclaim_bound(), wal.reclaim_bound_two_steps(), changed);
+        l.publish_pressure(
+            wal.last_seq(),
+            wal.durable_snapshot_seq(),
+            wal.reclaim_bound(),
+            wal.reclaim_bound_two_steps(),
+            changed,
+        );
     }
 }
 
@@ -5064,8 +5677,14 @@ pub(crate) fn close_durable(d: Durable) {
 /// destroyed by the unwind (`apply` batch, partially consumed elements). Then writer shutdown (`finish`): no business
 /// resumption, no sync added to the WAL.
 #[cfg(target_os = "linux")]
-pub(crate) fn recover_failed_reactor_shard(pending: Pending, durable: Option<Durable>) -> Option<WalWriter> {
-    let unknown = io_failure("shard", "reactor panicked; outcome unknown (shard effect may exist, durability not proven)");
+pub(crate) fn recover_failed_reactor_shard(
+    pending: Pending,
+    durable: Option<Durable>,
+) -> Option<WalWriter> {
+    let unknown = io_failure(
+        "shard",
+        "reactor panicked; outcome unknown (shard effect may exist, durability not proven)",
+    );
     for p in pending {
         call_isolated(p, Some(&unknown));
     }
@@ -5126,7 +5745,9 @@ pub(crate) fn flush(
             // that covers its record. The batch of a shard whose records contain a Claim is therefore committed
             // (writer group commit); other Balanced batches keep the non-waiting Append.
             let claim_durable = d.mode == Durability::Balanced
-                && records.iter().any(|r| matches!(r, solid_engine_core::record::Record::Claim { .. }));
+                && records
+                    .iter()
+                    .any(|r| matches!(r, solid_engine_core::record::Record::Claim { .. }));
             if let Some(w) = &d.writer {
                 if let Some(e) = w.take_error() {
                     if obs_bytes > 0 {
@@ -5147,7 +5768,12 @@ pub(crate) fn flush(
                             wps::add(&s.records, count);
                             wps::add(
                                 &s.claims,
-                                records.iter().filter(|r| matches!(r, solid_engine_core::record::Record::Claim { .. })).count() as u64,
+                                records
+                                    .iter()
+                                    .filter(|r| {
+                                        matches!(r, solid_engine_core::record::Record::Claim { .. })
+                                    })
+                                    .count() as u64,
                             );
                             wps::add(&s.commits, 1);
                         }
@@ -5159,14 +5785,19 @@ pub(crate) fn flush(
                             wal_trace::before_send();
                         }
                         LAG_SENT[w.shard_id].fetch_add(count, std::sync::atomic::Ordering::Relaxed);
-                        let sid = (obs_bytes > 0).then(|| wal_observer::seal(shard.id(), obs_bytes));
+                        let sid =
+                            (obs_bytes > 0).then(|| wal_observer::seal(shard.id(), obs_bytes));
                         #[cfg(feature = "snapshot-fault-injection")]
                         if fault::KILL_WRITER_BEFORE_SEND.swap(false, Ordering::SeqCst) {
                             let before = fault::WRITER_FINALIZED.load(Ordering::SeqCst);
                             fault::PANIC_AT_APPEND.store(w.shard_id, Ordering::SeqCst);
-                            let _ = w.tx.as_ref().map(|tx| tx.send(WalMsg::Append(Vec::new(), None)));
+                            let _ =
+                                w.tx.as_ref()
+                                    .map(|tx| tx.send(WalMsg::Append(Vec::new(), None)));
                             let t = Instant::now();
-                            while fault::WRITER_FINALIZED.load(Ordering::SeqCst) == before && t.elapsed() < Duration::from_secs(10) {
+                            while fault::WRITER_FINALIZED.load(Ordering::SeqCst) == before
+                                && t.elapsed() < Duration::from_secs(10)
+                            {
                                 std::thread::sleep(Duration::from_millis(1));
                             }
                         }
@@ -5174,7 +5805,13 @@ pub(crate) fn flush(
                         // E: the guard is created in the send expression, with no intermediate code; before that, the callbacks stay in `pending`.
                         // `tx` is only `None` in `WalWriter::finish(self)` (precondition D4: unreachable here); otherwise `pending` is kept.
                         let orphans = w.orphans.clone();
-                        let sent = match w.tx.as_ref().map(|tx| tx.send(WalMsg::Commit(records, Responsible::new(std::mem::take(pending), orphans), credit))) {
+                        let sent = match w.tx.as_ref().map(|tx| {
+                            tx.send(WalMsg::Commit(
+                                records,
+                                Responsible::new(std::mem::take(pending), orphans),
+                                credit,
+                            ))
+                        }) {
                             Some(Ok(())) => true,
                             Some(Err(std::sync::mpsc::SendError(WalMsg::Commit(_, r, _)))) => {
                                 pending.extend(r.finish().0);
@@ -5198,7 +5835,10 @@ pub(crate) fn flush(
                             wal_trace::sent(t0.elapsed());
                         }
                         if !sent {
-                            *failed = Some(io_failure("WAL writer", "stopped before receipt; not durable, outcome unknown"));
+                            *failed = Some(io_failure(
+                                "WAL writer",
+                                "stopped before receipt; not durable, outcome unknown",
+                            ));
                         }
                         #[cfg(feature = "snapshot-fault-injection")]
                         if fault::SHARD_PANIC_AFTER_FLUSH.swap(false, Ordering::SeqCst) {
@@ -5214,7 +5854,8 @@ pub(crate) fn flush(
                     let l = std::sync::atomic::Ordering::Relaxed;
                     let bytes: u64 = records.iter().map(|r| r.wire_len()).sum();
                     let sent_b = BYTES_SENT[w.shard_id].fetch_add(bytes, l) + bytes;
-                    BYTES_PEND_MAX.fetch_max(sent_b.saturating_sub(BYTES_WRITTEN[w.shard_id].load(l)), l);
+                    BYTES_PEND_MAX
+                        .fetch_max(sent_b.saturating_sub(BYTES_WRITTEN[w.shard_id].load(l)), l);
                     BYTES_BATCH_MAX.fetch_max(bytes, l);
                     LAG_SENT[w.shard_id].fetch_add(count, l);
                     let sid = (obs_bytes > 0).then(|| wal_observer::seal(shard.id(), obs_bytes));
@@ -5260,14 +5901,24 @@ pub(crate) fn flush(
         // `since_snapshot` keeps growing while a snapshot is in flight: a single new snapshot
         // follows its end, then the counter restarts from zero.
         let busy = d.single_flight
-            && d.writer.as_ref().is_some_and(|w| w.snapshot_in_flight.load(std::sync::atomic::Ordering::Acquire));
+            && d.writer.as_ref().is_some_and(|w| {
+                w.snapshot_in_flight
+                    .load(std::sync::atomic::Ordering::Acquire)
+            });
         // C1c: a capacity refusal requested a snapshot; executed here even without a new record, and only if no
         // snapshot is in flight (the cycle then follows exactly this one).
         let pressure_due = failed.is_none()
-            && shard.pressure().is_some_and(|(c, p)| p.wanted_valid(c) || p.s3_ready())
-            && d.writer.as_ref().is_some_and(|w| !w.snapshot_in_flight.load(std::sync::atomic::Ordering::Acquire));
-        let due_now = (failed.is_none() && every > 0 && d.since_snapshot >= every && !busy) || pressure_due;
-        SNAP_BACKLOG_NOW[shard.id() as usize].store(d.since_snapshot, std::sync::atomic::Ordering::Relaxed);
+            && shard
+                .pressure()
+                .is_some_and(|(c, p)| p.wanted_valid(c) || p.s3_ready())
+            && d.writer.as_ref().is_some_and(|w| {
+                !w.snapshot_in_flight
+                    .load(std::sync::atomic::Ordering::Acquire)
+            });
+        let due_now =
+            (failed.is_none() && every > 0 && d.since_snapshot >= every && !busy) || pressure_due;
+        SNAP_BACKLOG_NOW[shard.id() as usize]
+            .store(d.since_snapshot, std::sync::atomic::Ordering::Relaxed);
         if due_now {
             SNAP_BACKLOG_MAX.fetch_max(d.since_snapshot, std::sync::atomic::Ordering::Relaxed);
         }
@@ -5275,17 +5926,27 @@ pub(crate) fn flush(
         let admitted = !gated || snapshot_gate_acquire();
         if gated && !admitted {
             SNAP_GATE_DEFERRED.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-            SNAP_DEFERRED_BY_SHARD[shard.id() as usize].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            SNAP_DEFERRED_BY_SHARD[shard.id() as usize]
+                .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         }
         let pressure_cycle = if pressure_due && admitted {
-            shard.pressure().and_then(|(c, p)| if p.wanted() { p.begin(c) } else { p.begin_s3(c) })
+            shard.pressure().and_then(|(c, p)| {
+                if p.wanted() {
+                    p.begin(c)
+                } else {
+                    p.begin_s3(c)
+                }
+            })
         } else {
             None
         };
         // The ticket is born with the cycle: a shard panic before the send destroys it (no disk effect started).
-        let mut ticket = pressure_cycle.and_then(|id| shard.pressure().map(|(c, p)| PressureTicket::new(p, c, id)));
+        let mut ticket = pressure_cycle
+            .and_then(|id| shard.pressure().map(|(c, p)| PressureTicket::new(p, c, id)));
         #[cfg(feature = "snapshot-fault-injection")]
-        if ticket.is_some() && fault::SHARD_PANIC_AFTER_BEGIN.swap(false, std::sync::atomic::Ordering::SeqCst) {
+        if ticket.is_some()
+            && fault::SHARD_PANIC_AFTER_BEGIN.swap(false, std::sync::atomic::Ordering::SeqCst)
+        {
             panic!("injected shard panic after begin");
         }
         // `begin` lost (concurrent abandonment of `Wanted`): no snapshot without a ticket.
@@ -5329,16 +5990,21 @@ pub(crate) fn flush(
                     }
                     Some(Ok(()))
                 } else {
-                    w.snapshot_in_flight.store(true, std::sync::atomic::Ordering::Release);
-                    let n = SNAPSHOTS_IN_FLIGHT.fetch_add(1, std::sync::atomic::Ordering::SeqCst) + 1;
+                    w.snapshot_in_flight
+                        .store(true, std::sync::atomic::Ordering::Release);
+                    let n =
+                        SNAPSHOTS_IN_FLIGHT.fetch_add(1, std::sync::atomic::Ordering::SeqCst) + 1;
                     SNAPSHOTS_IN_FLIGHT_MAX.fetch_max(n, std::sync::atomic::Ordering::SeqCst);
-                    let sent = w.tx.as_ref().map(|tx| tx.send(WalMsg::Snapshot(state, ticket.take())));
+                    let sent =
+                        w.tx.as_ref()
+                            .map(|tx| tx.send(WalMsg::Snapshot(state, ticket.take())));
                     if !matches!(sent, Some(Ok(()))) {
                         SNAPSHOTS_IN_FLIGHT.fetch_sub(1, std::sync::atomic::Ordering::SeqCst);
                         if gated {
                             snapshot_gate_release();
                         }
-                        w.snapshot_in_flight.store(false, std::sync::atomic::Ordering::Release);
+                        w.snapshot_in_flight
+                            .store(false, std::sync::atomic::Ordering::Release);
                     }
                     sent
                 };
@@ -5402,41 +6068,51 @@ fn gated_in_turn<T>(gate: &Option<Arc<CancelGate>>, f: impl FnOnce() -> Result<T
     }
 }
 
-fn claim_many_in(shard: &mut Shard, channel: solid_engine_core::channel_ref::ChannelRef, lease_ms: u32, max: usize, budget: usize, now: u64) -> Result<Vec<ClaimedJob>> {
-            let mut jobs = Vec::with_capacity(max.min(64));
-            let mut error = None;
-            let mut left = budget;
-            while jobs.len() < max {
-                let step = shard.claim_ref_budgeted(channel, lease_ms, now, left, |c, payload| ClaimedJob {
-                    job_id: c.job_id,
-                    reservation_id: c.reservation_id,
-                    fencing_token: c.fencing_token,
-                    lease_deadline: c.lease_deadline,
-                    attempts: c.attempts,
-                    payload: payload.to_vec(),
-                });
-                match step {
-                    Ok(ClaimStep::Claimed(job)) => {
-                        // The check already established cost <= left; the checked subtraction remains defensive.
-                        let cost = claimed_job_cost(job.payload.len()).unwrap_or(usize::MAX);
-                        left = left.saturating_sub(cost);
-                        jobs.push(job)
-                    }
-                    Ok(ClaimStep::Empty) => break,
-                    Ok(ClaimStep::OverBudget) => {
-                        if jobs.is_empty() && budget >= shard.claim_response_max_bytes() - CLAIM_BODY_HEADER_BYTES {
-                            note_claim_refusal();
-                        }
-                        error = Some(claim_too_large());
-                        break;
-                    }
-                    Err(e) => {
-                        error = Some(e);
-                        break;
-                    }
-                }
+fn claim_many_in(
+    shard: &mut Shard,
+    channel: solid_engine_core::channel_ref::ChannelRef,
+    lease_ms: u32,
+    max: usize,
+    budget: usize,
+    now: u64,
+) -> Result<Vec<ClaimedJob>> {
+    let mut jobs = Vec::with_capacity(max.min(64));
+    let mut error = None;
+    let mut left = budget;
+    while jobs.len() < max {
+        let step =
+            shard.claim_ref_budgeted(channel, lease_ms, now, left, |c, payload| ClaimedJob {
+                job_id: c.job_id,
+                reservation_id: c.reservation_id,
+                fencing_token: c.fencing_token,
+                lease_deadline: c.lease_deadline,
+                attempts: c.attempts,
+                payload: payload.to_vec(),
+            });
+        match step {
+            Ok(ClaimStep::Claimed(job)) => {
+                // The check already established cost <= left; the checked subtraction remains defensive.
+                let cost = claimed_job_cost(job.payload.len()).unwrap_or(usize::MAX);
+                left = left.saturating_sub(cost);
+                jobs.push(job)
             }
-            // Jobs already reserved are returned even if the rest fails.
+            Ok(ClaimStep::Empty) => break,
+            Ok(ClaimStep::OverBudget) => {
+                if jobs.is_empty()
+                    && budget >= shard.claim_response_max_bytes() - CLAIM_BODY_HEADER_BYTES
+                {
+                    note_claim_refusal();
+                }
+                error = Some(claim_too_large());
+                break;
+            }
+            Err(e) => {
+                error = Some(e);
+                break;
+            }
+        }
+    }
+    // Jobs already reserved are returned even if the rest fails.
     match error {
         Some(e) if jobs.is_empty() => Err(e),
         _ => Ok(jobs),
@@ -5457,7 +6133,10 @@ fn apply_cmd(
     match cmd {
         Cmd::Push(r, auto, tx) => defer(pending, tx, shard.push_marked(r, auto, now)),
         Cmd::PushMany(rs, tx) => {
-            let results = rs.into_iter().map(|(r, auto)| shard.push_marked(r, auto, now)).collect();
+            let results = rs
+                .into_iter()
+                .map(|(r, auto)| shard.push_marked(r, auto, now))
+                .collect();
             defer(pending, tx, Ok(results))
         }
         Cmd::Claim {
@@ -5479,18 +6158,34 @@ fn apply_cmd(
             reply,
         } => {
             let channel = solid_engine_core::channel_ref::ChannelRef::legacy(channel_id);
-            let result = gated_in_turn(&gate, || claim_many_in(shard, channel, lease_ms, max, budget, now));
+            let result = gated_in_turn(&gate, || {
+                claim_many_in(shard, channel, lease_ms, max, budget, now)
+            });
             defer(pending, reply, result)
         }
-        Cmd::ClaimManyRef { channel, lease_ms, max, budget, gate, reply } => {
-            let result = gated_in_turn(&gate, || claim_many_in(shard, channel, lease_ms, max, budget, now));
+        Cmd::ClaimManyRef {
+            channel,
+            lease_ms,
+            max,
+            budget,
+            gate,
+            reply,
+        } => {
+            let result = gated_in_turn(&gate, || {
+                claim_many_in(shard, channel, lease_ms, max, budget, now)
+            });
             defer(pending, reply, result)
         }
         Cmd::PushManyRef(channel, rs, tx) => {
-            let results = rs.into_iter().map(|(r, auto)| shard.push_ref_marked(channel, r, auto, now)).collect();
+            let results = rs
+                .into_iter()
+                .map(|(r, auto)| shard.push_ref_marked(channel, r, auto, now))
+                .collect();
             defer(pending, tx, Ok(results))
         }
-        Cmd::PushRef(channel, r, auto, tx) => defer(pending, tx, shard.push_ref_marked(channel, r, auto, now)),
+        Cmd::PushRef(channel, r, auto, tx) => {
+            defer(pending, tx, shard.push_ref_marked(channel, r, auto, now))
+        }
         Cmd::ClaimDispatch {
             channel_id,
             lease_ms,
@@ -5501,57 +6196,61 @@ fn apply_cmd(
             reply,
         } => {
             let result = gated_in_turn(&gate, || {
-            let t_start = Instant::now();
-            let mut spent = 0usize;
-            let mut bodies = Vec::new();
-            let mut body = solid_engine_protocol::DispatchBody::new();
-            let mut got = 0;
-            let mut error = None;
-            let cap = shard.claim_response_max_bytes();
-            while got < max {
-                let room = budget.saturating_sub(spent);
-                let left = cap.saturating_sub(body.len()).min(room.saturating_sub(body.len()));
-                match shard.claim_budgeted(channel_id, lease_ms, now, left, |m, p| body.push(m, p)) {
-                    Ok(ClaimStep::Claimed(())) => got += 1,
-                    Ok(ClaimStep::Empty) => break,
-                    // Round budget exhausted (P4-c): stop without error, nothing is reserved beyond it.
-                    Ok(ClaimStep::OverBudget) if room < cap => {
-                        if !body.is_empty() {
-                            bodies.push(std::mem::take(&mut body));
+                let t_start = Instant::now();
+                let mut spent = 0usize;
+                let mut bodies = Vec::new();
+                let mut body = solid_engine_protocol::DispatchBody::new();
+                let mut got = 0;
+                let mut error = None;
+                let cap = shard.claim_response_max_bytes();
+                while got < max {
+                    let room = budget.saturating_sub(spent);
+                    let left = cap
+                        .saturating_sub(body.len())
+                        .min(room.saturating_sub(body.len()));
+                    match shard
+                        .claim_budgeted(channel_id, lease_ms, now, left, |m, p| body.push(m, p))
+                    {
+                        Ok(ClaimStep::Claimed(())) => got += 1,
+                        Ok(ClaimStep::Empty) => break,
+                        // Round budget exhausted (P4-c): stop without error, nothing is reserved beyond it.
+                        Ok(ClaimStep::OverBudget) if room < cap => {
+                            if !body.is_empty() {
+                                bodies.push(std::mem::take(&mut body));
+                            }
+                            break;
                         }
-                        break;
+                        // The next job does not fit in the current frame: close it and retry on an empty frame.
+                        Ok(ClaimStep::OverBudget) if !body.is_empty() => {
+                            spent += body.len();
+                            bodies.push(std::mem::take(&mut body));
+                            continue;
+                        }
+                        Ok(ClaimStep::OverBudget) => {
+                            note_claim_refusal();
+                            error = Some(claim_too_large());
+                            break;
+                        }
+                        Err(e) => {
+                            error = Some(e);
+                            break;
+                        }
                     }
-                    // The next job does not fit in the current frame: close it and retry on an empty frame.
-                    Ok(ClaimStep::OverBudget) if !body.is_empty() => {
+                    if body.len() >= crate::net::DISPATCH_MAX_BYTES {
                         spent += body.len();
                         bodies.push(std::mem::take(&mut body));
-                        continue;
-                    }
-                    Ok(ClaimStep::OverBudget) => {
-                        note_claim_refusal();
-                        error = Some(claim_too_large());
-                        break;
-                    }
-                    Err(e) => {
-                        error = Some(e);
-                        break;
                     }
                 }
-                if body.len() >= crate::net::DISPATCH_MAX_BYTES {
-                    spent += body.len();
-                    bodies.push(std::mem::take(&mut body));
+                if !body.is_empty() {
+                    bodies.push(body);
                 }
-            }
-            if !body.is_empty() {
-                bodies.push(body);
-            }
-            if claim_trace::on() {
-                claim_trace::record(sent, t_start, Instant::now(), got);
-            }
-            match error {
-                Some(e) if bodies.is_empty() => Err(e),
-                _ => Ok(bodies),
-            }
+                if claim_trace::on() {
+                    claim_trace::record(sent, t_start, Instant::now(), got);
+                }
+                match error {
+                    Some(e) if bodies.is_empty() => Err(e),
+                    _ => Ok(bodies),
+                }
             });
             defer(pending, reply, result)
         }
@@ -5623,7 +6322,8 @@ fn refuse_cmd(cmd: Cmd, e: &EngineError) -> bool {
 /// Pins the shard thread to a core if SOLID_PIN_THREADS=1 (disabled by default: containers
 /// often restrict affinity). An OS refusal is only a warning.
 fn pin_shard_thread(id: usize) {
-    static CORES: std::sync::OnceLock<Option<Vec<core_affinity::CoreId>>> = std::sync::OnceLock::new();
+    static CORES: std::sync::OnceLock<Option<Vec<core_affinity::CoreId>>> =
+        std::sync::OnceLock::new();
     let cores = CORES.get_or_init(|| {
         if std::env::var("SOLID_PIN_THREADS").as_deref() != Ok("1") {
             return None;
@@ -5639,7 +6339,10 @@ fn pin_shard_thread(id: usize) {
     if core_affinity::set_for_current(core) {
         eprintln!("pin shard {id} -> core {}", core.id);
     } else {
-        eprintln!("warning: affinité refusée pour shard {id} -> core {}", core.id);
+        eprintln!(
+            "warning: affinité refusée pour shard {id} -> core {}",
+            core.id
+        );
     }
 }
 
@@ -5661,33 +6364,63 @@ struct ShardParams {
 }
 
 fn shard_thread(params: ShardParams) {
-    let ShardParams { id, cfg, rx, mut lanes, notifier, ready, capacity, validator, busy, authority } = params;
+    let ShardParams {
+        id,
+        cfg,
+        rx,
+        mut lanes,
+        notifier,
+        ready,
+        capacity,
+        validator,
+        busy,
+        authority,
+    } = params;
     pin_shard_thread(id);
     // `authority` stays held until the thread ends: the storage lock outlives the shards.
-    let (mut shard, mut durable) = match open_shard(id, &cfg, capacity, validator, authority.as_deref()) {
-        Ok(v) => {
-            let _ = ready.send(Ok(()));
-            v
-        }
-        Err(e) => {
-            let _ = ready.send(Err(e));
-            return;
-        }
-    };
+    let (mut shard, mut durable) =
+        match open_shard(id, &cfg, capacity, validator, authority.as_deref()) {
+            Ok(v) => {
+                let _ = ready.send(Ok(()));
+                v
+            }
+            Err(e) => {
+                let _ = ready.send(Err(e));
+                return;
+            }
+        };
     shard.set_logging(durable.is_some());
     arm_recovery();
     let mut rx = Some(rx);
     // `shard` and `durable` (hence the writer and `Orphans`) belong to this frame, outside the panic boundary: they survive
     // an unwind of `shard_loop`. The catch does not prove business-state consistency: the failed shard never resumes.
     let mut pending = Pending::new();
-    let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| shard_loop(ShardLoopCtx { id, cfg: &cfg, rx: rx.as_ref().expect("rx"), lanes: &mut lanes, notifier: &notifier, busy: &busy }, &mut shard, &mut durable, &mut pending)));
+    let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        shard_loop(
+            ShardLoopCtx {
+                id,
+                cfg: &cfg,
+                rx: rx.as_ref().expect("rx"),
+                lanes: &mut lanes,
+                notifier: &notifier,
+                busy: &busy,
+            },
+            &mut shard,
+            &mut durable,
+            &mut pending,
+        )
+    }));
     // Owner gone (shutdown or panic): the stamp must not survive, otherwise a dead shard would look "busy"
     // and hide the terminal `shard_gone` error from sweeps.
     busy.store(0, Ordering::Relaxed);
     let panicked = outcome.is_err();
     // SPSC lanes: sealed then refused by value (non-execution proven) before draining the mailbox, on normal shutdown or panic.
     if let Some(l) = lanes.as_mut() {
-        let e = if panicked { shard_unavailable() } else { shutting_down().into_not_executed() };
+        let e = if panicked {
+            shard_unavailable()
+        } else {
+            shutting_down().into_not_executed()
+        };
         l.close_and_refuse(&e);
     }
     if let Err(payload) = outcome {
@@ -5695,7 +6428,9 @@ fn shard_thread(params: ShardParams) {
         // Residual: a command enqueued between this drain and `drop(rx)` is destroyed without a reply (unsealed mpsc mailbox).
         let refused = shard_unavailable();
         while let Ok(cmd) = rx.as_ref().expect("rx").try_recv() {
-            let r = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| refuse_cmd(cmd, &refused)));
+            let r = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                refuse_cmd(cmd, &refused)
+            }));
             if let Err(p) = r {
                 let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(move || drop(p)));
             }
@@ -5704,7 +6439,10 @@ fn shard_thread(params: ShardParams) {
         fault::drain_hook(id, 0);
         drop(rx.take());
         // Callbacks held by the shard (`pending`): business effect uncertain, never presumed not executed.
-        let unknown = io_failure("shard", "panicked; outcome unknown (shard effect may exist, durability not proven)");
+        let unknown = io_failure(
+            "shard",
+            "panicked; outcome unknown (shard effect may exist, durability not proven)",
+        );
         for p in std::mem::take(&mut pending) {
             call_isolated(p, Some(&unknown));
         }
@@ -5733,7 +6471,10 @@ fn shard_thread(params: ShardParams) {
     }
     // Normal shutdown: the channel buffer is destroyed by `drop(rx)`; the `Reply`s destroyed this way are recovered (Unknown).
     drop(rx.take());
-    disarm_recovery(&io_failure("shard", "stopped; outcome unknown (command accepted before shard end, effect not proven)"));
+    disarm_recovery(&io_failure(
+        "shard",
+        "stopped; outcome unknown (command accepted before shard end, effect not proven)",
+    ));
 }
 
 struct ShardLoopCtx<'a> {
@@ -5745,8 +6486,20 @@ struct ShardLoopCtx<'a> {
     busy: &'a AtomicU64,
 }
 
-fn shard_loop(ctx: ShardLoopCtx<'_>, shard: &mut Shard, durable: &mut Option<Durable>, pending: &mut Pending) {
-    let ShardLoopCtx { id, cfg, rx, lanes, notifier, busy } = ctx;
+fn shard_loop(
+    ctx: ShardLoopCtx<'_>,
+    shard: &mut Shard,
+    durable: &mut Option<Durable>,
+    pending: &mut Pending,
+) {
+    let ShardLoopCtx {
+        id,
+        cfg,
+        rx,
+        lanes,
+        notifier,
+        busy,
+    } = ctx;
     let mut gate = SpinGate::default();
     let mut failed: Option<EngineError> = None;
     let mem_stats = std::env::var("SOLID_ENGINE_MEM_STATS").is_ok();
@@ -5859,7 +6612,8 @@ fn shard_loop(ctx: ShardLoopCtx<'_>, shard: &mut Shard, durable: &mut Option<Dur
         // After any mailbox read, `pending` is handed back by the consumer alone; the lanes snapshot is taken
         // BEFORE the rest of the mailbox read (MPSC -> SPSC), then the mailbox is read at least once.
         let first = if let Some(l) = lanes.as_mut() {
-            l.gate.after_mailbox_read_of(matches!(first, Some(Cmd::LaneWake)));
+            l.gate
+                .after_mailbox_read_of(matches!(first, Some(Cmd::LaneWake)));
             #[cfg(not(feature = "mut_spsc_late_snapshot"))]
             l.snapshot();
             #[cfg(all(feature = "spsc-test-hooks", not(feature = "mut_spsc_late_snapshot")))]
@@ -5883,7 +6637,14 @@ fn shard_loop(ctx: ShardLoopCtx<'_>, shard: &mut Shard, durable: &mut Option<Dur
         let mut exhausted = next.is_none();
         while let Some(cmd) = next {
             let s = match (cmd, lanes.as_mut()) {
-                (Cmd::Barrier { lane, epoch, frontier }, Some(l)) => l.barrier(lane, epoch, frontier, |c| {
+                (
+                    Cmd::Barrier {
+                        lane,
+                        epoch,
+                        frontier,
+                    },
+                    Some(l),
+                ) => l.barrier(lane, epoch, frontier, |c| {
                     #[cfg(feature = "spsc-test-hooks")]
                     spsc_hooks::applied(spsc_hooks::SRC_LANE, &c);
                     apply_cmd(shard, pending, &failed, c, now_ms())
@@ -5919,11 +6680,14 @@ fn shard_loop(ctx: ShardLoopCtx<'_>, shard: &mut Shard, durable: &mut Option<Dur
             #[cfg(feature = "mut_spsc_late_snapshot")]
             l.snapshot();
             l.note_mailbox(handled);
-            if !stop && l.release_due(exhausted) && l.apply_buffered(|c| {
-                #[cfg(feature = "spsc-test-hooks")]
-                spsc_hooks::applied(spsc_hooks::SRC_LANE, &c);
-                apply_cmd(shard, pending, &failed, c, now_ms())
-            }) {
+            if !stop
+                && l.release_due(exhausted)
+                && l.apply_buffered(|c| {
+                    #[cfg(feature = "spsc-test-hooks")]
+                    spsc_hooks::applied(spsc_hooks::SRC_LANE, &c);
+                    apply_cmd(shard, pending, &failed, c, now_ms())
+                })
+            {
                 stop = true;
             }
         }
@@ -6025,16 +6789,21 @@ mod mailbox_close_tests {
         let (_shard, _, mb) = e.take_direct(0).unwrap();
         mb.open();
         std::mem::forget(_shard);
-        let ShardTx::Mailbox(tx) = &e.shards[0] else { unreachable!("mode direct") };
+        let ShardTx::Mailbox(tx) = &e.shards[0] else {
+            unreachable!("mode direct")
+        };
         let tx = tx.clone();
         (e, tx, mb)
     }
 
     fn stats_cmd(tx: std::sync::mpsc::Sender<(u32, ErrorCode, String)>, tag: u32) -> Cmd {
-        Cmd::Stats(None, Reply::new(move |r| {
-            let e = r.expect_err("refus attendu");
-            let _ = tx.send((tag, e.code, e.message));
-        }))
+        Cmd::Stats(
+            None,
+            Reply::new(move |r| {
+                let e = r.expect_err("refus attendu");
+                let _ = tx.send((tag, e.code, e.message));
+            }),
+        )
     }
 
     #[test]
@@ -6042,14 +6811,23 @@ mod mailbox_close_tests {
         let (e, sender, mb) = two_shard_engine();
         let (tx, rx) = channel();
         sender.push(stats_cmd(tx.clone(), 1)).ok().unwrap();
-        sender.push(Cmd::Stats(None, Reply::new(|_| panic!("callback en panic")))).ok().unwrap();
+        sender
+            .push(Cmd::Stats(
+                None,
+                Reply::new(|_| panic!("callback en panic")),
+            ))
+            .ok()
+            .unwrap();
         // Reentrant: the callback pushes again into the closed mailbox, without deadlock.
         let (sender2, tx2) = (sender.clone(), tx.clone());
         sender
-            .push(Cmd::Stats(None, Reply::new(move |_| {
-                assert!(is_disconnected(sender2.push(stats_cmd(tx2, 99))));
-                let _ = sender2.push(get(5));
-            })))
+            .push(Cmd::Stats(
+                None,
+                Reply::new(move |_| {
+                    assert!(is_disconnected(sender2.push(stats_cmd(tx2, 99))));
+                    let _ = sender2.push(get(5));
+                }),
+            ))
             .ok()
             .unwrap();
         sender.push(stats_cmd(tx, 3)).ok().unwrap();
@@ -6061,13 +6839,24 @@ mod mailbox_close_tests {
             e2.abandon_mailbox(0, &mb2, true);
             let _ = done_tx.send(());
         });
-        done_rx.recv_timeout(Duration::from_secs(5)).expect("deadlock : callback exécuté sous verrou");
+        done_rx
+            .recv_timeout(Duration::from_secs(5))
+            .expect("deadlock : callback exécuté sous verrou");
         let after = mailbox_close_counters();
         let mut got: Vec<_> = rx.try_iter().collect();
         got.sort_by_key(|g| g.0);
         assert_eq!(got.iter().map(|g| g.0).collect::<Vec<_>>(), vec![1, 3]);
-        assert!(got.iter().all(|g| g.1 == ErrorCode::ShuttingDown && g.2.contains("shard unavailable")));
-        assert_eq!((after[0] - before[0], after[1] - before[1], after[2] - before[2]), (1, 4, 1));
+        assert!(got
+            .iter()
+            .all(|g| g.1 == ErrorCode::ShuttingDown && g.2.contains("shard unavailable")));
+        assert_eq!(
+            (
+                after[0] - before[0],
+                after[1] - before[1],
+                after[2] - before[2]
+            ),
+            (1, 4, 1)
+        );
         assert!(mb.close_and_drain().is_empty());
         e.abandon_mailbox(0, &mb, false);
         assert_eq!(mailbox_close_counters()[1] - before[1], 4);
@@ -6079,17 +6868,26 @@ mod mailbox_close_tests {
         let (tx, rx) = channel();
         let (release_tx, release_rx) = channel::<()>();
         sender
-            .push(Cmd::Stats(None, Reply::new(move |_| {
-                let _ = release_rx.recv();
-            })))
+            .push(Cmd::Stats(
+                None,
+                Reply::new(move |_| {
+                    let _ = release_rx.recv();
+                }),
+            ))
             .ok()
             .unwrap();
         sender.push(stats_cmd(tx, 2)).ok().unwrap();
         let (e2, mb2) = (e.clone(), mb.clone());
         let h = std::thread::spawn(move || e2.abandon_mailbox(0, &mb2, true));
         std::thread::sleep(Duration::from_millis(300));
-        assert!(is_disconnected(sender.push(get(1))), "la mailbox reste fermée");
-        assert!(rx.try_recv().is_err(), "limite connue (R1-B) : la réponse suivante attend le callback bloqué");
+        assert!(
+            is_disconnected(sender.push(get(1))),
+            "la mailbox reste fermée"
+        );
+        assert!(
+            rx.try_recv().is_err(),
+            "limite connue (R1-B) : la réponse suivante attend le callback bloqué"
+        );
         release_tx.send(()).unwrap();
         h.join().unwrap();
         assert_eq!(rx.try_recv().unwrap().0, 2);
@@ -6118,7 +6916,11 @@ pub mod claim_trace {
         pub fn report(&self) -> String {
             let counts: Vec<u64> = self.0.iter().map(|c| c.load(Ordering::Relaxed)).collect();
             let total: u64 = counts.iter().sum();
-            let sum: f64 = counts.iter().enumerate().map(|(i, c)| *c as f64 * 2f64.powf((i as f64 + 0.5) / 4.0)).sum();
+            let sum: f64 = counts
+                .iter()
+                .enumerate()
+                .map(|(i, c)| *c as f64 * 2f64.powf((i as f64 + 0.5) / 4.0))
+                .sum();
             let pct = |q: f64| {
                 let want = (total as f64 * q).ceil() as u64;
                 let mut acc = 0;
@@ -6175,8 +6977,8 @@ pub mod claim_trace {
 
 /// WAL diagnostics (SOLID_ENGINE_DISPATCH_TRACE): queue depth, shard send wait, write, fsync.
 pub mod wal_trace {
-    use super::claim_trace::Hist;
     pub use super::claim_trace::on;
+    use super::claim_trace::Hist;
     use super::*;
     pub static DEPTH: AtomicU64 = AtomicU64::new(0);
     static DEPTH_MAX: AtomicU64 = AtomicU64::new(0);
@@ -6202,7 +7004,8 @@ pub mod wal_trace {
         SEND.record(wait);
     }
     pub fn received(records: usize) {
-        let Ok(d) = DEPTH.try_update(Ordering::Relaxed, Ordering::Relaxed, |d| d.checked_sub(1)) else {
+        let Ok(d) = DEPTH.try_update(Ordering::Relaxed, Ordering::Relaxed, |d| d.checked_sub(1))
+        else {
             DEPTH_UNPAIRED.fetch_add(1, Ordering::Relaxed);
             return;
         };
@@ -6254,8 +7057,8 @@ pub mod wal_trace {
 
 /// Shard thread time per phase (SOLID_ENGINE_DISPATCH_TRACE), measured per command batch.
 pub mod shard_phase {
-    use super::*;
     pub use super::claim_trace::on;
+    use super::*;
     pub const WAIT: usize = 0;
     pub const APPLY: usize = 1;
     pub const FLUSH: usize = 2;
@@ -6327,11 +7130,23 @@ mod c8_routing_tests {
             let (shard, _, mb) = e.take_direct(i).unwrap();
             served[i] = Some((shard, mb));
         }
-        let mut h = H { e, served, code0: ErrorCode::Internal };
+        let mut h = H {
+            e,
+            served,
+            code0: ErrorCode::Internal,
+        };
         for &(i, count) in jobs {
             let (s, _) = h.served[i].as_mut().unwrap();
             for k in 0..count {
-                let p = PushRequest { job_id: (i as u128) * 1000 + k as u128 + 1, channel_id: 1, priority: 0, max_attempts: 3, delay_ms: 0, partition_key: vec![], payload: vec![1] };
+                let p = PushRequest {
+                    job_id: (i as u128) * 1000 + k as u128 + 1,
+                    channel_id: 1,
+                    priority: 0,
+                    max_attempts: 3,
+                    delay_ms: 0,
+                    partition_key: vec![],
+                    payload: vec![1],
+                };
                 s.push(p, 0).unwrap();
             }
         }
@@ -6372,7 +7187,11 @@ mod c8_routing_tests {
     }
 
     /// Runs a synchronous sweep in a thread; the test thread serves the supported shards.
-    fn sync<T: Send + 'static>(h: &mut H, failed0: bool, f: impl FnOnce(Arc<Engine>) -> T + Send + 'static) -> T {
+    fn sync<T: Send + 'static>(
+        h: &mut H,
+        failed0: bool,
+        f: impl FnOnce(Arc<Engine>) -> T + Send + 'static,
+    ) -> T {
         let e = h.e.clone();
         let t = std::thread::spawn(move || f(e));
         for _ in 0..200_000 {
@@ -6381,12 +7200,18 @@ mod c8_routing_tests {
             }
             for i in 0..h.served.len() {
                 if h.served[i].is_some() {
-                    h.serve(i, (failed0 && i == 0).then(|| EngineError::new(h.code0, "S0 failure")));
+                    h.serve(
+                        i,
+                        (failed0 && i == 0).then(|| EngineError::new(h.code0, "S0 failure")),
+                    );
                 }
             }
             std::thread::yield_now();
         }
-        assert!(t.is_finished(), "balayage bloqué : un shard non servi a été interrogé sans réponse");
+        assert!(
+            t.is_finished(),
+            "balayage bloqué : un shard non servi a été interrogé sans réponse"
+        );
         t.join().unwrap()
     }
 
@@ -6396,7 +7221,9 @@ mod c8_routing_tests {
 
     fn one(h: &mut H, failed0: bool, start: usize) -> Result<Option<u128>> {
         let (tx, rx) = channel();
-        h.e.try_claim_async_from(1, 1000, start, move |r| tx.send(r.map(|j| j.map(|j| j.job_id))).unwrap());
+        h.e.try_claim_async_from(1, 1000, start, move |r| {
+            tx.send(r.map(|j| j.map(|j| j.job_id))).unwrap()
+        });
         wait(h, &rx, failed0).expect("callback jamais appelé")
     }
 
@@ -6405,11 +7232,18 @@ mod c8_routing_tests {
         let (tx, rx) = channel();
         h.e.claim_many_async(1, 1000, 5, usize::MAX, move |r, held| {
             let n = r.as_ref().map_or(0, |v| v.len());
-            tx.send((held + n <= 5, r.map(|v| v.into_iter().map(|j| j.job_id).collect()))).unwrap()
+            tx.send((
+                held + n <= 5,
+                r.map(|v| v.into_iter().map(|j| j.job_id).collect()),
+            ))
+            .unwrap()
         });
         let (bounded, res) = wait(h, &rx, failed0).expect("callback jamais appelé");
         // D552: precondition of the reactor's R3 guard (`unproven <= rwant - consumed`), observed on every scenario of the matrix.
-        assert!(bounded, "jobs rendus + crédits non prouvés > crédits engagés");
+        assert!(
+            bounded,
+            "jobs rendus + crédits non prouvés > crédits engagés"
+        );
         res
     }
 
@@ -6431,15 +7265,22 @@ mod c8_routing_tests {
             let (c, d, e) = (
                 {
                     from(&h, start);
-                    sync(&mut h, false, |e| e.try_claim(1, 1000).map(|j| j.map(|j| j.job_id)))
+                    sync(&mut h, false, |e| {
+                        e.try_claim(1, 1000).map(|j| j.map(|j| j.job_id))
+                    })
                 },
                 {
                     from(&h, start);
-                    sync(&mut h, false, |e| e.try_claim_many(1, 1000, 5).map(|v| v.len()))
+                    sync(&mut h, false, |e| {
+                        e.try_claim_many(1, 1000, 5).map(|v| v.len())
+                    })
                 },
                 {
                     from(&h, start);
-                    sync(&mut h, false, |e| e.try_claim_dispatch(1, 1000, 5).map(|v| v.iter().map(|b| b.count()).sum::<usize>()))
+                    sync(&mut h, false, |e| {
+                        e.try_claim_dispatch(1, 1000, 5)
+                            .map(|v| v.iter().map(|b| b.count()).sum::<usize>())
+                    })
                 },
             );
             println!("C8.1 départ S{start}, S0 pleine, S1 saine : claim_async={} claim_many_async={} try_claim={} try_claim_many={} dispatch={}", show(&a), show(&b), show(&c), show(&d), show(&e));
@@ -6454,7 +7295,11 @@ mod c8_routing_tests {
             let mut h = start_h(2, &[0, 1], &[(0, 3), (1, 3)]);
             let a = one(&mut h, true, start);
             let b = many(&mut h, true, start);
-            println!("C8.2 départ S{start}, S0 fail-stop : claim_async={} claim_many_async={}", show(&a), show(&b));
+            println!(
+                "C8.2 départ S{start}, S0 fail-stop : claim_async={} claim_many_async={}",
+                show(&a),
+                show(&b)
+            );
             assert!(matches!(a, Ok(Some(id)) if id / 1000 == 1));
             assert!(matches!(&b, Ok(v) if v.len() == 2 && v.iter().all(|id| id / 1000 == 1)));
         }
@@ -6469,8 +7314,19 @@ mod c8_routing_tests {
         let b = many(&mut h, false, 0);
         from(&h, 0);
         let (c, d) = (h.e.try_claim(1, 1000), h.e.try_claim_many(1, 1000, 5));
-        println!("C8.3 tous pleins : claim_async={} claim_many_async={} try_claim={} try_claim_many={}", show(&a), show(&b), show(&c), show(&d));
-        for code in [a.map(|_| ()).unwrap_err().code, b.map(|_| ()).unwrap_err().code, c.map(|_| ()).unwrap_err().code, d.map(|_| ()).unwrap_err().code] {
+        println!(
+            "C8.3 tous pleins : claim_async={} claim_many_async={} try_claim={} try_claim_many={}",
+            show(&a),
+            show(&b),
+            show(&c),
+            show(&d)
+        );
+        for code in [
+            a.map(|_| ()).unwrap_err().code,
+            b.map(|_| ()).unwrap_err().code,
+            c.map(|_| ()).unwrap_err().code,
+            d.map(|_| ()).unwrap_err().code,
+        ] {
             assert_eq!(code, ErrorCode::Overloaded);
         }
     }
@@ -6484,9 +7340,15 @@ mod c8_routing_tests {
             let mut h = start_h(2, &[1], &[(1, 3)]);
             h.fill(0);
             from(&h, 1);
-            sync(&mut h, false, |e| e.try_claim_many(1, 1000, 5).map(|j| j.len()))
+            sync(&mut h, false, |e| {
+                e.try_claim_many(1, 1000, 5).map(|j| j.len())
+            })
         };
-        println!("C8.4 préfixe puis S0 pleine : claim_many_async={} try_claim_many={}", show(&a), show(&b));
+        println!(
+            "C8.4 préfixe puis S0 pleine : claim_many_async={} try_claim_many={}",
+            show(&a),
+            show(&b)
+        );
         assert_eq!(a.unwrap().len(), 3);
         assert_eq!(b.unwrap(), 3);
     }
@@ -6499,10 +7361,23 @@ mod c8_routing_tests {
         from(&h, 0);
         let (c, d) = (
             sync(&mut h, false, |e| e.try_claim(1, 1000).map(|j| j.is_some())),
-            sync(&mut h, false, |e| e.try_claim_many(1, 1000, 5).map(|v| v.len())),
+            sync(&mut h, false, |e| {
+                e.try_claim_many(1, 1000, 5).map(|v| v.len())
+            }),
         );
-        println!("C8.6 tous vides : claim_async={} claim_many_async={} try_claim={} try_claim_many={}", show(&a), show(&b), show(&c), show(&d));
-        assert!(matches!(a, Ok(None)) && matches!(&b, Ok(v) if v.is_empty()) && matches!(c, Ok(false)) && matches!(d, Ok(0)));
+        println!(
+            "C8.6 tous vides : claim_async={} claim_many_async={} try_claim={} try_claim_many={}",
+            show(&a),
+            show(&b),
+            show(&c),
+            show(&d)
+        );
+        assert!(
+            matches!(a, Ok(None))
+                && matches!(&b, Ok(v) if v.is_empty())
+                && matches!(c, Ok(false))
+                && matches!(d, Ok(0))
+        );
     }
 
     #[test]
@@ -6518,7 +7393,9 @@ mod c8_routing_tests {
             };
             let d = {
                 from(&h, start);
-                sync(&mut h, false, |e| e.try_claim_many(1, 1000, 5).map(|v| v.len()))
+                sync(&mut h, false, |e| {
+                    e.try_claim_many(1, 1000, 5).map(|v| v.len())
+                })
             };
             println!("C8.7 départ S{start}, S0 pleine, S1 vide : claim_async={} claim_many_async={} try_claim={} try_claim_many={}", show(&a), show(&b), show(&c), show(&d));
             for code in [a.map(|_| ()), b.map(|_| ()), c.map(|_| ()), d.map(|_| ())] {
@@ -6552,18 +7429,30 @@ mod c8_routing_tests {
             let b = many(&mut h, true, start);
             let c = {
                 from(&h, start);
-                sync(&mut h, true, |e| e.try_claim(1, 1000).map(|j| j.map(|j| j.job_id)))
+                sync(&mut h, true, |e| {
+                    e.try_claim(1, 1000).map(|j| j.map(|j| j.job_id))
+                })
             };
             let d = {
                 from(&h, start);
-                sync(&mut h, true, |e| e.try_claim_many(1, 1000, 5).map(|v| v.len()))
+                sync(&mut h, true, |e| {
+                    e.try_claim_many(1, 1000, 5).map(|v| v.len())
+                })
             };
             let f = {
                 from(&h, start);
-                sync(&mut h, true, |e| e.try_claim_dispatch(1, 1000, 5).map(|v| v.len()))
+                sync(&mut h, true, |e| {
+                    e.try_claim_dispatch(1, 1000, 5).map(|v| v.len())
+                })
             };
             println!("C8.10 départ S{start}, S0 ShuttingDown, S1 pleine : claim_async={} claim_many_async={} try_claim={} try_claim_many={} dispatch={}", show(&a), show(&b), show(&c), show(&d), show(&f));
-            for code in [a.map(|_| ()), b.map(|_| ()), c.map(|_| ()), d.map(|_| ()), f.map(|_| ())] {
+            for code in [
+                a.map(|_| ()),
+                b.map(|_| ()),
+                c.map(|_| ()),
+                d.map(|_| ()),
+                f.map(|_| ()),
+            ] {
                 assert_eq!(code.unwrap_err().code, ErrorCode::ShuttingDown);
             }
         }
@@ -6573,10 +7462,22 @@ mod c8_routing_tests {
     fn c8_11_error_priority() {
         let e = |c| EngineError::new(c, "x");
         let m = |first: Option<ErrorCode>, c| merge_terminal(first.map(e), e(c)).code;
-        assert_eq!(m(Some(ErrorCode::Overloaded), ErrorCode::ShuttingDown), ErrorCode::ShuttingDown);
-        assert_eq!(m(Some(ErrorCode::Internal), ErrorCode::ShuttingDown), ErrorCode::ShuttingDown);
-        assert_eq!(m(Some(ErrorCode::ShuttingDown), ErrorCode::Overloaded), ErrorCode::ShuttingDown);
-        assert_eq!(m(Some(ErrorCode::Overloaded), ErrorCode::Internal), ErrorCode::Internal);
+        assert_eq!(
+            m(Some(ErrorCode::Overloaded), ErrorCode::ShuttingDown),
+            ErrorCode::ShuttingDown
+        );
+        assert_eq!(
+            m(Some(ErrorCode::Internal), ErrorCode::ShuttingDown),
+            ErrorCode::ShuttingDown
+        );
+        assert_eq!(
+            m(Some(ErrorCode::ShuttingDown), ErrorCode::Overloaded),
+            ErrorCode::ShuttingDown
+        );
+        assert_eq!(
+            m(Some(ErrorCode::Overloaded), ErrorCode::Internal),
+            ErrorCode::Internal
+        );
         assert_eq!(m(None, ErrorCode::Overloaded), ErrorCode::Overloaded);
         let mut slot = Some(e(ErrorCode::Internal));
         note_sweep_error(&mut slot, e(ErrorCode::Overloaded));
@@ -6596,13 +7497,20 @@ mod c8_routing_tests {
         }
         let last = one(&mut h, false, 0);
         seen.sort();
-        println!("C8.9 6 claims successifs (S0 pleine) : {seen:?} ; 7e claim : {}", show(&last));
+        println!(
+            "C8.9 6 claims successifs (S0 pleine) : {seen:?} ; 7e claim : {}",
+            show(&last)
+        );
         assert_eq!(seen, vec![1001, 1002, 1003, 1004, 1005, 1006]);
         assert_eq!(last.map(|_| ()).unwrap_err().code, ErrorCode::Overloaded);
     }
 }
 
-#[cfg(all(test, feature = "snapshot-fault-injection", feature = "wal-fault-injection"))]
+#[cfg(all(
+    test,
+    feature = "snapshot-fault-injection",
+    feature = "wal-fault-injection"
+))]
 #[path = "engine_wal_coalesce_witness.rs"]
 mod wal_coalesce_witness;
 
@@ -6627,9 +7535,15 @@ mod c23_tests {
         drop(rx);
         let log = Arc::new(Mutex::new(vec![]));
         let r = Responsible::new(vec![cb(&log, 1), cb(&log, 2)], orphans.clone());
-        let Err(std::sync::mpsc::SendError(WalMsg::Commit(_, r, _))) = tx.send(WalMsg::Commit(vec![], r, None)) else { panic!() };
+        let Err(std::sync::mpsc::SendError(WalMsg::Commit(_, r, _))) =
+            tx.send(WalMsg::Commit(vec![], r, None))
+        else {
+            panic!()
+        };
         let (items, durable) = r.finish();
-        assert!(!durable && items.len() == 2 && (orphans.len() == 0) && log.lock().unwrap().is_empty());
+        assert!(
+            !durable && items.len() == 2 && (orphans.len() == 0) && log.lock().unwrap().is_empty()
+        );
     }
 
     /// A destroyed guard (simulated unwind) calls no callback: the batch goes to `Orphans`, durable state preserved.
@@ -6651,7 +7565,9 @@ mod c23_tests {
     /// in `Orphans`, durable state preserved, until the final drain by an owner (outside Drop).
     #[test]
     fn late_transfer_is_kept_for_the_owner_and_never_called_from_drop() {
-        let _g = COUNTERS.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        let _g = COUNTERS
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         let orphans = Arc::new(Orphans::default());
         let log = Arc::new(Mutex::new(vec![]));
         assert!(orphans.take_all().is_empty());
@@ -6669,7 +7585,9 @@ mod c23_tests {
     /// Transfer / close race: each callback is called exactly once, whatever the interleaving.
     #[test]
     fn transfer_close_race_finalizes_every_callback_exactly_once() {
-        let _g = COUNTERS.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        let _g = COUNTERS
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         for _ in 0..300 {
             let orphans = Arc::new(Orphans::default());
             let count = Arc::new(AtomicUsize::new(0));
@@ -6715,12 +7633,17 @@ mod c23_tests {
     /// W-C-WD-8: a panicking callback does not prevent the following ones; each is called once; Known/Unknown respected.
     #[test]
     fn panicking_callback_is_isolated() {
-        let _g = COUNTERS.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        let _g = COUNTERS
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         let orphans = Arc::new(Orphans::default());
         let log = Arc::new(Mutex::new(vec![]));
         let before = WRITER_CALLBACK_PANICS.load(Ordering::Relaxed);
         let boom: Finalizer = Box::new(|_| panic!("callback boom"));
-        let batch = vec![Responsible::new(vec![cb(&log, 1), boom, cb(&log, 3)], orphans.clone()), Responsible::new(vec![cb(&log, 4)], orphans.clone())];
+        let batch = vec![
+            Responsible::new(vec![cb(&log, 1), boom, cb(&log, 3)], orphans.clone()),
+            Responsible::new(vec![cb(&log, 4)], orphans.clone()),
+        ];
         let e = io_failure("t", "x");
         finalize_batch(batch, Some(&e));
         assert_eq!(*log.lock().unwrap(), vec![(1, true), (3, true), (4, true)]);
@@ -6733,7 +7656,9 @@ mod c23_tests {
     /// Death during finalization: a callback's panic payload has a panicking Drop; batch finalization continues.
     #[test]
     fn panicking_payload_drop_does_not_abandon_the_batch() {
-        let _g = COUNTERS.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        let _g = COUNTERS
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         struct Bomb;
         impl Drop for Bomb {
             fn drop(&mut self) {
@@ -6743,9 +7668,15 @@ mod c23_tests {
         let orphans = Arc::new(Orphans::default());
         let log = Arc::new(Mutex::new(vec![]));
         let bomb: Finalizer = Box::new(|_| std::panic::panic_any(Bomb));
-        let batch = vec![Responsible::new(vec![cb(&log, 1), bomb, cb(&log, 3)], orphans.clone()), Responsible::new(vec![cb(&log, 4)], orphans)];
+        let batch = vec![
+            Responsible::new(vec![cb(&log, 1), bomb, cb(&log, 3)], orphans.clone()),
+            Responsible::new(vec![cb(&log, 4)], orphans),
+        ];
         finalize_batch(batch, None);
-        assert_eq!(*log.lock().unwrap(), vec![(1, false), (3, false), (4, false)]);
+        assert_eq!(
+            *log.lock().unwrap(),
+            vec![(1, false), (3, false), (4, false)]
+        );
     }
 
     /// W-C-WD-9: reentrant callback (creates and destroys a guard, tries the Orphans lock): no lock held, no deadlock.
@@ -6765,7 +7696,11 @@ mod c23_tests {
             finalize_batch(vec![Responsible::new(vec![cbk], orphans.clone())], None);
             let _ = tx.send(orphans.len());
         });
-        assert_eq!(rx.recv_timeout(Duration::from_secs(5)).expect("interblocage"), 1);
+        assert_eq!(
+            rx.recv_timeout(Duration::from_secs(5))
+                .expect("interblocage"),
+            1
+        );
         assert_eq!(ok.load(Ordering::SeqCst), 1);
     }
 
@@ -6775,30 +7710,55 @@ mod c23_tests {
     #[cfg(feature = "snapshot-fault-injection")]
     #[test]
     fn m_nd_1_late_transfer_after_writer_death_is_finalized_by_finish() {
-        let _g = COUNTERS.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        let _g = COUNTERS
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         let dir = std::env::temp_dir().join(format!("se-mnd1-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
-        let (_shard, wal) = solid_engine_storage::recover_shard(&dir, 0, Arc::new(Config::default())).unwrap();
+        let (_shard, wal) =
+            solid_engine_storage::recover_shard(&dir, 0, Arc::new(Config::default())).unwrap();
         let w = WalWriter::spawn(0, wal, Duration::from_millis(5), None);
         let before = fault::WRITER_FINALIZED.load(Ordering::SeqCst);
         fault::PANIC_AT_APPEND.store(0, Ordering::SeqCst);
-        w.tx.as_ref().unwrap().send(WalMsg::Append(Vec::new(), None)).unwrap();
+        w.tx.as_ref()
+            .unwrap()
+            .send(WalMsg::Append(Vec::new(), None))
+            .unwrap();
         let t = Instant::now();
-        while fault::WRITER_FINALIZED.load(Ordering::SeqCst) == before && t.elapsed() < Duration::from_secs(10) {
+        while fault::WRITER_FINALIZED.load(Ordering::SeqCst) == before
+            && t.elapsed() < Duration::from_secs(10)
+        {
             std::thread::sleep(Duration::from_millis(1));
         }
-        assert!(fault::WRITER_FINALIZED.load(Ordering::SeqCst) > before, "writer non terminé");
+        assert!(
+            fault::WRITER_FINALIZED.load(Ordering::SeqCst) > before,
+            "writer non terminé"
+        );
         assert_eq!(w.orphans.len(), 0);
         let log = Arc::new(Mutex::new(vec![]));
-        let (d0, u0, l0) = (CALLBACK_FROM_DROP.load(Ordering::SeqCst), CALLBACK_WHILE_PANICKING.load(Ordering::SeqCst), WRITER_LATE_ORPHANS.load(Ordering::SeqCst));
+        let (d0, u0, l0) = (
+            CALLBACK_FROM_DROP.load(Ordering::SeqCst),
+            CALLBACK_WHILE_PANICKING.load(Ordering::SeqCst),
+            WRITER_LATE_ORPHANS.load(Ordering::SeqCst),
+        );
         drop(Responsible::new(vec![cb(&log, 7)], w.orphans.clone()));
         assert_eq!(w.orphans.len(), 1, "transfert tardif présent dans Orphans");
         assert!(log.lock().unwrap().is_empty(), "aucun callback depuis Drop");
         w.finish();
-        assert_eq!(*log.lock().unwrap(), vec![(7, true)], "finalisé une fois, en Unknown (non durable)");
+        assert_eq!(
+            *log.lock().unwrap(),
+            vec![(7, true)],
+            "finalisé une fois, en Unknown (non durable)"
+        );
         assert_eq!(WRITER_LATE_ORPHANS.load(Ordering::SeqCst) - l0, 1);
-        assert_eq!((CALLBACK_FROM_DROP.load(Ordering::SeqCst) - d0, CALLBACK_WHILE_PANICKING.load(Ordering::SeqCst) - u0), (0, 0));
+        assert_eq!(
+            (
+                CALLBACK_FROM_DROP.load(Ordering::SeqCst) - d0,
+                CALLBACK_WHILE_PANICKING.load(Ordering::SeqCst) - u0
+            ),
+            (0, 0)
+        );
         let _ = std::fs::remove_dir_all(&dir);
     }
 
@@ -6818,17 +7778,29 @@ mod c23_tests {
     /// A destroyed armed `Reply` calls nothing (Drop): it is transferred, then finalized once, Unknown, outside Drop.
     #[test]
     fn reply_drop_transfers_then_recovery_finalizes_once() {
-        let _g = COUNTERS.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        let _g = COUNTERS
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         let seen: Seen = Default::default();
         arm_recovery();
-        let (t0, r0, d0) = (REPLY_TRANSFERRED.load(Ordering::SeqCst), REPLY_RECOVERED.load(Ordering::SeqCst), CALLBACK_FROM_DROP.load(Ordering::SeqCst));
+        let (t0, r0, d0) = (
+            REPLY_TRANSFERRED.load(Ordering::SeqCst),
+            REPLY_RECOVERED.load(Ordering::SeqCst),
+            CALLBACK_FROM_DROP.load(Ordering::SeqCst),
+        );
         drop(reply(&seen, 1));
         drop(reply(&seen, 2));
-        assert!(seen.lock().unwrap().is_empty(), "aucun callback depuis Drop");
+        assert!(
+            seen.lock().unwrap().is_empty(),
+            "aucun callback depuis Drop"
+        );
         disarm_recovery(&unknown());
         let s = seen.lock().unwrap().clone();
         assert_eq!(s.len(), 2);
-        assert!(s.iter().all(|(_, r)| r.as_ref().err().is_some_and(|m| m.contains("outcome unknown"))));
+        assert!(s.iter().all(|(_, r)| r
+            .as_ref()
+            .err()
+            .is_some_and(|m| m.contains("outcome unknown"))));
         assert_eq!(REPLY_TRANSFERRED.load(Ordering::SeqCst) - t0, 2);
         assert_eq!(REPLY_RECOVERED.load(Ordering::SeqCst) - r0, 2);
         assert_eq!(CALLBACK_FROM_DROP.load(Ordering::SeqCst) - d0, 0);
@@ -6840,7 +7812,9 @@ mod c23_tests {
     /// Reply already authorized / Known already published: `send` disarms; destruction transfers nothing; Unknown overwrites nothing.
     #[test]
     fn known_published_is_preserved_and_never_overwritten() {
-        let _g = COUNTERS.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        let _g = COUNTERS
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         let seen: Seen = Default::default();
         arm_recovery();
         let t0 = REPLY_TRANSFERRED.load(Ordering::SeqCst);
@@ -6854,7 +7828,9 @@ mod c23_tests {
     /// Off the owner thread (unarmed bin): no callback, no transfer; the loss is counted, never silent.
     #[test]
     fn reply_dropped_on_unarmed_thread_is_counted_not_called() {
-        let _g = COUNTERS.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        let _g = COUNTERS
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         let seen: Seen = Default::default();
         let u0 = REPLY_DROPPED_UNOWNED.load(Ordering::SeqCst);
         std::thread::scope(|s| {
@@ -6868,10 +7844,16 @@ mod c23_tests {
     /// each responsibility is finalized exactly once; the panic is isolated.
     #[test]
     fn recovery_survives_panicking_and_reentrant_callbacks() {
-        let _g = COUNTERS.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        let _g = COUNTERS
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         let seen: Seen = Default::default();
         arm_recovery();
-        let (p0, d0, w0) = (WRITER_CALLBACK_PANICS.load(Ordering::SeqCst), CALLBACK_FROM_DROP.load(Ordering::SeqCst), CALLBACK_WHILE_PANICKING.load(Ordering::SeqCst));
+        let (p0, d0, w0) = (
+            WRITER_CALLBACK_PANICS.load(Ordering::SeqCst),
+            CALLBACK_FROM_DROP.load(Ordering::SeqCst),
+            CALLBACK_WHILE_PANICKING.load(Ordering::SeqCst),
+        );
         drop(Reply::<u32>::new(|_| panic!("callback en panic")));
         let (s2, late) = (seen.clone(), reply(&seen, 30));
         drop(Reply::<u32>::new(move |r| {
@@ -6882,16 +7864,28 @@ mod c23_tests {
         disarm_recovery(&unknown());
         let mut tags: Vec<u32> = seen.lock().unwrap().iter().map(|(t, _)| *t).collect();
         tags.sort_unstable();
-        assert_eq!(tags, vec![10, 20, 30], "chacun une fois, malgré la panique et la réentrance");
+        assert_eq!(
+            tags,
+            vec![10, 20, 30],
+            "chacun une fois, malgré la panique et la réentrance"
+        );
         assert_eq!(WRITER_CALLBACK_PANICS.load(Ordering::SeqCst) - p0, 1);
-        assert_eq!((CALLBACK_FROM_DROP.load(Ordering::SeqCst) - d0, CALLBACK_WHILE_PANICKING.load(Ordering::SeqCst) - w0), (0, 0));
+        assert_eq!(
+            (
+                CALLBACK_FROM_DROP.load(Ordering::SeqCst) - d0,
+                CALLBACK_WHILE_PANICKING.load(Ordering::SeqCst) - w0
+            ),
+            (0, 0)
+        );
     }
 
     /// Simulated unwind: the `Reply`s held by a panicking frame are transferred without callback during the unwind, then finalized
     /// outside unwind (model of the `apply` batch / the shard's current batch).
     #[test]
     fn replies_held_across_unwind_are_recovered_after_it() {
-        let _g = COUNTERS.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        let _g = COUNTERS
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         let seen: Seen = Default::default();
         arm_recovery();
         let w0 = CALLBACK_WHILE_PANICKING.load(Ordering::SeqCst);
@@ -6916,14 +7910,25 @@ mod c23_tests {
             return None;
         }
         for id in &ids {
-            assert!(!e.push(req(*id)).unwrap().duplicate, "précondition : id explicite nouveau");
+            assert!(
+                !e.push(req(*id)).unwrap().duplicate,
+                "précondition : id explicite nouveau"
+            );
         }
         e.id_counter.store(n0, Ordering::Relaxed);
         (now_ms() == t0).then_some((n0, ids, t0))
     }
 
     fn req(id: u128) -> PushRequest {
-        PushRequest { job_id: id, channel_id: 1, priority: 0, max_attempts: 3, delay_ms: 0, partition_key: vec![], payload: vec![1] }
+        PushRequest {
+            job_id: id,
+            channel_id: 1,
+            priority: 0,
+            max_attempts: 3,
+            delay_ms: 0,
+            partition_key: vec![],
+            payload: vec![1],
+        }
     }
 
     fn engine1() -> Arc<Engine> {
@@ -6937,15 +7942,24 @@ mod c23_tests {
     fn c21_classic_auto_id_collision_is_regenerated() {
         let e = engine1();
         for _ in 0..500 {
-            let Some((_, ids, _)) = forge_collisions(&e, 1) else { continue };
+            let Some((_, ids, _)) = forge_collisions(&e, 1) else {
+                continue;
+            };
             let out = e.push(req(0)).unwrap();
             if out.job_id == ids[0] || out.duplicate {
                 panic!("collision automatique rendue comme doublon ou id réutilisé : {out:?}");
             }
-            println!("C21F generate_id classique collision regeneree duplicate={} nouvel_id_distinct={}", out.duplicate, out.job_id != ids[0]);
+            println!(
+                "C21F generate_id classique collision regeneree duplicate={} nouvel_id_distinct={}",
+                out.duplicate,
+                out.job_id != ids[0]
+            );
             // legitimate explicit duplicate: unchanged
             assert!(e.push(req(ids[0])).unwrap().duplicate);
-            assert!(!e.push(req(out.job_id)).map(|o| !o.duplicate).unwrap(), "re-push explicite d'un id existant = doublon");
+            assert!(
+                !e.push(req(out.job_id)).map(|o| !o.duplicate).unwrap(),
+                "re-push explicite d'un id existant = doublon"
+            );
             return;
         }
         panic!("précondition non atteinte (ms)");
@@ -6956,16 +7970,28 @@ mod c23_tests {
     fn c21_classic_auto_id_exhaustion_is_refused() {
         let e = engine1();
         for _ in 0..500 {
-            let Some((_, _, t)) = forge_collisions(&e, AUTO_ID_ATTEMPTS) else { continue };
+            let Some((_, _, t)) = forge_collisions(&e, AUTO_ID_ATTEMPTS) else {
+                continue;
+            };
             let before = e.stats(None).unwrap();
             let r = e.push(req(0));
             if now_ms() != t {
                 continue; // a candidate may have changed ms: inconclusive attempt
             }
             let err = r.expect_err("16 collisions consécutives : refus");
-            assert_eq!((err.code, err.message.as_str()), (ErrorCode::Internal, "auto_id_collisions"));
-            assert_eq!(e.stats(None).unwrap().pushed, before.pushed, "aucune insertion");
-            println!("C21F generate_id classique epuisement refus={}", err.message);
+            assert_eq!(
+                (err.code, err.message.as_str()),
+                (ErrorCode::Internal, "auto_id_collisions")
+            );
+            assert_eq!(
+                e.stats(None).unwrap().pushed,
+                before.pushed,
+                "aucune insertion"
+            );
+            println!(
+                "C21F generate_id classique epuisement refus={}",
+                err.message
+            );
             return;
         }
         panic!("précondition non atteinte (ms)");
@@ -6976,19 +8002,31 @@ mod c23_tests {
     fn c21_classic_push_batch_regenerates_only_collisions() {
         let e = engine1();
         for k in 0..500u128 {
-            let Some((_, ids, t)) = forge_collisions(&e, 1) else { continue };
+            let Some((_, ids, t)) = forge_collisions(&e, 1) else {
+                continue;
+            };
             let before = e.stats(None).unwrap().pushed;
             let rs = e.push_many(vec![req(0), req(424242 + k), req(0), req(ids[0])]);
             if now_ms() != t {
                 continue;
             }
             let o: Vec<_> = rs.into_iter().map(|r| r.unwrap()).collect();
-            assert!(!o[0].duplicate && !o[2].duplicate && !o[1].duplicate, "{o:?}");
+            assert!(
+                !o[0].duplicate && !o[2].duplicate && !o[1].duplicate,
+                "{o:?}"
+            );
             assert_ne!(o[0].job_id, ids[0]);
             assert_eq!(o[1].job_id, 424242 + k);
-            assert!(o[3].duplicate && o[3].job_id == ids[0], "doublon explicite légitime");
+            assert!(
+                o[3].duplicate && o[3].job_id == ids[0],
+                "doublon explicite légitime"
+            );
             assert_ne!(o[0].job_id, o[2].job_id);
-            assert_eq!(e.stats(None).unwrap().pushed - before, 3, "3 insertions exactement (aucune réémission des insérés)");
+            assert_eq!(
+                e.stats(None).unwrap().pushed - before,
+                3,
+                "3 insertions exactement (aucune réémission des insérés)"
+            );
             println!("C21F generate_id push_batch ok");
             return;
         }
@@ -7004,7 +8042,10 @@ mod c23_tests {
         let r = e.push(req(0));
         assert!(r.is_err());
         assert!(t.elapsed() < Duration::from_secs(2));
-        println!("C21F generate_id erreur non reemise code={:?}", r.unwrap_err().code);
+        println!(
+            "C21F generate_id erreur non reemise code={:?}",
+            r.unwrap_err().code
+        );
     }
 
     /// Concurrency: concurrent automatic ids across several shards, never a duplicate, all distinct.
@@ -7016,7 +8057,11 @@ mod c23_tests {
         let handles: Vec<_> = (0..8)
             .map(|_| {
                 let e = e.clone();
-                std::thread::spawn(move || (0..1500).map(|_| e.push(req(0)).unwrap()).collect::<Vec<_>>())
+                std::thread::spawn(move || {
+                    (0..1500)
+                        .map(|_| e.push(req(0)).unwrap())
+                        .collect::<Vec<_>>()
+                })
             })
             .collect();
         let mut all = std::collections::HashSet::new();
@@ -7090,19 +8135,35 @@ mod c25c_lost_response_tests {
         cfg.engine.shards = 1;
         cfg.storage.durability = solid_engine_core::config::Durability::Strict;
         cfg.storage.data_dir = Some(dir.to_string_lossy().into_owned());
-        let req = |id: u128| PushRequest { job_id: id, channel_id: 1, priority: 0, max_attempts: 3, delay_ms: 0, partition_key: vec![], payload: vec![1] };
+        let req = |id: u128| PushRequest {
+            job_id: id,
+            channel_id: 1,
+            priority: 0,
+            max_attempts: 3,
+            delay_ms: 0,
+            partition_key: vec![],
+            payload: vec![1],
+        };
         let e = Engine::start(cfg.clone()).unwrap();
         let r: Result<AutoPush> = e.call(0, |reply| {
             drop(reply);
             Cmd::Push(req(11), false, Reply::new(|_| {}))
         });
-        let Err(err) = r else { panic!("réponse perdue attendue") };
-        assert_eq!((err.code, err.is_not_executed()), (ErrorCode::Internal, false));
+        let Err(err) = r else {
+            panic!("réponse perdue attendue")
+        };
+        assert_eq!(
+            (err.code, err.is_not_executed()),
+            (ErrorCode::Internal, false)
+        );
         let t = Instant::now();
         while e.get(11).is_err() && t.elapsed() < Duration::from_secs(5) {
             std::thread::sleep(Duration::from_millis(2));
         }
-        assert!(e.get(11).is_ok(), "l'effet existe malgré l'erreur indéterminée");
+        assert!(
+            e.get(11).is_ok(),
+            "l'effet existe malgré l'erreur indéterminée"
+        );
         e.shutdown();
         let err = e.push(req(12)).expect_err("moteur arrêté");
         assert_eq!(err.code, ErrorCode::ShuttingDown);
@@ -7110,7 +8171,10 @@ mod c25c_lost_response_tests {
         drop(e);
         let e2 = Engine::start(cfg).unwrap();
         assert!(e2.get(11).is_ok(), "effet admis durable après redémarrage");
-        assert!(matches!(e2.get(12), Err(ref x) if x.code == ErrorCode::NotFound), "non-admission : effet absent démontré");
+        assert!(
+            matches!(e2.get(12), Err(ref x) if x.code == ErrorCode::NotFound),
+            "non-admission : effet absent démontré"
+        );
         e2.shutdown();
         let _ = std::fs::remove_dir_all(&dir);
     }
@@ -7120,7 +8184,16 @@ mod c25c_lost_response_tests {
     static C3_SERIAL: Mutex<()> = Mutex::new(());
 
     fn push1(e: &Engine, id: u128) {
-        e.push(PushRequest { job_id: id, channel_id: 1, priority: 0, max_attempts: 3, delay_ms: 0, partition_key: vec![], payload: vec![1] }).unwrap();
+        e.push(PushRequest {
+            job_id: id,
+            channel_id: 1,
+            priority: 0,
+            max_attempts: 3,
+            delay_ms: 0,
+            partition_key: vec![],
+            payload: vec![1],
+        })
+        .unwrap();
     }
 
     fn attempts(e: &Engine, id: u128) -> u32 {
@@ -7136,22 +8209,37 @@ mod c25c_lost_response_tests {
         let e = engine1();
         const PRODUCERS: u128 = 4;
         const PER: u128 = 150;
-        let calls: Arc<Vec<AtomicUsize>> = Arc::new((0..PRODUCERS * PER).map(|_| AtomicUsize::new(0)).collect());
+        let calls: Arc<Vec<AtomicUsize>> =
+            Arc::new((0..PRODUCERS * PER).map(|_| AtomicUsize::new(0)).collect());
         type Outcome = (u128, std::result::Result<(), (ErrorCode, bool)>);
         let outcomes: Arc<Mutex<Vec<Outcome>>> = Default::default();
         let started = Arc::new(std::sync::Barrier::new(PRODUCERS as usize + 1));
         let mut hs = Vec::new();
         for p in 0..PRODUCERS {
-            let (e, calls, outcomes, started) = (e.clone(), calls.clone(), outcomes.clone(), started.clone());
+            let (e, calls, outcomes, started) =
+                (e.clone(), calls.clone(), outcomes.clone(), started.clone());
             hs.push(std::thread::spawn(move || {
                 started.wait();
                 for k in 0..PER {
                     let idx = p * PER + k;
-                    let req = PushRequest { job_id: 5000 + idx, channel_id: 1, priority: 0, max_attempts: 3, delay_ms: 0, partition_key: vec![], payload: vec![1] };
+                    let req = PushRequest {
+                        job_id: 5000 + idx,
+                        channel_id: 1,
+                        priority: 0,
+                        max_attempts: 3,
+                        delay_ms: 0,
+                        partition_key: vec![],
+                        payload: vec![1],
+                    };
                     let (calls, outcomes) = (calls.clone(), outcomes.clone());
                     e.push_many_async(vec![req], move |rs| {
                         calls[idx as usize].fetch_add(1, Ordering::SeqCst);
-                        let r = rs.into_iter().next().unwrap().map(|_| ()).map_err(|x| (x.code, x.is_not_executed()));
+                        let r = rs
+                            .into_iter()
+                            .next()
+                            .unwrap()
+                            .map(|_| ())
+                            .map_err(|x| (x.code, x.is_not_executed()));
                         outcomes.lock().unwrap().push((idx, r));
                     });
                 }
@@ -7163,15 +8251,32 @@ mod c25c_lost_response_tests {
             h.join().unwrap();
         }
         let t = Instant::now();
-        while calls.iter().any(|c| c.load(Ordering::SeqCst) == 0) && t.elapsed() < Duration::from_secs(10) {
+        while calls.iter().any(|c| c.load(Ordering::SeqCst) == 0)
+            && t.elapsed() < Duration::from_secs(10)
+        {
             std::thread::sleep(Duration::from_millis(5));
         }
-        let lost: Vec<usize> = calls.iter().enumerate().filter(|(_, c)| c.load(Ordering::SeqCst) == 0).map(|(i, _)| i).collect();
-        let twice = calls.iter().filter(|c| c.load(Ordering::SeqCst) > 1).count();
+        let lost: Vec<usize> = calls
+            .iter()
+            .enumerate()
+            .filter(|(_, c)| c.load(Ordering::SeqCst) == 0)
+            .map(|(i, _)| i)
+            .collect();
+        let twice = calls
+            .iter()
+            .filter(|c| c.load(Ordering::SeqCst) > 1)
+            .count();
         let o = outcomes.lock().unwrap();
-        let (ok, not_exec, indet) = (o.iter().filter(|x| x.1.is_ok()).count(), o.iter().filter(|x| matches!(x.1, Err((_, true)))).count(), o.iter().filter(|x| matches!(x.1, Err((_, false)))).count());
+        let (ok, not_exec, indet) = (
+            o.iter().filter(|x| x.1.is_ok()).count(),
+            o.iter().filter(|x| matches!(x.1, Err((_, true)))).count(),
+            o.iter().filter(|x| matches!(x.1, Err((_, false)))).count(),
+        );
         println!("C4-SHUTDOWN soumis={} perdus={} doubles={twice} ok={ok} non_exécutés={not_exec} indéterminés={indet}", PRODUCERS * PER, lost.len());
-        assert!(lost.is_empty(), "responsabilité admise perdue silencieusement : {lost:?}");
+        assert!(
+            lost.is_empty(),
+            "responsabilité admise perdue silencieusement : {lost:?}"
+        );
         assert_eq!(twice, 0, "callback appelé deux fois");
     }
 
@@ -7194,7 +8299,10 @@ mod c25c_lost_response_tests {
         assert!(g.cancel());
         assert!(g.is_cancelled(), "publiée");
         assert_eq!(g.engaged(), 1, "une opération engagée subsiste");
-        assert!(!g.is_drained(), "pas drainée tant qu'une opération est engagée");
+        assert!(
+            !g.is_drained(),
+            "pas drainée tant qu'une opération est engagée"
+        );
         assert!(!g.enter(), "aucune nouvelle entrée après publication");
         g.exit();
         assert!(g.is_drained());
@@ -7210,7 +8318,11 @@ mod c25c_lost_response_tests {
             assert!(g.is_cancelled() && !g.is_drained());
             Ok(7u8)
         });
-        assert_eq!(engaged.unwrap(), 7, "la réservation engagée n'est pas révoquée");
+        assert_eq!(
+            engaged.unwrap(),
+            7,
+            "la réservation engagée n'est pas révoquée"
+        );
         assert!(g.is_drained());
         assert!(matches!(gated_in_turn(&Some(g), || Ok(1u8)), Err(ref e) if e.is_not_executed()));
     }
@@ -7219,7 +8331,9 @@ mod c25c_lost_response_tests {
     fn c3_gate_exceptional_exit_still_drains() {
         let g = CancelGate::new();
         let g2 = Some(g.clone());
-        let r = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| gated_in_turn::<u8>(&g2, || panic!("boom"))));
+        let r = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            gated_in_turn::<u8>(&g2, || panic!("boom"))
+        }));
         assert!(r.is_err());
         assert_eq!(g.engaged(), 0, "la sortie a eu lieu malgré la panique");
         g.cancel();
@@ -7232,7 +8346,9 @@ mod c25c_lost_response_tests {
         push1(&e, 1);
         let g = CancelGate::new();
         g.cancel();
-        let err = e.try_claim_gated(1, 1000, Some(g.clone())).expect_err("annulée");
+        let err = e
+            .try_claim_gated(1, 1000, Some(g.clone()))
+            .expect_err("annulée");
         assert!(err.is_not_executed());
         assert_eq!(attempts(&e, 1), 0);
         assert!(g.is_drained(), "annulation publiée et drainée (compteur global non utilisé : partagé entre tests parallèles)");
@@ -7245,7 +8361,10 @@ mod c25c_lost_response_tests {
         let e = engine1();
         push1(&e, 1);
         let g = CancelGate::new();
-        let job = e.try_claim_gated(1, 1000, Some(g.clone())).unwrap().expect("réservé");
+        let job = e
+            .try_claim_gated(1, 1000, Some(g.clone()))
+            .unwrap()
+            .expect("réservé");
         assert!(g.cancel());
         assert_eq!(attempts(&e, job.job_id), 1);
         assert!(!g.cancel(), "idempotente");
@@ -7278,23 +8397,45 @@ mod c25c_lost_response_tests {
                 Ok(Some(job)) => {
                     won += 1;
                     assert_eq!(attempts(&e, job.job_id), 1);
-                    e.ack(Reservation { job_id: job.job_id, reservation_id: job.reservation_id, fencing_token: job.fencing_token }).unwrap();
+                    e.ack(Reservation {
+                        job_id: job.job_id,
+                        reservation_id: job.reservation_id,
+                        fencing_token: job.fencing_token,
+                    })
+                    .unwrap();
                 }
                 Err(err) => {
                     lost += 1;
                     assert!(err.is_not_executed());
-                    assert_eq!(attempts(&e, i), 0, "annulation gagnante : aucune réservation");
+                    assert_eq!(
+                        attempts(&e, i),
+                        0,
+                        "annulation gagnante : aucune réservation"
+                    );
                     let j = e.try_claim(1, 60_000).unwrap().expect("job intact");
-                    e.ack(Reservation { job_id: j.job_id, reservation_id: j.reservation_id, fencing_token: j.fencing_token }).unwrap();
+                    e.ack(Reservation {
+                        job_id: j.job_id,
+                        reservation_id: j.reservation_id,
+                        fencing_token: j.fencing_token,
+                    })
+                    .unwrap();
                 }
                 other => panic!("issue inattendue : {other:?}"),
             }
             let late = CancelGate::new();
             late.cancel();
             push1(&e, 10_000 + i);
-            assert!(e.try_claim_gated(1, 60_000, Some(late)).is_err(), "après annulation : jamais de réservation");
+            assert!(
+                e.try_claim_gated(1, 60_000, Some(late)).is_err(),
+                "après annulation : jamais de réservation"
+            );
             let j = e.try_claim(1, 60_000).unwrap().unwrap();
-            e.ack(Reservation { job_id: j.job_id, reservation_id: j.reservation_id, fencing_token: j.fencing_token }).unwrap();
+            e.ack(Reservation {
+                job_id: j.job_id,
+                reservation_id: j.reservation_id,
+                fencing_token: j.fencing_token,
+            })
+            .unwrap();
         }
         println!("C3-RACE réservation_gagnante={won} annulation_gagnante={lost}");
         e.shutdown();
@@ -7312,12 +8453,22 @@ mod c25c_lost_response_tests {
     }
 
     #[cfg(feature = "snapshot-fault-injection")]
-    fn claim_cmd(g: &Arc<CancelGate>) -> (Cmd, std::sync::mpsc::Receiver<Result<Option<ClaimedJob>>>) {
+    fn claim_cmd(
+        g: &Arc<CancelGate>,
+    ) -> (Cmd, std::sync::mpsc::Receiver<Result<Option<ClaimedJob>>>) {
         let (tx, rx) = std::sync::mpsc::channel();
         let reply = Reply::new(move |r| {
             let _ = tx.send(r);
         });
-        (Cmd::Claim { channel_id: 1, lease_ms: 60_000, gate: Some(g.clone()), reply }, rx)
+        (
+            Cmd::Claim {
+                channel_id: 1,
+                lease_ms: 60_000,
+                gate: Some(g.clone()),
+                reply,
+            },
+            rx,
+        )
     }
 
     #[cfg(feature = "snapshot-fault-injection")]
@@ -7337,17 +8488,32 @@ mod c25c_lost_response_tests {
         let g = CancelGate::new();
         let (c0, rx0) = claim_cmd(&g);
         assert!(e.shards[0].try_send(c0).is_ok());
-        let j0 = rx0.recv_timeout(Duration::from_secs(5)).unwrap().unwrap().expect("S0 réserve avant publication");
+        let j0 = rx0
+            .recv_timeout(Duration::from_secs(5))
+            .unwrap()
+            .unwrap()
+            .expect("S0 réserve avant publication");
         let stall = e.stall_shard(1);
         stall.wait_started();
         let (c1, rx1) = claim_cmd(&g);
-        assert!(e.shards[1].try_send(c1).is_ok(), "transfert accepté avant l'annulation");
+        assert!(
+            e.shards[1].try_send(c1).is_ok(),
+            "transfert accepté avant l'annulation"
+        );
         assert!(g.cancel(), "publication après le transfert");
         assert_eq!(g.engaged(), 0);
         stall.release();
-        let r1 = rx1.recv_timeout(Duration::from_secs(5)).expect("réponse unique");
-        assert!(r1.expect_err("entrée refusée après publication").is_not_executed());
-        assert_eq!(attempts(&e, j0.job_id), 1, "la réservation engagée avant publication n'est pas révoquée");
+        let r1 = rx1
+            .recv_timeout(Duration::from_secs(5))
+            .expect("réponse unique");
+        assert!(r1
+            .expect_err("entrée refusée après publication")
+            .is_not_executed());
+        assert_eq!(
+            attempts(&e, j0.job_id),
+            1,
+            "la réservation engagée avant publication n'est pas révoquée"
+        );
         assert_eq!(total_attempts(&e), 1, "aucune réservation sur S1");
         assert!(g.is_drained());
         e.shutdown();
@@ -7370,7 +8536,8 @@ mod c25c_lost_response_tests {
             match e.shards[1].try_send(c).map_err(|e| *e) {
                 Ok(()) => queued.push(rx),
                 Err(TrySendError::Full(c)) => {
-                    let err = EngineError::not_executed(ErrorCode::Overloaded, "shard mailbox is full");
+                    let err =
+                        EngineError::not_executed(ErrorCode::Overloaded, "shard mailbox is full");
                     refuse_cmd(c, &err);
                     break;
                 }
@@ -7381,25 +8548,53 @@ mod c25c_lost_response_tests {
         let n = queued.len();
         assert!(g.cancel(), "publication possible file saturée");
         assert!(g.is_cancelled() && g.is_drained());
-        let sat = e.try_claim_gated(1, 60_000, Some(g.clone())).expect_err("annulée : refus d'entrée");
+        let sat = e
+            .try_claim_gated(1, 60_000, Some(g.clone()))
+            .expect_err("annulée : refus d'entrée");
         assert!(sat.is_not_executed());
-        assert_eq!(wait_threads_in_use(), 0, "aucune capacité d'attente consommée");
+        assert_eq!(
+            wait_threads_in_use(),
+            0,
+            "aucune capacité d'attente consommée"
+        );
         stall.release();
         for rx in queued {
-            let r = rx.recv_timeout(Duration::from_secs(10)).expect("une réponse par obligation transférée");
+            let r = rx
+                .recv_timeout(Duration::from_secs(10))
+                .expect("une réponse par obligation transférée");
             assert!(r.expect_err("refusée à l'exécution").is_not_executed());
         }
-        assert_eq!(total_attempts(&e), 0, "aucune réservation malgré {n} obligations transférées");
+        assert_eq!(
+            total_attempts(&e),
+            0,
+            "aucune réservation malgré {n} obligations transférées"
+        );
         e.shutdown();
     }
 
     #[cfg(feature = "snapshot-fault-injection")]
-    fn dispatch_cmd(g: &Arc<CancelGate>) -> (Cmd, std::sync::mpsc::Receiver<Result<Vec<solid_engine_protocol::DispatchBody>>>) {
+    fn dispatch_cmd(
+        g: &Arc<CancelGate>,
+    ) -> (
+        Cmd,
+        std::sync::mpsc::Receiver<Result<Vec<solid_engine_protocol::DispatchBody>>>,
+    ) {
         let (tx, rx) = std::sync::mpsc::channel();
         let reply = Reply::new(move |r| {
             let _ = tx.send(r);
         });
-        (Cmd::ClaimDispatch { channel_id: 1, lease_ms: 60_000, max: 4, budget: usize::MAX, sent: Instant::now(), gate: Some(g.clone()), reply }, rx)
+        (
+            Cmd::ClaimDispatch {
+                channel_id: 1,
+                lease_ms: 60_000,
+                max: 4,
+                budget: usize::MAX,
+                sent: Instant::now(),
+                gate: Some(g.clone()),
+                reply,
+            },
+            rx,
+        )
     }
 
     /// HG-1 (C2.5-d): the classic Hyperlane dispatcher is arbitrated by its subscription's gate. Order 1: commitment before publication
@@ -7423,9 +8618,18 @@ mod c25c_lost_response_tests {
         assert!(e.shards[1].try_send(c1).is_ok());
         assert!(g.cancel());
         stall.release();
-        let r1 = rx1.recv_timeout(Duration::from_secs(5)).expect("réponse unique");
-        assert!(matches!(&r1, Err(x) if x.is_not_executed()), "refusée après publication");
-        assert_eq!(total_attempts(&e) as usize, n0, "seule la réservation engagée avant publication existe");
+        let r1 = rx1
+            .recv_timeout(Duration::from_secs(5))
+            .expect("réponse unique");
+        assert!(
+            matches!(&r1, Err(x) if x.is_not_executed()),
+            "refusée après publication"
+        );
+        assert_eq!(
+            total_attempts(&e) as usize,
+            n0,
+            "seule la réservation engagée avant publication existe"
+        );
         e.shutdown();
     }
 
@@ -7449,9 +8653,18 @@ mod c25c_lost_response_tests {
         assert!(g.cancel(), "fermeture de la connexion après le transfert");
         s0.release();
         s1.release();
-        let (r, _held) = rx.recv_timeout(Duration::from_secs(5)).expect("callback unique");
-        assert!(matches!(&r, Err(x) if x.is_not_executed()), "refusée : {r:?}");
-        assert_eq!(total_attempts(&e), 0, "aucune réservation pour une connexion fermée");
+        let (r, _held) = rx
+            .recv_timeout(Duration::from_secs(5))
+            .expect("callback unique");
+        assert!(
+            matches!(&r, Err(x) if x.is_not_executed()),
+            "refusée : {r:?}"
+        );
+        assert_eq!(
+            total_attempts(&e),
+            0,
+            "aucune réservation pour une connexion fermée"
+        );
         e.shutdown();
     }
 
@@ -7464,7 +8677,9 @@ mod c25c_lost_response_tests {
         let e = engine1();
         let g = CancelGate::new();
         let (e2, g2) = (e.clone(), g.clone());
-        let t = std::thread::spawn(move || e2.claim_dispatch_stream_gated(1, 60_000, 4, usize::MAX, 30_000, Some(g2)));
+        let t = std::thread::spawn(move || {
+            e2.claim_dispatch_stream_gated(1, 60_000, 4, usize::MAX, 30_000, Some(g2))
+        });
         std::thread::sleep(Duration::from_millis(150));
         assert!(g.cancel());
         push1(&e, 1);
@@ -7488,7 +8703,9 @@ mod c25c_lost_response_tests {
         std::thread::sleep(Duration::from_millis(150));
         assert_eq!(wait_threads_in_use(), 1);
         gate.cancel();
-        let r = rx.recv_timeout(Duration::from_secs(5)).expect("thread d'attente libéré");
+        let r = rx
+            .recv_timeout(Duration::from_secs(5))
+            .expect("thread d'attente libéré");
         assert!(r.expect_err("annulée").is_not_executed());
         push1(&e, 1);
         std::thread::sleep(Duration::from_millis(300));
@@ -7505,10 +8722,14 @@ mod c25c_lost_response_tests {
         let (tx, rx) = std::sync::mpsc::channel();
         let calls = Arc::new(AtomicUsize::new(0));
         let c2 = calls.clone();
-        e.spawn_wait(&CancelGate::new(), |_| Ok(5u8), move |r| {
-            c2.fetch_add(1, Ordering::SeqCst);
-            tx.send(r.unwrap()).unwrap();
-        });
+        e.spawn_wait(
+            &CancelGate::new(),
+            |_| Ok(5u8),
+            move |r| {
+                c2.fetch_add(1, Ordering::SeqCst);
+                tx.send(r.unwrap()).unwrap();
+            },
+        );
         assert_eq!(rx.recv_timeout(Duration::from_secs(5)).unwrap(), 5);
         let t = Instant::now();
         while wait_threads_in_use() != base && t.elapsed() < Duration::from_secs(5) {
@@ -7517,7 +8738,9 @@ mod c25c_lost_response_tests {
         assert_eq!(wait_threads_in_use(), base, "capacité restituée");
         assert_eq!(calls.load(Ordering::SeqCst), 1);
         // Saturation: typed not-executed refusal, `done` called once, no capacity consumed or returned.
-        let held: Vec<_> = (0..MAX_WAIT_THREADS - base).map(|_| WaitSlot::acquire().unwrap()).collect();
+        let held: Vec<_> = (0..MAX_WAIT_THREADS - base)
+            .map(|_| WaitSlot::acquire().unwrap())
+            .collect();
         let refused = Arc::new(AtomicUsize::new(0));
         let r2 = refused.clone();
         e.spawn_wait(&CancelGate::new(), |_| Ok(1u8), move |r| {
@@ -7544,7 +8767,11 @@ mod c25c_lost_response_tests {
         });
         FAIL_WAIT_SPAWN.with(|f| f.set(false));
         assert_eq!(calls.load(Ordering::SeqCst), 1);
-        assert_eq!(wait_threads_in_use(), base, "capacité restituée une seule fois");
+        assert_eq!(
+            wait_threads_in_use(),
+            base,
+            "capacité restituée une seule fois"
+        );
         e.shutdown();
     }
 
@@ -7577,19 +8804,35 @@ mod c25c_lost_response_tests {
         let mut held = Vec::new();
         for i in 1..=4 {
             held.push(TempSlot::acquire(&gate).expect("sous le quota"));
-            assert_eq!((gate.temp_threads(), wait_threads_in_use()), (i, base + i), "attribution exacte, une seule fois");
+            assert_eq!(
+                (gate.temp_threads(), wait_threads_in_use()),
+                (i, base + i),
+                "attribution exacte, une seule fois"
+            );
         }
         assert!(matches!(TempSlot::acquire(&gate), Err(m) if m.contains("on this connection")));
-        assert_eq!((gate.temp_threads(), wait_threads_in_use()), (4, base + 4), "un refus local ne laisse rien d'acquis");
+        assert_eq!(
+            (gate.temp_threads(), wait_threads_in_use()),
+            (4, base + 4),
+            "un refus local ne laisse rien d'acquis"
+        );
         held.pop();
-        assert_eq!((gate.temp_threads(), wait_threads_in_use()), (3, base + 3), "restitution exacte, locale et globale");
+        assert_eq!(
+            (gate.temp_threads(), wait_threads_in_use()),
+            (3, base + 3),
+            "restitution exacte, locale et globale"
+        );
         held.push(TempSlot::acquire(&gate).expect("reprise après restitution"));
         assert_eq!(gate.temp_threads(), 4);
         // Global refusal: the local capacity taken first is returned.
         let other = CancelGate::new();
         fault::WAIT_LIMIT_OVERRIDE.store(base + 4, Ordering::SeqCst);
         assert!(matches!(TempSlot::acquire(&other), Err(m) if m == "too many blocked waits"));
-        assert_eq!((other.temp_threads(), wait_threads_in_use()), (0, base + 4), "refus global : local restitué");
+        assert_eq!(
+            (other.temp_threads(), wait_threads_in_use()),
+            (0, base + 4),
+            "refus global : local restitué"
+        );
         drop(held);
         assert_eq!((gate.temp_threads(), wait_threads_in_use()), (0, base));
     }
@@ -7609,37 +8852,77 @@ mod c25c_lost_response_tests {
         fault::WAIT_LIMIT_OVERRIDE.store(base + 10, Ordering::SeqCst);
         let t0 = SPAWN_TRACE.with(|t| (t.0.get(), t.1.get()));
         let (release, hold) = std::sync::mpsc::channel::<()>();
-        e.spawn_wait(&gate, move |_| { let _ = hold.recv(); Ok(1u8) }, |_| {});
+        e.spawn_wait(
+            &gate,
+            move |_| {
+                let _ = hold.recv();
+                Ok(1u8)
+            },
+            |_| {},
+        );
         assert_eq!(gate.temp_threads(), 1);
         let refused = Arc::new(AtomicUsize::new(0));
         let r2 = refused.clone();
-        e.spawn_wait(&gate, |_| Ok(1u8), move |r| {
-            assert!(matches!(r, Err(ref x) if x.is_not_executed()));
-            r2.fetch_add(1, Ordering::SeqCst);
-        });
+        e.spawn_wait(
+            &gate,
+            |_| Ok(1u8),
+            move |r| {
+                assert!(matches!(r, Err(ref x) if x.is_not_executed()));
+                r2.fetch_add(1, Ordering::SeqCst);
+            },
+        );
         let t1 = SPAWN_TRACE.with(|t| (t.0.get(), t.1.get()));
         assert_eq!(refused.load(Ordering::SeqCst), 1);
-        assert_eq!((t1.0 - t0.0, t1.1 - t0.1), (1, 0), "refus : aucune tentative de spawn ; tentative admise : capacité déjà détenue");
+        assert_eq!(
+            (t1.0 - t0.0, t1.1 - t0.1),
+            (1, 0),
+            "refus : aucune tentative de spawn ; tentative admise : capacité déjà détenue"
+        );
         // Creation failure: both capacities are returned once, the work is not executed.
         drop(release);
         let t = Instant::now();
-        while (gate.temp_threads() != 0 || wait_threads_in_use() != base) && t.elapsed() < Duration::from_secs(5) {
+        while (gate.temp_threads() != 0 || wait_threads_in_use() != base)
+            && t.elapsed() < Duration::from_secs(5)
+        {
             std::thread::yield_now();
         }
         assert_eq!((gate.temp_threads(), wait_threads_in_use()), (0, base));
-        let (acq, rel) = (fault::TEMP_ACQUIRED.load(Ordering::SeqCst), fault::TEMP_RELEASED.load(Ordering::SeqCst));
+        let (acq, rel) = (
+            fault::TEMP_ACQUIRED.load(Ordering::SeqCst),
+            fault::TEMP_RELEASED.load(Ordering::SeqCst),
+        );
         let ran = Arc::new(AtomicUsize::new(0));
         let (ran2, done_n) = (ran.clone(), Arc::new(AtomicUsize::new(0)));
         let dn = done_n.clone();
         FAIL_WAIT_SPAWN.with(|f| f.set(true));
-        e.spawn_wait(&gate, move |_| { ran2.fetch_add(1, Ordering::SeqCst); Ok(1u8) }, move |r| {
-            assert!(matches!(r, Err(ref x) if x.is_not_executed()));
-            dn.fetch_add(1, Ordering::SeqCst);
-        });
+        e.spawn_wait(
+            &gate,
+            move |_| {
+                ran2.fetch_add(1, Ordering::SeqCst);
+                Ok(1u8)
+            },
+            move |r| {
+                assert!(matches!(r, Err(ref x) if x.is_not_executed()));
+                dn.fetch_add(1, Ordering::SeqCst);
+            },
+        );
         FAIL_WAIT_SPAWN.with(|f| f.set(false));
-        assert_eq!((ran.load(Ordering::SeqCst), done_n.load(Ordering::SeqCst)), (0, 1));
-        assert_eq!((gate.temp_threads(), wait_threads_in_use()), (0, base), "restitution unique, locale et globale");
-        assert_eq!((fault::TEMP_ACQUIRED.load(Ordering::SeqCst) - acq, fault::TEMP_RELEASED.load(Ordering::SeqCst) - rel), (1, 1));
+        assert_eq!(
+            (ran.load(Ordering::SeqCst), done_n.load(Ordering::SeqCst)),
+            (0, 1)
+        );
+        assert_eq!(
+            (gate.temp_threads(), wait_threads_in_use()),
+            (0, base),
+            "restitution unique, locale et globale"
+        );
+        assert_eq!(
+            (
+                fault::TEMP_ACQUIRED.load(Ordering::SeqCst) - acq,
+                fault::TEMP_RELEASED.load(Ordering::SeqCst) - rel
+            ),
+            (1, 1)
+        );
         e.shutdown();
     }
 
@@ -7647,7 +8930,10 @@ mod c25c_lost_response_tests {
     fn wait_until(what: &str, secs: u64, mut c: impl FnMut() -> bool) {
         let t = Instant::now();
         while !c() {
-            assert!(t.elapsed() < Duration::from_secs(secs), "délai dépassé : {what}");
+            assert!(
+                t.elapsed() < Duration::from_secs(secs),
+                "délai dépassé : {what}"
+            );
             std::thread::sleep(Duration::from_millis(2));
         }
     }
@@ -7664,7 +8950,9 @@ mod c25c_lost_response_tests {
         let warm = CancelGate::new();
         e.spawn_wait(&warm, |_| Ok(0u8), |_| {});
         let base = wait_threads_in_use();
-        wait_until("échauffement restitué", 5, || wait_threads_in_use() == base.saturating_sub(1) || wait_threads_in_use() == 0);
+        wait_until("échauffement restitué", 5, || {
+            wait_threads_in_use() == base.saturating_sub(1) || wait_threads_in_use() == 0
+        });
         let base = wait_threads_in_use();
         let (a, b, c) = (CancelGate::new(), CancelGate::new(), CancelGate::new());
         fault::CONN_WAIT_LIMIT_OVERRIDE.store(3, Ordering::SeqCst);
@@ -7673,45 +8961,106 @@ mod c25c_lost_response_tests {
         let alive = if tls { &TLS_ALIVE } else { &TEMP_ALIVE };
         let alive0 = alive.load(Ordering::SeqCst);
         let os0 = os_threads();
-        let (acq0, rel0, join0) = (fault::TEMP_ACQUIRED.load(Ordering::SeqCst), fault::TEMP_RELEASED.load(Ordering::SeqCst), fault::TEMP_JOINED.load(Ordering::SeqCst));
+        let (acq0, rel0, join0) = (
+            fault::TEMP_ACQUIRED.load(Ordering::SeqCst),
+            fault::TEMP_RELEASED.load(Ordering::SeqCst),
+            fault::TEMP_JOINED.load(Ordering::SeqCst),
+        );
         hold.store(true, Ordering::SeqCst);
         let delivered = Arc::new(AtomicUsize::new(0));
         let spawn = |g: &Arc<CancelGate>| {
             let d = delivered.clone();
             let refused = Arc::new(Mutex::new(None::<String>));
             let r2 = refused.clone();
-            e.spawn_wait(g, |_| Ok(1u8), move |r| match r {
-                Ok(_) => {
-                    d.fetch_add(1, Ordering::SeqCst);
-                }
-                Err(x) => *r2.lock().unwrap() = Some(x.to_string()),
-            });
+            e.spawn_wait(
+                g,
+                |_| Ok(1u8),
+                move |r| match r {
+                    Ok(_) => {
+                        d.fetch_add(1, Ordering::SeqCst);
+                    }
+                    Err(x) => *r2.lock().unwrap() = Some(x.to_string()),
+                },
+            );
             refused
         };
         for _ in 0..3 {
             assert!(spawn(&a).lock().unwrap().is_none());
         }
-        assert!(spawn(&b).lock().unwrap().is_none(), "connexion indépendante admise pendant la saturation locale de A");
-        wait_until("réponses livrées avant la terminaison", 5, || delivered.load(Ordering::SeqCst) == 4);
-        wait_until("threads retenus", 5, || alive.load(Ordering::SeqCst) - alive0 == 4);
+        assert!(
+            spawn(&b).lock().unwrap().is_none(),
+            "connexion indépendante admise pendant la saturation locale de A"
+        );
+        wait_until("réponses livrées avant la terminaison", 5, || {
+            delivered.load(Ordering::SeqCst) == 4
+        });
+        wait_until("threads retenus", 5, || {
+            alive.load(Ordering::SeqCst) - alive0 == 4
+        });
         let t0 = SPAWN_TRACE.with(|t| t.0.get());
         let (ra, rc) = (spawn(&a), spawn(&c));
-        assert!(ra.lock().unwrap().as_deref().is_some_and(|m| m.contains("on this connection")), "saturation locale de A");
-        assert!(rc.lock().unwrap().as_deref().is_some_and(|m| m.contains("too many blocked waits")), "saturation globale");
-        assert_eq!(SPAWN_TRACE.with(|t| t.0.get()), t0, "aucune création hors plafond");
+        assert!(
+            ra.lock()
+                .unwrap()
+                .as_deref()
+                .is_some_and(|m| m.contains("on this connection")),
+            "saturation locale de A"
+        );
+        assert!(
+            rc.lock()
+                .unwrap()
+                .as_deref()
+                .is_some_and(|m| m.contains("too many blocked waits")),
+            "saturation globale"
+        );
+        assert_eq!(
+            SPAWN_TRACE.with(|t| t.0.get()),
+            t0,
+            "aucune création hors plafond"
+        );
         std::thread::sleep(Duration::from_millis(150));
         // The work and `done` are finished, the threads are still alive: all capacities stay committed, without reallocation.
-        assert_eq!((a.temp_threads(), b.temp_threads(), c.temp_threads(), wait_threads_in_use()), (3, 1, 0, base + 4));
-        assert_eq!(fault::TEMP_RELEASED.load(Ordering::SeqCst), rel0, "aucune restitution avant terminaison");
+        assert_eq!(
+            (
+                a.temp_threads(),
+                b.temp_threads(),
+                c.temp_threads(),
+                wait_threads_in_use()
+            ),
+            (3, 1, 0, base + 4)
+        );
+        assert_eq!(
+            fault::TEMP_RELEASED.load(Ordering::SeqCst),
+            rel0,
+            "aucune restitution avant terminaison"
+        );
         let os_delta = os_threads().zip(os0).map(|(x, y)| x as i64 - y as i64);
         println!("TERMINAISON-B mode={} global_engagé={} locaux=(A:{},B:{},C:{}) plafond=4 threads_vivants_famille={} threads_os_delta={os_delta:?} livrés={}", if tls { "tls" } else { "fermeture" }, wait_threads_in_use() - base, a.temp_threads(), b.temp_threads(), c.temp_threads(), alive.load(Ordering::SeqCst) - alive0, delivered.load(Ordering::SeqCst));
-        assert!(os_delta.is_none_or(|d| d <= 4), "threads OS vivants dans le plafond de capacités");
+        assert!(
+            os_delta.is_none_or(|d| d <= 4),
+            "threads OS vivants dans le plafond de capacités"
+        );
         hold.store(false, Ordering::SeqCst);
-        wait_until("restitution après terminaison observée", 5, || wait_threads_in_use() == base);
+        wait_until("restitution après terminaison observée", 5, || {
+            wait_threads_in_use() == base
+        });
         assert_eq!((a.temp_threads(), b.temp_threads()), (0, 0));
-        assert_eq!(fault::TEMP_JOINED.load(Ordering::SeqCst) - join0, 4, "un join réussi par thread");
-        assert_eq!((fault::TEMP_ACQUIRED.load(Ordering::SeqCst) - acq0, fault::TEMP_RELEASED.load(Ordering::SeqCst) - rel0), (4, 4));
-        assert!(spawn(&c).lock().unwrap().is_none(), "reprise après terminaison observée");
+        assert_eq!(
+            fault::TEMP_JOINED.load(Ordering::SeqCst) - join0,
+            4,
+            "un join réussi par thread"
+        );
+        assert_eq!(
+            (
+                fault::TEMP_ACQUIRED.load(Ordering::SeqCst) - acq0,
+                fault::TEMP_RELEASED.load(Ordering::SeqCst) - rel0
+            ),
+            (4, 4)
+        );
+        assert!(
+            spawn(&c).lock().unwrap().is_none(),
+            "reprise après terminaison observée"
+        );
         wait_until("reprise terminée", 5, || wait_threads_in_use() == base);
         e.shutdown();
     }
@@ -7747,39 +9096,73 @@ mod c25c_lost_response_tests {
         fault::CONN_WAIT_LIMIT_OVERRIDE.store(4, Ordering::SeqCst);
         fault::WAIT_LIMIT_OVERRIDE.store(base + 4, Ordering::SeqCst);
         let (a, b, c) = (CancelGate::new(), CancelGate::new(), CancelGate::new());
-        let (acq0, rel0, join0) = (fault::TEMP_ACQUIRED.load(Ordering::SeqCst), fault::TEMP_RELEASED.load(Ordering::SeqCst), fault::TEMP_JOINED.load(Ordering::SeqCst));
+        let (acq0, rel0, join0) = (
+            fault::TEMP_ACQUIRED.load(Ordering::SeqCst),
+            fault::TEMP_RELEASED.load(Ordering::SeqCst),
+            fault::TEMP_JOINED.load(Ordering::SeqCst),
+        );
         let os0 = os_threads();
         let delivered = Arc::new(AtomicUsize::new(0));
         let go = |g: &Arc<CancelGate>| {
             let d = delivered.clone();
-            e.spawn_wait(g, |_| Ok(1u8), move |r| {
-                if r.is_ok() {
-                    d.fetch_add(1, Ordering::SeqCst);
-                }
-            });
+            e.spawn_wait(
+                g,
+                |_| Ok(1u8),
+                move |r| {
+                    if r.is_ok() {
+                        d.fetch_add(1, Ordering::SeqCst);
+                    }
+                },
+            );
         };
         TLS_ONE.store(1, Ordering::SeqCst);
         go(&a);
-        wait_until("thread retenu armé", 5, || TLS_ONE.load(Ordering::SeqCst) == 2);
+        wait_until("thread retenu armé", 5, || {
+            TLS_ONE.load(Ordering::SeqCst) == 2
+        });
         go(&b);
         go(&b);
         wait_until("réponses", 5, || delivered.load(Ordering::SeqCst) == 3);
         std::thread::sleep(Duration::from_millis(300));
-        let (la, lb, g) = (a.temp_threads(), b.temp_threads(), wait_threads_in_use() - base);
+        let (la, lb, g) = (
+            a.temp_threads(),
+            b.temp_threads(),
+            wait_threads_in_use() - base,
+        );
         let os_delta = os_threads().zip(os0).map(|(x, y)| x as i64 - y as i64);
         println!("COLLECTEUR-BLOQUÉ retenu(A)={la} terminés_non_restitués(B)={lb} global_engagé={g} threads_os_delta={os_delta:?} joins={}", fault::TEMP_JOINED.load(Ordering::SeqCst) - join0);
-        assert_eq!(la, 1, "la capacité du thread retenu n'est jamais restituée avant sa terminaison");
-        assert!(os_delta.is_none_or(|d| d <= 1), "seul le thread retenu est vivant");
+        assert_eq!(
+            la, 1,
+            "la capacité du thread retenu n'est jamais restituée avant sa terminaison"
+        );
+        assert!(
+            os_delta.is_none_or(|d| d <= 1),
+            "seul le thread retenu est vivant"
+        );
         // Independent paths: admission of a new wait (ceiling not saturated) and an engine operation.
         go(&c);
-        wait_until("nouvelle attente servie pendant le blocage", 5, || delivered.load(Ordering::SeqCst) == 4);
+        wait_until("nouvelle attente servie pendant le blocage", 5, || {
+            delivered.load(Ordering::SeqCst) == 4
+        });
         // Direct mode does not allow this call from a test thread (family of historical direct failures): covered by TB1/TB2.
-        assert!(std::env::var_os("SOLID_ENGINE_REACTOR_DIRECT").is_some() || e.stats(None).is_ok(), "opération sans thread servie");
+        assert!(
+            std::env::var_os("SOLID_ENGINE_REACTOR_DIRECT").is_some() || e.stats(None).is_ok(),
+            "opération sans thread servie"
+        );
         assert_eq!(wait_threads_in_use() - base, g + 1);
         TLS_ONE.store(3, Ordering::SeqCst);
-        wait_until("reprise après libération", 5, || wait_threads_in_use() == base && a.temp_threads() + b.temp_threads() + c.temp_threads() == 0);
+        wait_until("reprise après libération", 5, || {
+            wait_threads_in_use() == base
+                && a.temp_threads() + b.temp_threads() + c.temp_threads() == 0
+        });
         assert_eq!(fault::TEMP_JOINED.load(Ordering::SeqCst) - join0, 4);
-        assert_eq!((fault::TEMP_ACQUIRED.load(Ordering::SeqCst) - acq0, fault::TEMP_RELEASED.load(Ordering::SeqCst) - rel0), (4, 4));
+        assert_eq!(
+            (
+                fault::TEMP_ACQUIRED.load(Ordering::SeqCst) - acq0,
+                fault::TEMP_RELEASED.load(Ordering::SeqCst) - rel0
+            ),
+            (4, 4)
+        );
         TLS_ONE.store(0, Ordering::SeqCst);
         e.shutdown();
     }
@@ -7804,37 +9187,66 @@ mod c25c_lost_response_tests {
         let delivered = Arc::new(AtomicUsize::new(0));
         let go = |g: &Arc<CancelGate>| {
             let d = delivered.clone();
-            e.spawn_wait(g, |_| Ok(1u8), move |r| {
-                if r.is_ok() {
-                    d.fetch_add(1, Ordering::SeqCst);
-                }
-            });
+            e.spawn_wait(
+                g,
+                |_| Ok(1u8),
+                move |r| {
+                    if r.is_ok() {
+                        d.fetch_add(1, Ordering::SeqCst);
+                    }
+                },
+            );
         };
-        let (acq0, rel0, join0) = (fault::TEMP_ACQUIRED.load(Ordering::SeqCst), fault::TEMP_RELEASED.load(Ordering::SeqCst), fault::TEMP_JOINED.load(Ordering::SeqCst));
+        let (acq0, rel0, join0) = (
+            fault::TEMP_ACQUIRED.load(Ordering::SeqCst),
+            fault::TEMP_RELEASED.load(Ordering::SeqCst),
+            fault::TEMP_JOINED.load(Ordering::SeqCst),
+        );
         // (1) Transfer impossible: thread created and kept alive, carrier forgotten and counted.
         TAIL_HOLD.store(true, Ordering::SeqCst);
         FAIL_TRANSFER.with(|f| f.set(true));
         go(&g);
         FAIL_TRANSFER.with(|f| f.set(false));
-        wait_until("réponse sans collecteur", 5, || delivered.load(Ordering::SeqCst) == 1);
-        assert_eq!((temp_termination_debt(), g.temp_threads(), wait_threads_in_use() - base), (1, 1, 1));
+        wait_until("réponse sans collecteur", 5, || {
+            delivered.load(Ordering::SeqCst) == 1
+        });
+        assert_eq!(
+            (
+                temp_termination_debt(),
+                g.temp_threads(),
+                wait_threads_in_use() - base
+            ),
+            (1, 1, 1)
+        );
         // (2) Two live carriers at the collector, then a real collector panic.
         go(&g);
         go(&g);
-        wait_until("porteurs transférés", 5, || delivered.load(Ordering::SeqCst) == 3);
+        wait_until("porteurs transférés", 5, || {
+            delivered.load(Ordering::SeqCst) == 3
+        });
         std::thread::sleep(Duration::from_millis(150));
         fault::REAPER_PANIC.store(true, Ordering::SeqCst);
         go(&g); // wakes the collector (end hint or submission)
         wait_until("dette après panique", 5, || temp_termination_debt() >= 3);
-        wait_until("quatrième réponse", 5, || delivered.load(Ordering::SeqCst) == 4);
+        wait_until("quatrième réponse", 5, || {
+            delivered.load(Ordering::SeqCst) == 4
+        });
         TAIL_HOLD.store(false, Ordering::SeqCst);
         std::thread::sleep(Duration::from_millis(300));
         let debt = temp_termination_debt();
         println!("DETTE-TERMINAISON dette={debt} global_engagé={} local={} acq={} rest={} joins={} collecteur_mort={}", wait_threads_in_use() - base, g.temp_threads(), fault::TEMP_ACQUIRED.load(Ordering::SeqCst) - acq0, fault::TEMP_RELEASED.load(Ordering::SeqCst) - rel0, fault::TEMP_JOINED.load(Ordering::SeqCst) - join0, REAPER_DEAD.load(Ordering::SeqCst));
         assert!(REAPER_DEAD.load(Ordering::SeqCst));
         // Even after the threads terminate: never returned nor reallocated, counted exactly.
-        assert_eq!((g.temp_threads(), wait_threads_in_use() - base), (debt, debt), "capacités conservées = dette");
-        assert_eq!(fault::TEMP_RELEASED.load(Ordering::SeqCst), rel0, "aucune restitution");
+        assert_eq!(
+            (g.temp_threads(), wait_threads_in_use() - base),
+            (debt, debt),
+            "capacités conservées = dette"
+        );
+        assert_eq!(
+            fault::TEMP_RELEASED.load(Ordering::SeqCst),
+            rel0,
+            "aucune restitution"
+        );
         // No more admission or creation: explicit refusal, not executed; the debt no longer grows.
         let t0 = SPAWN_TRACE.with(|t| t.0.get());
         // Ceilings widened: only the collector liveness check can refuse (discriminating witness).
@@ -7842,13 +9254,34 @@ mod c25c_lost_response_tests {
         fault::WAIT_LIMIT_OVERRIDE.store(base + 64, Ordering::SeqCst);
         let refused = Arc::new(Mutex::new(None::<String>));
         let r2 = refused.clone();
-        e.spawn_wait(&CancelGate::new(), |_| Ok(1u8), move |r| *r2.lock().unwrap() = Some(r.err().map(|x| x.to_string()).unwrap_or_default()));
-        assert!(refused.lock().unwrap().as_deref().is_some_and(|m| m.contains("thread collector")), "refus par collecteur mort, synchrone");
-        assert_eq!((SPAWN_TRACE.with(|t| t.0.get()), temp_termination_debt()), (t0, debt));
+        e.spawn_wait(
+            &CancelGate::new(),
+            |_| Ok(1u8),
+            move |r| *r2.lock().unwrap() = Some(r.err().map(|x| x.to_string()).unwrap_or_default()),
+        );
+        assert!(
+            refused
+                .lock()
+                .unwrap()
+                .as_deref()
+                .is_some_and(|m| m.contains("thread collector")),
+            "refus par collecteur mort, synchrone"
+        );
+        assert_eq!(
+            (SPAWN_TRACE.with(|t| t.0.get()), temp_termination_debt()),
+            (t0, debt)
+        );
         // Direct mode does not allow this call from a test thread (family of historical direct failures): covered by TB1/TB2.
-        assert!(std::env::var_os("SOLID_ENGINE_REACTOR_DIRECT").is_some() || e.stats(None).is_ok(), "opération sans thread servie");
+        assert!(
+            std::env::var_os("SOLID_ENGINE_REACTOR_DIRECT").is_some() || e.stats(None).is_ok(),
+            "opération sans thread servie"
+        );
         e.shutdown();
-        assert_eq!(wait_threads_in_use() - base, debt, "l'arrêt du moteur ne restitue pas la dette");
+        assert_eq!(
+            wait_threads_in_use() - base,
+            debt,
+            "l'arrêt du moteur ne restitue pas la dette"
+        );
         // Test cleanup only: the debt is a permanent process state, reset here so as not to skew the other witnesses.
         WAIT_THREADS.fetch_sub(debt, Ordering::SeqCst);
     }
@@ -7868,16 +9301,25 @@ mod c25c_lost_response_tests {
         fault::CONN_WAIT_LIMIT_OVERRIDE.store(3, Ordering::SeqCst);
         fault::WAIT_LIMIT_OVERRIDE.store(base + 3, Ordering::SeqCst);
         let join0 = fault::TEMP_JOINED.load(Ordering::SeqCst);
-        let (acq0, rel0) = (fault::TEMP_ACQUIRED.load(Ordering::SeqCst), fault::TEMP_RELEASED.load(Ordering::SeqCst));
+        let (acq0, rel0) = (
+            fault::TEMP_ACQUIRED.load(Ordering::SeqCst),
+            fault::TEMP_RELEASED.load(Ordering::SeqCst),
+        );
         // Panique.
         let gate = CancelGate::new();
         fault::TEMP_THREAD_PANIC.store(true, Ordering::SeqCst);
         let got = Arc::new(Mutex::new(None::<ErrorCode>));
         let g2 = got.clone();
-        e.spawn_wait(&gate, |_| Ok(1u8), move |r| *g2.lock().unwrap() = r.err().map(|x| x.code));
+        e.spawn_wait(
+            &gate,
+            |_| Ok(1u8),
+            move |r| *g2.lock().unwrap() = r.err().map(|x| x.code),
+        );
         wait_until("réponse de panique", 5, || got.lock().unwrap().is_some());
         assert_eq!(*got.lock().unwrap(), Some(ErrorCode::Internal));
-        wait_until("restitution après panique", 5, || wait_threads_in_use() == base && gate.temp_threads() == 0);
+        wait_until("restitution après panique", 5, || {
+            wait_threads_in_use() == base && gate.temp_threads() == 0
+        });
         assert_eq!(fault::TEMP_JOINED.load(Ordering::SeqCst) - join0, 1);
         // Connection disappearance and engine shutdown, threads held.
         TAIL_HOLD.store(true, Ordering::SeqCst);
@@ -7885,15 +9327,32 @@ mod c25c_lost_response_tests {
         for _ in 0..3 {
             e.spawn_wait(&gate, |_| Ok(1u8), |_| {});
         }
-        wait_until("threads retenus", 5, || TEMP_ALIVE.load(Ordering::SeqCst) >= 3);
+        wait_until("threads retenus", 5, || {
+            TEMP_ALIVE.load(Ordering::SeqCst) >= 3
+        });
         drop(gate);
-        assert!(weak.upgrade().is_some_and(|g| g.temp_threads() == 3), "le porteur de terminaison conserve la porte et le quota local");
+        assert!(
+            weak.upgrade().is_some_and(|g| g.temp_threads() == 3),
+            "le porteur de terminaison conserve la porte et le quota local"
+        );
         e.shutdown();
-        assert_eq!(wait_threads_in_use(), base + 3, "l'arrêt du moteur ne restitue rien avant la terminaison");
+        assert_eq!(
+            wait_threads_in_use(),
+            base + 3,
+            "l'arrêt du moteur ne restitue rien avant la terminaison"
+        );
         TAIL_HOLD.store(false, Ordering::SeqCst);
-        wait_until("restitution après arrêt", 5, || wait_threads_in_use() == base);
+        wait_until("restitution après arrêt", 5, || {
+            wait_threads_in_use() == base
+        });
         wait_until("porte libérée", 5, || weak.upgrade().is_none());
-        assert_eq!((fault::TEMP_ACQUIRED.load(Ordering::SeqCst) - acq0, fault::TEMP_RELEASED.load(Ordering::SeqCst) - rel0), (4, 4));
+        assert_eq!(
+            (
+                fault::TEMP_ACQUIRED.load(Ordering::SeqCst) - acq0,
+                fault::TEMP_RELEASED.load(Ordering::SeqCst) - rel0
+            ),
+            (4, 4)
+        );
     }
 
     /// Number of OS threads of the process (Linux only).
@@ -7906,13 +9365,18 @@ mod c25c_lost_response_tests {
     fn c3_wait_capacity_is_bounded() {
         let _g = C3_SERIAL.lock().unwrap_or_else(|p| p.into_inner());
         let e = engine1();
-        let held: Vec<_> = (0..MAX_WAIT_THREADS).map(|_| WaitSlot::acquire().expect("capacité")).collect();
+        let held: Vec<_> = (0..MAX_WAIT_THREADS)
+            .map(|_| WaitSlot::acquire().expect("capacité"))
+            .collect();
         assert!(WaitSlot::acquire().is_none());
         let (tx, rx) = std::sync::mpsc::channel();
         e.spawn_claim_wait(1, 1000, 1000, CancelGate::new(), move |r| {
             let _ = tx.send(r);
         });
-        let err = rx.recv_timeout(Duration::from_secs(1)).unwrap().expect_err("refusée");
+        let err = rx
+            .recv_timeout(Duration::from_secs(1))
+            .unwrap()
+            .expect_err("refusée");
         assert_eq!(err.code, ErrorCode::Overloaded);
         assert!(err.is_not_executed());
         drop(held);

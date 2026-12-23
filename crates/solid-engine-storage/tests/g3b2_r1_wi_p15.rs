@@ -18,11 +18,23 @@ fn cfg(d: Durability) -> Arc<Config> {
 }
 
 fn req(id: u128) -> PushRequest {
-    PushRequest { job_id: id, channel_id: 1, priority: 0, max_attempts: 5, delay_ms: 0, partition_key: b"k".to_vec(), payload: vec![7; 8] }
+    PushRequest {
+        job_id: id,
+        channel_id: 1,
+        priority: 0,
+        max_attempts: 5,
+        delay_ms: 0,
+        partition_key: b"k".to_vec(),
+        payload: vec![7; 8],
+    }
 }
 
 fn rsv(c: &ClaimedJob) -> Reservation {
-    Reservation { job_id: c.job_id, reservation_id: c.reservation_id, fencing_token: c.fencing_token }
+    Reservation {
+        job_id: c.job_id,
+        reservation_id: c.reservation_id,
+        fencing_token: c.fencing_token,
+    }
 }
 
 fn persist(s: &mut Shard, w: &mut Wal) {
@@ -36,7 +48,10 @@ fn image(dir: &Path) -> Vec<(String, Vec<u8>)> {
         .unwrap()
         .map(|e| {
             let e = e.unwrap();
-            (e.file_name().to_string_lossy().into_owned(), std::fs::read(e.path()).unwrap_or_default())
+            (
+                e.file_name().to_string_lossy().into_owned(),
+                std::fs::read(e.path()).unwrap_or_default(),
+            )
         })
         .collect();
     v.sort();
@@ -44,7 +59,9 @@ fn image(dir: &Path) -> Vec<(String, Vec<u8>)> {
 }
 
 fn inc_file(dir: &Path) -> Option<u32> {
-    std::fs::read(dir.join("INCARNATION")).ok().map(|b| incarnation::decode(0, &b).unwrap())
+    std::fs::read(dir.join("INCARNATION"))
+        .ok()
+        .map(|b| incarnation::decode(0, &b).unwrap())
 }
 
 fn view(s: &mut Shard, id: u128, now: u64) -> String {
@@ -55,7 +72,8 @@ fn view(s: &mut Shard, id: u128, now: u64) -> String {
 #[test]
 fn wi_p15_artificially_minored_state_with_operator_migration() {
     for dur in [Durability::Strict, Durability::Balanced] {
-        let root: PathBuf = std::env::temp_dir().join(format!("g3b2r1_wi_p15_{dur:?}_{}", std::process::id()));
+        let root: PathBuf =
+            std::env::temp_dir().join(format!("g3b2r1_wi_p15_{dur:?}_{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&root);
         let dir = root.join("shard-0");
         std::fs::create_dir_all(&dir).unwrap();
@@ -70,13 +88,19 @@ fn wi_p15_artificially_minored_state_with_operator_migration() {
         for id in 1..=3u128 {
             s.push(req(id), now).unwrap();
         }
-        let a = s.claim(1, 600_000, now).unwrap().expect("précondition : réservation d'incarnation 1");
+        let a = s
+            .claim(1, 600_000, now)
+            .unwrap()
+            .expect("précondition : réservation d'incarnation 1");
         persist(&mut s, &mut w);
         drop((s, w));
         let (mut s, mut w) = recover_shard_durable(&auth, &dir, 0, cfg(dur)).unwrap();
         assert_eq!(s.incarnation(), 2);
         s.set_logging(true);
-        let b = s.claim(1, 600_000, now).unwrap().expect("précondition : réservation d'incarnation 2");
+        let b = s
+            .claim(1, 600_000, now)
+            .unwrap()
+            .expect("précondition : réservation d'incarnation 2");
         persist(&mut s, &mut w);
         drop((s, w));
         assert_eq!(token_incarnation(a.fencing_token), 1);
@@ -88,24 +112,41 @@ fn wi_p15_artificially_minored_state_with_operator_migration() {
         std::fs::remove_file(dir.join("INCARNATION")).unwrap();
         let before = image(&dir);
         let refused = recover_shard_durable(&auth, &dir, 0, cfg(dur));
-        assert!(refused.is_err(), "{dur:?} : fichier retiré avec tokens d'incarnation => refus (shard fermé)");
+        assert!(
+            refused.is_err(),
+            "{dur:?} : fichier retiré avec tokens d'incarnation => refus (shard fermé)"
+        );
         assert_eq!(image(&dir), before, "{dur:?} : le refus ne modifie rien");
-        println!("WI-P15 {dur:?} CONTROLE refus sans attaque : {}", refused.err().unwrap());
+        println!(
+            "WI-P15 {dur:?} CONTROLE refus sans attaque : {}",
+            refused.err().unwrap()
+        );
 
         // 3. WI-P15 scenario: fabricated empty shard, bound by the integrator, attested migration.
         std::env::set_var(solid_engine_core::incarnation::file::MIGRATE_ENV, "1");
         let mut fake = Shard::new(0, cfg(dur));
         bind_recovery(&auth, &dir, &mut fake).unwrap();
-        let wal_before: Vec<_> = image(&dir).into_iter().filter(|(n, _)| n.starts_with("wal-") || n.starts_with("snap-")).collect();
+        let wal_before: Vec<_> = image(&dir)
+            .into_iter()
+            .filter(|(n, _)| n.starts_with("wal-") || n.starts_with("snap-"))
+            .collect();
         let est = establish(&auth, &dir, &fake);
         std::env::remove_var(solid_engine_core::incarnation::file::MIGRATE_ENV);
         let written = inc_file(&dir);
-        let wal_after: Vec<_> = image(&dir).into_iter().filter(|(n, _)| n.starts_with("wal-") || n.starts_with("snap-")).collect();
-        assert_eq!(wal_before, wal_after, "{dur:?} : l'établissement ne touche ni le WAL ni les snapshots");
+        let wal_after: Vec<_> = image(&dir)
+            .into_iter()
+            .filter(|(n, _)| n.starts_with("wal-") || n.starts_with("snap-"))
+            .collect();
+        assert_eq!(
+            wal_before, wal_after,
+            "{dur:?} : l'établissement ne touche ni le WAL ni les snapshots"
+        );
         let class = match (&est, written) {
             (Err(_), None) => "1 refus avant écriture persistante",
             (Err(_), Some(_)) => "2 refus après modification persistante",
-            (Ok((_, Origin::Migration)), Some(w)) if w < hist_max => "4 incarnation persistante incorrecte (inférieure aux jetons historiques)",
+            (Ok((_, Origin::Migration)), Some(w)) if w < hist_max => {
+                "4 incarnation persistante incorrecte (inférieure aux jetons historiques)"
+            }
             (Ok(_), Some(w)) if w > hist_max => "ok incarnation supérieure aux jetons historiques",
             _ => "autre",
         };
@@ -121,7 +162,10 @@ fn wi_p15_artificially_minored_state_with_operator_migration() {
         // G3 (D1345, option D): refusal before write expected; the rest (recovery) remains unavailable due to the "file removed" precondition.
         if est.is_err() && written.is_none() {
             assert_eq!(wal_before, wal_after);
-            println!("WI-P15 {dur:?} G3 : refus avant écriture, INCARNATION non recréé ; {:?}", est.err().unwrap());
+            println!(
+                "WI-P15 {dur:?} G3 : refus avant écriture, INCARNATION non recréé ; {:?}",
+                est.err().unwrap()
+            );
             let _ = std::fs::remove_dir_all(&root);
             continue;
         }
@@ -135,26 +179,50 @@ fn wi_p15_artificially_minored_state_with_operator_migration() {
             }
         };
         let inc = s.incarnation();
-        println!("WI-P15 {dur:?} récupération légitime : incarnation={inc} fichier={:?}", inc_file(&dir));
-        assert!(inc > hist_max, "{dur:?} CLASSE=5 : incarnation {inc} réutilisée (<= jetons historiques {hist_max})");
+        println!(
+            "WI-P15 {dur:?} récupération légitime : incarnation={inc} fichier={:?}",
+            inc_file(&dir)
+        );
+        assert!(
+            inc > hist_max,
+            "{dur:?} CLASSE=5 : incarnation {inc} réutilisée (<= jetons historiques {hist_max})"
+        );
         assert_eq!(inc_file(&dir), Some(inc));
         s.set_logging(true);
 
         // 5. Old identifiers: no acceptance, no business mutation.
         let states_before: Vec<_> = (1..=3u128).map(|id| view(&mut s, id, now)).collect();
         for (label, r) in [("incarnation 1", rsv(&a)), ("incarnation 2", rsv(&b))] {
-            assert!(s.ack(r, now).is_err(), "{dur:?} CLASSE=6 : ancien Ack accepté ({label})");
-            assert!(s.nack(r, NackKind::Retry { delay_ms: None }, now).is_err(), "{dur:?} CLASSE=6 : ancien Nack accepté ({label})");
-            assert!(s.extend_lease(r, 1000, now).is_err(), "{dur:?} CLASSE=6 : ancien Extend accepté ({label})");
+            assert!(
+                s.ack(r, now).is_err(),
+                "{dur:?} CLASSE=6 : ancien Ack accepté ({label})"
+            );
+            assert!(
+                s.nack(r, NackKind::Retry { delay_ms: None }, now).is_err(),
+                "{dur:?} CLASSE=6 : ancien Nack accepté ({label})"
+            );
+            assert!(
+                s.extend_lease(r, 1000, now).is_err(),
+                "{dur:?} CLASSE=6 : ancien Extend accepté ({label})"
+            );
         }
         let states_after: Vec<_> = (1..=3u128).map(|id| view(&mut s, id, now)).collect();
-        assert_eq!(states_before, states_after, "{dur:?} CLASSE=7 : mutation métier injustifiée");
-        assert!(s.take_log().is_empty(), "{dur:?} CLASSE=7 : une tentative périmée a écrit dans le journal");
+        assert_eq!(
+            states_before, states_after,
+            "{dur:?} CLASSE=7 : mutation métier injustifiée"
+        );
+        assert!(
+            s.take_log().is_empty(),
+            "{dur:?} CLASSE=7 : une tentative périmée a écrit dans le journal"
+        );
 
         // 6. New reservations: current incarnation, never that of an old token.
         let c = s.claim(1, 600_000, now).unwrap().expect("job disponible");
         assert_eq!(token_incarnation(c.fencing_token), inc);
-        assert!(c.fencing_token > a.fencing_token && c.fencing_token > b.fencing_token, "{dur:?} CLASSE=5 : jeton non strictement supérieur");
+        assert!(
+            c.fencing_token > a.fencing_token && c.fencing_token > b.fencing_token,
+            "{dur:?} CLASSE=5 : jeton non strictement supérieur"
+        );
         assert!(s.ack(rsv(&c), now).is_ok());
         persist(&mut s, &mut w);
         drop((s, w));

@@ -22,7 +22,15 @@ fn cfg() -> Arc<Config> {
 }
 
 fn req(ch: u16, tag: u8) -> PushRequest {
-    PushRequest { job_id: X, channel_id: ch, priority: 0, max_attempts: 2, delay_ms: 0, partition_key: b"k".to_vec(), payload: vec![tag; 5] }
+    PushRequest {
+        job_id: X,
+        channel_id: ch,
+        priority: 0,
+        max_attempts: 2,
+        delay_ms: 0,
+        partition_key: b"k".to_vec(),
+        payload: vec![tag; 5],
+    }
 }
 
 struct Dir(PathBuf);
@@ -50,7 +58,15 @@ fn scenario(ch_a: u16, ch_b: u16, tag: &str) {
     s.set_logging(true);
     s.push(req(ch_a, 1), T0).unwrap();
     let c = s.claim(ch_a, 150, T0 + 1).unwrap().unwrap();
-    s.ack(Reservation { job_id: c.job_id, reservation_id: c.reservation_id, fencing_token: c.fencing_token }, T0 + 10).unwrap();
+    s.ack(
+        Reservation {
+            job_id: c.job_id,
+            reservation_id: c.reservation_id,
+            fencing_token: c.fencing_token,
+        },
+        T0 + 10,
+    )
+    .unwrap();
     let purge_at = T0 + 10 + RET;
     s.tick(purge_at + 5); // live purge of A's trace
     assert!(s.get(X, purge_at + 5).is_err(), "trace purgée");
@@ -64,11 +80,18 @@ fn scenario(ch_a: u16, ch_b: u16, tag: &str) {
 
     // Reopen, clock still moved back and then advanced: same identity and same content, no replay error.
     for now in [back, purge_at, purge_at + 1000] {
-        let (mut r, _w) = recover_shard_at(&dir.0, 0, cfg(), now).expect("le rejeu accepte la création datée par la borne");
+        let (mut r, _w) = recover_shard_at(&dir.0, 0, cfg(), now)
+            .expect("le rejeu accepte la création datée par la borne");
         r.set_incarnation(1);
         let v = r.get(X, now).unwrap();
-        assert_eq!((v.channel_id, v.payload_length, v.created_at), (ch_b, live_b.payload_length, live_b.created_at));
-        assert!(v.created_at >= purge_at, "borne : created_at >= purge_at de la trace purgée");
+        assert_eq!(
+            (v.channel_id, v.payload_length, v.created_at),
+            (ch_b, live_b.payload_length, live_b.created_at)
+        );
+        assert!(
+            v.created_at >= purge_at,
+            "borne : created_at >= purge_at de la trace purgée"
+        );
     }
 }
 

@@ -14,14 +14,21 @@ use std::process::Command;
 type C = Client<std::net::TcpStream>;
 
 fn stat_fs(dir: &Path, fmt: &str) -> String {
-    let o = Command::new("stat").args(["-f", "-c", fmt]).arg(dir).output().expect("stat");
+    let o = Command::new("stat")
+        .args(["-f", "-c", fmt])
+        .arg(dir)
+        .output()
+        .expect("stat");
     String::from_utf8_lossy(&o.stdout).trim().to_string()
 }
 
 fn guard(dir: &Path) {
     let v = stat_fs(dir, "%T %b %S");
     let p: Vec<&str> = v.split_whitespace().collect();
-    assert!(p.len() == 3 && p[0] == "tmpfs", "REFUS : {dir:?} n'est pas un tmpfs ({v})");
+    assert!(
+        p.len() == 3 && p[0] == "tmpfs",
+        "REFUS : {dir:?} n'est pas un tmpfs ({v})"
+    );
     let total = p[1].parse::<u64>().unwrap() * p[2].parse::<u64>().unwrap();
     assert!(total <= 64 << 20, "REFUS : tmpfs trop grand ({total} o)");
 }
@@ -53,7 +60,15 @@ fn cfg(root: &Path) -> Config {
 }
 
 fn preq(id: u128, payload: usize) -> PushRequest {
-    PushRequest { job_id: id, channel_id: 1, priority: 0, max_attempts: 0, delay_ms: 0, partition_key: vec![], payload: vec![9; payload] }
+    PushRequest {
+        job_id: id,
+        channel_id: 1,
+        priority: 0,
+        max_attempts: 0,
+        delay_ms: 0,
+        partition_key: vec![],
+        payload: vec![9; payload],
+    }
 }
 
 /// Contents of s0's WAL: valid complete records (seq, type, job) and invalid tail bytes.
@@ -64,7 +79,12 @@ struct Wal {
 }
 
 fn scan(dir: &Path) -> Wal {
-    let mut names: Vec<_> = std::fs::read_dir(dir).unwrap().filter_map(|e| e.ok()).map(|e| e.file_name().to_string_lossy().to_string()).filter(|n| n.starts_with("wal-")).collect();
+    let mut names: Vec<_> = std::fs::read_dir(dir)
+        .unwrap()
+        .filter_map(|e| e.ok())
+        .map(|e| e.file_name().to_string_lossy().to_string())
+        .filter(|n| n.starts_with("wal-"))
+        .collect();
     names.sort();
     let (mut recs, mut tail, mut size) = (vec![], 0, 0u64);
     for (i, n) in names.iter().enumerate() {
@@ -77,7 +97,9 @@ fn scan(dir: &Path) -> Wal {
             let ok = rest.len() >= 32 && {
                 let len = u32::from_le_bytes(rest[0..4].try_into().unwrap()) as usize;
                 let total = 32 + len + 4;
-                rest.len() >= total && u32::from_le_bytes(rest[total - 4..total].try_into().unwrap()) == crc32fast::hash(&rest[..total - 4])
+                rest.len() >= total
+                    && u32::from_le_bytes(rest[total - 4..total].try_into().unwrap())
+                        == crc32fast::hash(&rest[..total - 4])
             };
             if !ok {
                 assert!(last, "segment non terminal corrompu ({n} @ {off})");
@@ -85,7 +107,11 @@ fn scan(dir: &Path) -> Wal {
                 break;
             }
             let len = u32::from_le_bytes(rest[0..4].try_into().unwrap()) as usize;
-            recs.push((u64::from_le_bytes(rest[8..16].try_into().unwrap()), rest[5], u128::from_le_bytes(rest[16..32].try_into().unwrap())));
+            recs.push((
+                u64::from_le_bytes(rest[8..16].try_into().unwrap()),
+                rest[5],
+                u128::from_le_bytes(rest[16..32].try_into().unwrap()),
+            ));
             off += 32 + len + 4;
         }
     }
@@ -97,7 +123,10 @@ fn pushed(w: &Wal) -> BTreeSet<u128> {
 }
 
 fn present(c: &mut C, id: u128) -> bool {
-    matches!(c.call(&Request::GetJob { job_id: id }), Ok(Response::Job(_)))
+    matches!(
+        c.call(&Request::GetJob { job_id: id }),
+        Ok(Response::Job(_))
+    )
 }
 
 #[derive(Default, Clone, Copy, PartialEq)]
@@ -113,8 +142,19 @@ fn push_batch(c: &mut C, ids: &[u128], pl: usize, single: bool) -> Vec<Out> {
         let r = c.call(&Request::PushJob(preq(ids[0], pl)));
         return vec![if ok(&r) { Out::Confirmed } else { Out::Refused }];
     }
-    match c.call(&Request::PushBatch(ids.iter().map(|i| preq(*i, pl)).collect())) {
-        Ok(Response::PushBatch(v)) => v.iter().map(|x| if x.is_ok() { Out::Confirmed } else { Out::Refused }).collect(),
+    match c.call(&Request::PushBatch(
+        ids.iter().map(|i| preq(*i, pl)).collect(),
+    )) {
+        Ok(Response::PushBatch(v)) => v
+            .iter()
+            .map(|x| {
+                if x.is_ok() {
+                    Out::Confirmed
+                } else {
+                    Out::Refused
+                }
+            })
+            .collect(),
         _ => vec![Out::Refused; ids.len()],
     }
 }
@@ -170,12 +210,26 @@ fn scenario(base: &Path, small: &Path, nb: usize, pl: usize, leave: u64) -> Repo
     drop(c);
     srv.shutdown();
 
-    let confirmed: Vec<u128> = outcome.iter().filter(|(_, o)| **o == Out::Confirmed).map(|(i, _)| *i).collect();
-    let unconfirmed: Vec<u128> = outcome.iter().filter(|(_, o)| **o == Out::Refused).map(|(i, _)| *i).collect();
+    let confirmed: Vec<u128> = outcome
+        .iter()
+        .filter(|(_, o)| **o == Out::Confirmed)
+        .map(|(i, _)| *i)
+        .collect();
+    let unconfirmed: Vec<u128> = outcome
+        .iter()
+        .filter(|(_, o)| **o == Out::Refused)
+        .map(|(i, _)| *i)
+        .collect();
     let w0 = scan(&shard_dir);
     let p0 = pushed(&w0);
-    let batch_present = last_batch.iter().filter(|i| outcome[i] == Out::Refused && p0.contains(i)).count();
-    let batch_refused = last_batch.iter().filter(|i| outcome[i] == Out::Refused).count();
+    let batch_present = last_batch
+        .iter()
+        .filter(|i| outcome[i] == Out::Refused && p0.contains(i))
+        .count();
+    let batch_refused = last_batch
+        .iter()
+        .filter(|i| outcome[i] == Out::Refused)
+        .count();
     // I-conf: everything confirmed is in the WAL's valid prefix.
     for id in &confirmed {
         if !p0.contains(id) {
@@ -207,7 +261,11 @@ fn scenario(base: &Path, small: &Path, nb: usize, pl: usize, leave: u64) -> Repo
     for round in 1..=2 {
         let srv = Server::start(cfg(&root)).expect("restart");
         let mut c: C = Client::connect_tcp(srv.tcp_addr().unwrap()).unwrap();
-        let live: BTreeSet<u128> = outcome.keys().copied().filter(|i| present(&mut c, *i)).collect();
+        let live: BTreeSet<u128> = outcome
+            .keys()
+            .copied()
+            .filter(|i| present(&mut c, *i))
+            .collect();
         for id in &confirmed {
             if !live.contains(id) {
                 fail(format!("redémarrage {round} : job confirmé {id} perdu"));
@@ -215,12 +273,22 @@ fn scenario(base: &Path, small: &Path, nb: usize, pl: usize, leave: u64) -> Repo
         }
         for id in outcome.keys() {
             if live.contains(id) != (p0.contains(id) || (round == 2 && *id == next + 1)) {
-                fail(format!("redémarrage {round} : job {id} {} alors que le WAL valide dit le contraire", if live.contains(id) { "présent" } else { "absent" }));
+                fail(format!(
+                    "redémarrage {round} : job {id} {} alors que le WAL valide dit le contraire",
+                    if live.contains(id) {
+                        "présent"
+                    } else {
+                        "absent"
+                    }
+                ));
             }
         }
         if round == 1 {
             let extra = next + 1;
-            if !matches!(c.call(&Request::PushJob(preq(extra, 10))), Ok(Response::Push(_))) {
+            if !matches!(
+                c.call(&Request::PushJob(preq(extra, 10))),
+                Ok(Response::Push(_))
+            ) {
                 fail("push refusé après redémarrage avec espace libre".into());
             }
             outcome.insert(extra, Out::Confirmed);
@@ -229,18 +297,35 @@ fn scenario(base: &Path, small: &Path, nb: usize, pl: usize, leave: u64) -> Repo
         srv.shutdown();
         let w = scan(&shard_dir);
         if w.tail != 0 {
-            fail(format!("redémarrage {round} : queue invalide de {} o encore présente", w.tail));
+            fail(format!(
+                "redémarrage {round} : queue invalide de {} o encore présente",
+                w.tail
+            ));
         }
         if !w.recs.starts_with(&w0.recs) {
-            fail(format!("redémarrage {round} : le préfixe valide du WAL a changé"));
+            fail(format!(
+                "redémarrage {round} : le préfixe valide du WAL a changé"
+            ));
         }
         println!("C2B1 [{tag}] redémarrage {round} : {} records, queue {} o, {} jobs vivants parmi {} connus", w.recs.len(), w.tail, live.len(), outcome.len());
         states.push(live);
     }
-    if states[0] != states[1].iter().copied().filter(|i| *i != next + 1).collect::<BTreeSet<_>>() {
+    if states[0]
+        != states[1]
+            .iter()
+            .copied()
+            .filter(|i| *i != next + 1)
+            .collect::<BTreeSet<_>>()
+    {
         fail("état différent entre les deux redémarrages (idempotence)".into());
     }
-    Report { tag, tail_before: w0.tail, batch_present, batch_refused, failures: fails }
+    Report {
+        tag,
+        tail_before: w0.tail,
+        batch_present,
+        batch_refused,
+        failures: fails,
+    }
 }
 
 #[test]
@@ -256,15 +341,31 @@ fn c2_b1_partial_wal() {
         }
     }
     let partial = reports.iter().filter(|r| r.tail_before > 0).count();
-    let clean_with_present = reports.iter().filter(|r| r.tail_before == 0 && r.batch_present > 0).count();
-    let clean_none = reports.iter().filter(|r| r.tail_before == 0 && r.batch_present == 0).count();
-    let batch_mixed = reports.iter().filter(|r| r.batch_refused > 1 && r.batch_present > 0 && r.batch_present < r.batch_refused).count();
+    let clean_with_present = reports
+        .iter()
+        .filter(|r| r.tail_before == 0 && r.batch_present > 0)
+        .count();
+    let clean_none = reports
+        .iter()
+        .filter(|r| r.tail_before == 0 && r.batch_present == 0)
+        .count();
+    let batch_mixed = reports
+        .iter()
+        .filter(|r| r.batch_refused > 1 && r.batch_present > 0 && r.batch_present < r.batch_refused)
+        .count();
     println!("C2B1 BILAN : {} scénarios ; queue partielle observée {partial} (B1.2) ; queue nulle avec refusés présents {clean_with_present} (B1.3) ; queue nulle sans refusé présent {clean_none} (B1.1) ; lots à préfixe partiel {batch_mixed} (B1.4)", reports.len());
     let all: Vec<&String> = reports.iter().flat_map(|r| &r.failures).collect();
     for f in &all {
         println!("C2B1 ÉCHEC {f}");
     }
-    println!("C2B1 conclusif B1.2 (écriture partielle réellement produite) : {}", if partial > 0 { "OUI" } else { "NON (aucune queue partielle produite)" });
+    println!(
+        "C2B1 conclusif B1.2 (écriture partielle réellement produite) : {}",
+        if partial > 0 {
+            "OUI"
+        } else {
+            "NON (aucune queue partielle produite)"
+        }
+    );
     assert!(all.is_empty(), "{} invariants violés", all.len());
     let _ = &reports[0].tag;
 }

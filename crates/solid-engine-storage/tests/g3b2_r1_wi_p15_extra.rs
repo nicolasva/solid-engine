@@ -16,22 +16,42 @@ fn cfg(d: Durability) -> Arc<Config> {
     Arc::new(c)
 }
 fn req(id: u128) -> PushRequest {
-    PushRequest { job_id: id, channel_id: 1, priority: 0, max_attempts: 5, delay_ms: 0, partition_key: b"k".to_vec(), payload: vec![7; 8] }
+    PushRequest {
+        job_id: id,
+        channel_id: 1,
+        priority: 0,
+        max_attempts: 5,
+        delay_ms: 0,
+        partition_key: b"k".to_vec(),
+        payload: vec![7; 8],
+    }
 }
 fn persist(s: &mut Shard, w: &mut Wal) {
     w.append(&s.take_log()).unwrap();
     w.sync().unwrap();
 }
 fn image(dir: &Path) -> Vec<(String, Vec<u8>)> {
-    let mut v: Vec<_> = std::fs::read_dir(dir).unwrap().map(|e| { let e = e.unwrap(); (e.file_name().to_string_lossy().into_owned(), std::fs::read(e.path()).unwrap_or_default()) }).collect();
+    let mut v: Vec<_> = std::fs::read_dir(dir)
+        .unwrap()
+        .map(|e| {
+            let e = e.unwrap();
+            (
+                e.file_name().to_string_lossy().into_owned(),
+                std::fs::read(e.path()).unwrap_or_default(),
+            )
+        })
+        .collect();
     v.sort();
     v
 }
 fn inc_file(dir: &Path) -> Option<u32> {
-    std::fs::read(dir.join("INCARNATION")).ok().and_then(|b| incarnation::decode(0, &b).ok())
+    std::fs::read(dir.join("INCARNATION"))
+        .ok()
+        .and_then(|b| incarnation::decode(0, &b).ok())
 }
 fn fresh(tag: &str, dur: Durability) -> (PathBuf, PathBuf) {
-    let root = std::env::temp_dir().join(format!("g3b2r1_p15x_{tag}_{dur:?}_{}", std::process::id()));
+    let root =
+        std::env::temp_dir().join(format!("g3b2r1_p15x_{tag}_{dur:?}_{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&root);
     let dir = root.join("shard-0");
     std::fs::create_dir_all(&dir).unwrap();
@@ -39,7 +59,13 @@ fn fresh(tag: &str, dur: Durability) -> (PathBuf, PathBuf) {
 }
 
 /// Two incarnations; `ack_all`: all jobs terminal; `snapshot`: final snapshot (the earlier WAL may be purged).
-fn history(root: &Path, dir: &Path, dur: Durability, ack_all: bool, snapshot: bool) -> Vec<Reservation> {
+fn history(
+    root: &Path,
+    dir: &Path,
+    dur: Durability,
+    ack_all: bool,
+    snapshot: bool,
+) -> Vec<Reservation> {
     let now = solid_engine_core::now_ms();
     let auth = DirAuthority::acquire(root).unwrap();
     let (mut s, mut w) = recover_shard_durable(&auth, dir, 0, cfg(dur)).unwrap();
@@ -54,13 +80,29 @@ fn history(root: &Path, dir: &Path, dur: Durability, ack_all: bool, snapshot: bo
     s.set_logging(true);
     let b = s.claim(1, 600_000, now).unwrap().unwrap();
     let old = vec![
-        Reservation { job_id: a.job_id, reservation_id: a.reservation_id, fencing_token: a.fencing_token },
-        Reservation { job_id: b.job_id, reservation_id: b.reservation_id, fencing_token: b.fencing_token },
+        Reservation {
+            job_id: a.job_id,
+            reservation_id: a.reservation_id,
+            fencing_token: a.fencing_token,
+        },
+        Reservation {
+            job_id: b.job_id,
+            reservation_id: b.reservation_id,
+            fencing_token: b.fencing_token,
+        },
     ];
     if ack_all {
         let _ = s.ack(old[1], now);
         while let Some(c) = s.claim(1, 600_000, now).unwrap() {
-            s.ack(Reservation { job_id: c.job_id, reservation_id: c.reservation_id, fencing_token: c.fencing_token }, now).unwrap();
+            s.ack(
+                Reservation {
+                    job_id: c.job_id,
+                    reservation_id: c.reservation_id,
+                    fencing_token: c.fencing_token,
+                },
+                now,
+            )
+            .unwrap();
         }
         let _ = s.ack(old[0], now);
     }
@@ -76,7 +118,9 @@ fn history(root: &Path, dir: &Path, dur: Durability, ack_all: bool, snapshot: bo
 fn try_recover(root: &Path, dir: &Path, dur: Durability) -> (Result<u32, String>, bool) {
     let before = image(dir);
     let auth = DirAuthority::acquire(root).unwrap();
-    let r = recover_shard_durable(&auth, dir, 0, cfg(dur)).map(|(s, _)| s.incarnation()).map_err(|e| e.to_string());
+    let r = recover_shard_durable(&auth, dir, 0, cfg(dur))
+        .map(|(s, _)| s.incarnation())
+        .map_err(|e| e.to_string());
     let unchanged = image(dir) == before;
     (r, unchanged)
 }
@@ -88,10 +132,17 @@ fn wi_p15_extra_witnesses() {
     for dur in [Durability::Strict, Durability::Balanced] {
         let now = solid_engine_core::now_ms();
         // X1/X2/X3: historical state without INCARNATION (terminal jobs; snapshot; snapshot without active job): safe refusal, nothing written.
-        for (tag, ack_all, snap) in [("x1_terminaux", true, false), ("x2_snapshot_purge", false, true), ("x3_snapshot_sans_actifs", true, true)] {
+        for (tag, ack_all, snap) in [
+            ("x1_terminaux", true, false),
+            ("x2_snapshot_purge", false, true),
+            ("x3_snapshot_sans_actifs", true, true),
+        ] {
             let (root, dir) = fresh(tag, dur);
             history(&root, &dir, dur, ack_all, snap);
-            let files: Vec<_> = image(&dir).into_iter().map(|(n, b)| format!("{n}:{}", b.len())).collect();
+            let files: Vec<_> = image(&dir)
+                .into_iter()
+                .map(|(n, b)| format!("{n}:{}", b.len()))
+                .collect();
             std::fs::remove_file(dir.join("INCARNATION")).unwrap();
             let (r, unchanged) = try_recover(&root, &dir, dur);
             println!("{dur:?} {tag} : fichiers={files:?} -> {} ; répertoire inchangé={unchanged} ; INCARNATION recréé={}", r.as_ref().map(|i| format!("ACCEPTÉ inc={i}")).unwrap_or_else(|e| format!("refus ({})", e.chars().take(80).collect::<String>())), inc_file(&dir).is_some());
@@ -104,7 +155,10 @@ fn wi_p15_extra_witnesses() {
         let (root, dir) = fresh("x5", dur);
         history(&root, &dir, dur, false, false);
         let (r, _) = try_recover(&root, &dir, dur);
-        println!("{dur:?} x5 INCARNATION valide : {r:?} fichier={:?}", inc_file(&dir));
+        println!(
+            "{dur:?} x5 INCARNATION valide : {r:?} fichier={:?}",
+            inc_file(&dir)
+        );
         if r != Ok(3) {
             ecarts.push(format!("{dur:?} x5"));
         }
@@ -112,7 +166,12 @@ fn wi_p15_extra_witnesses() {
         bad[17] ^= 1;
         std::fs::write(dir.join("INCARNATION"), &bad).unwrap();
         let (r, unchanged) = try_recover(&root, &dir, dur);
-        println!("{dur:?} x6 INCARNATION corrompu : {} ; inchangé={unchanged}", r.as_ref().map(|i| format!("ACCEPTÉ {i}")).unwrap_or_else(|e| format!("refus ({})", e.chars().take(70).collect::<String>())));
+        println!(
+            "{dur:?} x6 INCARNATION corrompu : {} ; inchangé={unchanged}",
+            r.as_ref()
+                .map(|i| format!("ACCEPTÉ {i}"))
+                .unwrap_or_else(|e| format!("refus ({})", e.chars().take(70).collect::<String>()))
+        );
         if r.is_ok() || !unchanged {
             ecarts.push(format!("{dur:?} x6"));
         }
@@ -125,9 +184,14 @@ fn wi_p15_extra_witnesses() {
         let backup = image(&dir);
         // (i) honest recovery
         let (r, _) = try_recover(&root, &dir, dur);
-        println!("{dur:?} x7(i) INCARNATION=1 < jetons 2, récupération honnête : {r:?} fichier={:?}", inc_file(&dir));
+        println!(
+            "{dur:?} x7(i) INCARNATION=1 < jetons 2, récupération honnête : {r:?} fichier={:?}",
+            inc_file(&dir)
+        );
         if !matches!(r, Ok(i) if i > 2) {
-            ecarts.push(format!("{dur:?} x7(i) incarnation non supérieure aux jetons"));
+            ecarts.push(format!(
+                "{dur:?} x7(i) incarnation non supérieure aux jetons"
+            ));
         }
         // (ii) lowered shard fabricated against this lower file
         {
@@ -139,7 +203,12 @@ fn wi_p15_extra_witnesses() {
         bind_recovery(&auth, &dir, &mut fake).unwrap();
         let est = establish(&auth, &dir, &fake);
         let written = inc_file(&dir);
-        println!("{dur:?} x7(ii) shard minoré + INCARNATION=1 < jetons 2 : {:?} ; écrit={written:?}", est.as_ref().map(|(g, _)| g.incarnation()).map_err(|e| format!("{e:?}")));
+        println!(
+            "{dur:?} x7(ii) shard minoré + INCARNATION=1 < jetons 2 : {:?} ; écrit={written:?}",
+            est.as_ref()
+                .map(|(g, _)| g.incarnation())
+                .map_err(|e| format!("{e:?}"))
+        );
         if matches!(written, Some(w) if w <= 2) {
             ecarts.push(format!("{dur:?} x7(ii) ANOMALIE ouverte : incarnation persistante {written:?} <= jetons historiques 2 (nécessite un écrasement externe de INCARNATION ET un Shard fabriqué)"));
         }
@@ -147,9 +216,15 @@ fn wi_p15_extra_witnesses() {
         // consequences: honest recovery afterwards, old identifiers
         let auth = DirAuthority::acquire(&root).unwrap();
         let (mut s, _w) = recover_shard_durable(&auth, &dir, 0, cfg(dur)).unwrap();
-        println!("{dur:?} x7(ii) récupération honnête ensuite : inc={}", s.incarnation());
+        println!(
+            "{dur:?} x7(ii) récupération honnête ensuite : inc={}",
+            s.incarnation()
+        );
         for r in &old {
-            if s.ack(*r, now).is_ok() || s.nack(*r, NackKind::Retry { delay_ms: None }, now).is_ok() || s.extend_lease(*r, 1000, now).is_ok() {
+            if s.ack(*r, now).is_ok()
+                || s.nack(*r, NackKind::Retry { delay_ms: None }, now).is_ok()
+                || s.extend_lease(*r, 1000, now).is_ok()
+            {
                 ecarts.push(format!("{dur:?} x7 CLASSE 6 ancien identifiant accepté"));
             }
         }
@@ -169,6 +244,9 @@ fn wi_p15_extra_witnesses() {
     }
     println!("ECARTS : {ecarts:?}");
     // x7(ii): D1348 witness preserved, anomaly left open pending arbitration (not masked: printed above).
-    let blocking: Vec<_> = ecarts.iter().filter(|e| !e.contains("x7(ii) ANOMALIE ouverte")).collect();
+    let blocking: Vec<_> = ecarts
+        .iter()
+        .filter(|e| !e.contains("x7(ii) ANOMALIE ouverte"))
+        .collect();
     assert!(blocking.is_empty(), "{blocking:?}");
 }

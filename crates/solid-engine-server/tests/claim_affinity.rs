@@ -19,15 +19,29 @@ fn push(id: u128, partition: &[u8]) -> Request {
 }
 
 fn claim(c: &mut Client<std::net::TcpStream>) -> Option<ClaimedJob> {
-    match c.call(&Request::ClaimNextJob { channel_id: 1, lease_ms: 30_000, wait_ms: 0 }).unwrap() {
+    match c
+        .call(&Request::ClaimNextJob {
+            channel_id: 1,
+            lease_ms: 30_000,
+            wait_ms: 0,
+        })
+        .unwrap()
+    {
         Response::Claim(j) => j,
         other => panic!("claim: {other:?}"),
     }
 }
 
 fn ack(c: &mut Client<std::net::TcpStream>, j: &ClaimedJob) {
-    let r = Reservation { job_id: j.job_id, reservation_id: j.reservation_id, fencing_token: j.fencing_token };
-    assert!(matches!(c.call(&Request::AckJob(r)).unwrap(), Response::Ack));
+    let r = Reservation {
+        job_id: j.job_id,
+        reservation_id: j.reservation_id,
+        fencing_token: j.fencing_token,
+    };
+    assert!(matches!(
+        c.call(&Request::AckJob(r)).unwrap(),
+        Response::Ack
+    ));
 }
 
 #[test]
@@ -41,11 +55,17 @@ fn consumers_reach_jobs_pushed_elsewhere_and_a_busy_connection_does_not_starve_t
     // A produces 64 jobs, only on shards other than C's, then goes quiet.
     let shards = Config::default().engine.shards;
     let c_shard = shard_for(1, b"c", shards);
-    let foreign: Vec<u8> = (0..=255u8).filter(|k| shard_for(1, &[*k], shards) != c_shard).take(8).collect();
+    let foreign: Vec<u8> = (0..=255u8)
+        .filter(|k| shard_for(1, &[*k], shards) != c_shard)
+        .take(8)
+        .collect();
     let mut a = Client::connect_tcp(&addr).unwrap();
     for id in 1..=64u128 {
         let key = [foreign[(id % 8) as usize]];
-        assert!(matches!(a.call(&push(id, &key)).unwrap(), Response::Push(_)));
+        assert!(matches!(
+            a.call(&push(id, &key)).unwrap(),
+            Response::Push(_)
+        ));
     }
 
     // C pushes and consumes in a loop within its own partition: without a rotating sweep,
@@ -55,7 +75,10 @@ fn consumers_reach_jobs_pushed_elsewhere_and_a_busy_connection_does_not_starve_t
     let mut foreign_by_c = 0;
     for i in 0..200u128 {
         let own = 1000 + i;
-        assert!(matches!(c.call(&push(own, b"c")).unwrap(), Response::Push(_)));
+        assert!(matches!(
+            c.call(&push(own, b"c")).unwrap(),
+            Response::Push(_)
+        ));
         let j = loop {
             if let Some(j) = claim(&mut c) {
                 break j;
@@ -67,7 +90,10 @@ fn consumers_reach_jobs_pushed_elsewhere_and_a_busy_connection_does_not_starve_t
         }
         ack(&mut c, &j);
     }
-    assert!(foreign_by_c > 0, "C n'a jamais atteint les jobs des autres partitions");
+    assert!(
+        foreign_by_c > 0,
+        "C n'a jamais atteint les jobs des autres partitions"
+    );
 
     // B never pushes: it must find everything else, whatever the shard.
     let mut b = Client::connect_tcp(&addr).unwrap();

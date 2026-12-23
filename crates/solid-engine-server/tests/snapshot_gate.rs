@@ -4,9 +4,12 @@ use solid_engine_core::config::{Config, Durability};
 use solid_engine_core::*;
 use solid_engine_protocol::client::Client;
 use solid_engine_protocol::{Request, Response};
-use solid_engine_server::engine::{SNAPSHOTS_IN_FLIGHT_MAX, SNAP_DONE_BY_SHARD, SNAP_ENCODING_MAX, SNAP_GATE_ACTIVE, SNAP_GATE_DEFERRED};
-use solid_engine_storage::{INJECT_IO_ERROR, SNAPSHOT_DELAY_MS};
+use solid_engine_server::engine::{
+    SNAPSHOTS_IN_FLIGHT_MAX, SNAP_DONE_BY_SHARD, SNAP_ENCODING_MAX, SNAP_GATE_ACTIVE,
+    SNAP_GATE_DEFERRED,
+};
 use solid_engine_server::Server;
+use solid_engine_storage::{INJECT_IO_ERROR, SNAPSHOT_DELAY_MS};
 use std::sync::atomic::Ordering::SeqCst;
 
 fn config(dir: &std::path::Path) -> Config {
@@ -23,7 +26,11 @@ fn config(dir: &std::path::Path) -> Config {
 #[test]
 fn global_snapshot_limit_is_respected_fair_and_recoverable() {
     std::env::set_var("SOLID_ENGINE_SNAPSHOT_MAX_CONCURRENT", "1");
-    let dir = std::env::temp_dir().join(format!("solid-engine-gate-{}-{}", std::process::id(), now_ms()));
+    let dir = std::env::temp_dir().join(format!(
+        "solid-engine-gate-{}-{}",
+        std::process::id(),
+        now_ms()
+    ));
     let _ = std::fs::remove_dir_all(&dir);
     std::fs::create_dir_all(&dir).unwrap();
     let n = 8000u128;
@@ -31,27 +38,56 @@ fn global_snapshot_limit_is_respected_fair_and_recoverable() {
         let server = Server::start(config(&dir)).unwrap();
         let mut c = Client::connect_tcp(server.tcp_addr().unwrap()).unwrap();
         for id in 1..=n {
-            let p = PushRequest { job_id: id, channel_id: (id % 7) as u16, priority: 0, max_attempts: 0, delay_ms: 0, partition_key: vec![], payload: vec![3; 64] };
-            assert!(matches!(c.call(&Request::PushJob(p)).unwrap(), Response::Push(_)), "push {id}");
+            let p = PushRequest {
+                job_id: id,
+                channel_id: (id % 7) as u16,
+                priority: 0,
+                max_attempts: 0,
+                delay_ms: 0,
+                partition_key: vec![],
+                payload: vec![3; 64],
+            };
+            assert!(
+                matches!(c.call(&Request::PushJob(p)).unwrap(), Response::Push(_)),
+                "push {id}"
+            );
         }
         std::thread::sleep(std::time::Duration::from_millis(500));
         server.shutdown();
     }
-    assert!(SNAPSHOTS_IN_FLIGHT_MAX.load(SeqCst) <= 1, "plus d'un snapshot simultané : {}", SNAPSHOTS_IN_FLIGHT_MAX.load(SeqCst));
+    assert!(
+        SNAPSHOTS_IN_FLIGHT_MAX.load(SeqCst) <= 1,
+        "plus d'un snapshot simultané : {}",
+        SNAPSHOTS_IN_FLIGHT_MAX.load(SeqCst)
+    );
     assert!(SNAP_ENCODING_MAX.load(SeqCst) <= 1);
     let done: Vec<usize> = (0..4).map(|i| SNAP_DONE_BY_SHARD[i].load(SeqCst)).collect();
-    assert!(done.iter().all(|&d| d >= 1), "un shard n'a jamais obtenu de snapshot (famine) : {done:?} ; reportés {}", SNAP_GATE_DEFERRED.load(SeqCst));
+    assert!(
+        done.iter().all(|&d| d >= 1),
+        "un shard n'a jamais obtenu de snapshot (famine) : {done:?} ; reportés {}",
+        SNAP_GATE_DEFERRED.load(SeqCst)
+    );
 
     let server = Server::start(config(&dir)).unwrap();
     let mut c = Client::connect_tcp(server.tcp_addr().unwrap()).unwrap();
     for id in 1..=n {
-        assert!(matches!(c.call(&Request::GetJob { job_id: id }).unwrap(), Response::Job(_)), "job {id} perdu après redémarrage");
+        assert!(
+            matches!(
+                c.call(&Request::GetJob { job_id: id }).unwrap(),
+                Response::Job(_)
+            ),
+            "job {id} perdu après redémarrage"
+        );
     }
     server.shutdown();
     let _ = std::fs::remove_dir_all(&dir);
 
     // Write error during slow snapshots: all permits must be returned, without blocking.
-    let dir = std::env::temp_dir().join(format!("solid-engine-gate-err-{}-{}", std::process::id(), now_ms()));
+    let dir = std::env::temp_dir().join(format!(
+        "solid-engine-gate-err-{}-{}",
+        std::process::id(),
+        now_ms()
+    ));
     std::fs::create_dir_all(&dir).unwrap();
     let server = Server::start(config(&dir)).unwrap();
     let mut c = Client::connect_tcp(server.tcp_addr().unwrap()).unwrap();
@@ -61,7 +97,15 @@ fn global_snapshot_limit_is_respected_fair_and_recoverable() {
         if id == 500 {
             INJECT_IO_ERROR.store(true, SeqCst);
         }
-        let p = PushRequest { job_id: id, channel_id: 1, priority: 0, max_attempts: 0, delay_ms: 0, partition_key: vec![], payload: vec![3; 64] };
+        let p = PushRequest {
+            job_id: id,
+            channel_id: 1,
+            priority: 0,
+            max_attempts: 0,
+            delay_ms: 0,
+            partition_key: vec![],
+            payload: vec![3; 64],
+        };
         if !matches!(c.call(&Request::PushJob(p)), Ok(Response::Push(_))) {
             errored = true;
             break;
@@ -72,7 +116,11 @@ fn global_snapshot_limit_is_respected_fair_and_recoverable() {
     assert!(errored, "l'erreur injectée n'a pas été propagée");
     let t = std::time::Instant::now();
     while SNAP_GATE_ACTIVE.load(SeqCst) != 0 {
-        assert!(t.elapsed() < std::time::Duration::from_secs(10), "autorisation de snapshot jamais rendue : {}", SNAP_GATE_ACTIVE.load(SeqCst));
+        assert!(
+            t.elapsed() < std::time::Duration::from_secs(10),
+            "autorisation de snapshot jamais rendue : {}",
+            SNAP_GATE_ACTIVE.load(SeqCst)
+        );
         std::thread::sleep(std::time::Duration::from_millis(10));
     }
     server.shutdown();

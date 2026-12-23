@@ -28,7 +28,15 @@ struct H {
 }
 
 fn rec(id: u128, pad: usize) -> Record {
-    Record::Push { job_id: BASE + id, channel_id: 1, priority: 0, max_attempts: 0, created_at: 0, scheduled_at: 0, payload: vec![7u8; pad] }
+    Record::Push {
+        job_id: BASE + id,
+        channel_id: 1,
+        priority: 0,
+        max_attempts: 0,
+        created_at: 0,
+        scheduled_at: 0,
+        payload: vec![7u8; pad],
+    }
 }
 
 fn reset_faults() {
@@ -45,16 +53,26 @@ fn reset_faults() {
 impl H {
     fn new(name: &str, shard: usize, rotate: Option<u64>) -> Self {
         reset_faults();
-        let dir = std::env::temp_dir().join(format!("se-walco-{name}-{}-{shard}", std::process::id()));
+        let dir =
+            std::env::temp_dir().join(format!("se-walco-{name}-{}-{shard}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
-        let (_s, mut wal) = solid_engine_storage::recover_shard(&dir, shard as u16, Arc::new(Config::default())).unwrap();
+        let (_s, mut wal) =
+            solid_engine_storage::recover_shard(&dir, shard as u16, Arc::new(Config::default()))
+                .unwrap();
         if let Some(r) = rotate {
             wal.set_rotation(r, r * 4);
         }
         let base_seq = wal.last_seq();
         let w = WalWriter::spawn(shard, wal, Duration::from_secs(600), None);
-        H { dir, w: Some(w), log: Default::default(), base_seq, sent_records: 0, shard }
+        H {
+            dir,
+            w: Some(w),
+            log: Default::default(),
+            base_seq,
+            sent_records: 0,
+            shard,
+        }
     }
     fn tx(&self) -> &std::sync::mpsc::SyncSender<WalMsg> {
         self.w.as_ref().unwrap().tx.as_ref().unwrap()
@@ -64,16 +82,31 @@ impl H {
         let log = self.log.clone();
         let shard = self.shard;
         let cb: Finalizer = Box::new(move |f| {
-            log.lock().unwrap().push(Seen { idx, failed: f.is_some(), lag_synced: LAG_SYNCED[shard].load(SeqCst) })
+            log.lock().unwrap().push(Seen {
+                idx,
+                failed: f.is_some(),
+                lag_synced: LAG_SYNCED[shard].load(SeqCst),
+            })
         });
         let r = Responsible::new(vec![cb], self.w.as_ref().unwrap().orphans.clone());
         self.sent_records += ids.len() as u64;
-        self.tx().send(WalMsg::Commit(ids.iter().map(|i| rec(*i, pad)).collect(), r, None)).unwrap();
+        self.tx()
+            .send(WalMsg::Commit(
+                ids.iter().map(|i| rec(*i, pad)).collect(),
+                r,
+                None,
+            ))
+            .unwrap();
         self.base_seq + self.sent_records
     }
     fn append(&mut self, ids: &[u128], pad: usize) {
         self.sent_records += ids.len() as u64;
-        self.tx().send(WalMsg::Append(ids.iter().map(|i| rec(*i, pad)).collect(), None)).unwrap();
+        self.tx()
+            .send(WalMsg::Append(
+                ids.iter().map(|i| rec(*i, pad)).collect(),
+                None,
+            ))
+            .unwrap();
     }
     fn wait_answers(&self, n: usize) {
         let t = Instant::now();
@@ -91,19 +124,32 @@ impl H {
     }
     /// On-disk order of the identifiers (positions in the concatenation of segments, by name); `None` if absent.
     fn file_positions(&self, ids: &[u128]) -> Vec<Option<usize>> {
-        let mut names: Vec<_> = std::fs::read_dir(&self.dir).unwrap().flatten().map(|e| e.file_name().to_string_lossy().into_owned()).filter(|n| n.starts_with("wal-")).collect();
+        let mut names: Vec<_> = std::fs::read_dir(&self.dir)
+            .unwrap()
+            .flatten()
+            .map(|e| e.file_name().to_string_lossy().into_owned())
+            .filter(|n| n.starts_with("wal-"))
+            .collect();
         names.sort();
         let mut all = Vec::new();
         for n in names {
             all.extend(std::fs::read(self.dir.join(&n)).unwrap());
         }
-        ids.iter().map(|i| all.windows(16).position(|w| w == (BASE + i).to_le_bytes())).collect()
+        ids.iter()
+            .map(|i| all.windows(16).position(|w| w == (BASE + i).to_le_bytes()))
+            .collect()
     }
     fn assert_fifo(&self, ids: &[u128]) {
         let pos = self.file_positions(ids);
-        assert!(pos.iter().all(Option::is_some), "enregistrement absent du WAL : {pos:?}");
+        assert!(
+            pos.iter().all(Option::is_some),
+            "enregistrement absent du WAL : {pos:?}"
+        );
         let p: Vec<usize> = pos.into_iter().flatten().collect();
-        assert!(p.windows(2).all(|w| w[0] < w[1]), "ordre FIFO violé : {p:?}");
+        assert!(
+            p.windows(2).all(|w| w[0] < w[1]),
+            "ordre FIFO violé : {p:?}"
+        );
     }
 }
 impl Drop for H {
@@ -117,7 +163,9 @@ impl Drop for H {
 }
 
 fn guard() -> std::sync::MutexGuard<'static, ()> {
-    SERIAL.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
+    SERIAL
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
 }
 
 /// W1 + W3: Commit / Append / Commit / Append / Commit form ONE group, ONE sync; exact FIFO; each responsibility finalized once,
@@ -139,11 +187,19 @@ fn w1_w3_alternating_group_single_sync_fifo_exact_once() {
     idx.sort();
     assert_eq!(idx, vec![1, 2, 3], "exactement une fois chacune");
     assert!(a.iter().all(|s| !s.failed));
-    assert_eq!(fault::COMMIT_SYNCS.load(SeqCst), 1, "un seul sync pour le groupe mixte");
+    assert_eq!(
+        fault::COMMIT_SYNCS.load(SeqCst),
+        1,
+        "un seul sync pour le groupe mixte"
+    );
     assert_eq!(fault::MAX_GROUP_MSGS.load(SeqCst), 5);
     for (i, need) in [(1, s1), (2, s2), (3, s3)] {
         let s = a.iter().find(|s| s.idx == i).unwrap();
-        assert!(s.lag_synced >= need, "réponse {i} avant preuve durable de ses enregistrements : {} < {need}", s.lag_synced);
+        assert!(
+            s.lag_synced >= need,
+            "réponse {i} avant preuve durable de ses enregistrements : {} < {need}",
+            s.lag_synced
+        );
     }
     h.assert_fifo(&[1, 2, 3, 4, 5, 6, 7, 8]);
 }
@@ -159,17 +215,28 @@ fn w2_blocked_sync_no_authorization_before_proof() {
     h.append(&[2], 8);
     h.commit(2, &[3], 8);
     let t = Instant::now();
-    while solid_engine_storage::SYNC_BLOCKED.load(SeqCst) & 1 == 0 && t.elapsed() < Duration::from_secs(10) {
+    while solid_engine_storage::SYNC_BLOCKED.load(SeqCst) & 1 == 0
+        && t.elapsed() < Duration::from_secs(10)
+    {
         std::thread::sleep(Duration::from_millis(2));
     }
-    assert!(solid_engine_storage::SYNC_BLOCKED.load(SeqCst) & 1 != 0, "sync non atteint");
+    assert!(
+        solid_engine_storage::SYNC_BLOCKED.load(SeqCst) & 1 != 0,
+        "sync non atteint"
+    );
     std::thread::sleep(Duration::from_millis(300));
-    assert!(h.answers().is_empty(), "réponse autorisée pendant le sync retenu : {:?}", h.answers());
+    assert!(
+        h.answers().is_empty(),
+        "réponse autorisée pendant le sync retenu : {:?}",
+        h.answers()
+    );
     solid_engine_storage::HOLD_SYNC.store(0, SeqCst);
     h.wait_answers(2);
     let a = h.answers();
     assert_eq!(a.len(), 2);
-    assert!(a.iter().all(|s| !s.failed && s.lag_synced >= h.base_seq + 3));
+    assert!(a
+        .iter()
+        .all(|s| !s.failed && s.lag_synced >= h.base_seq + 3));
 }
 
 /// W4: sync failure (held then injected): no durable confirmation, LAG_SYNCED does not advance, each responsibility receives the error once.
@@ -184,7 +251,9 @@ fn w4_sync_failure_no_durable_confirmation() {
     h.append(&[2], 8);
     h.commit(2, &[3], 8);
     let t = Instant::now();
-    while solid_engine_storage::SYNC_BLOCKED.load(SeqCst) & 1 == 0 && t.elapsed() < Duration::from_secs(10) {
+    while solid_engine_storage::SYNC_BLOCKED.load(SeqCst) & 1 == 0
+        && t.elapsed() < Duration::from_secs(10)
+    {
         std::thread::sleep(Duration::from_millis(2));
     }
     solid_engine_storage::INJECT_IO_ERROR.store(true, SeqCst);
@@ -192,8 +261,15 @@ fn w4_sync_failure_no_durable_confirmation() {
     h.wait_answers(2);
     let a = h.answers();
     assert_eq!(a.len(), 2, "chaque responsabilité finalisée une fois");
-    assert!(a.iter().all(|s| s.failed), "autorisation après échec de sync : {a:?}");
-    assert_eq!(LAG_SYNCED[0].load(SeqCst), lag0, "preuve durable publiée malgré l'échec");
+    assert!(
+        a.iter().all(|s| s.failed),
+        "autorisation après échec de sync : {a:?}"
+    );
+    assert_eq!(
+        LAG_SYNCED[0].load(SeqCst),
+        lag0,
+        "preuve durable publiée malgré l'échec"
+    );
 }
 
 /// W5: write error in the middle of a mixed group (Commit ok, Append absorbed and failed, following Commit ignored): all responsibilities
@@ -231,8 +307,16 @@ fn w6_group_bound_counts_absorbed_appends() {
     h.wait_answers(2);
     let a = h.answers();
     assert_eq!(a.len(), 2);
-    assert!(fault::MAX_GROUP_MSGS.load(SeqCst) <= 4, "borne dépassée : {}", fault::MAX_GROUP_MSGS.load(SeqCst));
-    assert_eq!(fault::COMMIT_SYNCS.load(SeqCst), 2, "le reliquat forme un second groupe");
+    assert!(
+        fault::MAX_GROUP_MSGS.load(SeqCst) <= 4,
+        "borne dépassée : {}",
+        fault::MAX_GROUP_MSGS.load(SeqCst)
+    );
+    assert_eq!(
+        fault::COMMIT_SYNCS.load(SeqCst),
+        2,
+        "le reliquat forme un second groupe"
+    );
     h.assert_fifo(&[1, 2, 3, 4, 5, 6, 7]);
 }
 
@@ -260,7 +344,11 @@ fn w7_rotation_during_mixed_groups() {
     assert_eq!(idx, (1..=n).collect::<Vec<_>>());
     assert!(a.iter().all(|s| !s.failed));
     h.assert_fifo(&ids);
-    let segs = std::fs::read_dir(&h.dir).unwrap().flatten().filter(|e| e.file_name().to_string_lossy().starts_with("wal-")).count();
+    let segs = std::fs::read_dir(&h.dir)
+        .unwrap()
+        .flatten()
+        .filter(|e| e.file_name().to_string_lossy().starts_with("wal-"))
+        .count();
     assert!(segs >= 2, "aucune rotation observée ({segs} segment)");
 }
 
@@ -278,7 +366,11 @@ fn w8_shutdown_with_pending_responsibilities() {
     let a = h.answers();
     let mut idx: Vec<usize> = a.iter().map(|s| s.idx).collect();
     idx.sort();
-    assert_eq!(idx, (1..=20).collect::<Vec<_>>(), "finalisation manquante ou répétée");
+    assert_eq!(
+        idx,
+        (1..=20).collect::<Vec<_>>(),
+        "finalisation manquante ou répétée"
+    );
 }
 
 /// W9: isolation between shards: shard 0's sync is held, shard 1 responds and stays durable; then writer 0 failure has no effect on shard 1.
@@ -294,7 +386,11 @@ fn w9_shard_isolation() {
     h1.append(&[2], 8);
     h1.commit(2, &[3], 8);
     h1.wait_answers(2);
-    assert_eq!(h1.answers().len(), 2, "le shard 1 doit répondre malgré le sync retenu du shard 0");
+    assert_eq!(
+        h1.answers().len(),
+        2,
+        "le shard 1 doit répondre malgré le sync retenu du shard 0"
+    );
     assert!(h0.answers().is_empty());
     solid_engine_storage::HOLD_SYNC.store(0, SeqCst);
     h0.wait_answers(1);
@@ -305,7 +401,10 @@ fn w9_shard_isolation() {
     h0.commit(2, &[10], 8);
     h0.wait_answers(2);
     assert_eq!(h0.answers().len(), 2);
-    assert!(h0.answers().iter().any(|s| s.idx == 2 && s.failed), "responsabilité d'un writer mort rendue en échec/indéterminé");
+    assert!(
+        h0.answers().iter().any(|s| s.idx == 2 && s.failed),
+        "responsabilité d'un writer mort rendue en échec/indéterminé"
+    );
     h1.commit(3, &[11], 8);
     h1.wait_answers(3);
     assert!(h1.answers().iter().any(|s| s.idx == 3 && !s.failed));
@@ -326,9 +425,13 @@ fn w10_crash_after_sync_before_client_receipt() {
     h.finish();
     let a = h.answers();
     assert_eq!(a.len(), 2);
-    assert!(a.iter().all(|s| !s.failed), "durabilité prouvée avant la mort : la réponse doit rester un succès : {a:?}");
+    assert!(
+        a.iter().all(|s| !s.failed),
+        "durabilité prouvée avant la mort : la réponse doit rester un succès : {a:?}"
+    );
     h.assert_fifo(&[1, 2, 3]);
-    let (_s, _wal) = solid_engine_storage::recover_shard(&h.dir, 0, Arc::new(Config::default())).unwrap();
+    let (_s, _wal) =
+        solid_engine_storage::recover_shard(&h.dir, 0, Arc::new(Config::default())).unwrap();
 }
 
 /// W11: Balanced Append contract preserved: a lone Append is not synced and has no responsibility; absorbed, it creates none
@@ -340,14 +443,22 @@ fn w11_append_contract_unchanged() {
     h.append(&[1], 8);
     h.append(&[2], 8);
     std::thread::sleep(Duration::from_millis(200));
-    assert_eq!(fault::COMMIT_SYNCS.load(SeqCst), 0, "un Append seul ne doit pas déclencher de sync de groupe");
+    assert_eq!(
+        fault::COMMIT_SYNCS.load(SeqCst),
+        0,
+        "un Append seul ne doit pas déclencher de sync de groupe"
+    );
     assert!(h.answers().is_empty());
     fault::WRITER_COMMIT_DELAY_MS.store(200, SeqCst);
     h.commit(1, &[3], 8);
     h.append(&[4], 8);
     h.wait_answers(1);
     std::thread::sleep(Duration::from_millis(100));
-    assert_eq!(h.answers().len(), 1, "un Append absorbé ne produit aucune réponse");
+    assert_eq!(
+        h.answers().len(),
+        1,
+        "un Append absorbé ne produit aucune réponse"
+    );
     assert_eq!(fault::COMMIT_SYNCS.load(SeqCst), 1);
     h.assert_fifo(&[1, 2, 3, 4]);
 }
@@ -363,5 +474,8 @@ fn strict_commit_only_unchanged() {
     let s3 = h.commit(3, &[3], 8);
     h.wait_answers(3);
     assert_eq!(fault::COMMIT_SYNCS.load(SeqCst), 1);
-    assert!(h.answers().iter().all(|s| s.lag_synced >= s3 && !s.failed && s.lag_synced >= s1));
+    assert!(h
+        .answers()
+        .iter()
+        .all(|s| s.lag_synced >= s3 && !s.failed && s.lag_synced >= s1));
 }

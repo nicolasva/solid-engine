@@ -50,7 +50,10 @@ pub fn encode(shard: u16, inc: u32) -> [u8; LEN] {
 
 pub fn decode(shard: u16, data: &[u8]) -> Result<u32, String> {
     if data.len() != LEN {
-        return Err(format!("taille {} (attendu {LEN}) : fichier tronqué ou étendu", data.len()));
+        return Err(format!(
+            "taille {} (attendu {LEN}) : fichier tronqué ou étendu",
+            data.len()
+        ));
     }
     if &data[..8] != MAGIC {
         return Err("magic invalide".into());
@@ -65,7 +68,9 @@ pub fn decode(shard: u16, data: &[u8]) -> Result<u32, String> {
     }
     let sid = u16::from_le_bytes(data[12..14].try_into().unwrap());
     if sid != shard {
-        return Err(format!("fichier du shard {sid} trouvé dans le shard {shard}"));
+        return Err(format!(
+            "fichier du shard {sid} trouvé dans le shard {shard}"
+        ));
     }
     if data[14..16] != [0, 0] {
         return Err("champ réservé non nul".into());
@@ -94,7 +99,10 @@ fn dir_has_state(dir: &Path) -> io::Result<bool> {
         if name.starts_with("snap-") && name.ends_with(".snap") {
             return Ok(true);
         }
-        if name.starts_with("wal-") && name.ends_with(".log") && entry.metadata()?.len() > WAL_HEADER_LEN {
+        if name.starts_with("wal-")
+            && name.ends_with(".log")
+            && entry.metadata()?.len() > WAL_HEADER_LEN
+        {
             return Ok(true);
         }
     }
@@ -128,7 +136,9 @@ fn fault(point: &str) -> io::Result<()> {
                     std::thread::sleep(std::time::Duration::from_millis(2500));
                     return Ok(());
                 }
-                return Err(io::Error::other(format!("injected incarnation fault at {point}")));
+                return Err(io::Error::other(format!(
+                    "injected incarnation fault at {point}"
+                )));
             }
         }
     }
@@ -143,7 +153,11 @@ fn fault(_: &str) -> io::Result<()> {
 /// Canonical directory of a shard: the locked root itself or one of its direct children. The comparison is on
 /// canonical paths (symbolic links, `..` and relative paths resolved) and not on text; an external replacement of the
 /// directory during the operation remains outside the threat model.
-fn checked_dir(auth: &DirAuthority, dir: &Path, shard: u16) -> Result<std::path::PathBuf, EstablishError> {
+fn checked_dir(
+    auth: &DirAuthority,
+    dir: &Path,
+    shard: u16,
+) -> Result<std::path::PathBuf, EstablishError> {
     let canon = dir.canonicalize()?;
     if canon != auth.root() && canon.parent() != Some(auth.root()) {
         return fail(format!("shard {shard}: répertoire {} hors de la racine verrouillée {} (ni la racine ni un enfant direct)", canon.display(), auth.root().display()));
@@ -155,7 +169,11 @@ fn checked_dir(auth: &DirAuthority, dir: &Path, shard: u16) -> Result<std::path:
 /// refuses a shard that is unbound, or bound to another directory or another authority. Explicit binding: an integrator can bind a
 /// `Shard` they built themselves; what is excluded is accidental confusion between contexts and presenting a grant
 /// issued for another `Shard` object.
-pub fn bind_recovery(auth: &DirAuthority, dir: &Path, shard: &mut Shard) -> Result<(), EstablishError> {
+pub fn bind_recovery(
+    auth: &DirAuthority,
+    dir: &Path,
+    shard: &mut Shard,
+) -> Result<(), EstablishError> {
     let canon = checked_dir(auth, dir, shard.id())?;
     shard.bind_recovery_context(auth.id(), canon)
 }
@@ -167,14 +185,21 @@ pub fn bind_recovery(auth: &DirAuthority, dir: &Path, shard: &mut Shard) -> Resu
 ///
 /// G3-b2-R1: `auth` proves exclusive access to the storage; `dir` must lie under its locked root; the proofs are
 /// observed here (shard state and directory contents), never supplied by the caller.
-pub fn establish(auth: &DirAuthority, dir: &Path, shard_state: &Shard) -> Result<(IncarnationGrant, Origin), EstablishError> {
+pub fn establish(
+    auth: &DirAuthority,
+    dir: &Path,
+    shard_state: &Shard,
+) -> Result<(IncarnationGrant, Origin), EstablishError> {
     let shard = shard_state.id();
     let canon = checked_dir(auth, dir, shard)?;
     match shard_state.recovery_context() {
         Some((a, p)) if a == auth.id() && p == canon.as_path() => {}
         _ => return fail(format!("shard {shard}: non lié à la récupération de {} sous cette autorité (bind_recovery requis avant le rejeu)", canon.display())),
     }
-    let ev = Evidence { had_state: dir_has_state(&canon)?, max_fence_inc: shard_state.max_fence_incarnation() };
+    let ev = Evidence {
+        had_state: dir_has_state(&canon)?,
+        max_fence_inc: shard_state.max_fence_incarnation(),
+    };
     let ev = &ev;
     let path = canon.join(FILE);
     let tmp = canon.join(TMP);
@@ -207,7 +232,9 @@ pub fn establish(auth: &DirAuthority, dir: &Path, shard_state: &Shard) -> Result
         Err(e) => return Err(e.into()),
     };
     if tmp.exists() {
-        eprintln!("shard {shard}: {TMP} résiduel (publication interrompue, jamais une preuve) : remplacé");
+        eprintln!(
+            "shard {shard}: {TMP} résiduel (publication interrompue, jamais une preuve) : remplacé"
+        );
     }
     if ev.max_fence_inc > prev && origin == Origin::Reopen {
         eprintln!("shard {shard}: tokens d'incarnation {} supérieurs au fichier ({prev}) : restauration ou anomalie, max retenu", ev.max_fence_inc);
@@ -232,7 +259,16 @@ pub fn establish(auth: &DirAuthority, dir: &Path, shard_state: &Shard) -> Result
     fault("sync_dir")?;
     sync_dir(&canon)?;
     fault("after_sync_dir")?;
-    Ok((IncarnationGrant { shard, inc: next, durable: true, authority: auth.id(), instance: shard_state.instance() }, origin))
+    Ok((
+        IncarnationGrant {
+            shard,
+            inc: next,
+            durable: true,
+            authority: auth.id(),
+            instance: shard_state.instance(),
+        },
+        origin,
+    ))
 }
 
 #[cfg(test)]

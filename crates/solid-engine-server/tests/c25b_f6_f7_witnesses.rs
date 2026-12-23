@@ -31,17 +31,32 @@ fn fresh(tag: &str) -> PathBuf {
 }
 
 fn pk_for(shard: usize, shards: usize) -> Vec<u8> {
-    (0..=255u8).map(|n| vec![n]).find(|k| shard_for(1, k, shards) == shard).unwrap()
+    (0..=255u8)
+        .map(|n| vec![n])
+        .find(|k| shard_for(1, k, shards) == shard)
+        .unwrap()
 }
 
 fn push(e: &Engine, id: u128, shard: usize, shards: usize) {
-    e.push(PushRequest { job_id: id, channel_id: 1, priority: 0, max_attempts: 0, delay_ms: 0, partition_key: pk_for(shard, shards), payload: vec![1; 8] }).unwrap();
+    e.push(PushRequest {
+        job_id: id,
+        channel_id: 1,
+        priority: 0,
+        max_attempts: 0,
+        delay_ms: 0,
+        partition_key: pk_for(shard, shards),
+        payload: vec![1; 8],
+    })
+    .unwrap();
 }
 
 fn wait_until(what: &str, f: impl Fn() -> bool) {
     let t = Instant::now();
     while !f() {
-        assert!(t.elapsed() < Duration::from_secs(10), "barrière non atteinte : {what}");
+        assert!(
+            t.elapsed() < Duration::from_secs(10),
+            "barrière non atteinte : {what}"
+        );
         std::thread::sleep(Duration::from_millis(1));
     }
 }
@@ -81,21 +96,37 @@ fn c25_f6_internal_is_ambiguous_single_shard() {
     HOLD_SYNC.store(1, SeqCst);
     let e2 = e.clone();
     let h = std::thread::spawn(move || e2.try_claim_many(1, 600_000, 1));
-    wait_until("fsync du claim retenu", || SYNC_BLOCKED.load(SeqCst) & 1 != 0);
+    wait_until("fsync du claim retenu", || {
+        SYNC_BLOCKED.load(SeqCst) & 1 != 0
+    });
     INJECT_IO_ERROR.store(true, SeqCst);
     HOLD_SYNC.store(0, SeqCst);
-    let unknown = h.join().unwrap().expect_err("claim concerné par l'échec fsync");
+    let unknown = h
+        .join()
+        .unwrap()
+        .expect_err("claim concerné par l'échec fsync");
     INJECT_IO_ERROR.store(false, SeqCst);
     // The T1 response is released by the writer before the shard has published its failure: a read (without mutation) as a barrier.
-    wait_until("échec fail-stop publié par le shard", || e.get(1).is_err());
+    wait_until("échec fail-stop publié par le shard", || {
+        e.get(1).is_err()
+    });
     // Shard now failed: a new claim is refused without execution.
     let refused = e.try_claim_many(1, 600_000, 1).expect_err("shard en échec");
-    println!("C25-F6-T1 unknown: code={:?} msg={:?}", unknown.code, unknown.message);
-    println!("C25-F6-T2 refused: code={:?} msg={:?}", refused.code, refused.message);
+    println!(
+        "C25-F6-T1 unknown: code={:?} msg={:?}",
+        unknown.code, unknown.message
+    );
+    println!(
+        "C25-F6-T2 refused: code={:?} msg={:?}",
+        refused.code, refused.message
+    );
     e.shutdown();
     let (claimed, ready) = claimed_after_restart(&dir, 1, &[1, 2]);
     println!("C25-F6-T1/T2 effet journalisé (attempts relu après redémarrage) : attempts>0={claimed:?} attempts==0={ready:?}");
-    assert_eq!(unknown.code, refused.code, "les deux issues portent le même ErrorCode");
+    assert_eq!(
+        unknown.code, refused.code,
+        "les deux issues portent le même ErrorCode"
+    );
     // C2.5-c1 : the effect is typed, without reading the message.
     assert!(!unknown.is_not_executed(), "T1 : effet indéterminé");
     assert!(refused.is_not_executed(), "T2 : non-exécution prouvée");
@@ -122,23 +153,39 @@ fn c25_f6_prefix_masks_unknown_obligation() {
     HOLD_SYNC.store(0b11, SeqCst);
     let e2 = e.clone();
     let h = std::thread::spawn(move || e2.try_claim_many(1, 600_000, 10));
-    wait_until("premier shard visité retenu", || SYNC_BLOCKED.load(SeqCst) != 0);
+    wait_until("premier shard visité retenu", || {
+        SYNC_BLOCKED.load(SeqCst) != 0
+    });
     let first = SYNC_BLOCKED.load(SeqCst).trailing_zeros() as usize;
     let second = 1 - first;
     HOLD_SYNC.store(1 << second, SeqCst); // the first shard finishes normally
-    wait_until("second shard retenu au fsync", || SYNC_BLOCKED.load(SeqCst) & (1 << second) != 0);
+    wait_until("second shard retenu au fsync", || {
+        SYNC_BLOCKED.load(SeqCst) & (1 << second) != 0
+    });
     INJECT_IO_ERROR.store(true, SeqCst);
     HOLD_SYNC.store(0, SeqCst);
     let got = h.join().unwrap();
     INJECT_IO_ERROR.store(false, SeqCst);
-    let returned: Vec<u128> = got.as_ref().map(|v| v.iter().map(|j| j.job_id).collect()).unwrap_or_default();
-    println!("C25-F6-T3 first_shard={first} result_is_ok={} returned={returned:?}", got.is_ok());
+    let returned: Vec<u128> = got
+        .as_ref()
+        .map(|v| v.iter().map(|j| j.job_id).collect())
+        .unwrap_or_default();
+    println!(
+        "C25-F6-T3 first_shard={first} result_is_ok={} returned={returned:?}",
+        got.is_ok()
+    );
     e.shutdown();
     let all: Vec<u128> = ids0.iter().chain(ids1.iter()).copied().collect();
     let (claimed, ready) = claimed_after_restart(&dir, 2, &all);
     println!("C25-F6-T3/T4 réservations journalisées={} (renvoyées={}) attempts>0={claimed:?} attempts==0={ready:?}", claimed.len(), returned.len());
-    assert!(got.is_ok(), "l'erreur du second shard est masquée par Ok(jobs)");
-    assert!(claimed.len() > returned.len(), "réservations effectuées non rapportées");
+    assert!(
+        got.is_ok(),
+        "l'erreur du second shard est masquée par Ok(jobs)"
+    );
+    assert!(
+        claimed.len() > returned.len(),
+        "réservations effectuées non rapportées"
+    );
     let _ = std::fs::remove_dir_all(&dir);
 }
 
@@ -165,7 +212,9 @@ fn c25_f6_unknown_first_budget_not_reused() {
         HOLD_SYNC.store(1, SeqCst); // the first visited shard is shard 0 (initial counter 0)
         let e2 = e.clone();
         let h = std::thread::spawn(move || e2.try_claim_many(1, 600_000, 4));
-        wait_until("fsync du shard 0 retenu", || SYNC_BLOCKED.load(SeqCst) & 1 != 0);
+        wait_until("fsync du shard 0 retenu", || {
+            SYNC_BLOCKED.load(SeqCst) & 1 != 0
+        });
         INJECT_IO_ERROR.store(true, SeqCst);
         HOLD_SYNC.store(0, SeqCst);
         wait_until("hold libéré", || SYNC_BLOCKED.load(SeqCst) & 1 == 0);
@@ -173,7 +222,10 @@ fn c25_f6_unknown_first_budget_not_reused() {
         INJECT_IO_ERROR.store(false, SeqCst);
         gate.release();
         let got = h.join().unwrap();
-        let returned: Vec<u128> = got.as_ref().map(|v| v.iter().map(|j| j.job_id).collect()).unwrap_or_default();
+        let returned: Vec<u128> = got
+            .as_ref()
+            .map(|v| v.iter().map(|j| j.job_id).collect())
+            .unwrap_or_default();
         e.shutdown();
         let all: Vec<u128> = ids0.iter().chain(ids1.iter()).copied().collect();
         let (claimed, _ready) = claimed_after_restart(&dir, 2, &all);
@@ -183,12 +235,21 @@ fn c25_f6_unknown_first_budget_not_reused() {
             got.as_ref().map(|_| ()).map_err(|e| (e.code, e.effect)),
             claimed.len()
         );
-        assert!(claimed.len() <= 4, "budget réutilisé : plus de réservations que demandé");
-        assert!(returned.len() <= claimed.len(), "un job rendu doit être journalisé réservé");
+        assert!(
+            claimed.len() <= 4,
+            "budget réutilisé : plus de réservations que demandé"
+        );
+        assert!(
+            returned.len() <= claimed.len(),
+            "un job rendu doit être journalisé réservé"
+        );
         if returned.is_empty() && !claimed.is_empty() {
             // Shard 0: reservations journaled, response unknown: the indeterminate error is returned, not masked.
             let e = got.expect_err("erreur indéterminée rendue");
-            assert!(!e.is_not_executed(), "l'effet indéterminé ne doit pas être déclaré non exécuté");
+            assert!(
+                !e.is_not_executed(),
+                "l'effet indéterminé ne doit pas être déclaré non exécuté"
+            );
             return;
         }
     }
@@ -212,7 +273,12 @@ fn c25_f7_stalled_shard_sweep_and_untimed_call() {
     let t = Instant::now();
     let r = e.get(999_999);
     let waited = t.elapsed();
-    println!("C25-F7 get(job absent) avec shard bloqué: {:?} après {waited:?}", r.as_ref().map(|_| ()).map_err(|e| (e.code, e.message.clone())));
+    println!(
+        "C25-F7 get(job absent) avec shard bloqué: {:?} après {waited:?}",
+        r.as_ref()
+            .map(|_| ())
+            .map_err(|e| (e.code, e.message.clone()))
+    );
     let e2 = e.clone();
     let done = Arc::new(std::sync::atomic::AtomicBool::new(false));
     let d2 = done.clone();
@@ -228,7 +294,10 @@ fn c25_f7_stalled_shard_sweep_and_untimed_call() {
     let ok = h.join().unwrap();
     let after = e.get(5).map(|v| v.state);
     println!("C25-F7 après libération : stats_ok={ok} get(5)={after:?}");
-    assert!(matches!(&r, Err(er) if er.code == ErrorCode::Overloaded), "balayage incomplet attendu");
+    assert!(
+        matches!(&r, Err(er) if er.code == ErrorCode::Overloaded),
+        "balayage incomplet attendu"
+    );
     assert!(still_blocked);
     assert!(ok);
     e.shutdown();

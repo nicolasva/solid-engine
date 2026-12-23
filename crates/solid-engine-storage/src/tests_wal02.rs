@@ -2,14 +2,20 @@
 //! `W2_REPS=<n>` repeats each scenario n times (default 1). The "abort" scenarios relaunch this test binary
 //! (`current_exe`) with a crash boundary: a SIGABRT shutdown proves the boundary was reached.
 use super::*;
-use solid_engine_core::*;
 use solid_engine_core::config::Config;
-use solid_wal::segment::{create as create_segment, ident_of, init_name as segment_init_name, list_numbered as list, name as segment_name, nlink_of, MAGIC as SEGMENT_MAGIC};
+use solid_engine_core::*;
+use solid_wal::segment::{
+    create as create_segment, ident_of, init_name as segment_init_name, list_numbered as list,
+    name as segment_name, nlink_of, MAGIC as SEGMENT_MAGIC,
+};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicU64, Ordering};
 
 fn reps() -> usize {
-    std::env::var("W2_REPS").ok().and_then(|v| v.parse().ok()).unwrap_or(1)
+    std::env::var("W2_REPS")
+        .ok()
+        .and_then(|v| v.parse().ok())
+        .unwrap_or(1)
 }
 
 struct Tmp(PathBuf);
@@ -17,7 +23,11 @@ struct Tmp(PathBuf);
 impl Tmp {
     fn new(tag: &str) -> Self {
         static N: AtomicU64 = AtomicU64::new(0);
-        let p = std::env::temp_dir().join(format!("se-w2-{tag}-{}-{}", std::process::id(), N.fetch_add(1, Ordering::SeqCst)));
+        let p = std::env::temp_dir().join(format!(
+            "se-w2-{tag}-{}-{}",
+            std::process::id(),
+            N.fetch_add(1, Ordering::SeqCst)
+        ));
         let _ = fs::remove_dir_all(&p);
         fs::create_dir_all(&p).unwrap();
         Self(p)
@@ -37,7 +47,15 @@ fn cfg() -> Arc<Config> {
 }
 
 fn req(id: u128) -> PushRequest {
-    PushRequest { job_id: id, channel_id: 1, priority: 0, max_attempts: 0, delay_ms: 0, partition_key: vec![], payload: id.to_le_bytes().to_vec() }
+    PushRequest {
+        job_id: id,
+        channel_id: 1,
+        priority: 0,
+        max_attempts: 0,
+        delay_ms: 0,
+        partition_key: vec![],
+        payload: id.to_le_bytes().to_vec(),
+    }
 }
 
 /// Three durable jobs in the first segment; returns the first sequence of the next segment.
@@ -73,7 +91,10 @@ struct St {
 }
 
 fn state(dir: &Path, first: u64) -> St {
-    let (t, f) = (dir.join(segment_init_name(first)), dir.join(segment_name(first)));
+    let (t, f) = (
+        dir.join(segment_init_name(first)),
+        dir.join(segment_name(first)),
+    );
     let md = |p: &Path| fs::symlink_metadata(p).ok();
     let (mt, mf) = (md(&t), md(&f));
     St {
@@ -97,12 +118,23 @@ fn check_state(dir: &Path, first: u64, n: u8, ctx: &str) {
         _ => unreachable!(),
     };
     assert_eq!(s.tmp.as_ref().map(|b| b.len()), t, "{ctx}: temporaire");
-    assert_eq!(s.fin.as_ref().map(|b| b.len()), f, "{ctx}: segment définitif");
+    assert_eq!(
+        s.fin.as_ref().map(|b| b.len()),
+        f,
+        "{ctx}: segment définitif"
+    );
     if let Some(b) = &s.fin {
-        assert_eq!(&b[..], &SEGMENT_MAGIC[..], "{ctx}: jamais de définitif à en-tête incomplet");
+        assert_eq!(
+            &b[..],
+            &SEGMENT_MAGIC[..],
+            "{ctx}: jamais de définitif à en-tête incomplet"
+        );
     }
     if n == 12 {
-        assert!(s.same_inode && s.nlink == 2, "{ctx}: jumeau = même inode, 2 liens");
+        assert!(
+            s.same_inode && s.nlink == 2,
+            "{ctx}: jumeau = même inode, 2 liens"
+        );
     }
 }
 
@@ -115,16 +147,30 @@ fn assert_recovers(dir: &Path, first: u64, ctx: &str) {
     wal.append(&shard.take_log()).unwrap();
     wal.sync().unwrap();
     drop((shard, wal));
-    assert_eq!(ready_after_recovery(dir), 4, "{ctx}: écriture après récupération");
+    assert_eq!(
+        ready_after_recovery(dir),
+        4,
+        "{ctx}: écriture après récupération"
+    );
     let after = state(dir, first);
-    assert_eq!(before.tmp.is_some(), after.tmp.is_some(), "{ctx}: la récupération ne supprime pas le temporaire");
+    assert_eq!(
+        before.tmp.is_some(),
+        after.tmp.is_some(),
+        "{ctx}: la récupération ne supprime pas le temporaire"
+    );
     if !before.same_inode {
-        assert_eq!(before.tmp, after.tmp, "{ctx}: la récupération ne touche pas au temporaire");
+        assert_eq!(
+            before.tmp, after.tmp,
+            "{ctx}: la récupération ne touche pas au temporaire"
+        );
     } else {
         assert_eq!(after.nlink, 2, "{ctx}: jumeau conservé (même inode)");
     }
     for (_, p) in list(dir, "wal-", ".log").unwrap() {
-        assert!(fs::metadata(p).unwrap().len() >= 8, "{ctx}: aucun segment définitif incomplet");
+        assert!(
+            fs::metadata(p).unwrap().len() >= 8,
+            "{ctx}: aucun segment définitif incomplet"
+        );
     }
 }
 
@@ -144,7 +190,12 @@ fn wal02_create_publishes_complete_header_without_twin() {
 
 #[test]
 fn wal02_collision_never_overwrites_existing_segment() {
-    for content in [&b"SEWAL\0\0\x01payload-a-conserver"[..], &SEGMENT_MAGIC[..], &b""[..], &b"SEW"[..]] {
+    for content in [
+        &b"SEWAL\0\0\x01payload-a-conserver"[..],
+        &SEGMENT_MAGIC[..],
+        &b""[..],
+        &b"SEW"[..],
+    ] {
         let t = Tmp::new("coll");
         let first = seed(&t.0);
         let fin = t.0.join(segment_name(first));
@@ -152,9 +203,20 @@ fn wal02_collision_never_overwrites_existing_segment() {
         let ino = ident_of(&fs::metadata(&fin).unwrap());
         let e = create_segment(&t.0, first, None).expect_err("collision refusée");
         assert_eq!(e.kind(), io::ErrorKind::AlreadyExists);
-        assert_eq!(fs::read(&fin).unwrap(), content, "octets du segment existant conservés");
-        assert_eq!(ident_of(&fs::metadata(&fin).unwrap()), ino, "identité conservée");
-        assert!(!t.0.join(segment_init_name(first)).exists(), "temporaire de cet appel supprimé (EEXIST = aucun effet)");
+        assert_eq!(
+            fs::read(&fin).unwrap(),
+            content,
+            "octets du segment existant conservés"
+        );
+        assert_eq!(
+            ident_of(&fs::metadata(&fin).unwrap()),
+            ino,
+            "identité conservée"
+        );
+        assert!(
+            !t.0.join(segment_init_name(first)).exists(),
+            "temporaire de cet appel supprimé (EEXIST = aucun effet)"
+        );
     }
 }
 
@@ -182,20 +244,34 @@ fn wal02_init_suffix_is_excluded_from_every_discovery_path() {
     fs::write(t.0.join(segment_init_name(first + 50)), b"xx").unwrap();
     assert_eq!(list(&t.0, "wal-", ".log").unwrap().len(), 1, "list()");
     let (_s, wal) = recover_shard(&t.0, 0, cfg()).unwrap();
-    assert_eq!(wal.segment_facts().unwrap().len(), 1, "segment_facts (crédits)");
+    assert_eq!(
+        wal.segment_facts().unwrap().len(),
+        1,
+        "segment_facts (crédits)"
+    );
     drop(wal);
-    assert!(t.0.join(segment_init_name(first)).exists() && t.0.join(segment_init_name(first + 50)).exists(), "purge .tmp");
+    assert!(
+        t.0.join(segment_init_name(first)).exists()
+            && t.0.join(segment_init_name(first + 50)).exists(),
+        "purge .tmp"
+    );
 }
 
 #[test]
 fn wal02_unproven_temps_are_kept_and_creation_refused() {
-    let cases: [(&str, Vec<u8>); 3] = [("long", b"SEWAL\0\0\x01x".to_vec()), ("foreign", b"not-a-header".to_vec()), ("wrong-prefix", b"SEWAX".to_vec())];
+    let cases: [(&str, Vec<u8>); 3] = [
+        ("long", b"SEWAL\0\0\x01x".to_vec()),
+        ("foreign", b"not-a-header".to_vec()),
+        ("wrong-prefix", b"SEWAX".to_vec()),
+    ];
     for (tag, bytes) in cases {
         let t = Tmp::new("unp");
         let first = seed(&t.0);
         let tmp = t.0.join(segment_init_name(first));
         fs::write(&tmp, &bytes).unwrap();
-        let e = create_segment(&t.0, first, None).err().unwrap_or_else(|| panic!("{tag}: refus attendu"));
+        let e = create_segment(&t.0, first, None)
+            .err()
+            .unwrap_or_else(|| panic!("{tag}: refus attendu"));
         assert_eq!(e.kind(), io::ErrorKind::AlreadyExists, "{tag}");
         assert_eq!(fs::read(&tmp).unwrap(), bytes, "{tag}: conservé");
         assert!(!t.0.join(segment_name(first)).exists(), "{tag}");
@@ -210,8 +286,14 @@ fn wal02_temp_with_definitive_segment_or_second_link_or_symlink_is_kept() {
     fs::write(t.0.join(segment_init_name(first)), b"SEW").unwrap();
     fs::write(t.0.join(segment_name(first)), SEGMENT_MAGIC).unwrap();
     assert!(create_segment(&t.0, first, None).is_err());
-    assert_eq!(fs::read(t.0.join(segment_init_name(first))).unwrap(), b"SEW");
-    assert_eq!(fs::read(t.0.join(segment_name(first))).unwrap(), SEGMENT_MAGIC);
+    assert_eq!(
+        fs::read(t.0.join(segment_init_name(first))).unwrap(),
+        b"SEW"
+    );
+    assert_eq!(
+        fs::read(t.0.join(segment_name(first))).unwrap(),
+        SEGMENT_MAGIC
+    );
     // (b) foreign physical alias (nlink = 2) without a final segment
     let t = Tmp::new("alias");
     let first = seed(&t.0);
@@ -230,7 +312,10 @@ fn wal02_temp_with_definitive_segment_or_second_link_or_symlink_is_kept() {
         std::os::unix::fs::symlink(&target, t.0.join(segment_init_name(first))).unwrap();
         assert!(create_segment(&t.0, first, None).is_err());
         assert_eq!(fs::read(&target).unwrap(), b"SEW", "cible du lien intacte");
-        assert!(fs::symlink_metadata(t.0.join(segment_init_name(first))).unwrap().file_type().is_symlink());
+        assert!(fs::symlink_metadata(t.0.join(segment_init_name(first)))
+            .unwrap()
+            .file_type()
+            .is_symlink());
     }
 }
 
@@ -238,12 +323,18 @@ fn wal02_temp_with_definitive_segment_or_second_link_or_symlink_is_kept() {
 fn wal02_twin_of_published_segment_is_conserved_by_recovery() {
     let t = Tmp::new("twin");
     let first = seed(&t.0);
-    let (tmp, fin) = (t.0.join(segment_init_name(first)), t.0.join(segment_name(first)));
+    let (tmp, fin) = (
+        t.0.join(segment_init_name(first)),
+        t.0.join(segment_name(first)),
+    );
     fs::write(&tmp, SEGMENT_MAGIC).unwrap();
     fs::hard_link(&tmp, &fin).unwrap();
     let before = ident_of(&fs::metadata(&fin).unwrap());
     assert_recovers(&t.0, first, "jumeau");
-    assert!(tmp.exists(), "jumeau conservé (nettoyage non démontrable en récupération)");
+    assert!(
+        tmp.exists(),
+        "jumeau conservé (nettoyage non démontrable en récupération)"
+    );
     assert_eq!(ident_of(&fs::metadata(&fin).unwrap()), before);
     // credits count only the final name
     let (_s, wal) = recover_shard(&t.0, 0, cfg()).unwrap();
@@ -260,10 +351,17 @@ fn wal02_invalid_definitive_segment_is_still_refused_untouched() {
         fs::write(t.0.join(segment_init_name(first)), SEGMENT_MAGIC).unwrap();
         let c = copy_dir(&t.0);
         let r = recover_shard(&t.0, 0, cfg());
-        assert!(matches!(r, Err(StorageError::Corrupt(_))), "keep={keep}: Q-C10");
+        assert!(
+            matches!(r, Err(StorageError::Corrupt(_))),
+            "keep={keep}: Q-C10"
+        );
         for e in fs::read_dir(&c.0).unwrap() {
             let name = e.unwrap().file_name();
-            assert_eq!(fs::read(c.0.join(&name)).unwrap(), fs::read(t.0.join(&name)).unwrap(), "{name:?}: octets inchangés");
+            assert_eq!(
+                fs::read(c.0.join(&name)).unwrap(),
+                fs::read(t.0.join(&name)).unwrap(),
+                "{name:?}: octets inchangés"
+            );
         }
     }
 }
@@ -283,7 +381,9 @@ fn wal02_partial_header_temp_states_recover_and_are_reclaimed() {
 #[cfg(feature = "snapshot-fault-injection")]
 mod fi {
     use super::*;
-    use solid_wal::fault::{set_rotation_fail_at, set_rotation_fail_errno, take_create_trace, DIR_SYNC_FAIL_LOCAL};
+    use solid_wal::fault::{
+        set_rotation_fail_at, set_rotation_fail_errno, take_create_trace, DIR_SYNC_FAIL_LOCAL,
+    };
     use std::process::Command;
 
     #[test]
@@ -292,7 +392,18 @@ mod fi {
         let first = seed(&t.0);
         let _ = take_create_trace();
         drop(create_segment(&t.0, first, None).unwrap());
-        assert_eq!(take_create_trace(), ["create_tmp", "write_header", "sync_file", "link", "unlink", "sync_dir", "ok"]);
+        assert_eq!(
+            take_create_trace(),
+            [
+                "create_tmp",
+                "write_header",
+                "sync_file",
+                "link",
+                "unlink",
+                "sync_dir",
+                "ok"
+            ]
+        );
     }
 
     #[test]
@@ -309,18 +420,50 @@ mod fi {
             let tr = take_create_trace();
             if !tr.is_empty() {
                 rotations += 1;
-                assert_eq!(tr, ["sync_prev", "create_tmp", "write_header", "sync_file", "link", "unlink", "sync_dir", "ok"]);
-                assert_eq!(tr.iter().filter(|o| o.starts_with("sync")).count(), 3, "3 syncs par rotation, comme avant correction");
+                assert_eq!(
+                    tr,
+                    [
+                        "sync_prev",
+                        "create_tmp",
+                        "write_header",
+                        "sync_file",
+                        "link",
+                        "unlink",
+                        "sync_dir",
+                        "ok"
+                    ]
+                );
+                assert_eq!(
+                    tr.iter().filter(|o| o.starts_with("sync")).count(),
+                    3,
+                    "3 syncs par rotation, comme avant correction"
+                );
             }
         }
-        assert!(rotations >= 2, "au moins deux rotations exercées ({rotations})");
+        assert!(
+            rotations >= 2,
+            "au moins deux rotations exercées ({rotations})"
+        );
         drop((shard, wal));
         assert_eq!(ready_after_recovery(&t.0), 60);
     }
 
     #[test]
     fn injected_errors_at_every_boundary() {
-        let cases: [(u8, i32); 12] = [(5, 0), (6, 28), (6, 5), (7, 28), (7, 5), (7, 0), (11, 5), (11, 0), (12, 0), (12, 5), (8, 0), (13, 0)];
+        let cases: [(u8, i32); 12] = [
+            (5, 0),
+            (6, 28),
+            (6, 5),
+            (7, 28),
+            (7, 5),
+            (7, 0),
+            (11, 5),
+            (11, 0),
+            (12, 0),
+            (12, 5),
+            (8, 0),
+            (13, 0),
+        ];
         for rep in 0..reps() {
             for (n, errno) in cases {
                 let ctx = format!("rep {rep} frontière {n} errno {errno}");
@@ -343,10 +486,15 @@ mod fi {
                     5 | 6 | 7 | 11 => {
                         drop(retry.unwrap_or_else(|e| panic!("{ctx}: retry {e}")));
                         let s = state(&t.0, first);
-                        assert!(s.tmp.is_none() && s.fin.as_deref() == Some(&SEGMENT_MAGIC[..]), "{ctx}: retry");
+                        assert!(
+                            s.tmp.is_none() && s.fin.as_deref() == Some(&SEGMENT_MAGIC[..]),
+                            "{ctx}: retry"
+                        );
                     }
                     _ => {
-                        let e = retry.err().unwrap_or_else(|| panic!("{ctx}: retry refusé attendu"));
+                        let e = retry
+                            .err()
+                            .unwrap_or_else(|| panic!("{ctx}: retry refusé attendu"));
                         assert_eq!(e.kind(), io::ErrorKind::AlreadyExists, "{ctx}");
                         let s = state(&t.0, first);
                         assert_eq!(s.fin, fin_before.fin, "{ctx}: définitif inchangé");
@@ -383,16 +531,33 @@ mod fi {
             assert!(failed, "sync_dir injecté doit faire échouer la rotation");
             drop((shard, wal));
             let finals = list(&t.0, "wal-", ".log").unwrap();
-            assert_eq!(finals.len(), 2, "segment publié non attesté conservé : {finals:?}");
-            assert!(fs::read_dir(&t.0).unwrap().all(|e| !e.unwrap().file_name().to_string_lossy().ends_with(".init")), "aucun temporaire");
+            assert_eq!(
+                finals.len(),
+                2,
+                "segment publié non attesté conservé : {finals:?}"
+            );
+            assert!(
+                fs::read_dir(&t.0).unwrap().all(|e| !e
+                    .unwrap()
+                    .file_name()
+                    .to_string_lossy()
+                    .ends_with(".init")),
+                "aucun temporaire"
+            );
             assert_eq!(fs::read(&finals[1].1).unwrap(), SEGMENT_MAGIC);
-            assert_eq!(ready_after_recovery(&t.0), acked, "seuls les lots acquittés");
+            assert_eq!(
+                ready_after_recovery(&t.0),
+                acked,
+                "seuls les lots acquittés"
+            );
         }
     }
 
     fn child_status(test: &str, envs: &[(&str, String)]) -> std::process::ExitStatus {
         let mut cmd = Command::new(std::env::current_exe().unwrap());
-        cmd.args(["--exact", test, "--test-threads=1", "--nocapture"]).stdout(std::process::Stdio::null()).stderr(std::process::Stdio::null());
+        cmd.args(["--exact", test, "--test-threads=1", "--nocapture"])
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null());
         for (k, v) in envs {
             cmd.env(k, v);
         }
@@ -411,19 +576,35 @@ mod fi {
 
     #[test]
     fn wal02_child_create() {
-        let (Ok(dir), Ok(first)) = (std::env::var("W2_CHILD_DIR"), std::env::var("W2_CHILD_FIRST")) else { return };
-        drop(create_segment(Path::new(&dir), first.parse().unwrap(), None));
+        let (Ok(dir), Ok(first)) = (
+            std::env::var("W2_CHILD_DIR"),
+            std::env::var("W2_CHILD_FIRST"),
+        ) else {
+            return;
+        };
+        drop(create_segment(
+            Path::new(&dir),
+            first.parse().unwrap(),
+            None,
+        ));
     }
 
     #[test]
     fn wal02_child_recover() {
-        let Ok(dir) = std::env::var("W2_CHILD_RDIR") else { return };
+        let Ok(dir) = std::env::var("W2_CHILD_RDIR") else {
+            return;
+        };
         drop(recover_shard(Path::new(&dir), 0, cfg()));
     }
 
     #[test]
     fn wal02_child_first_write() {
-        let (Ok(dir), Ok(ack)) = (std::env::var("W2_CHILD_WDIR"), std::env::var("W2_CHILD_ACK")) else { return };
+        let (Ok(dir), Ok(ack)) = (
+            std::env::var("W2_CHILD_WDIR"),
+            std::env::var("W2_CHILD_ACK"),
+        ) else {
+            return;
+        };
         let (mut shard, mut wal) = recover_shard(Path::new(&dir), 0, cfg()).unwrap();
         wal.set_rotation(300, 600);
         for id in 1..=200u128 {
@@ -446,7 +627,11 @@ mod fi {
                 let first = seed(&t.0);
                 let st = child_status(
                     "tests_wal02::fi::wal02_child_create",
-                    &[("W2_CHILD_DIR", t.0.display().to_string()), ("W2_CHILD_FIRST", first.to_string()), ("SOLID_ENGINE_TEST_SNAPSHOT_CRASH_AT", n.to_string())],
+                    &[
+                        ("W2_CHILD_DIR", t.0.display().to_string()),
+                        ("W2_CHILD_FIRST", first.to_string()),
+                        ("SOLID_ENGINE_TEST_SNAPSHOT_CRASH_AT", n.to_string()),
+                    ],
                 );
                 assert!(aborted(&st), "{ctx}: frontière non atteinte ({st:?})");
                 check_state(&t.0, first, n, &ctx);
@@ -459,19 +644,27 @@ mod fi {
     fn second_interruption_during_recovery_converges() {
         for rep in 0..reps() {
             for (n1, n2) in [(11u8, 7u8), (7, 11), (6, 12), (11, 12)] {
-                let ctx = format!("rep {rep} interruption {n1} puis récupération interrompue à {n2}");
+                let ctx =
+                    format!("rep {rep} interruption {n1} puis récupération interrompue à {n2}");
                 let t = Tmp::new("rec2");
                 for (i, n) in [n1, n2].into_iter().enumerate() {
                     let st = child_status(
                         "tests_wal02::fi::wal02_child_recover",
-                        &[("W2_CHILD_RDIR", t.0.display().to_string()), ("SOLID_ENGINE_TEST_SNAPSHOT_CRASH_AT", n.to_string())],
+                        &[
+                            ("W2_CHILD_RDIR", t.0.display().to_string()),
+                            ("SOLID_ENGINE_TEST_SNAPSHOT_CRASH_AT", n.to_string()),
+                        ],
                     );
                     assert!(aborted(&st), "{ctx}: interruption {} non atteinte", i + 1);
                 }
                 let (mut shard, _wal) = recover_shard(&t.0, 0, cfg()).expect(&ctx);
                 assert_eq!(shard.stats(Some(1), now_ms()).ready, 0, "{ctx}");
                 for (_, p) in list(&t.0, "wal-", ".log").unwrap() {
-                    assert_eq!(fs::read(p).unwrap(), SEGMENT_MAGIC, "{ctx}: en-tête complet");
+                    assert_eq!(
+                        fs::read(p).unwrap(),
+                        SEGMENT_MAGIC,
+                        "{ctx}: en-tête complet"
+                    );
                 }
             }
         }
@@ -482,11 +675,21 @@ mod fi {
         for rep in 0..reps() {
             let t = Tmp::new("fw");
             let ack = t.0.join("ack.txt");
-            let st = child_status("tests_wal02::fi::wal02_child_first_write", &[("W2_CHILD_WDIR", t.0.display().to_string()), ("W2_CHILD_ACK", ack.display().to_string())]);
+            let st = child_status(
+                "tests_wal02::fi::wal02_child_first_write",
+                &[
+                    ("W2_CHILD_WDIR", t.0.display().to_string()),
+                    ("W2_CHILD_ACK", ack.display().to_string()),
+                ],
+            );
             assert!(aborted(&st), "rep {rep}: abort attendu ({st:?})");
             let acked: u128 = fs::read_to_string(&ack).unwrap().trim().parse().unwrap();
             fs::remove_file(&ack).unwrap();
-            assert_eq!(ready_after_recovery(&t.0), acked, "rep {rep}: tous les lots acquittés");
+            assert_eq!(
+                ready_after_recovery(&t.0),
+                acked,
+                "rep {rep}: tous les lots acquittés"
+            );
         }
     }
 }

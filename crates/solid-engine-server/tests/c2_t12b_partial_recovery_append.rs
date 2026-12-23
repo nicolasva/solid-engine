@@ -73,7 +73,10 @@ fn wal_files(root: &Path, sh: usize) -> Vec<PathBuf> {
 
 /// Bytes of all WAL segments of a shard, to compare "unchanged".
 fn shard_bytes(root: &Path, sh: usize) -> Vec<Vec<u8>> {
-    wal_files(root, sh).iter().map(|p| std::fs::read(p).unwrap()).collect()
+    wal_files(root, sh)
+        .iter()
+        .map(|p| std::fs::read(p).unwrap())
+        .collect()
 }
 
 /// (number of Retry, number of Dead, WAL bytes) over all shards.
@@ -103,12 +106,23 @@ fn fill(c: &mut C, jobs: u128) -> usize {
     while id <= jobs {
         let hi = (id + 255).min(jobs + 1);
         let batch: Vec<_> = (id..hi).map(preq).collect();
-        assert!(matches!(c.call(&Request::PushBatch(batch)), Ok(Response::PushBatch(_))));
+        assert!(matches!(
+            c.call(&Request::PushBatch(batch)),
+            Ok(Response::PushBatch(_))
+        ));
         id = hi;
     }
     let mut claimed = 0;
     loop {
-        match c.call(&Request::ClaimBatch { channel_id: 1, lease_ms: 3_600_000, max: 256, wait_ms: 0 }).unwrap() {
+        match c
+            .call(&Request::ClaimBatch {
+                channel_id: 1,
+                lease_ms: 3_600_000,
+                max: 256,
+                wait_ms: 0,
+            })
+            .unwrap()
+        {
             Response::ClaimBatch(v) if !v.is_empty() => claimed += v.len(),
             _ => return claimed,
         }
@@ -129,9 +143,13 @@ fn states(c: &mut C, jobs: u128) -> Map {
 fn phase_b(pre: &Path, post: &Path, sh: usize) -> (PathBuf, usize, Vec<usize>) {
     let last = wal_files(post, sh).pop().unwrap();
     let data = std::fs::read(&last).unwrap();
-    let pre_len = std::fs::read(pre.join("data").join(format!("shard-{sh}")).join(last.file_name().unwrap()))
-        .map(|d| d.len())
-        .unwrap_or(8);
+    let pre_len = std::fs::read(
+        pre.join("data")
+            .join(format!("shard-{sh}"))
+            .join(last.file_name().unwrap()),
+    )
+    .map(|d| d.len())
+    .unwrap_or(8);
     let mut ends = vec![];
     let mut off = pre_len;
     while off + 36 <= data.len() {
@@ -139,7 +157,11 @@ fn phase_b(pre: &Path, post: &Path, sh: usize) -> (PathBuf, usize, Vec<usize>) {
         off += 36 + len;
         ends.push(off);
     }
-    assert_eq!(off, data.len(), "phase B alignée sur des frontières de records");
+    assert_eq!(
+        off,
+        data.len(),
+        "phase B alignée sur des frontières de records"
+    );
     (last, pre_len, ends)
 }
 
@@ -151,7 +173,14 @@ enum Class {
 }
 
 /// Starts on `dir`, classifies, then checks the second restart. `intact`: shards whose files must remain identical.
-fn verify(dir: &Path, shards: usize, jobs: u128, reference: &Map, expect_rd: (u64, u64), intact: &[(usize, Vec<Vec<u8>>)]) -> Class {
+fn verify(
+    dir: &Path,
+    shards: usize,
+    jobs: u128,
+    reference: &Map,
+    expect_rd: (u64, u64),
+    intact: &[(usize, Vec<Vec<u8>>)],
+) -> Class {
     let before: Vec<_> = (0..shards).map(|s| shard_bytes(dir, s)).collect();
     let (srv, mut c) = match start_dir(dir, shards) {
         Ok(x) => x,
@@ -172,12 +201,22 @@ fn verify(dir: &Path, shards: usize, jobs: u128, reference: &Map, expect_rd: (u6
     drop(c);
     srv.shutdown();
     if &m != reference {
-        let diff = m.iter().filter(|(k, v)| reference.get(k) != Some(v)).count() + reference.keys().filter(|k| !m.contains_key(k)).count();
-        return Class::Divergent(format!("{diff} jobs différents de la référence (récupérés={}, ref={})", m.len(), reference.len()));
+        let diff = m
+            .iter()
+            .filter(|(k, v)| reference.get(k) != Some(v))
+            .count()
+            + reference.keys().filter(|k| !m.contains_key(k)).count();
+        return Class::Divergent(format!(
+            "{diff} jobs différents de la référence (récupérés={}, ref={})",
+            m.len(),
+            reference.len()
+        ));
     }
     let (r, d, b) = count(dir, shards);
     if (r, d) != expect_rd {
-        return Class::Divergent(format!("transitions Retry={r} Dead={d}, attendu {expect_rd:?}"));
+        return Class::Divergent(format!(
+            "transitions Retry={r} Dead={d}, attendu {expect_rd:?}"
+        ));
     }
     for (sh, bytes) in intact {
         if &shard_bytes(dir, *sh) != bytes {
@@ -193,7 +232,10 @@ fn verify(dir: &Path, shards: usize, jobs: u128, reference: &Map, expect_rd: (u6
     srv.shutdown();
     let (_, _, b2) = count(dir, shards);
     if b2 != b || &m2 != reference {
-        return Class::Divergent(format!("second redémarrage : octets {b} → {b2}, états égaux={}", &m2 == reference));
+        return Class::Divergent(format!(
+            "second redémarrage : octets {b} → {b2}, états égaux={}",
+            &m2 == reference
+        ));
     }
     Class::Exact
 }
@@ -242,9 +284,22 @@ fn build(tag: &str, shards: usize, jobs: u128, rotate: Option<(u64, u64)>) -> Fi
     let (r, d, b_pre) = count(&pre, shards);
     assert_eq!((r, d), (0, 0));
     let (r2, d2, b_post) = count(&post, shards);
-    assert_eq!((r2, d2), expect_rd, "référence : une transition par job Claimed");
+    assert_eq!(
+        (r2, d2),
+        expect_rd,
+        "référence : une transition par job Claimed"
+    );
     assert!(reference.values().all(|(s, _)| *s != JobState::Claimed));
-    Fixture { root, pre, post, reference, expect_rd, jobs, shards, phase_bytes: b_post - b_pre }
+    Fixture {
+        root,
+        pre,
+        post,
+        reference,
+        expect_rd,
+        jobs,
+        shards,
+        phase_bytes: b_post - b_pre,
+    }
 }
 
 fn variant_dir(f: &Fixture, n: &str) -> PathBuf {
@@ -268,8 +323,19 @@ fn report(tag: &str, name: &str, got: &Class, expected: &str) {
     println!("C2T12b {tag} {name:<44} → {label:<9} (attendu : {expected}) {detail}");
 }
 
-fn check(f: &Fixture, tag: &str, name: &str, dir: &Path, shard: usize, expected: &str, fails: &mut Vec<String>) -> Class {
-    let intact: Vec<_> = (0..f.shards).filter(|s| shard != usize::MAX && *s != shard).map(|s| (s, shard_bytes(dir, s))).collect();
+fn check(
+    f: &Fixture,
+    tag: &str,
+    name: &str,
+    dir: &Path,
+    shard: usize,
+    expected: &str,
+    fails: &mut Vec<String>,
+) -> Class {
+    let intact: Vec<_> = (0..f.shards)
+        .filter(|s| shard != usize::MAX && *s != shard)
+        .map(|s| (s, shard_bytes(dir, s)))
+        .collect();
     let got = verify(dir, f.shards, f.jobs, &f.reference, f.expect_rd, &intact);
     report(tag, name, &got, expected);
     if matches!(got, Class::Divergent(_)) {
@@ -279,7 +345,14 @@ fn check(f: &Fixture, tag: &str, name: &str, dir: &Path, shard: usize, expected:
     got
 }
 
-fn scenario(tag: &str, shards: usize, jobs: u128, rotate: Option<(u64, u64)>, target: usize, fails: &mut Vec<String>) {
+fn scenario(
+    tag: &str,
+    shards: usize,
+    jobs: u128,
+    rotate: Option<(u64, u64)>,
+    target: usize,
+    fails: &mut Vec<String>,
+) {
     let f = build(tag, shards, jobs, rotate);
     let (seg, start, ends) = phase_b(&f.pre, &f.post, target);
     let n = ends.len();
@@ -288,30 +361,81 @@ fn scenario(tag: &str, shards: usize, jobs: u128, rotate: Option<(u64, u64)>, ta
         "C2T12b {tag} fixture : shards={shards} jobs={jobs} phase B totale={} o ; shard cible {target} : {n} records, segment {:?}, début phase B à {start} (segments neufs si = 8)",
         f.phase_bytes, seg_name
     );
-    let at = |d: &Path| d.join("data").join(format!("shard-{target}")).join(&seg_name);
+    let at = |d: &Path| {
+        d.join("data")
+            .join(format!("shard-{target}"))
+            .join(&seg_name)
+    };
     let rec_start = |k: usize| if k == 0 { start } else { ends[k - 1] };
 
     // T12-b1: interruption before the append (WAL = pre).
     let d = f.root.join("v-b1");
     let _ = std::fs::remove_dir_all(&d);
     copy_dir(&f.pre, &d);
-    check(&f, tag, "b1  avant append (WAL=pre)", &d, usize::MAX, "EXACT", fails);
+    check(
+        &f,
+        tag,
+        "b1  avant append (WAL=pre)",
+        &d,
+        usize::MAX,
+        "EXACT",
+        fails,
+    );
 
     // T12-b2: partial append.
     let cuts: Vec<(String, usize, &str)> = vec![
-        ("b2a coupe dans l'en-tête du 1er record (+10)".into(), rec_start(0) + 10, "EXACT"),
-        ("b2b coupe dans le payload du 1er record (+34)".into(), rec_start(0) + 34, "EXACT"),
-        ("b2c frontière exacte, 0 record".into(), rec_start(0), "EXACT"),
+        (
+            "b2a coupe dans l'en-tête du 1er record (+10)".into(),
+            rec_start(0) + 10,
+            "EXACT",
+        ),
+        (
+            "b2b coupe dans le payload du 1er record (+34)".into(),
+            rec_start(0) + 34,
+            "EXACT",
+        ),
+        (
+            "b2c frontière exacte, 0 record".into(),
+            rec_start(0),
+            "EXACT",
+        ),
         ("b2c frontière exacte, k=1".into(), rec_start(1), "EXACT"),
-        (format!("b2c frontière exacte, k={}", n / 2), rec_start(n / 2), "EXACT"),
-        (format!("b2c frontière exacte, k={}", n - 1), rec_start(n - 1), "EXACT"),
-        ("b2d record complet + en-tête partiel (+20)".into(), rec_start(1) + 20, "EXACT"),
-        (format!("b2d {} records + payload partiel (+34)", n / 2), rec_start(n / 2) + 34, "EXACT"),
-        ("b2e dernier record amputé d'1 octet (CRC)".into(), ends[n - 1] - 1, "EXACT"),
-        ("b3  phase B complète (tous les octets)".into(), ends[n - 1], "EXACT"),
+        (
+            format!("b2c frontière exacte, k={}", n / 2),
+            rec_start(n / 2),
+            "EXACT",
+        ),
+        (
+            format!("b2c frontière exacte, k={}", n - 1),
+            rec_start(n - 1),
+            "EXACT",
+        ),
+        (
+            "b2d record complet + en-tête partiel (+20)".into(),
+            rec_start(1) + 20,
+            "EXACT",
+        ),
+        (
+            format!("b2d {} records + payload partiel (+34)", n / 2),
+            rec_start(n / 2) + 34,
+            "EXACT",
+        ),
+        (
+            "b2e dernier record amputé d'1 octet (CRC)".into(),
+            ends[n - 1] - 1,
+            "EXACT",
+        ),
+        (
+            "b3  phase B complète (tous les octets)".into(),
+            ends[n - 1],
+            "EXACT",
+        ),
     ];
     for (name, cut, exp) in cuts {
-        let d = variant_dir(&f, &(name.split_whitespace().next().unwrap().to_owned() + &cut.to_string()));
+        let d = variant_dir(
+            &f,
+            &(name.split_whitespace().next().unwrap().to_owned() + &cut.to_string()),
+        );
         truncate(&at(&d), cut);
         check(&f, tag, &name, &d, target, exp, fails);
     }
@@ -322,14 +446,30 @@ fn scenario(tag: &str, shards: usize, jobs: u128, rotate: Option<(u64, u64)>, ta
     let l = data.len();
     data[l - 1] ^= 0xFF;
     std::fs::write(at(&d), data).unwrap();
-    check(&f, tag, "b2f CRC du dernier record altéré (fin de fichier)", &d, target, "EXACT", fails);
+    check(
+        &f,
+        tag,
+        "b2f CRC du dernier record altéré (fin de fichier)",
+        &d,
+        target,
+        "EXACT",
+        fails,
+    );
 
     if n >= 3 {
         let d = variant_dir(&f, "flip-mid");
         let mut data = std::fs::read(at(&d)).unwrap();
         data[rec_start(1) + 40] ^= 0xFF;
         std::fs::write(at(&d), data).unwrap();
-        check(&f, tag, "b2g octet altéré au milieu (records valides après)", &d, target, "ERREUR", fails);
+        check(
+            &f,
+            tag,
+            "b2g octet altéré au milieu (records valides après)",
+            &d,
+            target,
+            "ERREUR",
+            fails,
+        );
     }
 
     for (zeros, exp) in [(36usize, "EXACT"), (100, "ERREUR")] {
@@ -338,7 +478,15 @@ fn scenario(tag: &str, shards: usize, jobs: u128, rotate: Option<(u64, u64)>, ta
         let mut data = std::fs::read(at(&d)).unwrap();
         data.extend(std::iter::repeat_n(0u8, zeros));
         std::fs::write(at(&d), data).unwrap();
-        check(&f, tag, &format!("b2h {} records puis {zeros} octets nuls", n / 2), &d, target, exp, fails);
+        check(
+            &f,
+            tag,
+            &format!("b2h {} records puis {zeros} octets nuls", n / 2),
+            &d,
+            target,
+            exp,
+            fails,
+        );
     }
     let _ = std::fs::remove_dir_all(&f.root);
 }
@@ -353,5 +501,8 @@ fn c2_t12b_partial_recovery_append() {
     scenario("R1", 1, 400, Some((4 * 1024, 8 * 1024)), 0, &mut fails);
     // 4 shards, a single shard (2) receives the partial append; the others must remain identical.
     scenario("S4", 4, 2_000, None, 2, &mut fails);
-    assert!(fails.is_empty(), "NO GO : récupération déclarée réussie avec divergence ou erreur non propre : {fails:?}");
+    assert!(
+        fails.is_empty(),
+        "NO GO : récupération déclarée réussie avec divergence ou erreur non propre : {fails:?}"
+    );
 }

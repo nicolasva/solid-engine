@@ -62,7 +62,9 @@ fn fault(point: &str) -> io::Result<()> {
                     eprintln!("GENFAULT crash {point}");
                     std::process::exit(137);
                 }
-                return Err(io::Error::other(format!("injected ENGINE_GEN fault at {point}")));
+                return Err(io::Error::other(format!(
+                    "injected ENGINE_GEN fault at {point}"
+                )));
             }
         }
     }
@@ -90,7 +92,11 @@ pub fn precheck(dir: &Path, shards: usize) -> Result<bool, StorageError> {
     let gen = match fs::read(dir.join(FILE)) {
         Ok(data) => match decode(shards as u32, &data) {
             Ok(()) => true,
-            Err(e) => return refuse(format!("{FILE} corrompu ou incohérent ({e}) : fichier conservé, ouverture refusée")),
+            Err(e) => {
+                return refuse(format!(
+                    "{FILE} corrompu ou incohérent ({e}) : fichier conservé, ouverture refusée"
+                ))
+            }
         },
         Err(e) if e.kind() == io::ErrorKind::NotFound => false,
         Err(e) => return Err(e.into()),

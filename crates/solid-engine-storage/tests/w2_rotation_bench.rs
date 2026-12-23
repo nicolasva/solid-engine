@@ -14,7 +14,10 @@ fn pct(v: &mut [u128], p: f64) -> u128 {
 
 #[test]
 fn w2_rotation_microbench() {
-    let want: usize = std::env::var("W2B_ROT").ok().and_then(|v| v.parse().ok()).unwrap_or(0);
+    let want: usize = std::env::var("W2B_ROT")
+        .ok()
+        .and_then(|v| v.parse().ok())
+        .unwrap_or(0);
     if want == 0 {
         return;
     }
@@ -32,7 +35,18 @@ fn w2_rotation_microbench() {
     while rot.len() < want {
         id += 1;
         shard
-            .push(PushRequest { job_id: id, channel_id: 1, priority: 0, max_attempts: 0, delay_ms: 0, partition_key: vec![], payload: vec![7; 32] }, now_ms())
+            .push(
+                PushRequest {
+                    job_id: id,
+                    channel_id: 1,
+                    priority: 0,
+                    max_attempts: 0,
+                    delay_ms: 0,
+                    partition_key: vec![],
+                    payload: vec![7; 32],
+                },
+                now_ms(),
+            )
             .unwrap();
         let log = shard.take_log();
         let t = Instant::now();

@@ -35,19 +35,41 @@ struct Cfg {
 }
 
 fn name(c: &Cfg) -> String {
-    format!("{}_c{}_d{}", if c.batch == 0 { "ClaimNext".to_string() } else { format!("ClaimBatch{}", c.batch) }, c.clients, c.depth)
+    format!(
+        "{}_c{}_d{}",
+        if c.batch == 0 {
+            "ClaimNext".to_string()
+        } else {
+            format!("ClaimBatch{}", c.batch)
+        },
+        c.clients,
+        c.depth
+    )
 }
 
 fn claim_req(c: &Cfg) -> Request {
     if c.batch == 0 {
-        Request::ClaimNextJob { channel_id: 1, lease_ms: 600_000, wait_ms: 0 }
+        Request::ClaimNextJob {
+            channel_id: 1,
+            lease_ms: 600_000,
+            wait_ms: 0,
+        }
     } else {
-        Request::ClaimBatch { channel_id: 1, lease_ms: 600_000, max: c.batch, wait_ms: 0 }
+        Request::ClaimBatch {
+            channel_id: 1,
+            lease_ms: 600_000,
+            max: c.batch,
+            wait_ms: 0,
+        }
     }
 }
 
 fn jobs_of(r: Response) -> Vec<Reservation> {
-    let to = |j: &ClaimedJob| Reservation { job_id: j.job_id, reservation_id: j.reservation_id, fencing_token: j.fencing_token };
+    let to = |j: &ClaimedJob| Reservation {
+        job_id: j.job_id,
+        reservation_id: j.reservation_id,
+        fencing_token: j.fencing_token,
+    };
     match r {
         Response::Claim(Some(j)) => vec![to(&j)],
         Response::ClaimBatch(js) => js.iter().map(to).collect(),
@@ -74,7 +96,19 @@ fn run_one(mode: Durability, c: &Cfg, jobs: usize, secs: u64, tag: &str) -> Stri
         let n = (jobs - sent).min(2000);
         for j in 0..n {
             let id = (sent + j + 1) as u128;
-            send(&mut s, id as u64, &Request::PushJob(PushRequest { job_id: id, channel_id: 1, priority: 0, max_attempts: 0, delay_ms: 0, partition_key: vec![], payload: vec![7; 16] }));
+            send(
+                &mut s,
+                id as u64,
+                &Request::PushJob(PushRequest {
+                    job_id: id,
+                    channel_id: 1,
+                    priority: 0,
+                    max_attempts: 0,
+                    delay_ms: 0,
+                    partition_key: vec![],
+                    payload: vec![7; 16],
+                }),
+            );
         }
         for _ in 0..n {
             assert!(matches!(recv(&mut s), Some((_, Response::Push(_)))));
@@ -104,7 +138,9 @@ fn run_one(mode: Durability, c: &Cfg, jobs: usize, secs: u64, tag: &str) -> Stri
                     }
                     let mut got = vec![];
                     for _ in 0..depth {
-                        let Some((r, resp)) = recv(&mut s) else { break 'outer };
+                        let Some((r, resp)) = recv(&mut s) else {
+                            break 'outer;
+                        };
                         lat.push(starts[&r].elapsed().as_micros() as u64);
                         let j = jobs_of(resp);
                         if !j.is_empty() {
@@ -120,7 +156,9 @@ fn run_one(mode: Durability, c: &Cfg, jobs: usize, secs: u64, tag: &str) -> Stri
                         send(&mut s, rid, &Request::AckBatch(j.clone()));
                     }
                     for _ in &got {
-                        let Some((_, Response::AckBatch(_) | Response::Ack)) = recv(&mut s) else { break 'outer };
+                        let Some((_, Response::AckBatch(_) | Response::Ack)) = recv(&mut s) else {
+                            break 'outer;
+                        };
                     }
                 }
                 lat
@@ -138,9 +176,28 @@ fn run_one(mode: Durability, c: &Cfg, jobs: usize, secs: u64, tag: &str) -> Stri
     let n = claimed.load(SeqCst);
     server.shutdown();
     lat.sort();
-    let q = |p: f64| lat.get(((lat.len().max(1) - 1) as f64 * p) as usize).copied().unwrap_or(0);
-    let syncs = evs.iter().filter(|e| matches!(e.ev, Ev::SyncRet { performed: true, ok: true, .. })).count();
-    let appends = evs.iter().filter(|e| matches!(e.ev, Ev::AppendRet { ok: true, .. })).count();
+    let q = |p: f64| {
+        lat.get(((lat.len().max(1) - 1) as f64 * p) as usize)
+            .copied()
+            .unwrap_or(0)
+    };
+    let syncs = evs
+        .iter()
+        .filter(|e| {
+            matches!(
+                e.ev,
+                Ev::SyncRet {
+                    performed: true,
+                    ok: true,
+                    ..
+                }
+            )
+        })
+        .count();
+    let appends = evs
+        .iter()
+        .filter(|e| matches!(e.ev, Ev::AppendRet { ok: true, .. }))
+        .count();
     let _ = std::fs::remove_dir_all(&d);
     format!(
         "RESULT c2perf tag={tag} mode={mode:?} cfg={} jobs_reclames={n} requetes_claim={} duree_s={el:.2} debit_jobs_par_s={:.0} syncs={syncs} appends={appends} reservations_par_sync={:.2} claim_p50_us={} p95_us={} p99_us={}",
@@ -157,18 +214,34 @@ fn run_one(mode: Durability, c: &Cfg, jobs: usize, secs: u64, tag: &str) -> Stri
 #[test]
 #[ignore]
 fn c2_perf_study() {
-    let mode = if env("C2P_MODE", "balanced") == "strict" { Durability::Strict } else { Durability::Balanced };
-    let (reps, secs, jobs): (usize, u64, usize) = (env("C2P_REPS", "3").parse().unwrap(), env("C2P_SECS", "5").parse().unwrap(), env("C2P_JOBS", "200000").parse().unwrap());
+    let mode = if env("C2P_MODE", "balanced") == "strict" {
+        Durability::Strict
+    } else {
+        Durability::Balanced
+    };
+    let (reps, secs, jobs): (usize, u64, usize) = (
+        env("C2P_REPS", "3").parse().unwrap(),
+        env("C2P_SECS", "5").parse().unwrap(),
+        env("C2P_JOBS", "200000").parse().unwrap(),
+    );
     let (only, tag) = (env("C2P_ONLY", ""), env("C2P_TAG", "x"));
     let mut cfgs = vec![];
     for clients in [1, 8, 32] {
         for batch in [0, 16, 50, 100, 256] {
-            cfgs.push(Cfg { clients, batch, depth: 1 });
+            cfgs.push(Cfg {
+                clients,
+                batch,
+                depth: 1,
+            });
         }
     }
     for clients in [1, 8] {
         for batch in [0, 16, 100, 256] {
-            cfgs.push(Cfg { clients, batch, depth: 8 });
+            cfgs.push(Cfg {
+                clients,
+                batch,
+                depth: 8,
+            });
         }
     }
     for rep in 1..=reps {

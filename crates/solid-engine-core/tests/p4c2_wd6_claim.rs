@@ -21,7 +21,15 @@ fn cfg() -> Arc<Config> {
 }
 
 fn req(id: u128, len: usize) -> PushRequest {
-    PushRequest { job_id: id, channel_id: 1, priority: 0, max_attempts: 0, delay_ms: 0, partition_key: vec![], payload: vec![id as u8; len] }
+    PushRequest {
+        job_id: id,
+        channel_id: 1,
+        priority: 0,
+        max_attempts: 0,
+        delay_ms: 0,
+        partition_key: vec![],
+        payload: vec![id as u8; len],
+    }
 }
 
 fn is_too_large(e: &EngineError) -> bool {
@@ -48,9 +56,19 @@ fn claim_next_job_boundary_is_exact_and_refusal_has_no_effect() {
         }
         let e = r.expect_err("limite + 1 : refus explicite, pas un faux vide");
         assert!(is_too_large(&e), "{e:?}");
-        assert!(e.is_not_executed(), "preuve d'absence d'effet attendue : {e:?}");
-        assert!(s.take_log().is_empty(), "aucun record (lease, fencing) écrit");
-        assert_eq!(s.encode_snapshot(), snap, "état du shard inchangé : état, réservation, fencing, séquence");
+        assert!(
+            e.is_not_executed(),
+            "preuve d'absence d'effet attendue : {e:?}"
+        );
+        assert!(
+            s.take_log().is_empty(),
+            "aucun record (lease, fencing) écrit"
+        );
+        assert_eq!(
+            s.encode_snapshot(),
+            snap,
+            "état du shard inchangé : état, réservation, fencing, séquence"
+        );
         let st2 = s.stats(Some(1), 10);
         assert_eq!((st2.ready, st2.claimed), (st.ready, st.claimed));
         // repeatable and idempotent refusal, without consuming a counter

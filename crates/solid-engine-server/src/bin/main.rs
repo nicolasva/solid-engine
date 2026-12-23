@@ -7,9 +7,13 @@ fn main() {
     while let Some(a) = args.next() {
         match a.as_str() {
             "--config" => {
-                let path = args.next().unwrap_or_else(|| die("--config requires a path"));
-                let text = std::fs::read_to_string(&path).unwrap_or_else(|e| die(&format!("{path}: {e}")));
-                cfg = Config::from_toml(&text).unwrap_or_else(|e| die(&format!("invalid config: {e}")));
+                let path = args
+                    .next()
+                    .unwrap_or_else(|| die("--config requires a path"));
+                let text =
+                    std::fs::read_to_string(&path).unwrap_or_else(|e| die(&format!("{path}: {e}")));
+                cfg = Config::from_toml(&text)
+                    .unwrap_or_else(|e| die(&format!("invalid config: {e}")));
             }
             "--help" | "-h" => {
                 println!("usage: solid-engine-server [--config solid-engine.toml]");
@@ -34,7 +38,10 @@ fn main() {
             let tmp = std::path::PathBuf::from(&path).with_extension("tmp");
             loop {
                 std::thread::sleep(std::time::Duration::from_millis(5));
-                let body: String = solid_engine_server::stats::snapshot().iter().map(|(n, v)| format!("{n}={v}\n")).collect();
+                let body: String = solid_engine_server::stats::snapshot()
+                    .iter()
+                    .map(|(n, v)| format!("{n}={v}\n"))
+                    .collect();
                 if std::fs::write(&tmp, body).is_ok() {
                     let _ = std::fs::rename(&tmp, &path);
                 }

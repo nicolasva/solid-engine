@@ -13,7 +13,11 @@ type Client = Cli<std::net::TcpStream>;
 /// Since WD6, a recovered state incompatible with `max_payload_bytes` is refused at open.
 fn assert_refused_at_open(c: Config) {
     let e = Server::start(c).err().expect("ouverture refusée (WD6)");
-    assert!(e.to_string().contains("recovered state incompatible with the current configuration"), "{e}");
+    assert!(
+        e.to_string()
+            .contains("recovered state incompatible with the current configuration"),
+        "{e}"
+    );
 }
 
 fn out(w: &str, k: &str, v: impl std::fmt::Debug) {
@@ -56,7 +60,15 @@ fn push(id: u128, ch: u16, key: &[u8], len: usize) -> Request {
 }
 
 fn batch(c: &mut Client, ch: u16, max: u32) -> std::result::Result<Vec<ClaimedJob>, EngineError> {
-    match c.call(&Request::ClaimBatch { channel_id: ch, lease_ms: 60_000, max, wait_ms: 0 }).unwrap() {
+    match c
+        .call(&Request::ClaimBatch {
+            channel_id: ch,
+            lease_ms: 60_000,
+            max,
+            wait_ms: 0,
+        })
+        .unwrap()
+    {
         Response::ClaimBatch(j) => Ok(j),
         Response::Error(e) => Err(e),
         r => panic!("{r:?}"),
@@ -64,18 +76,34 @@ fn batch(c: &mut Client, ch: u16, max: u32) -> std::result::Result<Vec<ClaimedJo
 }
 
 fn stats(c: &mut Client, ch: u16) -> Stats {
-    match c.call(&Request::GetQueueStats { channel_id: Some(ch) }).unwrap() {
+    match c
+        .call(&Request::GetQueueStats {
+            channel_id: Some(ch),
+        })
+        .unwrap()
+    {
         Response::Stats(s) => s,
         r => panic!("{r:?}"),
     }
 }
 
 fn body_cost(jobs: &[ClaimedJob]) -> usize {
-    CLAIM_BODY_HEADER_BYTES + jobs.iter().map(|j| claimed_job_cost(j.payload.len()).unwrap()).sum::<usize>()
+    CLAIM_BODY_HEADER_BYTES
+        + jobs
+            .iter()
+            .map(|j| claimed_job_cost(j.payload.len()).unwrap())
+            .sum::<usize>()
 }
 
 fn job(len: usize) -> ClaimedJob {
-    ClaimedJob { job_id: 9, reservation_id: 8, fencing_token: 7, lease_deadline: 6, attempts: 1, payload: vec![1; len] }
+    ClaimedJob {
+        job_id: 9,
+        reservation_id: 8,
+        fencing_token: 7,
+        lease_deadline: 6,
+        attempts: 1,
+        payload: vec![1; len],
+    }
 }
 
 fn conn(s: &Server) -> Client {
@@ -84,13 +112,28 @@ fn conn(s: &Server) -> Client {
 
 #[test]
 fn t1_cost_matches_encoded_bytes() {
-    for lens in [vec![], vec![0], vec![1], vec![0, 100, 1000], vec![65_536, 3]] {
+    for lens in [
+        vec![],
+        vec![0],
+        vec![1],
+        vec![0, 100, 1000],
+        vec![65_536, 3],
+    ] {
         let jobs: Vec<_> = lens.iter().map(|&l| job(l)).collect();
-        let real = Response::ClaimBatch(jobs.clone()).to_frame(msg::CLAIM_BATCH, 1).body.len();
+        let real = Response::ClaimBatch(jobs.clone())
+            .to_frame(msg::CLAIM_BATCH, 1)
+            .body
+            .len();
         let mut d = DispatchBody::new();
         for j in &jobs {
             d.push(
-                &ClaimMeta { job_id: j.job_id, reservation_id: 8, fencing_token: 7, lease_deadline: 6, attempts: 1 },
+                &ClaimMeta {
+                    job_id: j.job_id,
+                    reservation_id: 8,
+                    fencing_token: 7,
+                    lease_deadline: 6,
+                    attempts: 1,
+                },
                 &j.payload,
             );
         }
@@ -99,7 +142,13 @@ fn t1_cost_matches_encoded_bytes() {
         assert_eq!(d.len(), body_cost(&jobs));
     }
     // A single Claim: 1 discriminant byte + 48 + payload (excluding ClaimBatch, not budgeted).
-    assert_eq!(Response::Claim(Some(job(10))).to_frame(msg::CLAIM_NEXT_JOB, 1).body.len(), 1 + 48 + 10);
+    assert_eq!(
+        Response::Claim(Some(job(10)))
+            .to_frame(msg::CLAIM_NEXT_JOB, 1)
+            .body
+            .len(),
+        1 + 48 + 10
+    );
     assert_eq!(claimed_job_cost(usize::MAX), None);
     assert_eq!(claimed_job_cost(usize::MAX - 48), Some(usize::MAX));
 }
@@ -114,14 +163,24 @@ fn t2_exact_budget_minus_and_plus_one() {
             let s = Server::start(cfg(durable.then_some(d.as_path()), 1, 100, cap)).unwrap();
             let mut cl = conn(&s);
             for i in 1..=3u128 {
-                assert!(matches!(cl.call(&push(i, 1, b"", 100)).unwrap(), Response::Push(_)));
+                assert!(matches!(
+                    cl.call(&push(i, 1, b"", 100)).unwrap(),
+                    Response::Push(_)
+                ));
             }
             let got = batch(&mut cl, 1, 10).unwrap();
             let st = stats(&mut cl, 1);
-            out("t2", &format!("durable={durable} delta={delta}"), (got.len(), body_cost(&got), cap, st.ready, st.claimed));
+            out(
+                "t2",
+                &format!("durable={durable} delta={delta}"),
+                (got.len(), body_cost(&got), cap, st.ready, st.claimed),
+            );
             assert_eq!(got.len(), expect);
             assert!(body_cost(&got) <= cap);
-            assert_eq!((st.ready as usize, st.claimed as usize), (3 - expect, expect));
+            assert_eq!(
+                (st.ready as usize, st.claimed as usize),
+                (3 - expect, expect)
+            );
             // Successive partial responses: the rest is served on the next turn.
             let mut total = got.len();
             while total < 3 {
@@ -141,7 +200,10 @@ fn t3_w6_replay_large_payloads() {
     let mut cl = conn(&s);
     let len = (1 << 20) - 1024;
     for i in 1..=70u128 {
-        assert!(matches!(cl.call(&push(i, 1, b"", len)).unwrap(), Response::Push(_)));
+        assert!(matches!(
+            cl.call(&push(i, 1, b"", len)).unwrap(),
+            Response::Push(_)
+        ));
     }
     let mut seen = HashSet::new();
     let mut calls = 0;
@@ -163,11 +225,20 @@ fn t3_w6_replay_large_payloads() {
 fn seed(d: &Path, shards: usize, big_key: &[u8], small_key: &[u8]) {
     let s = Server::start(cfg(Some(d), shards, 4096, 8 << 20)).unwrap();
     let mut cl = conn(&s);
-    assert!(matches!(cl.call(&push(100, 1, big_key, 3000)).unwrap(), Response::Push(_)));
+    assert!(matches!(
+        cl.call(&push(100, 1, big_key, 3000)).unwrap(),
+        Response::Push(_)
+    ));
     for i in 1..=4u128 {
-        assert!(matches!(cl.call(&push(i, 1, small_key, 10)).unwrap(), Response::Push(_)));
+        assert!(matches!(
+            cl.call(&push(i, 1, small_key, 10)).unwrap(),
+            Response::Push(_)
+        ));
     }
-    assert!(matches!(cl.call(&push(500, 2, b"", 10)).unwrap(), Response::Push(_)));
+    assert!(matches!(
+        cl.call(&push(500, 2, b"", 10)).unwrap(),
+        Response::Push(_)
+    ));
     s.shutdown();
 }
 
@@ -210,7 +281,10 @@ fn t6_concurrent_clients_conserve_budget() {
     let addr = s.tcp_addr().unwrap();
     let mut p = conn(&s);
     for i in 1..=400u128 {
-        assert!(matches!(p.call(&push(i, 1, &i.to_le_bytes(), 100)).unwrap(), Response::Push(_)));
+        assert!(matches!(
+            p.call(&push(i, 1, &i.to_le_bytes(), 100)).unwrap(),
+            Response::Push(_)
+        ));
     }
     let handles: Vec<_> = (0..8)
         .map(|_| {
@@ -241,7 +315,8 @@ fn t6_concurrent_clients_conserve_budget() {
 }
 
 fn dispatch_supported() -> bool {
-    !(std::env::var("SOLID_ENGINE_REACTORS").is_ok() && std::env::var("SOLID_ENGINE_REACTOR_DIRECT").is_err())
+    !(std::env::var("SOLID_ENGINE_REACTORS").is_ok()
+        && std::env::var("SOLID_ENGINE_REACTOR_DIRECT").is_err())
 }
 
 #[test]
@@ -253,14 +328,25 @@ fn t7_dispatch_frames_within_budget_and_refusal() {
     let s = Server::start(cfg(None, 1, 1000, 1052)).unwrap();
     let mut p = conn(&s);
     for i in 1..=3u128 {
-        assert!(matches!(p.call(&push(i, 1, b"", 1000)).unwrap(), Response::Push(_)));
+        assert!(matches!(
+            p.call(&push(i, 1, b"", 1000)).unwrap(),
+            Response::Push(_)
+        ));
     }
     let mut sub = conn(&s);
-    let sid = sub.send(&Request::Subscribe { channel_id: 1, lease_ms: 60_000, credits: 3 }).unwrap();
+    let sid = sub
+        .send(&Request::Subscribe {
+            channel_id: 1,
+            lease_ms: 60_000,
+            credits: 3,
+        })
+        .unwrap();
     assert_eq!(sub.recv().unwrap(), (sid, Response::Subscribed));
     let mut got = 0;
     while got < 3 {
-        let Response::Dispatch(jobs) = sub.recv().unwrap().1 else { panic!() };
+        let Response::Dispatch(jobs) = sub.recv().unwrap().1 else {
+            panic!()
+        };
         assert!(body_cost(&jobs) <= 1052);
         got += jobs.len();
     }

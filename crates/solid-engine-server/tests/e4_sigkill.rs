@@ -12,13 +12,27 @@ use std::time::{Duration, Instant};
 /// Payload size (E4_PAYLOAD, at least 16 bytes): allows crossing the WAL byte budget.
 fn pl() -> usize {
     static PL: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
-    *PL.get_or_init(|| std::env::var("E4_PAYLOAD").ok().and_then(|v| v.parse().ok()).unwrap_or(16).max(16))
+    *PL.get_or_init(|| {
+        std::env::var("E4_PAYLOAD")
+            .ok()
+            .and_then(|v| v.parse().ok())
+            .unwrap_or(16)
+            .max(16)
+    })
 }
 
 fn push(id: u128) -> Request {
     let mut payload = id.to_le_bytes().to_vec();
     payload.resize(pl(), 0xA5);
-    Request::PushJob(PushRequest { job_id: id, channel_id: 1, priority: 0, max_attempts: 0, delay_ms: 0, partition_key: vec![], payload })
+    Request::PushJob(PushRequest {
+        job_id: id,
+        channel_id: 1,
+        priority: 0,
+        max_attempts: 0,
+        delay_ms: 0,
+        partition_key: vec![],
+        payload,
+    })
 }
 
 struct Daemon {
@@ -47,7 +61,10 @@ impl Daemon {
             .unwrap();
         let deadline = Instant::now() + Duration::from_secs(20);
         while Client::connect_unix(&sock).is_err() {
-            assert!(Instant::now() < deadline, "server did not start (voir stderr-{gen}.log)");
+            assert!(
+                Instant::now() < deadline,
+                "server did not start (voir stderr-{gen}.log)"
+            );
             std::thread::sleep(Duration::from_millis(5));
         }
         Self { child, sock }
@@ -70,14 +87,20 @@ fn crc_table() -> [u32; 256] {
     for (i, t) in table.iter_mut().enumerate() {
         let mut c = i as u32;
         for _ in 0..8 {
-            c = if c & 1 == 1 { 0xEDB8_8320 ^ (c >> 1) } else { c >> 1 };
+            c = if c & 1 == 1 {
+                0xEDB8_8320 ^ (c >> 1)
+            } else {
+                c >> 1
+            };
         }
         *t = c;
     }
     table
 }
 fn crc32(table: &[u32; 256], data: &[u8]) -> u32 {
-    !data.iter().fold(!0u32, |c, &x| table[((c ^ x as u32) & 0xff) as usize] ^ (c >> 8))
+    !data.iter().fold(!0u32, |c, &x| {
+        table[((c ^ x as u32) & 0xff) as usize] ^ (c >> 8)
+    })
 }
 fn bit_set(bits: &mut [u64], id: u128) {
     bits[(id >> 6) as usize] |= 1 << (id & 63);
@@ -96,9 +119,15 @@ struct Recoverable {
 /// then WAL records of consecutive seq up to the first invalid, truncated or sequence-break record.
 fn recoverable_from_disk(data: &Path) -> Recoverable {
     let table = crc_table();
-    let mut r = Recoverable { ids: vec![0; ORACLE_WORDS], unexpected: 0, bad_records: 0 };
+    let mut r = Recoverable {
+        ids: vec![0; ORACLE_WORDS],
+        unexpected: 0,
+        bad_records: 0,
+    };
     for sh in 0..ORACLE_SHARDS {
-        let Ok(rd) = std::fs::read_dir(data.join(format!("shard-{sh}"))) else { continue };
+        let Ok(rd) = std::fs::read_dir(data.join(format!("shard-{sh}"))) else {
+            continue;
+        };
         let (mut snaps, mut logs) = (Vec::new(), Vec::new());
         for p in rd.flatten().map(|e| e.path()) {
             let name = p.file_name().unwrap().to_string_lossy().into_owned();
@@ -144,7 +173,8 @@ fn recoverable_from_disk(data: &Path) -> Recoverable {
             let Ok(b) = std::fs::read(p) else { continue };
             let mut off = 8;
             while off + 36 <= b.len() {
-                let total = 32 + u32::from_le_bytes(b[off..off + 4].try_into().unwrap()) as usize + 4;
+                let total =
+                    32 + u32::from_le_bytes(b[off..off + 4].try_into().unwrap()) as usize + 4;
                 if off + total > b.len() {
                     break;
                 }
@@ -183,15 +213,25 @@ fn scan(data: &Path) -> Vec<(usize, u64, Vec<u64>, usize)> {
                     let n = e.file_name().to_string_lossy().into_owned();
                     if n.ends_with(".tmp") {
                         tmp += 1;
-                    } else if let Some(s) = n.strip_prefix("snap-").and_then(|s| s.strip_suffix(".snap")) {
+                    } else if let Some(s) = n
+                        .strip_prefix("snap-")
+                        .and_then(|s| s.strip_suffix(".snap"))
+                    {
                         snaps.push(s.parse::<u64>().unwrap_or(0));
-                    } else if let Some(s) = n.strip_prefix("wal-").and_then(|s| s.strip_suffix(".log")) {
+                    } else if let Some(s) =
+                        n.strip_prefix("wal-").and_then(|s| s.strip_suffix(".log"))
+                    {
                         segs.push(s.parse::<u64>().unwrap_or(0));
                     }
                 }
             }
             segs.sort();
-            (tmp, snaps.iter().copied().max().unwrap_or(0), segs, snaps.len())
+            (
+                tmp,
+                snaps.iter().copied().max().unwrap_or(0),
+                segs,
+                snaps.len(),
+            )
         })
         .collect()
 }
@@ -222,7 +262,9 @@ fn classify(post: &[(usize, u64, Vec<u64>, usize)]) -> &'static str {
     if post.iter().any(|s| s.0 > 0) {
         return "B_tmp";
     }
-    let in_window = post.iter().any(|(_, snap, segs, _)| *snap > 0 && segs.windows(2).any(|w| w[1] <= snap + 1));
+    let in_window = post
+        .iter()
+        .any(|(_, snap, segs, _)| *snap > 0 && segs.windows(2).any(|w| w[1] <= snap + 1));
     if in_window {
         return "C_in_window";
     }
@@ -234,7 +276,10 @@ fn classify(post: &[(usize, u64, Vec<u64>, usize)]) -> &'static str {
 
 fn run_one(mode: &str, worker: &str, scen: char, seed: u64, keep: &Path) -> (String, bool) {
     let label = format!("e4_{mode}_{scen}_w{worker}_s{seed}");
-    let dir = std::env::temp_dir().join(format!("se-e4-{}-{mode}{scen}{worker}{seed}", std::process::id()));
+    let dir = std::env::temp_dir().join(format!(
+        "se-e4-{}-{mode}{scen}{worker}{seed}",
+        std::process::id()
+    ));
     let _ = std::fs::remove_dir_all(&dir);
     std::fs::create_dir_all(&dir).unwrap();
     let data = dir.join("data");
@@ -264,7 +309,11 @@ fn run_one(mode: &str, worker: &str, scen: char, seed: u64, keep: &Path) -> (Str
         let deadline = Instant::now() + Duration::from_secs(5);
         trigger = "timeout";
         while Instant::now() < deadline {
-            let hit = if scen == 'B' { has_tmp(&data) } else { !snap_names(&data).is_subset(&baseline) };
+            let hit = if scen == 'B' {
+                has_tmp(&data)
+            } else {
+                !snap_names(&data).is_subset(&baseline)
+            };
             if hit {
                 trigger = if scen == 'B' { "tmp_seen" } else { "snap_seen" };
                 break;
@@ -287,7 +336,8 @@ fn run_one(mode: &str, worker: &str, scen: char, seed: u64, keep: &Path) -> (Str
     let daemon = Daemon::start(&dir, snap_every, mode, worker, 1);
     let rec_ms = t_rec.elapsed().as_secs_f64() * 1000.0;
     let mut c = daemon.client();
-    let (mut i1, mut i2, mut i3, mut i4, mut lost, mut recovered_acked) = (0u64, 0u64, 0u64, 0u64, 0u64, 0u64);
+    let (mut i1, mut i2, mut i3, mut i4, mut lost, mut recovered_acked) =
+        (0u64, 0u64, 0u64, 0u64, 0u64, 0u64);
     let mut conf_bits = vec![0u64; ORACLE_WORDS];
     let mut dup = 0u64;
     for id in &confirmed {
@@ -299,7 +349,11 @@ fn run_one(mode: &str, worker: &str, scen: char, seed: u64, keep: &Path) -> (Str
         match c.call(&Request::GetJob { job_id: *id }).unwrap() {
             Response::Job(v) => {
                 recovered_acked += 1;
-                let exact = v.job_id == *id && v.channel_id == 1 && v.state == JobState::Ready && v.attempts == 0 && v.payload_length as usize == pl();
+                let exact = v.job_id == *id
+                    && v.channel_id == 1
+                    && v.state == JobState::Ready
+                    && v.attempts == 0
+                    && v.payload_length as usize == pl();
                 if !on_disk {
                     i3 += 1;
                 } else if !exact {
@@ -328,7 +382,14 @@ fn run_one(mode: &str, worker: &str, scen: char, seed: u64, keep: &Path) -> (Str
             }
         }
     }
-    let Response::Stats(s) = c.call(&Request::GetQueueStats { channel_id: Some(1) }).unwrap() else { panic!() };
+    let Response::Stats(s) = c
+        .call(&Request::GetQueueStats {
+            channel_id: Some(1),
+        })
+        .unwrap()
+    else {
+        panic!()
+    };
     let total = s.ready + s.claimed + s.completed;
     i4 += total.abs_diff(durable);
     let above_sent = u64::from(total as u128 > sent_max);
@@ -340,14 +401,27 @@ fn run_one(mode: &str, worker: &str, scen: char, seed: u64, keep: &Path) -> (Str
                 .lines()
                 .filter(|l| {
                     let l = l.to_lowercase();
-                    l.contains("error") || l.contains("corrupt") || l.contains("panic") || l.contains("invalid")
+                    l.contains("error")
+                        || l.contains("corrupt")
+                        || l.contains("panic")
+                        || l.contains("invalid")
                 })
                 .count()
         })
         .sum();
     // Contract: strict = every ACK must survive (lost == 0); balanced = loss allowed only if the record is missing on disk (I2).
     let strict_viol = u64::from(mode == "strict" && lost > 0);
-    let ok = i1 == 0 && i3 == 0 && i4 == 0 && (lost == i2) && strict_viol == 0 && oracle.unexpected == 0 && oracle.bad_records == 0 && dup == 0 && above_sent == 0 && unacked <= 4 && stderr_issues == 0;
+    let ok = i1 == 0
+        && i3 == 0
+        && i4 == 0
+        && (lost == i2)
+        && strict_viol == 0
+        && oracle.unexpected == 0
+        && oracle.bad_records == 0
+        && dup == 0
+        && above_sent == 0
+        && unacked <= 4
+        && stderr_issues == 0;
     let line = format!(
         "{label} class={class} trigger={trigger} warm_ms={warm} acked={} durable_oracle={durable} recovered_acked={recovered_acked} lost_acked={lost} unacked_on_disk={unacked} \
          I1={i1} I2={i2} I3={i3} I4={i4} dup={dup} strict_viol={strict_viol} bad_crc={} unexpected={} stderr_issues={stderr_issues} total_recovered={total} rec_ms={rec_ms:.1} \
@@ -356,7 +430,10 @@ fn run_one(mode: &str, worker: &str, scen: char, seed: u64, keep: &Path) -> (Str
         oracle.bad_records,
         oracle.unexpected
     );
-    let _ = std::fs::copy(dir.join("stderr-0.log"), keep.join(format!("{label}.stderr0")));
+    let _ = std::fs::copy(
+        dir.join("stderr-0.log"),
+        keep.join(format!("{label}.stderr0")),
+    );
     if ok {
         let _ = std::fs::remove_dir_all(&dir);
     } else {
@@ -374,15 +451,29 @@ fn e4_matrix() {
     let out = std::env::var("E4_OUT").unwrap_or_else(|_| "/tmp/e4.out".into());
     let keep = PathBuf::from(std::env::var("E4_KEEP").unwrap_or_else(|_| "/tmp/e4_keep".into()));
     std::fs::create_dir_all(&keep).unwrap();
-    let seeds: u64 = std::env::var("E4_SEEDS").ok().and_then(|v| v.parse().ok()).unwrap_or(5);
+    let seeds: u64 = std::env::var("E4_SEEDS")
+        .ok()
+        .and_then(|v| v.parse().ok())
+        .unwrap_or(5);
     let only = std::env::var("E4_ONLY").ok();
-    let mut f = std::fs::OpenOptions::new().create(true).append(true).open(&out).unwrap();
+    let mut f = std::fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(&out)
+        .unwrap();
     for scen in ['A', 'B', 'C'] {
         for mode in ["strict", "balanced"] {
             for seed in 1..=seeds {
-                let order: [&str; 2] = if seed % 2 == 1 { ["0", "1"] } else { ["1", "0"] };
+                let order: [&str; 2] = if seed % 2 == 1 {
+                    ["0", "1"]
+                } else {
+                    ["1", "0"]
+                };
                 for w in order {
-                    if only.as_ref().is_some_and(|o| !format!("{mode}{scen}").contains(o.as_str())) {
+                    if only
+                        .as_ref()
+                        .is_some_and(|o| !format!("{mode}{scen}").contains(o.as_str()))
+                    {
                         continue;
                     }
                     let (line, ok) = run_one(mode, w, scen, seed, &keep);

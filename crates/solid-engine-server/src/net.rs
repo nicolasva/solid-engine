@@ -3,9 +3,7 @@
 use crate::engine::Engine;
 use solid_engine_core::config::Config;
 use solid_engine_core::*;
-use solid_engine_protocol::{
-    msg, read_frame, Frame, ProtocolError, Request, Response,
-};
+use solid_engine_protocol::{msg, read_frame, Frame, ProtocolError, Request, Response};
 use std::io::{Read, Write};
 use std::net::{SocketAddr, TcpListener};
 use std::os::fd::AsRawFd;
@@ -263,11 +261,13 @@ const MAX_IN_FLIGHT: usize = 256;
 /// Terminal dispositions of an output responsibility that was not closed by a complete write (C4). The carrier
 /// (`OutCarrier`, not cloneable) adds neither allocation nor atomic on the nominal path: only abnormal outputs count.
 /// An abandonment says nothing about the business execution of the operation, and a complete server-side write is not an application ACK.
-pub static OUT_ABANDONED_QUEUED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+pub static OUT_ABANDONED_QUEUED: std::sync::atomic::AtomicU64 =
+    std::sync::atomic::AtomicU64::new(0);
 /// Write attempted, failed with no byte accepted (whole batch unwritten).
 pub static OUT_ABANDONED_ZERO: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 /// Write attempted, failed after at least one byte of the batch was accepted (upper bound: frames of the batch may have left in full).
-pub static OUT_ABANDONED_PARTIAL: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+pub static OUT_ABANDONED_PARTIAL: std::sync::atomic::AtomicU64 =
+    std::sync::atomic::AtomicU64::new(0);
 
 pub(crate) fn out_abandon(counter: &std::sync::atomic::AtomicU64, n: u64) {
     if n > 0 {
@@ -368,7 +368,9 @@ pub(crate) struct WaitStats {
 #[cfg(any(test, feature = "p4c-wait-stats"))]
 macro_rules! ws {
     ($q:expr, $f:ident, $n:expr) => {
-        $q.stats.$f.fetch_add($n as u64, std::sync::atomic::Ordering::Relaxed)
+        $q.stats
+            .$f
+            .fetch_add($n as u64, std::sync::atomic::Ordering::Relaxed)
     };
 }
 #[cfg(not(any(test, feature = "p4c-wait-stats")))]
@@ -386,7 +388,11 @@ impl Drop for OutQueue {
         }
         if let Ok(path) = std::env::var("SOLID_ENGINE_P4C_STATS_FILE") {
             use std::io::Write;
-            if let Ok(mut f) = std::fs::OpenOptions::new().create(true).append(true).open(path) {
+            if let Ok(mut f) = std::fs::OpenOptions::new()
+                .create(true)
+                .append(true)
+                .open(path)
+            {
                 let line = format!(
                     "P4C_WAIT limit={} enter={} blocked={} timeouts={} notified={} wait_ms={} need_max={} free_at_block_avg={} rel_true={} rel_true_below_old={} notif_sent={}\n",
                     self.byte_limit,
@@ -437,7 +443,11 @@ pub mod wd6_probe {
     }
     /// (observed admissions, smallest capacity held for a request, smallest total held by the connection).
     pub fn snapshot() -> (u64, usize, usize) {
-        (COUNT.load(SeqCst), MIN_HELD.load(SeqCst), MIN_TOTAL.load(SeqCst))
+        (
+            COUNT.load(SeqCst),
+            MIN_HELD.load(SeqCst),
+            MIN_TOTAL.load(SeqCst),
+        )
     }
 }
 
@@ -467,17 +477,29 @@ const OUT_BYTES_DEFAULT: usize = 32 * 1024 * 1024;
 pub(crate) fn out_bytes_limit() -> usize {
     static LIMIT: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
     *LIMIT.get_or_init(|| {
-        std::env::var("SOLID_ENGINE_OUT_BYTES").ok().and_then(|v| v.parse().ok()).filter(|n| *n > 0).unwrap_or(OUT_BYTES_DEFAULT)
+        std::env::var("SOLID_ENGINE_OUT_BYTES")
+            .ok()
+            .and_then(|v| v.parse().ok())
+            .filter(|n| *n > 0)
+            .unwrap_or(OUT_BYTES_DEFAULT)
     })
 }
 
 /// Refuses a configuration where a maximal response could never be admitted (progress impossible).
-pub fn validate_out_budget(cfg: &solid_engine_core::config::Config) -> std::result::Result<(), String> {
+pub fn validate_out_budget(
+    cfg: &solid_engine_core::config::Config,
+) -> std::result::Result<(), String> {
     validate_out_budget_with(cfg, out_bytes_limit())
 }
 
-pub(crate) fn validate_out_budget_with(cfg: &solid_engine_core::config::Config, limit: usize) -> std::result::Result<(), String> {
-    let need = cfg.limits.claim_response_max_bytes.saturating_add(OUT_SLACK);
+pub(crate) fn validate_out_budget_with(
+    cfg: &solid_engine_core::config::Config,
+    limit: usize,
+) -> std::result::Result<(), String> {
+    let need = cfg
+        .limits
+        .claim_response_max_bytes
+        .saturating_add(OUT_SLACK);
     if limit < need {
         return Err(format!("SOLID_ENGINE_OUT_BYTES ({limit}) must be >= limits.claim_response_max_bytes + {OUT_SLACK} ({need})"));
     }
@@ -492,7 +514,12 @@ pub(crate) fn frame_cost(f: &Frame) -> usize {
 /// Estimated bytes of a response once encoded: exact for large responses (claims), constant upper bound elsewhere.
 pub(crate) fn resp_cost(r: &Response) -> usize {
     use solid_engine_core::claimed_job_cost;
-    let jobs = |v: &[ClaimedJob]| solid_engine_core::CLAIM_BODY_HEADER_BYTES + v.iter().map(|j| claimed_job_cost(j.payload.len()).unwrap_or(0)).sum::<usize>();
+    let jobs = |v: &[ClaimedJob]| {
+        solid_engine_core::CLAIM_BODY_HEADER_BYTES
+            + v.iter()
+                .map(|j| claimed_job_cost(j.payload.len()).unwrap_or(0))
+                .sum::<usize>()
+    };
     solid_engine_protocol::HEADER_LEN
         + 4
         + match r {
@@ -512,13 +539,18 @@ pub(crate) fn claim_reserve(cfg: &solid_engine_core::config::Config, req: &Reque
     let one = claimed_job_cost(cfg.limits.max_payload_bytes).unwrap_or(usize::MAX);
     let cap = cfg.limits.claim_response_max_bytes;
     match req {
-        Request::ClaimNextJob { .. } | Request::ClaimNextJobExact { .. } => one.min(cap).saturating_add(frame + 1),
+        Request::ClaimNextJob { .. } | Request::ClaimNextJobExact { .. } => {
+            one.min(cap).saturating_add(frame + 1)
+        }
         Request::ClaimBatch { max, .. } | Request::ClaimBatchExact { max, .. } => {
             let n = (*max).min(MAX_BATCH) as usize;
             if n == 0 {
                 0
             } else {
-                one.saturating_mul(n).saturating_add(solid_engine_core::CLAIM_BODY_HEADER_BYTES).min(cap).saturating_add(frame)
+                one.saturating_mul(n)
+                    .saturating_add(solid_engine_core::CLAIM_BODY_HEADER_BYTES)
+                    .min(cap)
+                    .saturating_add(frame)
             }
         }
         _ => 0,
@@ -582,7 +614,10 @@ impl OutQueue {
             if cur.saturating_add(n) > self.byte_limit {
                 return false;
             }
-            match self.bytes.compare_exchange_weak(cur, cur + n, SeqCst, SeqCst) {
+            match self
+                .bytes
+                .compare_exchange_weak(cur, cur + n, SeqCst, SeqCst)
+            {
                 Ok(_) => return true,
                 Err(c) => cur = c,
             }
@@ -592,10 +627,15 @@ impl OutQueue {
     fn done(&self, n: usize, bytes: usize) {
         use std::sync::atomic::Ordering::SeqCst;
         let before = self.depth.fetch_sub(n, SeqCst);
-        let before_bytes = if bytes > 0 { self.bytes.fetch_sub(bytes, SeqCst) } else { self.bytes.load(SeqCst) };
+        let before_bytes = if bytes > 0 {
+            self.bytes.fetch_sub(bytes, SeqCst)
+        } else {
+            self.bytes.load(SeqCst)
+        };
         if bytes > 0 {
             self.wake_after_decrease(before_bytes, bytes, before >= self.limit);
-        } else if before >= self.limit || before_bytes.saturating_add(OUT_SLACK) >= self.byte_limit {
+        } else if before >= self.limit || before_bytes.saturating_add(OUT_SLACK) >= self.byte_limit
+        {
             let _g = self.mu.lock().unwrap();
             self.cv.notify_all();
         }
@@ -677,7 +717,9 @@ impl Out {
         let q = &self.1;
         let g = q.mu.lock().unwrap();
         if !q.closed.load(std::sync::atomic::Ordering::SeqCst) {
-            let _ = q.cv.wait_timeout(g, std::time::Duration::from_millis(50)).unwrap();
+            let _ =
+                q.cv.wait_timeout(g, std::time::Duration::from_millis(50))
+                    .unwrap();
         }
     }
 
@@ -715,8 +757,12 @@ impl Out {
                 ws!(q, blocked, 1);
                 ws!(q, free_at_block_sum, q.byte_limit.saturating_sub(used));
                 #[cfg(any(test, feature = "p4c-wait-stats"))]
-                q.stats.need_max.fetch_max(n as u64, std::sync::atomic::Ordering::Relaxed);
-                let (g, to) = q.cv.wait_timeout(g, std::time::Duration::from_millis(50)).unwrap();
+                q.stats
+                    .need_max
+                    .fetch_max(n as u64, std::sync::atomic::Ordering::Relaxed);
+                let (g, to) =
+                    q.cv.wait_timeout(g, std::time::Duration::from_millis(50))
+                        .unwrap();
                 #[cfg(any(test, feature = "p4c-wait-stats"))]
                 {
                     ws!(q, wait_ns, t0.elapsed().as_nanos());
@@ -758,7 +804,10 @@ impl Out {
         }
         let mut g = q.mu.lock().unwrap();
         while full() && !q.closed.load(SeqCst) {
-            g = q.cv.wait_timeout(g, std::time::Duration::from_millis(50)).unwrap().0;
+            g =
+                q.cv.wait_timeout(g, std::time::Duration::from_millis(50))
+                    .unwrap()
+                    .0;
         }
         !q.closed.load(SeqCst)
     }
@@ -785,7 +834,11 @@ fn peer_gone(fd: i32) -> bool {
     }
     const POLLRDHUP: i16 = 0x2000;
     const POLLERR_HUP: i16 = 0x8 | 0x10;
-    let mut p = PollFd { fd, events: POLLRDHUP, revents: 0 };
+    let mut p = PollFd {
+        fd,
+        events: POLLRDHUP,
+        revents: 0,
+    };
     // Zero timeout: non-blocking probe; `POLLRDHUP` is signaled even if unread bytes precede the end of the stream.
     unsafe { poll(&mut p, 1, 0) > 0 && p.revents & (POLLRDHUP | POLLERR_HUP) != 0 }
 }
@@ -811,7 +864,14 @@ fn peer_gone(fd: i32) -> bool {
     }
     extern "C" {
         fn kqueue() -> i32;
-        fn kevent(kq: i32, ch: *const KEvent, nch: i32, out: *mut KEvent, nout: i32, to: *const TimeSpec) -> i32;
+        fn kevent(
+            kq: i32,
+            ch: *const KEvent,
+            nch: i32,
+            out: *mut KEvent,
+            nout: i32,
+            to: *const TimeSpec,
+        ) -> i32;
         fn close(fd: i32) -> i32;
     }
     const EVFILT_READ: i16 = -1;
@@ -824,8 +884,22 @@ fn peer_gone(fd: i32) -> bool {
         if kq < 0 {
             return false;
         }
-        let ch = KEvent { ident: fd as usize, filter: EVFILT_READ, flags: EV_ADD | EV_ONESHOT, fflags: 0, data: 0, udata: std::ptr::null_mut() };
-        let mut out = KEvent { ident: 0, filter: 0, flags: 0, fflags: 0, data: 0, udata: std::ptr::null_mut() };
+        let ch = KEvent {
+            ident: fd as usize,
+            filter: EVFILT_READ,
+            flags: EV_ADD | EV_ONESHOT,
+            fflags: 0,
+            data: 0,
+            udata: std::ptr::null_mut(),
+        };
+        let mut out = KEvent {
+            ident: 0,
+            filter: 0,
+            flags: 0,
+            fflags: 0,
+            data: 0,
+            udata: std::ptr::null_mut(),
+        };
         let to = TimeSpec { sec: 0, nsec: 0 };
         let n = kevent(kq, &ch, 1, &mut out, 1, &to);
         close(kq);
@@ -867,7 +941,11 @@ impl InFlight {
 /// Access for integration tests (dedicated process, exact abandonment counters): same function, without authentication.
 #[cfg(feature = "snapshot-fault-injection")]
 #[doc(hidden)]
-pub fn serve_connection_for_witness<R: Read, W: Write + Send + 'static>(engine: Arc<Engine>, reader: R, writer: W) {
+pub fn serve_connection_for_witness<R: Read, W: Write + Send + 'static>(
+    engine: Arc<Engine>,
+    reader: R,
+    writer: W,
+) {
     serve_connection(engine, reader, writer, None, None)
 }
 
@@ -1019,12 +1097,23 @@ fn serve_connection<R: Read, W: Write + Send + 'static>(
                     0
                 };
                 let (failed, accepted) = match &big {
-                    Some(f) => (solid_engine_protocol::write_pending_and_frame(&mut writer, &buf, f).is_err(), usize::MAX),
+                    Some(f) => (
+                        solid_engine_protocol::write_pending_and_frame(&mut writer, &buf, f)
+                            .is_err(),
+                        usize::MAX,
+                    ),
                     None => write_all_counted(&mut writer, &buf),
                 };
                 if failed {
                     // `accepted == 0`: nothing left; otherwise (including a large frame, unobservable) part of the batch may have left.
-                    out_abandon(if accepted == 0 { &OUT_ABANDONED_ZERO } else { &OUT_ABANDONED_PARTIAL }, written as u64);
+                    out_abandon(
+                        if accepted == 0 {
+                            &OUT_ABANDONED_ZERO
+                        } else {
+                            &OUT_ABANDONED_PARTIAL
+                        },
+                        written as u64,
+                    );
                 }
                 if tally.is_on() {
                     tally.add(
@@ -1107,9 +1196,18 @@ fn serve_connection<R: Read, W: Write + Send + 'static>(
         #[cfg(feature = "snapshot-fault-injection")]
         if let Ok(r) = &decoded {
             if (bound || !requires_binding(r))
-                && matches!(r, Request::ClaimNextJob { .. } | Request::ClaimNextJobExact { .. } | Request::ClaimBatch { .. } | Request::ClaimBatchExact { .. })
+                && matches!(
+                    r,
+                    Request::ClaimNextJob { .. }
+                        | Request::ClaimNextJobExact { .. }
+                        | Request::ClaimBatch { .. }
+                        | Request::ClaimBatchExact { .. }
+                )
             {
-                wd6_probe::record(resv.as_ref().map_or(0, |x| x.n), out.1.bytes.load(std::sync::atomic::Ordering::SeqCst));
+                wd6_probe::record(
+                    resv.as_ref().map_or(0, |x| x.n),
+                    out.1.bytes.load(std::sync::atomic::Ordering::SeqCst),
+                );
             }
         }
         match decoded {
@@ -1118,13 +1216,20 @@ fn serve_connection<R: Read, W: Write + Send + 'static>(
                 let _ = out.send(resp.to_frame(ty, id));
             }
             Ok(Request::BindExactInstance { instance }) => {
-                let _ = out.send(bind_step(engine.instance(), instance, &mut bound).to_frame(ty, id));
+                let _ =
+                    out.send(bind_step(engine.instance(), instance, &mut bound).to_frame(ty, id));
             }
             Ok(ref r) if requires_binding(r) && !bound => {
                 let _ = out.send(unbound_response().to_frame(ty, id));
             }
             Ok(Request::GetCapabilities) => {
-                let resp = capabilities_response(engine.config(), max_body, true, engine.instance(), engine.channel_registry().is_some());
+                let resp = capabilities_response(
+                    engine.config(),
+                    max_body,
+                    true,
+                    engine.instance(),
+                    engine.channel_registry().is_some(),
+                );
                 let _ = out.send(resp.to_frame(ty, id));
             }
             Ok(Request::PushJob(p)) => {
@@ -1212,7 +1317,13 @@ fn serve_connection<R: Read, W: Write + Send + 'static>(
                 &engine,
                 &out,
                 &mut sub,
-                SubscribeArgs { target: Target::Legacy(channel_id), lease_ms, credits, ty, id },
+                SubscribeArgs {
+                    target: Target::Legacy(channel_id),
+                    lease_ms,
+                    credits,
+                    ty,
+                    id,
+                },
             ),
             // Published reference checked before any subscription: a refusal creates neither thread nor credit.
             Ok(Request::SubscribeExact {
@@ -1224,7 +1335,13 @@ fn serve_connection<R: Read, W: Write + Send + 'static>(
                     &engine,
                     &out,
                     &mut sub,
-                    SubscribeArgs { target: Target::Exact(channel), lease_ms, credits, ty, id },
+                    SubscribeArgs {
+                        target: Target::Exact(channel),
+                        lease_ms,
+                        credits,
+                        ty,
+                        id,
+                    },
                 ),
                 Err(e) => {
                     let _ = out.send(Response::Error(e).to_frame(ty, id));
@@ -1245,26 +1362,52 @@ fn serve_connection<R: Read, W: Write + Send + 'static>(
                 let (out, g) = (out.clone(), gate.clone());
                 engine.spawn_wait(
                     &gate,
-                    move |e| e.wait_for_job_gated(channel_id, timeout_ms, Some(g)).map(|a| Response::Wait { available: a }),
+                    move |e| {
+                        e.wait_for_job_gated(channel_id, timeout_ms, Some(g))
+                            .map(|a| Response::Wait { available: a })
+                    },
                     move |r| {
                         let _ = out.send(to_response(r).to_frame(ty, id));
                     },
                 );
             }
             // D458: waits that used to block the reading thread (EOF unobservable); now under the cancellation gate.
-            Ok(Request::ClaimBatch { channel_id, lease_ms, max, wait_ms }) if wait_ms > 0 && max > 0 => {
+            Ok(Request::ClaimBatch {
+                channel_id,
+                lease_ms,
+                max,
+                wait_ms,
+            }) if wait_ms > 0 && max > 0 => {
                 let max = max.min(MAX_BATCH) as usize;
                 let g = gate.clone();
-                spawn_gated_wait(&engine, &out, &in_flight, resv.take(), ty, id, move |e| e.claim_batch_wait_gated(channel_id, lease_ms, max, wait_ms, Some(g)).map(Response::ClaimBatch));
+                spawn_gated_wait(&engine, &out, &in_flight, resv.take(), ty, id, move |e| {
+                    e.claim_batch_wait_gated(channel_id, lease_ms, max, wait_ms, Some(g))
+                        .map(Response::ClaimBatch)
+                });
             }
-            Ok(Request::ClaimBatchExact { channel, lease_ms, max, wait_ms }) if wait_ms > 0 && max > 0 => {
+            Ok(Request::ClaimBatchExact {
+                channel,
+                lease_ms,
+                max,
+                wait_ms,
+            }) if wait_ms > 0 && max > 0 => {
                 let max = max.min(MAX_BATCH) as usize;
                 let g = gate.clone();
-                spawn_gated_wait(&engine, &out, &in_flight, resv.take(), ty, id, move |e| e.claim_batch_wait_ref_gated(channel, lease_ms, max, wait_ms, Some(g)).map(Response::ClaimBatch));
+                spawn_gated_wait(&engine, &out, &in_flight, resv.take(), ty, id, move |e| {
+                    e.claim_batch_wait_ref_gated(channel, lease_ms, max, wait_ms, Some(g))
+                        .map(Response::ClaimBatch)
+                });
             }
-            Ok(Request::ClaimNextJobExact { channel, lease_ms, wait_ms }) if wait_ms > 0 => {
+            Ok(Request::ClaimNextJobExact {
+                channel,
+                lease_ms,
+                wait_ms,
+            }) if wait_ms > 0 => {
                 let g = gate.clone();
-                spawn_gated_wait(&engine, &out, &in_flight, resv.take(), ty, id, move |e| e.claim_ref_gated(channel, lease_ms, wait_ms, Some(g)).map(Response::Claim));
+                spawn_gated_wait(&engine, &out, &in_flight, resv.take(), ty, id, move |e| {
+                    e.claim_ref_gated(channel, lease_ms, wait_ms, Some(g))
+                        .map(Response::Claim)
+                });
             }
             Ok(req) => {
                 let _ = out.send(to_response(handle(&engine, req)).to_frame(ty, id));
@@ -1293,7 +1436,13 @@ fn start_subscription(
     sub: &mut Option<Arc<Subscription>>,
     args: SubscribeArgs,
 ) {
-    let SubscribeArgs { target, lease_ms, credits, ty, id } = args;
+    let SubscribeArgs {
+        target,
+        lease_ms,
+        credits,
+        ty,
+        id,
+    } = args;
     if sub.is_some() {
         let e = EngineError::new(ErrorCode::BadRequest, "already subscribed");
         let _ = out.send(Response::Error(e).to_frame(ty, id));
@@ -1482,7 +1631,13 @@ pub(crate) fn handle(engine: &Engine, req: Request) -> Result<Response> {
     Ok(match req {
         Request::Ping => Response::Pong,
         Request::Auth(_) => Response::Authed,
-        Request::GetCapabilities => capabilities_response(engine.config(), conn_max_body(engine.config()), true, engine.instance(), engine.channel_registry().is_some()),
+        Request::GetCapabilities => capabilities_response(
+            engine.config(),
+            conn_max_body(engine.config()),
+            true,
+            engine.instance(),
+            engine.channel_registry().is_some(),
+        ),
         Request::PushJob(p) => Response::Push(engine.push(p)?),
         Request::ClaimNextJob {
             channel_id,
@@ -1537,8 +1692,17 @@ pub(crate) fn handle(engine: &Engine, req: Request) -> Result<Response> {
             }
             Response::PushBatch(engine.push_many_ref(channel, reqs)?)
         }
-        Request::ClaimNextJobExact { channel, lease_ms, wait_ms } => Response::Claim(engine.claim_ref(channel, lease_ms, wait_ms)?),
-        Request::ClaimBatchExact { channel, lease_ms, max, wait_ms } => {
+        Request::ClaimNextJobExact {
+            channel,
+            lease_ms,
+            wait_ms,
+        } => Response::Claim(engine.claim_ref(channel, lease_ms, wait_ms)?),
+        Request::ClaimBatchExact {
+            channel,
+            lease_ms,
+            max,
+            wait_ms,
+        } => {
             let max = max.min(MAX_BATCH) as usize;
             if max == 0 {
                 engine.check_ref(channel)?;
@@ -1546,11 +1710,18 @@ pub(crate) fn handle(engine: &Engine, req: Request) -> Result<Response> {
             }
             Response::ClaimBatch(engine.claim_batch_wait_ref(channel, lease_ms, max, wait_ms)?)
         }
-        Request::GetJobExact { channel, job_id } => Response::JobExact(engine.get_ref(channel, job_id)?),
-        Request::CancelJobExact { channel, job_id } => engine.cancel_ref(channel, job_id).map(|_| Response::Cancel)?,
+        Request::GetJobExact { channel, job_id } => {
+            Response::JobExact(engine.get_ref(channel, job_id)?)
+        }
+        Request::CancelJobExact { channel, job_id } => engine
+            .cancel_ref(channel, job_id)
+            .map(|_| Response::Cancel)?,
         Request::GetQueueStatsExact { channel } => Response::Stats(engine.stats_ref(channel)?),
         Request::BindExactInstance { .. } => {
-            return Err(EngineError::new(ErrorCode::BadRequest, "BindExactInstance is a connection-level frame"))
+            return Err(EngineError::new(
+                ErrorCode::BadRequest,
+                "BindExactInstance is a connection-level frame",
+            ))
         }
         Request::Subscribe { .. } | Request::SubscribeExact { .. } | Request::Credit { .. } => {
             return Err(EngineError::new(
@@ -1649,7 +1820,11 @@ pub(crate) fn capabilities_response(
     use solid_engine_protocol::{cap, Capabilities, CapabilityEntry};
     let e = |id: u16, supported: bool, value: u64| CapabilityEntry {
         id,
-        status: if supported { cap::STATUS_SUPPORTED } else { cap::STATUS_UNSUPPORTED },
+        status: if supported {
+            cap::STATUS_SUPPORTED
+        } else {
+            cap::STATUS_UNSUPPORTED
+        },
         value,
     };
     Response::Capabilities(Capabilities {
@@ -1658,16 +1833,28 @@ pub(crate) fn capabilities_response(
         entries: vec![
             e(cap::MAX_REQUEST_BODY, true, max_body as u64),
             e(cap::MAX_PAYLOAD, true, cfg.limits.max_payload_bytes as u64),
-            e(cap::MAX_RESPONSE_BODY, true, cfg.limits.claim_response_max_bytes as u64),
+            e(
+                cap::MAX_RESPONSE_BODY,
+                true,
+                cfg.limits.claim_response_max_bytes as u64,
+            ),
             e(cap::MAX_PUSH_BATCH, true, MAX_PUSH_BATCH as u64),
             e(cap::MAX_CLAIM_BATCH, true, MAX_BATCH as u64),
             e(cap::MAX_ACK_BATCH, true, MAX_BATCH as u64),
             // Bit 1: Exact identity, advertised only if the registry exists and the instance is identifiable (binding possible).
-            e(cap::CHANNEL_IDENTITY_MODES, true, if exact && instance != 0 { 0b11 } else { 0b01 }),
+            e(
+                cap::CHANNEL_IDENTITY_MODES,
+                true,
+                if exact && instance != 0 { 0b11 } else { 0b01 },
+            ),
             e(cap::LEGACY_ENABLED, true, 1),
             e(cap::ENRICHED_OPS, false, 0),
             e(cap::DISPATCH, dispatch, dispatch as u64),
-            e(cap::EXACT_SESSION_BIND, exact && instance != 0, (exact && instance != 0) as u64),
+            e(
+                cap::EXACT_SESSION_BIND,
+                exact && instance != 0,
+                (exact && instance != 0) as u64,
+            ),
         ],
     })
 }

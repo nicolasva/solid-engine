@@ -10,9 +10,9 @@ const UNLINK_FAILS: u8 = 2;
 
 #[derive(Clone, Copy, PartialEq, Debug)]
 enum Policy {
-    Strict,                // no reserve: snapshot subject to U + S <= L
-    StrictMaint(u64),      // maintenance reserve M: snapshot admitted if U + S <= L + M
-    Emergency(u64, u64),   // maintenance M + overrun budget B for claims (consumed, never refunded)
+    Strict,              // no reserve: snapshot subject to U + S <= L
+    StrictMaint(u64),    // maintenance reserve M: snapshot admitted if U + S <= L + M
+    Emergency(u64, u64), // maintenance M + overrun budget B for claims (consumed, never refunded)
 }
 
 #[derive(Clone, Debug)]
@@ -101,7 +101,17 @@ impl Eng {
 
 fn start(l: u64, jobs: u64, pol: Policy) -> Eng {
     // WAL = pushes + 40 % obsolete history; U = P > L at startup.
-    Eng { l, wal: jobs * 95 + jobs * 60, snap: 0, o: 0, ready: jobs, claimed: 0, done: 0, budget_used: 0, pol }
+    Eng {
+        l,
+        wal: jobs * 95 + jobs * 60,
+        snap: 0,
+        o: 0,
+        ready: jobs,
+        claimed: 0,
+        done: 0,
+        budget_used: 0,
+        pol,
+    }
 }
 
 #[test]
@@ -109,36 +119,54 @@ fn t17_policies_after_reduced_cap() {
     let jobs = 10u64;
     let live = jobs * SNAP_JOB; // 400: live state after snapshot
     let l = 800; // < starting P (1550), > live state
-    println!("T17 départ : P={} > L={l}, état vivant (snapshot)={live}", start(l, jobs, Policy::Strict).p());
+    println!(
+        "T17 départ : P={} > L={l}, état vivant (snapshot)={live}",
+        start(l, jobs, Policy::Strict).p()
+    );
 
     let mut s = start(l, jobs, Policy::Strict);
     s.run(0);
     println!("T17-1 Strict sans réserve : {} jobs faits, {} Ready bloqués (snapshot refusé : U+S={} > L)", s.done, s.ready, 1550 + live);
-    assert!(s.ready == jobs && s.done == 0, "interblocage résorbable seulement par l'administrateur");
+    assert!(
+        s.ready == jobs && s.done == 0,
+        "interblocage résorbable seulement par l'administrateur"
+    );
 
     let mut w = start(l, jobs, Policy::StrictMaint(live));
     w.run(0);
     println!("T17-2a réserve = taille du snapshot ({live}) : {} jobs faits : INSUFFISANTE, le pic transitoire est P+S-L = {}", w.done, 1550 + live - l);
-    assert_eq!(w.done, 0, "la réserve doit couvrir le pic transitoire, pas seulement S");
+    assert_eq!(
+        w.done, 0,
+        "la réserve doit couvrir le pic transitoire, pas seulement S"
+    );
 
     let need = 1550 + live - l;
     let mut m = start(l, jobs, Policy::StrictMaint(need));
     m.run(0);
     println!("T17-2 Strict + réserve maintenance {need} : {} jobs faits, {} Ready, U final={} <= L, dépassement consommé 0", m.done, m.ready, m.u());
     assert!(m.ready == 0 && m.done == jobs);
-    assert!(m.u() <= m.l, "le snapshot ramène U sous L : dépassement résorbable sans budget d'urgence");
+    assert!(
+        m.u() <= m.l,
+        "le snapshot ramène U sous L : dépassement résorbable sans budget d'urgence"
+    );
 
     let mut e = start(l, jobs, Policy::Emergency(0, 3 * CLAIM));
     e.run(0);
     println!("T17-3 Urgence B={} sans maintenance : {} jobs faits, {} Ready, budget consommé {}/{}, U={}", 3 * CLAIM, e.done, e.ready, e.budget_used, 3 * CLAIM, e.u());
-    assert_eq!(e.done, 3, "le budget est borné : progression partielle, jamais illimitée");
+    assert_eq!(
+        e.done, 3,
+        "le budget est borné : progression partielle, jamais illimitée"
+    );
     assert!(e.u() > e.l);
 
     let mut r = start(l, jobs, Policy::Strict);
     r.run(0);
     r.l = 2_000;
     r.run(0);
-    println!("T17-4 Strict puis plafond relevé à 2000 : {} jobs faits, {} Ready", r.done, r.ready);
+    println!(
+        "T17-4 Strict puis plafond relevé à 2000 : {} jobs faits, {} Ready",
+        r.done, r.ready
+    );
     assert_eq!(r.ready, 0);
 }
 
@@ -154,7 +182,11 @@ fn t17_faults_snapshot_and_unlink() {
 
     let mut g = start(800, jobs, Policy::StrictMaint(1150));
     g.run(UNLINK_FAILS);
-    println!("T17-6 unlink raté : P={} (ancien WAL toujours compté), {} jobs faits", g.p(), g.done);
+    println!(
+        "T17-6 unlink raté : P={} (ancien WAL toujours compté), {} jobs faits",
+        g.p(),
+        g.done
+    );
     assert_eq!(g.done, 0);
     assert!(g.p() >= 1550, "les octets non supprimés restent comptés");
 }
@@ -198,5 +230,8 @@ fn t17_shared_maintenance_reserve_multi_shard() {
     let seen = total;
     let naive = (0..shards).filter(|_| seen >= need).count() as u64;
     println!("T17-8 négatif (lecture non atomique) : {naive} shards servis, {} o engagés > {total} : détecté", naive * need);
-    assert!(naive * need > total, "le contrôle négatif doit violer la réserve");
+    assert!(
+        naive * need > total,
+        "le contrôle négatif doit violer la réserve"
+    );
 }

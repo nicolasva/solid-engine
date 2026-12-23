@@ -41,7 +41,15 @@ fn conn(s: &Server) -> C {
 }
 
 fn pr(id: u128, payload: &[u8]) -> PushRequest {
-    PushRequest { job_id: id, channel_id: 1, priority: 0, max_attempts: 5, delay_ms: 0, partition_key: vec![], payload: payload.to_vec() }
+    PushRequest {
+        job_id: id,
+        channel_id: 1,
+        priority: 0,
+        max_attempts: 5,
+        delay_ms: 0,
+        partition_key: vec![],
+        payload: payload.to_vec(),
+    }
 }
 
 fn push(c: &mut C, p: PushRequest) -> PushOutcome {
@@ -52,14 +60,25 @@ fn push(c: &mut C, p: PushRequest) -> PushOutcome {
 }
 
 fn claim(c: &mut C) -> Option<ClaimedJob> {
-    match c.call(&Request::ClaimNextJob { channel_id: 1, lease_ms: 600_000, wait_ms: 0 }).unwrap() {
+    match c
+        .call(&Request::ClaimNextJob {
+            channel_id: 1,
+            lease_ms: 600_000,
+            wait_ms: 0,
+        })
+        .unwrap()
+    {
         Response::Claim(j) => j,
         r => panic!("{r:?}"),
     }
 }
 
 fn res(j: &ClaimedJob) -> Reservation {
-    Reservation { job_id: j.job_id, reservation_id: j.reservation_id, fencing_token: j.fencing_token }
+    Reservation {
+        job_id: j.job_id,
+        reservation_id: j.reservation_id,
+        fencing_token: j.fencing_token,
+    }
 }
 
 fn ack(c: &mut C, j: &ClaimedJob) -> String {
@@ -102,14 +121,22 @@ fn crc32(d: &[u8]) -> u32 {
     for b in d {
         c ^= *b as u32;
         for _ in 0..8 {
-            c = if c & 1 != 0 { (c >> 1) ^ 0xEDB8_8320 } else { c >> 1 };
+            c = if c & 1 != 0 {
+                (c >> 1) ^ 0xEDB8_8320
+            } else {
+                c >> 1
+            };
         }
     }
     !c
 }
 
 fn free_port() -> u16 {
-    std::net::TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap().port()
+    std::net::TcpListener::bind("127.0.0.1:0")
+        .unwrap()
+        .local_addr()
+        .unwrap()
+        .port()
 }
 
 fn spawn(d: &Path, port: u16) -> std::process::Child {
@@ -121,7 +148,13 @@ fn spawn(d: &Path, port: u16) -> std::process::Child {
     std::fs::write(&f, toml).unwrap();
     std::process::Command::new(env!("CARGO_BIN_EXE_solid-engine-server"))
         .args(["--config", f.to_str().unwrap()])
-        .stderr(std::fs::OpenOptions::new().create(true).append(true).open(d.join("stderr.log")).unwrap())
+        .stderr(
+            std::fs::OpenOptions::new()
+                .create(true)
+                .append(true)
+                .open(d.join("stderr.log"))
+                .unwrap(),
+        )
         .spawn()
         .unwrap()
 }
@@ -149,8 +182,15 @@ fn c21x_a_recovery_write_precedes_admissions() {
     while t0.elapsed() < Duration::from_secs(15) {
         let len = std::fs::metadata(&last).map(|m| m.len()).unwrap_or(0);
         let inc = read_inc(&d);
-        let l = TcpStream::connect_timeout(&format!("127.0.0.1:{port}").parse().unwrap(), Duration::from_millis(50)).is_ok();
-        if series.last().is_none_or(|s| (s.1, s.2, s.3) != (len, inc, l)) {
+        let l = TcpStream::connect_timeout(
+            &format!("127.0.0.1:{port}").parse().unwrap(),
+            Duration::from_millis(50),
+        )
+        .is_ok();
+        if series
+            .last()
+            .is_none_or(|s| (s.1, s.2, s.3) != (len, inc, l))
+        {
             series.push((t0.elapsed().as_micros(), len, inc, l));
         }
         if l {
@@ -165,16 +205,43 @@ fn c21x_a_recovery_write_precedes_admissions() {
     let _ = ch.wait();
     let (len_at_listen, inc_at_listen) = first_listen.expect("serveur non démarré");
     out("A", "wal_len_before_restart", before.len());
-    out("A", "at_first_listening(wal_len, inc)", (len_at_listen, inc_at_listen));
+    out(
+        "A",
+        "at_first_listening(wal_len, inc)",
+        (len_at_listen, inc_at_listen),
+    );
     let added = &after[before.len()..];
     out("A", "added_bytes", added.len());
-    out("A", "added_hex", added.iter().map(|b| format!("{b:02x}")).collect::<String>());
+    out(
+        "A",
+        "added_hex",
+        added.iter().map(|b| format!("{b:02x}")).collect::<String>(),
+    );
     // frame: len u32 | version | type | shard u16 | seq u64 | job_id u128 | payload | crc32
     let plen = u32::from_le_bytes(added[0..4].try_into().unwrap()) as usize;
     let crc = u32::from_le_bytes(added[added.len() - 4..].try_into().unwrap());
-    out("A", "frame(payload_len, version, type, seq, job_id_low, crc_ok)", (plen, added[4], added[5], u64::from_le_bytes(added[8..16].try_into().unwrap()), added[16], crc32(&added[..added.len() - 4]) == crc));
-    assert_eq!(inc_at_listen, Some(inc0 + 1), "INCARNATION publié avant ouverture");
-    assert_eq!(len_at_listen as usize, before.len() + added.len(), "écriture de récupération complète avant la première admission");
+    out(
+        "A",
+        "frame(payload_len, version, type, seq, job_id_low, crc_ok)",
+        (
+            plen,
+            added[4],
+            added[5],
+            u64::from_le_bytes(added[8..16].try_into().unwrap()),
+            added[16],
+            crc32(&added[..added.len() - 4]) == crc,
+        ),
+    );
+    assert_eq!(
+        inc_at_listen,
+        Some(inc0 + 1),
+        "INCARNATION publié avant ouverture"
+    );
+    assert_eq!(
+        len_at_listen as usize,
+        before.len() + added.len(),
+        "écriture de récupération complète avant la première admission"
+    );
     assert_eq!(added.len(), 52, "une trame unique de 52 octets");
     assert_eq!(crc32(&added[..added.len() - 4]), crc, "trame valide");
 }
@@ -208,9 +275,18 @@ fn c21x_d_torn_tail_refused_before_incarnation() {
 fn c21x_b_migration_matrix() {
     // a single test: the process environment is modified sequentially
     std::env::remove_var("SOLID_ENGINE_INCARNATION_MIGRATE");
-    for scen in ["push_only", "claim_unacked", "claim_ack_retained", "claim_ack_purged"] {
+    for scen in [
+        "push_only",
+        "claim_unacked",
+        "claim_ack_retained",
+        "claim_ack_purged",
+    ] {
         let d = dir(&format!("b-{scen}"));
-        let ret = if scen == "claim_ack_purged" { Some(1) } else { None };
+        let ret = if scen == "claim_ack_purged" {
+            Some(1)
+        } else {
+            None
+        };
         {
             let s = start(&d, Durability::Balanced, ret).unwrap();
             let mut c = conn(&s);
@@ -236,14 +312,24 @@ fn c21x_b_migration_matrix() {
         let w = format!("B.{scen}");
         let r_no_env = start(&d, Durability::Balanced, ret).err();
         out(&w, "inc_before", inc_before);
-        out(&w, "deleted_file.no_env", r_no_env.as_ref().map(|e| e.chars().take(110).collect::<String>()));
+        out(
+            &w,
+            "deleted_file.no_env",
+            r_no_env
+                .as_ref()
+                .map(|e| e.chars().take(110).collect::<String>()),
+        );
         let file_after_refusal = inc_path(&d).exists();
         out(&w, "file_recreated_by_refusal", file_after_refusal);
         std::env::set_var("SOLID_ENGINE_INCARNATION_MIGRATE", "1");
         let r_env = start(&d, Durability::Balanced, ret);
         // G3 (D1345): the attested migration is refused; old version archived in g3b2_r1_qual/tests_src.
         match r_env {
-            Err(e) => out(&w, "deleted_file.env1", format!("REFUS {}", e.chars().take(110).collect::<String>())),
+            Err(e) => out(
+                &w,
+                "deleted_file.env1",
+                format!("REFUS {}", e.chars().take(110).collect::<String>()),
+            ),
             Ok(s) => {
                 s.shutdown();
                 panic!("G3 (D1345) : MIGRATE=1 ne doit plus permettre la migration INCARNATION");
@@ -266,7 +352,17 @@ fn c21x_c_recover_shard_without_incarnation() {
     out("C", "incarnation", shard.incarnation());
     shard.push(pr(7, b"x"), now_ms()).unwrap();
     let t = shard.claim(1, 60_000, now_ms());
-    out("C", "claim", t.as_ref().map(|t| t.as_ref().map(|t| t.fencing_token)).map_err(|e| e.message.clone()));
+    out(
+        "C",
+        "claim",
+        t.as_ref()
+            .map(|t| t.as_ref().map(|t| t.fencing_token))
+            .map_err(|e| e.message.clone()),
+    );
     assert!(t.is_err(), "Claim en incarnation 0 refusé");
-    out("C", "INCARNATION_file_exists", d.join("INCARNATION").exists());
+    out(
+        "C",
+        "INCARNATION_file_exists",
+        d.join("INCARNATION").exists(),
+    );
 }

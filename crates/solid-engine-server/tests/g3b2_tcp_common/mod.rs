@@ -54,7 +54,15 @@ pub fn start(shards: usize, mode: Durability, dir: Option<&Path>) -> Server {
 }
 
 pub fn pr(id: u128, ch: u16, key: &[u8]) -> PushRequest {
-    PushRequest { job_id: id, channel_id: ch, priority: 0, max_attempts: 9, delay_ms: 0, partition_key: key.to_vec(), payload: vec![5; 12] }
+    PushRequest {
+        job_id: id,
+        channel_id: ch,
+        priority: 0,
+        max_attempts: 9,
+        delay_ms: 0,
+        partition_key: key.to_vec(),
+        payload: vec![5; 12],
+    }
 }
 
 pub struct Conn {
@@ -78,13 +86,18 @@ impl Conn {
         self.s.set_read_timeout(Some(wait)).unwrap();
         let f = read_frame(&mut self.s, 1 << 24).ok()?;
         let t = h::tick();
-        Some((f.request_id, Response::decode(f.msg_type, &f.body).unwrap(), t))
+        Some((
+            f.request_id,
+            Response::decode(f.msg_type, &f.body).unwrap(),
+            t,
+        ))
     }
     pub fn call(&mut self, rid: u64, req: &Request) -> (Response, u64, u64) {
         let t0 = self.send(rid, req);
-        let (r, resp, t1) = self.recv(Duration::from_secs(10)).expect("réponse attendue");
+        let (r, resp, t1) = self
+            .recv(Duration::from_secs(10))
+            .expect("réponse attendue");
         assert_eq!(r, rid, "identité de requête");
         (resp, t0, t1)
     }
 }
-

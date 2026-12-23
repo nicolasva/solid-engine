@@ -56,10 +56,17 @@ fn state(c: &mut Client<std::net::TcpStream>, id: u128) -> JobState {
 }
 
 fn run(mode: Durability, shards: usize) {
-    let dir = std::env::temp_dir().join(format!("solid-engine-sc-{}-{:?}-{shards}", std::process::id(), mode));
+    let dir = std::env::temp_dir().join(format!(
+        "solid-engine-sc-{}-{:?}-{shards}",
+        std::process::id(),
+        mode
+    ));
     let _ = std::fs::remove_dir_all(&dir);
     // First, last and, when they exist, shards 16 and 31.
-    let targets: BTreeSet<usize> = [0, 16, 31, shards - 1].into_iter().filter(|s| *s < shards).collect();
+    let targets: BTreeSet<usize> = [0, 16, 31, shards - 1]
+        .into_iter()
+        .filter(|s| *s < shards)
+        .collect();
     let mut next = 1u128;
     let mut done = Vec::new();
     let mut ready = Vec::new();
@@ -76,13 +83,22 @@ fn run(mode: Durability, shards: usize) {
     let mut empty = 0;
     while got.len() < done.len() && empty < 20 {
         match c
-            .call(&Request::ClaimBatch { channel_id: 1, lease_ms: 30_000, max: 64, wait_ms: 100 })
+            .call(&Request::ClaimBatch {
+                channel_id: 1,
+                lease_ms: 30_000,
+                max: 64,
+                wait_ms: 100,
+            })
             .unwrap()
         {
             Response::ClaimBatch(js) if !js.is_empty() => {
                 let res: Vec<Reservation> = js
                     .iter()
-                    .map(|j| Reservation { job_id: j.job_id, reservation_id: j.reservation_id, fencing_token: j.fencing_token })
+                    .map(|j| Reservation {
+                        job_id: j.job_id,
+                        reservation_id: j.reservation_id,
+                        fencing_token: j.fencing_token,
+                    })
                     .collect();
                 got.extend(js.iter().map(|j| j.job_id));
                 match c.call(&Request::AckBatch(res)).unwrap() {
@@ -121,10 +137,18 @@ fn run(mode: Durability, shards: usize) {
     let server = Server::start(config(mode, shards, &dir)).expect("redémarrage");
     let mut c = Client::connect_tcp(server.tcp_addr().unwrap()).unwrap();
     for &id in &done {
-        assert_eq!(state(&mut c, id), JobState::Completed, "après redémarrage, job {id}");
+        assert_eq!(
+            state(&mut c, id),
+            JobState::Completed,
+            "après redémarrage, job {id}"
+        );
     }
     for &id in &ready {
-        assert_eq!(state(&mut c, id), JobState::Ready, "après redémarrage, job {id}");
+        assert_eq!(
+            state(&mut c, id),
+            JobState::Ready,
+            "après redémarrage, job {id}"
+        );
     }
     drop(c);
     server.shutdown();

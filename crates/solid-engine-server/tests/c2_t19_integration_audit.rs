@@ -33,7 +33,15 @@ fn cfg() -> Arc<Config> {
 }
 
 fn push(id: u128) -> PushRequest {
-    PushRequest { job_id: id, channel_id: 1, priority: 0, max_attempts: 3, delay_ms: 0, partition_key: vec![], payload: vec![7; 32] }
+    PushRequest {
+        job_id: id,
+        channel_id: 1,
+        priority: 0,
+        max_attempts: 3,
+        delay_ms: 0,
+        partition_key: vec![],
+        payload: vec![7; 32],
+    }
 }
 
 fn ls(dir: &Path, prefix: &str, suffix: &str) -> Vec<(String, u64)> {
@@ -44,14 +52,23 @@ fn ls(dir: &Path, prefix: &str, suffix: &str) -> Vec<(String, u64)> {
             let n = e.file_name().to_string_lossy().into_owned();
             n.starts_with(prefix) && n.ends_with(suffix)
         })
-        .map(|e| (e.file_name().to_string_lossy().into_owned(), e.metadata().unwrap().len()))
+        .map(|e| {
+            (
+                e.file_name().to_string_lossy().into_owned(),
+                e.metadata().unwrap().len(),
+            )
+        })
         .collect();
     v.sort();
     v
 }
 
 fn total(dir: &Path) -> u64 {
-    fs::read_dir(dir).unwrap().filter_map(|e| e.ok()).map(|e| e.metadata().unwrap().len()).sum()
+    fs::read_dir(dir)
+        .unwrap()
+        .filter_map(|e| e.ok())
+        .map(|e| e.metadata().unwrap().len())
+        .sum()
 }
 
 fn fill(sh: &mut Shard, wal: &mut Wal, from: u128, n: u128) {
@@ -109,7 +126,10 @@ fn t19_q2_failed_publish_leaves_physical_tmp_until_recovery() {
     drop((sh, wal));
     fs::remove_dir(t.0.join(format!("snap-{:020}.snap", job.seq))).unwrap();
     let (_s2, _w2) = recover_shard_at(&t.0, 0, cfg(), T0 + 1).unwrap();
-    println!("T19-Q2 après recovery : .tmp restants {:?} (supprimés au démarrage)", ls(&t.0, "snap-", ".tmp"));
+    println!(
+        "T19-Q2 après recovery : .tmp restants {:?} (supprimés au démarrage)",
+        ls(&t.0, "snap-", ".tmp")
+    );
     assert!(ls(&t.0, "snap-", ".tmp").is_empty());
 }
 
@@ -129,7 +149,8 @@ fn cycles(gens: u8) -> (u64, u64, u64, usize) {
         peak = peak.max(total(&t.0));
         wal.snapshot_finish(job.seq).unwrap();
         steady = total(&t.0);
-        max_files = max_files.max(ls(&t.0, "wal-", ".log").len() + ls(&t.0, "snap-", ".snap").len());
+        max_files =
+            max_files.max(ls(&t.0, "wal-", ".log").len() + ls(&t.0, "snap-", ".snap").len());
     }
     (peak, steady, state_len, max_files)
 }

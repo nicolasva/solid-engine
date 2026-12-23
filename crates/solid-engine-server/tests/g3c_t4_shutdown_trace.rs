@@ -28,7 +28,10 @@ struct Variant {
 }
 
 fn key_for(shard: usize, shards: usize, ch: u16) -> Vec<u8> {
-    (0u32..).map(|i| i.to_le_bytes().to_vec()).find(|k| shard_for(ch, k, shards) == shard).unwrap()
+    (0u32..)
+        .map(|i| i.to_le_bytes().to_vec())
+        .find(|k| shard_for(ch, k, shards) == shard)
+        .unwrap()
 }
 
 /// Returns (violations, characterized absences, trace lines).
@@ -55,7 +58,12 @@ fn iteration(var: Variant, it: u64) -> (Vec<String>, BTreeMap<String, usize>, Ve
                 for i in 0..var.per_conn {
                     let id = base + 10_000 * p as u128 + i;
                     let ts = h::tick();
-                    if write_frame(&mut tx, &Request::PushJob(c::pr(id, 1, &key)).to_frame(100 + i as u64)).is_err() {
+                    if write_frame(
+                        &mut tx,
+                        &Request::PushJob(c::pr(id, 1, &key)).to_frame(100 + i as u64),
+                    )
+                    .is_err()
+                    {
                         break;
                     }
                     sent.lock().unwrap().insert(id, ts);
@@ -90,13 +98,38 @@ fn iteration(var: Variant, it: u64) -> (Vec<String>, BTreeMap<String, usize>, Ve
     let mut v = c::Conn::new(&server);
     let mut viol = Vec::new();
     let mut trace = Vec::new();
-    let (mut n_ok, mut n_err, mut n_none, mut n_none_present, mut n_none_absent) = (0usize, 0usize, 0usize, 0usize, 0usize);
+    let (mut n_ok, mut n_err, mut n_none, mut n_none_present, mut n_none_absent) =
+        (0usize, 0usize, 0usize, 0usize, 0usize);
     let mut table: BTreeMap<String, usize> = BTreeMap::new();
     for (&id, &ts) in &sent {
-        let present = matches!(v.call(1, &Request::GetJob { job_id: id }).0, Response::Job(_));
-        let st = |s: u8| evs.iter().any(|e| e.kind == c::K_PUSH && e.id == id && e.seq > t0 && e.stage == s);
-        let (publ, con, app, aut, full) = (st(c::STAGE_PUB_LANE) || st(c::STAGE_PUB_MAILBOX), st(c::STAGE_CONSUME), st(c::STAGE_APPLY), st(c::STAGE_AUTH), st(h::STAGE_FULL));
-        let reached = if aut { "4_autorisé" } else if app { "3_appliqué" } else if con { "2_consommé" } else if publ { "1_publié" } else if full { "0_refus_lane_pleine" } else { "0_aucun_événement_serveur" };
+        let present = matches!(
+            v.call(1, &Request::GetJob { job_id: id }).0,
+            Response::Job(_)
+        );
+        let st = |s: u8| {
+            evs.iter()
+                .any(|e| e.kind == c::K_PUSH && e.id == id && e.seq > t0 && e.stage == s)
+        };
+        let (publ, con, app, aut, full) = (
+            st(c::STAGE_PUB_LANE) || st(c::STAGE_PUB_MAILBOX),
+            st(c::STAGE_CONSUME),
+            st(c::STAGE_APPLY),
+            st(c::STAGE_AUTH),
+            st(h::STAGE_FULL),
+        );
+        let reached = if aut {
+            "4_autorisé"
+        } else if app {
+            "3_appliqué"
+        } else if con {
+            "2_consommé"
+        } else if publ {
+            "1_publié"
+        } else if full {
+            "0_refus_lane_pleine"
+        } else {
+            "0_aucun_événement_serveur"
+        };
         let issue = match resp.get(&id) {
             Some((Response::Push(_), _)) => "réponse_succès",
             Some(_) => "réponse_erreur",
@@ -114,7 +147,10 @@ fn iteration(var: Variant, it: u64) -> (Vec<String>, BTreeMap<String, usize>, Ve
             Some((Response::Error(e), _)) => {
                 n_err += 1;
                 if present && matches!(e.code, ErrorCode::Overloaded | ErrorCode::ShuttingDown) {
-                    viol.push(format!("{var:?}: id={id} refus {:?} mais présent après redémarrage", e.code));
+                    viol.push(format!(
+                        "{var:?}: id={id} refus {:?} mais présent après redémarrage",
+                        e.code
+                    ));
                 }
             }
             Some(_) => n_err += 1,
@@ -144,14 +180,23 @@ fn iteration(var: Variant, it: u64) -> (Vec<String>, BTreeMap<String, usize>, Ve
 
 #[test]
 fn g3c_t4_shutdown_trace() {
-    let budget = std::env::var("G3C_T4_BUDGET_SECS").ok().and_then(|s| s.parse::<u64>().ok()).unwrap_or(1200);
+    let budget = std::env::var("G3C_T4_BUDGET_SECS")
+        .ok()
+        .and_then(|s| s.parse::<u64>().ok())
+        .unwrap_or(1200);
     let start = Instant::now();
     let mut variants = Vec::new();
     for mode in [Durability::Strict, Durability::Balanced] {
         for hold in [true, false] {
             for per_conn in [60u128, 400] {
                 for (pre_ms, rel_ms) in [(0u64, 0u64), (3, 50), (30, 300), (200, 300)] {
-                    variants.push(Variant { mode, hold, per_conn, pre_ms, rel_ms });
+                    variants.push(Variant {
+                        mode,
+                        hold,
+                        per_conn,
+                        pre_ms,
+                        rel_ms,
+                    });
                 }
             }
         }
@@ -178,12 +223,19 @@ fn g3c_t4_shutdown_trace() {
             }
         }
     }
-    println!("G3C_T4 SUMMARY itérations={it} durée_s={} budget_s={budget} violations={}", start.elapsed().as_secs(), all_viol.len());
+    println!(
+        "G3C_T4 SUMMARY itérations={it} durée_s={} budget_s={budget} violations={}",
+        start.elapsed().as_secs(),
+        all_viol.len()
+    );
     for (k, n) in &total {
         println!("G3C_T4 TABLE niveau_atteint | issue = {k} : {n}");
     }
     for x in &all_viol {
         println!("G3C_T4 VIOLATION {x}");
     }
-    assert!(all_viol.is_empty(), "violation d'invariant (STOP A) : {all_viol:?}");
+    assert!(
+        all_viol.is_empty(),
+        "violation d'invariant (STOP A) : {all_viol:?}"
+    );
 }

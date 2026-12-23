@@ -68,10 +68,14 @@ impl Daemon {
             let l2 = lag.clone();
             std::thread::spawn(move || {
                 for line in BufReader::new(err).lines().map_while(|l| l.ok()) {
-                    let Some(rest) = line.strip_prefix("wal_lag ") else { continue };
+                    let Some(rest) = line.strip_prefix("wal_lag ") else {
+                        continue;
+                    };
                     let mut last = Vec::new();
                     for tok in rest.split(' ').skip(1) {
-                        let Some((_, v)) = tok.split_once(':') else { continue };
+                        let Some((_, v)) = tok.split_once(':') else {
+                            continue;
+                        };
                         let v: Vec<u64> = v.split(',').filter_map(|x| x.parse().ok()).collect();
                         if v.len() == 4 {
                             last.push([v[0], v[1], v[2], v[3]]);
@@ -86,7 +90,12 @@ impl Daemon {
             assert!(Instant::now() < deadline, "server did not start");
             std::thread::sleep(Duration::from_millis(20));
         }
-        Self { child, sock, lag, reader }
+        Self {
+            child,
+            sock,
+            lag,
+            reader,
+        }
     }
     fn client(&self) -> Client<std::os::unix::net::UnixStream> {
         Client::connect_unix(&self.sock).unwrap()
@@ -123,17 +132,28 @@ struct Disk {
 
 /// Valid WAL records (CRC) up to the first invalid one, per shard, and identifier pattern in the snapshots.
 fn read_disk(data: &Path) -> Disk {
-    let mut d = Disk { push: vec![0; WORDS], snap_pattern: vec![0; WORDS], torn_bytes: 0, bad_records: 0 };
+    let mut d = Disk {
+        push: vec![0; WORDS],
+        snap_pattern: vec![0; WORDS],
+        torn_bytes: 0,
+        bad_records: 0,
+    };
     let mut table = [0u32; 256];
     for (i, t) in table.iter_mut().enumerate() {
         let mut c = i as u32;
         for _ in 0..8 {
-            c = if c & 1 == 1 { 0xEDB8_8320 ^ (c >> 1) } else { c >> 1 };
+            c = if c & 1 == 1 {
+                0xEDB8_8320 ^ (c >> 1)
+            } else {
+                c >> 1
+            };
         }
         *t = c;
     }
     for sh in 0..SHARDS {
-        let Ok(rd) = std::fs::read_dir(data.join(format!("shard-{sh}"))) else { continue };
+        let Ok(rd) = std::fs::read_dir(data.join(format!("shard-{sh}"))) else {
+            continue;
+        };
         for e in rd.flatten() {
             let p = e.path();
             let name = p.file_name().unwrap().to_string_lossy().into_owned();
@@ -144,7 +164,8 @@ fn read_disk(data: &Path) -> Disk {
                         let id = u32::from_le_bytes(b[i..i + 4].try_into().unwrap());
                         // The 128-bit identifier also appears as the payload in the record: two nearby occurrences.
                         let end = (i + 100).min(b.len());
-                        let twice = end > i + 32 && b[i + 16..end].windows(16).any(|w| w == &b[i..i + 16]);
+                        let twice =
+                            end > i + 32 && b[i + 16..end].windows(16).any(|w| w == &b[i..i + 16]);
                         if twice && (1..(1 << 26)).contains(&id) {
                             mark(&mut d.snap_pattern, id);
                         }
@@ -158,7 +179,8 @@ fn read_disk(data: &Path) -> Disk {
                     if off + total > b.len() {
                         break;
                     }
-                    let crc = u32::from_le_bytes(b[off + total - 4..off + total].try_into().unwrap());
+                    let crc =
+                        u32::from_le_bytes(b[off + total - 4..off + total].try_into().unwrap());
                     if crc32(&table, &b[off..off + total - 4]) != crc {
                         d.bad_records += 1;
                         break;
@@ -189,7 +211,8 @@ fn balanced_loss_probe() {
     // Disk state right after the last SIGKILL, and description of the killed iteration.
     let mut disk: Option<Disk> = None;
     let mut prev: Option<PrevIteration> = None;
-    let (mut lost_wal, mut lost_snap, mut lost_neither, mut lost_old) = (0usize, 0usize, 0usize, 0usize);
+    let (mut lost_wal, mut lost_snap, mut lost_neither, mut lost_old) =
+        (0usize, 0usize, 0usize, 0usize);
     for iter in 0..12u64 {
         let mut daemon = Daemon::start(&dir, lag_on);
         let mut lost_iter = 0usize;
@@ -198,14 +221,16 @@ fn balanced_loss_probe() {
             let mut ids = confirmed.lock().unwrap();
             let mut kept = Vec::with_capacity(ids.len());
             let mut tail_max = 0u128;
-            let (mut l_wal, mut l_snap, mut l_neither, mut l_old) = (0usize, 0usize, 0usize, 0usize);
+            let (mut l_wal, mut l_snap, mut l_neither, mut l_old) =
+                (0usize, 0usize, 0usize, 0usize);
             for id in ids.iter() {
                 match c.call(&Request::GetJob { job_id: *id }).unwrap() {
                     Response::Job(_) => kept.push(*id),
                     _ => {
                         lost_total += 1;
                         lost_iter += 1;
-                        let (base_prev, last_conf) = prev.as_ref().map(|p| (p.1, p.4)).unwrap_or((0, [0; 4]));
+                        let (base_prev, last_conf) =
+                            prev.as_ref().map(|p| (p.1, p.4)).unwrap_or((0, [0; 4]));
                         if *id < base_prev {
                             l_old += 1;
                         }
@@ -224,14 +249,30 @@ fn balanced_loss_probe() {
             }
             checked_total += ids.len();
             *ids = kept;
-            let Response::Stats(s) = c.call(&Request::GetQueueStats { channel_id: Some(1) }).unwrap() else { panic!() };
+            let Response::Stats(s) = c
+                .call(&Request::GetQueueStats {
+                    channel_id: Some(1),
+                })
+                .unwrap()
+            else {
+                panic!()
+            };
             let total = (s.ready + s.claimed + s.completed) as u128;
             if let Some((it, _, lag, conf_iter, _)) = prev.take() {
                 let d = disk.as_ref().unwrap();
                 let fr: String = lag
                     .iter()
                     .enumerate()
-                    .map(|(i, s)| format!(" s{i}[sent={} written={} synced={} snap={} pend={}]", s[0], s[1], s[2], s[3], s[0].saturating_sub(s[1])))
+                    .map(|(i, s)| {
+                        format!(
+                            " s{i}[sent={} written={} synced={} snap={} pend={}]",
+                            s[0],
+                            s[1],
+                            s[2],
+                            s[3],
+                            s[0].saturating_sub(s[1])
+                        )
+                    })
                     .collect();
                 let pend: u64 = lag.iter().map(|s| s[0].saturating_sub(s[1])).sum();
                 println!(
@@ -243,7 +284,10 @@ fn balanced_loss_probe() {
             lost_snap += l_snap;
             lost_neither += l_neither;
             lost_old += l_old;
-            assert!(total <= sent_max, "iter {iter}: {total} jobs récupérés pour {sent_max} envoyés");
+            assert!(
+                total <= sent_max,
+                "iter {iter}: {total} jobs récupérés pour {sent_max} envoyés"
+            );
         }
         let before = confirmed.lock().unwrap().len();
         let handles: Vec<_> = (0..4u128)
@@ -279,5 +323,8 @@ fn balanced_loss_probe() {
         "PB3D_SUM {label}: vérifiés={checked_total} perdus={lost_total} ({:.2} %) [wal_valide_sur_disque={lost_wal} snapshot={lost_snap} absent_du_disque={lost_neither} itérations_précédentes={lost_old}]",
         lost_total as f64 * 100.0 / checked_total.max(1) as f64
     );
-    assert!(lost_total * 20 <= checked_total.max(1), "perte non marginale : {lost_total}/{checked_total}");
+    assert!(
+        lost_total * 20 <= checked_total.max(1),
+        "perte non marginale : {lost_total}/{checked_total}"
+    );
 }

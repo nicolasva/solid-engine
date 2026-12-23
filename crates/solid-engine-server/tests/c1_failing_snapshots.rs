@@ -23,7 +23,10 @@ fn strict() -> bool {
 }
 
 fn gens() -> usize {
-    std::env::var("SOLID_ENGINE_SNAPSHOT_RETAIN_GENERATIONS").ok().and_then(|v| v.parse().ok()).unwrap_or(1)
+    std::env::var("SOLID_ENGINE_SNAPSHOT_RETAIN_GENERATIONS")
+        .ok()
+        .and_then(|v| v.parse().ok())
+        .unwrap_or(1)
 }
 
 fn fresh_dir(tag: &str) -> PathBuf {
@@ -37,14 +40,26 @@ fn config(dir: &Path) -> Config {
     let mut cfg = Config::default();
     cfg.server.tcp_addr = Some("127.0.0.1:0".into());
     cfg.engine.shards = 1;
-    cfg.storage.durability = if strict() { Durability::Strict } else { Durability::Balanced };
+    cfg.storage.durability = if strict() {
+        Durability::Strict
+    } else {
+        Durability::Balanced
+    };
     cfg.storage.data_dir = Some(dir.join("data").to_string_lossy().into());
     cfg.storage.snapshot_every_records = 50;
     cfg
 }
 
 fn push_req(id: u128) -> Request {
-    Request::PushJob(PushRequest { job_id: id, channel_id: 1, priority: 0, max_attempts: 0, delay_ms: 0, partition_key: vec![], payload: vec![9; 32] })
+    Request::PushJob(PushRequest {
+        job_id: id,
+        channel_id: 1,
+        priority: 0,
+        max_attempts: 0,
+        delay_ms: 0,
+        partition_key: vec![],
+        payload: vec![9; 32],
+    })
 }
 
 type State = BTreeMap<u128, String>;
@@ -54,7 +69,13 @@ fn views(c: &mut Conn, max: u128) -> State {
     let mut out = State::new();
     for id in 1..=max {
         if let Response::Job(v) = c.call(&Request::GetJob { job_id: id }).unwrap() {
-            out.insert(id, format!("{:?}/{}/{}/{}/{}", v.state, v.attempts, v.channel_id, v.priority, v.payload_length));
+            out.insert(
+                id,
+                format!(
+                    "{:?}/{}/{}/{}/{}",
+                    v.state, v.attempts, v.channel_id, v.priority, v.payload_length
+                ),
+            );
         }
     }
     out
@@ -86,7 +107,11 @@ struct Disk {
 }
 
 fn disk(dir: &Path) -> Disk {
-    let mut d = Disk { wal_bytes: 0, segs: 0, snaps: 0 };
+    let mut d = Disk {
+        wal_bytes: 0,
+        segs: 0,
+        snaps: 0,
+    };
     if let Ok(rd) = std::fs::read_dir(shard_dir(dir)) {
         for e in rd.flatten() {
             let n = e.file_name().to_string_lossy().into_owned();
@@ -117,7 +142,10 @@ fn assert_acked_present(c: &mut Conn, acked: u128, tag: &str) {
     if strict() {
         assert_eq!(present, acked, "{tag}: ACK strict perdu");
     } else {
-        assert!(present + 5000 >= acked, "{tag}: trop d'ACK balanced manquants");
+        assert!(
+            present + 5000 >= acked,
+            "{tag}: trop d'ACK balanced manquants"
+        );
     }
 }
 
@@ -157,9 +185,19 @@ fn verify_on_copy(dir: &Path, acked: u128, tag: &str) {
 
 fn contiguous_gen_chain(dir: &Path, tag: &str) {
     let (s, w) = (seqs(dir, "snap-", ".snap"), seqs(dir, "wal-", ".log"));
-    assert!(!s.is_empty() && !w.is_empty(), "{tag}: snapshots={s:?} segments={w:?}");
-    let reference = if gens() >= 2 && s.len() >= 2 { s[0] } else { *s.last().unwrap() };
-    assert!(w[0] <= reference + 1, "{tag}: le WAL ne couvre pas la génération de référence {reference} (S={s:?}, W={w:?})");
+    assert!(
+        !s.is_empty() && !w.is_empty(),
+        "{tag}: snapshots={s:?} segments={w:?}"
+    );
+    let reference = if gens() >= 2 && s.len() >= 2 {
+        s[0]
+    } else {
+        *s.last().unwrap()
+    };
+    assert!(
+        w[0] <= reference + 1,
+        "{tag}: le WAL ne couvre pas la génération de référence {reference} (S={s:?}, W={w:?})"
+    );
 }
 
 fn healthy(dir: &Path, from: u128, n: u128) -> (u128, State) {
@@ -183,8 +221,18 @@ fn repeated_failures(boundary: u8, tag: &str) {
     let base = disk(&dir);
     let snaps0 = seqs(&dir, "snap-", ".snap");
     let wal0 = seqs(&dir, "wal-", ".log");
-    println!("FC {tag} gens={} strict={} phase=base wal_bytes={} segs={} snaps={}", gens(), strict(), base.wal_bytes, base.segs, base.snaps);
-    assert!(snaps0.len() >= gens().min(2), "générations de départ : {snaps0:?}");
+    println!(
+        "FC {tag} gens={} strict={} phase=base wal_bytes={} segs={} snaps={}",
+        gens(),
+        strict(),
+        base.wal_bytes,
+        base.segs,
+        base.snaps
+    );
+    assert!(
+        snaps0.len() >= gens().min(2),
+        "générations de départ : {snaps0:?}"
+    );
     let mut prev_wal = wal0.clone();
     for cycle in 1..=5u32 {
         SNAPSHOT_FAIL_AT.store(boundary, Ordering::SeqCst);
@@ -194,7 +242,10 @@ fn repeated_failures(boundary: u8, tag: &str) {
                 let mut c = Client::connect_tcp(server.tcp_addr().unwrap()).unwrap();
                 let before = acked;
                 push_until_error(&mut c, acked + 1, 2000, &mut acked);
-                println!("FC {tag} cycle={cycle} pushes_acked_this_cycle={}", acked - before);
+                println!(
+                    "FC {tag} cycle={cycle} pushes_acked_this_cycle={}",
+                    acked - before
+                );
                 std::thread::sleep(Duration::from_millis(200));
                 SNAPSHOT_FAIL_AT.store(0, Ordering::SeqCst);
                 server.shutdown();
@@ -204,15 +255,28 @@ fn repeated_failures(boundary: u8, tag: &str) {
                 println!("FC {tag} cycle={cycle} start_failed={e:?}");
             }
         }
-        verify_on_copy(&dir, acked, &format!("{tag} cycle {cycle} copie de l'état en panne"));
+        verify_on_copy(
+            &dir,
+            acked,
+            &format!("{tag} cycle {cycle} copie de l'état en panne"),
+        );
         let d = disk(&dir);
         let wal = seqs(&dir, "wal-", ".log");
         let snaps = seqs(&dir, "snap-", ".snap");
         println!("FC {tag} cycle={cycle} acked={acked} wal_bytes={} segs={} snaps={} snap_seqs={snaps:?}", d.wal_bytes, d.segs, d.snaps);
         // No deletion during the outage: segments and snapshots from before the injection remain.
-        assert!(wal0.iter().all(|s| wal.contains(s)), "{tag} cycle {cycle}: segment supprimé {wal0:?} -> {wal:?}");
-        assert!(snaps0.iter().all(|s| snaps.contains(s)), "{tag} cycle {cycle}: snapshot supprimé {snaps0:?} -> {snaps:?}");
-        assert!(prev_wal.iter().all(|s| wal.contains(s)), "{tag} cycle {cycle}: perte de segment");
+        assert!(
+            wal0.iter().all(|s| wal.contains(s)),
+            "{tag} cycle {cycle}: segment supprimé {wal0:?} -> {wal:?}"
+        );
+        assert!(
+            snaps0.iter().all(|s| snaps.contains(s)),
+            "{tag} cycle {cycle}: snapshot supprimé {snaps0:?} -> {snaps:?}"
+        );
+        assert!(
+            prev_wal.iter().all(|s| wal.contains(s)),
+            "{tag} cycle {cycle}: perte de segment"
+        );
         prev_wal = wal;
     }
     // F-D: recovery. Exact recovery, publications resumed, full cleanup.
@@ -231,12 +295,19 @@ fn repeated_failures(boundary: u8, tag: &str) {
     let after = disk(&dir);
     let snaps = seqs(&dir, "snap-", ".snap");
     println!("FC {tag} phase=recovered rec_ms={rec_ms} wal_bytes={} segs={} snaps={} snap_seqs={snaps:?}", after.wal_bytes, after.segs, after.snaps);
-    assert!(snaps.len() <= gens() + 1 && snaps.len() >= gens().min(2), "{tag}: générations après nettoyage {snaps:?}");
+    assert!(
+        snaps.len() <= gens() + 1 && snaps.len() >= gens().min(2),
+        "{tag}: générations après nettoyage {snaps:?}"
+    );
     contiguous_gen_chain(&dir, &format!("{tag} F-D"));
     // Idempotence: a new cycle recovers exactly the same state.
     let server = Server::start(config(&dir)).unwrap();
     let mut c = Client::connect_tcp(server.tcp_addr().unwrap()).unwrap();
-    assert_eq!(views(&mut c, next), st, "{tag}: récupération non exacte après nettoyage");
+    assert_eq!(
+        views(&mut c, next),
+        st,
+        "{tag}: récupération non exacte après nettoyage"
+    );
     server.shutdown();
     let _ = std::fs::remove_dir_all(&dir);
 }
@@ -256,8 +327,14 @@ fn fb_repeated_sync_dir_failures_then_recovery() {
 fn fc_delayed_publications_measure_wal_growth_and_recovery() {
     let _g = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
     let _d = Disarm;
-    let delay_ms: u64 = std::env::var("FC_DELAY_MS").ok().and_then(|v| v.parse().ok()).unwrap_or(6000);
-    let stall_s: u64 = std::env::var("FC_STALL_S").ok().and_then(|v| v.parse().ok()).unwrap_or(24);
+    let delay_ms: u64 = std::env::var("FC_DELAY_MS")
+        .ok()
+        .and_then(|v| v.parse().ok())
+        .unwrap_or(6000);
+    let stall_s: u64 = std::env::var("FC_STALL_S")
+        .ok()
+        .and_then(|v| v.parse().ok())
+        .unwrap_or(24);
     std::env::set_var("SOLID_ENGINE_WAL_ROTATE_BYTES", "262144");
     std::env::set_var("SOLID_ENGINE_WAL_SEGMENT_HARD_BYTES", "524288");
     let dir = fresh_dir("fc");
@@ -273,7 +350,10 @@ fn fc_delayed_publications_measure_wal_growth_and_recovery() {
         std::thread::spawn(move || {
             let t0 = Instant::now();
             while !stop.load(Ordering::Relaxed) {
-                samples.lock().unwrap().push((t0.elapsed().as_millis() as u64, disk(&dir)));
+                samples
+                    .lock()
+                    .unwrap()
+                    .push((t0.elapsed().as_millis() as u64, disk(&dir)));
                 std::thread::sleep(Duration::from_millis(250));
             }
         })
@@ -326,7 +406,10 @@ fn fc_delayed_publications_measure_wal_growth_and_recovery() {
         disk(&dir)
     );
     for (t, d) in s.iter().step_by(8) {
-        println!("FC fc_sample t_ms={t} wal_bytes={} segs={} snaps={}", d.wal_bytes, d.segs, d.snaps);
+        println!(
+            "FC fc_sample t_ms={t} wal_bytes={} segs={} snaps={}",
+            d.wal_bytes, d.segs, d.snaps
+        );
     }
     drop(s);
     // Recovery after the delay period: exact, no lost ACK.

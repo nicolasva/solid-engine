@@ -34,7 +34,9 @@ impl fmt::Display for ChannelRefError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Self::ExactOutOfRange(v) => write!(f, "exact channel id {v} outside 1..={EXACT_MAX}"),
-            Self::InvalidLegacyEncoding(v) => write!(f, "invalid legacy channel encoding {v:#010x}"),
+            Self::InvalidLegacyEncoding(v) => {
+                write!(f, "invalid legacy channel encoding {v:#010x}")
+            }
         }
     }
 }
@@ -125,9 +127,18 @@ mod tests {
         assert!(ChannelRef::exact(EXACT_MAX).is_ok());
         assert!(ChannelRef::exact(EXACT_MAX + 1).is_err());
         assert_eq!(ChannelRef::exact(EXACT_MAX).unwrap().to_wire(), 0xFFFF_FFFF);
-        assert_eq!(ChannelRef::from_wire(0x8000_0000), Err(ChannelRefError::ExactOutOfRange(0)));
-        assert_eq!(ChannelRef::from_wire(0x0001_0000), Err(ChannelRefError::InvalidLegacyEncoding(0x0001_0000)));
-        assert_eq!(ChannelRef::from_wire(0x7FFF_FFFF), Err(ChannelRefError::InvalidLegacyEncoding(0x7FFF_FFFF)));
+        assert_eq!(
+            ChannelRef::from_wire(0x8000_0000),
+            Err(ChannelRefError::ExactOutOfRange(0))
+        );
+        assert_eq!(
+            ChannelRef::from_wire(0x0001_0000),
+            Err(ChannelRefError::InvalidLegacyEncoding(0x0001_0000))
+        );
+        assert_eq!(
+            ChannelRef::from_wire(0x7FFF_FFFF),
+            Err(ChannelRefError::InvalidLegacyEncoding(0x7FFF_FFFF))
+        );
         assert_eq!(ChannelRef::from_wire(65535), Ok(ChannelRef::legacy(65535)));
         for v in [0u32, 1, 65535, 0x8000_0001, 0xFFFF_FFFF] {
             assert_eq!(ChannelRef::from_wire(v).unwrap().to_wire(), v);

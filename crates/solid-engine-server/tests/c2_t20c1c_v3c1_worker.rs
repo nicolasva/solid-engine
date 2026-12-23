@@ -4,14 +4,20 @@
 mod v3c1_common;
 use solid_engine_server::engine::fault;
 use solid_engine_server::Engine;
-use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering::SeqCst};
+use std::sync::Arc;
 use v3c1_common::*;
 
 fn snap_files(root: &std::path::Path) -> usize {
     (0..SHARDS)
         .flat_map(|s| std::fs::read_dir(root.join(format!("shard-{s}"))).unwrap())
-        .filter(|f| f.as_ref().unwrap().file_name().to_string_lossy().ends_with(".snap"))
+        .filter(|f| {
+            f.as_ref()
+                .unwrap()
+                .file_name()
+                .to_string_lossy()
+                .ends_with(".snap")
+        })
         .count()
 }
 
@@ -37,12 +43,25 @@ fn scenario_ex(tag: &str, hook: &AtomicBool, published: bool) {
     wait("jeton libéré", 5, || diag(&e).pressure_token == 0);
     let d1 = diag(&e);
     assert!(!hook.load(SeqCst), "injection consommée");
-    assert_eq!((d1.pressure_token_acquired, d1.pressure_token_released), (1, 1));
-    assert_eq!((d1.pressure_failed, d1.capacity_snapshots_completed), (1, 0));
+    assert_eq!(
+        (d1.pressure_token_acquired, d1.pressure_token_released),
+        (1, 1)
+    );
+    assert_eq!(
+        (d1.pressure_failed, d1.capacity_snapshots_completed),
+        (1, 0)
+    );
     assert_eq!(d1.released_bytes, d0.released_bytes, "aucune restitution");
-    assert_eq!(d1.pressure_wanted_timeout, 0, "libéré par finish, jamais par timeout");
+    assert_eq!(
+        d1.pressure_wanted_timeout, 0,
+        "libéré par finish, jamais par timeout"
+    );
     if !published {
-        assert_eq!(snap_files(&root), snaps0, "aucun snapshot publié par le cycle échoué");
+        assert_eq!(
+            snap_files(&root),
+            snaps0,
+            "aucun snapshot publié par le cycle échoué"
+        );
     }
 
     healthy_donor_serves_c_ex(&e, 2, true);
@@ -98,20 +117,40 @@ fn l5_writer_panic_while_worker_publishes_keeps_the_token_until_the_worker_is_do
         id += 1;
         SNAPSHOT_HELD.load(SeqCst)
     });
-    wait("panique du writer", 5, || !fault::WRITER_PANIC_AFTER_WORKER_SEND.load(SeqCst));
+    wait("panique du writer", 5, || {
+        !fault::WRITER_PANIC_AFTER_WORKER_SEND.load(SeqCst)
+    });
     // Worker blocked: the token must stay taken, no finalization, no timeout.
     for _ in 0..100 {
         std::thread::sleep(std::time::Duration::from_millis(10));
         let d = diag(&e);
-        assert_ne!(d.pressure_token, 0, "jeton libéré alors que le worker publie encore");
-        assert_eq!((d.pressure_failed, d.pressure_token_released, d.pressure_wanted_timeout), (0, 0, 0));
+        assert_ne!(
+            d.pressure_token, 0,
+            "jeton libéré alors que le worker publie encore"
+        );
+        assert_eq!(
+            (
+                d.pressure_failed,
+                d.pressure_token_released,
+                d.pressure_wanted_timeout
+            ),
+            (0, 0, 0)
+        );
     }
     SNAPSHOT_HOLD_AT.store(0, SeqCst);
-    wait("jeton libéré après la fin du worker", 10, || diag(&e).pressure_token == 0);
+    wait("jeton libéré après la fin du worker", 10, || {
+        diag(&e).pressure_token == 0
+    });
     let d = diag(&e);
-    assert_eq!((d.pressure_token_acquired, d.pressure_token_released), (1, 1));
+    assert_eq!(
+        (d.pressure_token_acquired, d.pressure_token_released),
+        (1, 1)
+    );
     assert_eq!((d.pressure_failed, d.capacity_snapshots_completed), (1, 0));
-    assert_eq!(d.pressure_wanted_timeout, 0, "libéré par le ticket, jamais par timeout");
+    assert_eq!(
+        d.pressure_wanted_timeout, 0,
+        "libéré par le ticket, jamais par timeout"
+    );
     healthy_donor_serves_c_ex(&e, 2, true);
     e.shutdown();
     let e = start(&root, cap);

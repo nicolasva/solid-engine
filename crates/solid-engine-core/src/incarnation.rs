@@ -43,7 +43,10 @@ pub fn token_incarnation(token: u64) -> u32 {
 pub fn memory_epoch() -> std::io::Result<(u32, u64)> {
     let mut b = [0u8; 16];
     std::fs::File::open("/dev/urandom")?.read_exact(&mut b)?;
-    Ok(epoch_from_random(u64::from_le_bytes(b[..8].try_into().unwrap()), u64::from_le_bytes(b[8..].try_into().unwrap())))
+    Ok(epoch_from_random(
+        u64::from_le_bytes(b[..8].try_into().unwrap()),
+        u64::from_le_bytes(b[8..].try_into().unwrap()),
+    ))
 }
 
 /// Deterministic projection of two random words (testable); the modulo bias is < 2^-31.
@@ -87,10 +90,22 @@ pub struct DirAuthority {
 impl DirAuthority {
     pub fn acquire(root: &Path) -> std::io::Result<Self> {
         fs::create_dir_all(root)?;
-        let file = OpenOptions::new().create(true).truncate(false).write(true).open(root.join("LOCK"))?;
-        file.try_lock()
-            .map_err(|_| std::io::Error::new(std::io::ErrorKind::WouldBlock, "data directory is locked by another process"))?;
-        Ok(Self { id: NEXT_AUTHORITY.fetch_add(1, Ordering::Relaxed), root: root.canonicalize()?, _lock: file })
+        let file = OpenOptions::new()
+            .create(true)
+            .truncate(false)
+            .write(true)
+            .open(root.join("LOCK"))?;
+        file.try_lock().map_err(|_| {
+            std::io::Error::new(
+                std::io::ErrorKind::WouldBlock,
+                "data directory is locked by another process",
+            )
+        })?;
+        Ok(Self {
+            id: NEXT_AUTHORITY.fetch_add(1, Ordering::Relaxed),
+            root: root.canonicalize()?,
+            _lock: file,
+        })
     }
 
     pub fn root(&self) -> &Path {
@@ -140,13 +155,28 @@ impl IncarnationGrant {
     /// Memory (AD-5): single draw; also returns the reservation counter base. A system error is returned.
     pub fn memory(shard: u16) -> std::io::Result<(Self, u64)> {
         let (inc, base) = memory_epoch()?;
-        Ok((Self { shard, inc, durable: false, authority: 0, instance: 0 }, base))
+        Ok((
+            Self {
+                shard,
+                inc,
+                durable: false,
+                authority: 0,
+                instance: 0,
+            },
+            base,
+        ))
     }
 
     /// Test support only (feature `test-support`, absent from ordinary builds).
     #[cfg(any(test, feature = "test-support"))]
     pub fn for_test(shard: u16, inc: u32) -> Self {
-        Self { shard, inc, durable: false, authority: 0, instance: 0 }
+        Self {
+            shard,
+            inc,
+            durable: false,
+            authority: 0,
+            instance: 0,
+        }
     }
 
     /// Test support only: "durable" authority without proof (absent from ordinary builds).
@@ -155,7 +185,13 @@ impl IncarnationGrant {
         if inc == 0 {
             return Err(GrantError::Zero);
         }
-        Ok(Self { shard, inc, durable: true, authority: 0, instance: 0 })
+        Ok(Self {
+            shard,
+            inc,
+            durable: true,
+            authority: 0,
+            instance: 0,
+        })
     }
 }
 
@@ -165,7 +201,10 @@ mod tests {
 
     #[test]
     fn grant_binding_and_zero() {
-        assert_eq!(IncarnationGrant::for_test_durable(3, 0).unwrap_err(), GrantError::Zero);
+        assert_eq!(
+            IncarnationGrant::for_test_durable(3, 0).unwrap_err(),
+            GrantError::Zero
+        );
         let g = IncarnationGrant::for_test_durable(3, 7).unwrap();
         assert_eq!((g.shard(), g.incarnation(), g.is_durable()), (3, 7, true));
     }
@@ -175,18 +214,45 @@ mod tests {
         assert_eq!(next_fence(0, 1), Ok(1 << 32));
         assert_eq!(next_fence(1 << 32, 1), Ok((1 << 32) + 1));
         assert_eq!(next_fence(5, 1), Ok(1 << 32), "token historique dominé");
-        assert_eq!(next_fence((1 << 32) + 0xFFFF_FFFE, 1), Ok((1 << 32) + 0xFFFF_FFFF), "dernier token de l'incarnation utilisable");
-        assert_eq!(next_fence((1 << 32) + 0xFFFF_FFFF, 1), Err(FenceError::EpochExhausted), "pas de passage à l'incarnation suivante");
-        assert_eq!(next_fence(2 << 32, 1), Err(FenceError::EpochExhausted), "token d'une incarnation supérieure");
-        assert_eq!(next_fence(u64::MAX, u32::MAX), Err(FenceError::EpochExhausted));
-        assert_eq!(next_fence(((u32::MAX as u64) << 32) + 0xFFFF_FFFE, u32::MAX), Ok(u64::MAX));
-        assert_eq!(next_fence(7, 0), Ok(8), "incarnation 0 : comportement historique");
+        assert_eq!(
+            next_fence((1 << 32) + 0xFFFF_FFFE, 1),
+            Ok((1 << 32) + 0xFFFF_FFFF),
+            "dernier token de l'incarnation utilisable"
+        );
+        assert_eq!(
+            next_fence((1 << 32) + 0xFFFF_FFFF, 1),
+            Err(FenceError::EpochExhausted),
+            "pas de passage à l'incarnation suivante"
+        );
+        assert_eq!(
+            next_fence(2 << 32, 1),
+            Err(FenceError::EpochExhausted),
+            "token d'une incarnation supérieure"
+        );
+        assert_eq!(
+            next_fence(u64::MAX, u32::MAX),
+            Err(FenceError::EpochExhausted)
+        );
+        assert_eq!(
+            next_fence(((u32::MAX as u64) << 32) + 0xFFFF_FFFE, u32::MAX),
+            Ok(u64::MAX)
+        );
+        assert_eq!(
+            next_fence(7, 0),
+            Ok(8),
+            "incarnation 0 : comportement historique"
+        );
         assert_eq!(next_fence(0xFFFF_FFFF, 0), Err(FenceError::EpochExhausted));
     }
 
     #[test]
     fn epoch_bounds() {
-        for (a, b) in [(0, 0), (u64::MAX, u64::MAX), (u32::MAX as u64 - 1, (1 << 47) - 2), (u32::MAX as u64, (1 << 47) - 1)] {
+        for (a, b) in [
+            (0, 0),
+            (u64::MAX, u64::MAX),
+            (u32::MAX as u64 - 1, (1 << 47) - 2),
+            (u32::MAX as u64, (1 << 47) - 1),
+        ] {
             let (inc, base) = epoch_from_random(a, b);
             assert!(inc >= 1);
             assert!((1..(1 << 47)).contains(&base));

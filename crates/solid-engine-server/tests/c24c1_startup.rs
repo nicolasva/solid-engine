@@ -10,7 +10,11 @@ const SHARDS: usize = 2;
 struct Dir(PathBuf);
 impl Dir {
     fn new(tag: &str) -> Self {
-        let p = std::env::temp_dir().join(format!("c24c1-start-{tag}-{}-{:?}", std::process::id(), std::thread::current().id()));
+        let p = std::env::temp_dir().join(format!(
+            "c24c1-start-{tag}-{}-{:?}",
+            std::process::id(),
+            std::thread::current().id()
+        ));
         let _ = std::fs::remove_dir_all(&p);
         std::fs::create_dir_all(&p).unwrap();
         Dir(p)
@@ -50,8 +54,14 @@ fn exact_dir(tag: &str) -> Dir {
 fn legacy_directory_starts_and_stays_legacy() {
     let d = Dir::new("legacy");
     drop(start(&d.0).expect("démarrage legacy"));
-    assert_eq!(std::fs::read_to_string(d.0.join("META")).unwrap(), "format=1\nshards=2\n");
-    assert!(!d.0.join("CHANNELS").exists(), "un usage legacy n'écrit jamais CHANNELS");
+    assert_eq!(
+        std::fs::read_to_string(d.0.join("META")).unwrap(),
+        "format=1\nshards=2\n"
+    );
+    assert!(
+        !d.0.join("CHANNELS").exists(),
+        "un usage legacy n'écrit jamais CHANNELS"
+    );
 }
 
 #[test]
@@ -75,7 +85,10 @@ fn marked_meta_without_registry_ignores_any_attestation_variable() {
     std::env::set_var("SOLID_ENGINE_CHANNELS_ASSUME_EMPTY", "1");
     let r = start(&d.0);
     std::env::remove_var("SOLID_ENGINE_CHANNELS_ASSUME_EMPTY");
-    assert!(r.is_err(), "aucune attestation ne doit débloquer le démarrage");
+    assert!(
+        r.is_err(),
+        "aucune attestation ne doit débloquer le démarrage"
+    );
 }
 
 #[test]
@@ -87,7 +100,11 @@ fn marked_meta_with_corrupt_registry_is_refused_and_evidence_kept() {
     b[last] ^= 0xFF;
     std::fs::write(&p, &b).unwrap();
     assert!(start(&d.0).is_err());
-    assert_eq!(std::fs::read(&p).unwrap(), b, "fichier corrompu laissé intact (preuve préservée)");
+    assert_eq!(
+        std::fs::read(&p).unwrap(),
+        b,
+        "fichier corrompu laissé intact (preuve préservée)"
+    );
 }
 
 #[test]

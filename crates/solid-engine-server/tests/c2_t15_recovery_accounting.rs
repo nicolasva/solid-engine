@@ -40,7 +40,12 @@ fn files(dir: &Path, prefix: &str) -> Vec<(String, u64)> {
         .unwrap()
         .filter_map(|e| e.ok())
         .filter(|e| e.file_name().to_string_lossy().starts_with(prefix))
-        .map(|e| (e.file_name().to_string_lossy().into_owned(), e.metadata().unwrap().len()))
+        .map(|e| {
+            (
+                e.file_name().to_string_lossy().into_owned(),
+                e.metadata().unwrap().len(),
+            )
+        })
         .collect();
     v.sort();
     v
@@ -55,11 +60,25 @@ fn last_wal(dir: &Path) -> PathBuf {
 }
 
 fn push(id: u128, max_attempts: u32) -> PushRequest {
-    PushRequest { job_id: id, channel_id: 1, priority: 0, max_attempts, delay_ms: 0, partition_key: vec![], payload: vec![7; 32] }
+    PushRequest {
+        job_id: id,
+        channel_id: 1,
+        priority: 0,
+        max_attempts,
+        delay_ms: 0,
+        partition_key: vec![],
+        payload: vec![7; 32],
+    }
 }
 
 /// Writes `n` jobs of which `claimed` are reserved; returns the last seq written. `rotate`: (rotate, hard) during construction.
-fn build(dir: &Path, n: u128, claimed: usize, max_attempts: u32, rotate: Option<(u64, u64)>) -> u64 {
+fn build(
+    dir: &Path,
+    n: u128,
+    claimed: usize,
+    max_attempts: u32,
+    rotate: Option<(u64, u64)>,
+) -> u64 {
     let (mut sh, mut wal) = recover_shard_at(dir, 0, cfg(), T0).unwrap();
     // C2.1 final: a rebuilt state is only operational after an explicit transition (fixture, without INCARNATION file).
     sh.set_incarnation(1);
@@ -104,7 +123,11 @@ fn t15_a1_clean_recovery_writes_one_transition_per_claimed_job() {
             after - before,
             again - after
         );
-        assert_eq!(after - before, 4 * per_job, "une transition par job Claimed");
+        assert_eq!(
+            after - before,
+            4 * per_job,
+            "une transition par job Claimed"
+        );
         assert!(per_job <= 52, "couvert par le crédit de lease D7 (52)");
         assert_eq!(stats(&mut sh2).1, 0);
         assert_eq!(again, after, "le 2e redémarrage n'écrit rien");
@@ -119,15 +142,28 @@ fn t15_a2_torn_tail_is_refused_and_bytes_are_preserved() {
     build(&t.0, 10, 4, 3, None);
     let full = wal_total(&t.0);
     let seg = last_wal(&t.0);
-    fs::OpenOptions::new().write(true).open(&seg).unwrap().set_len(full - 5).unwrap();
+    fs::OpenOptions::new()
+        .write(true)
+        .open(&seg)
+        .unwrap()
+        .set_len(full - 5)
+        .unwrap();
     let before = fs::read(&seg).unwrap();
     assert!(recover(&t.0).is_err(), "queue incomplète acceptée");
-    assert_eq!(fs::read(&seg).unwrap(), before, "octets modifiés par le refus");
+    assert_eq!(
+        fs::read(&seg).unwrap(),
+        before,
+        "octets modifiés par le refus"
+    );
 }
 
 #[test]
 fn t15_a3_torn_segment_header_and_empty_rotated_segment() {
-    for (name, magic_bytes) in [("vide (0 o)", 0usize), ("en-tête partiel (4 o)", 4), ("en-tête complet (8 o)", 8)] {
+    for (name, magic_bytes) in [
+        ("vide (0 o)", 0usize),
+        ("en-tête partiel (4 o)", 4),
+        ("en-tête complet (8 o)", 8),
+    ] {
         let t = Tmp::new("a3");
         let last = build(&t.0, 6, 2, 3, None);
         let before = wal_total(&t.0);
@@ -137,7 +173,11 @@ fn t15_a3_torn_segment_header_and_empty_rotated_segment() {
         if magic_bytes < 8 {
             // Q-C10: interrupted created segment and truncated segment are indistinguishable; refusal, bytes intact.
             assert!(recover(&t.0).is_err(), "{name} : accepté");
-            assert_eq!(fs::read(&seg).unwrap(), b"SEWAL\0\0\x01"[..magic_bytes].to_vec(), "{name} : octets modifiés");
+            assert_eq!(
+                fs::read(&seg).unwrap(),
+                b"SEWAL\0\0\x01"[..magic_bytes].to_vec(),
+                "{name} : octets modifiés"
+            );
             continue;
         }
         let (sh, wal) = recover(&t.0).unwrap();
@@ -154,11 +194,20 @@ fn t15_a4_corrupt_non_final_segment_refuses_start_and_leaves_files_untouched() {
     let segs = files(&t.0, "wal-");
     assert!(segs.len() >= 3, "fixture : plusieurs segments ({segs:?})");
     let first = t.0.join(&segs[0].0);
-    fs::OpenOptions::new().write(true).open(&first).unwrap().set_len(segs[0].1 - 5).unwrap();
+    fs::OpenOptions::new()
+        .write(true)
+        .open(&first)
+        .unwrap()
+        .set_len(segs[0].1 - 5)
+        .unwrap();
     let before = files(&t.0, "wal-");
     let r = recover(&t.0);
     let after = files(&t.0, "wal-");
-    println!("T15-A4 segment non final tronqué de 5 o : démarrage {} ; fichiers inchangés={}", if r.is_err() { "REFUSÉ" } else { "ACCEPTÉ" }, before == after);
+    println!(
+        "T15-A4 segment non final tronqué de 5 o : démarrage {} ; fichiers inchangés={}",
+        if r.is_err() { "REFUSÉ" } else { "ACCEPTÉ" },
+        before == after
+    );
     assert!(r.is_err());
     assert_eq!(before, after);
 }
@@ -178,7 +227,10 @@ fn t15_a5_obsolete_segments_stay_on_disk_after_recovery() {
         fs::copy(t.0.join(&n), bak.0.join(&n)).unwrap();
     }
     wal.snapshot(&sh.encode_snapshot()).unwrap();
-    let removed: Vec<(String, u64)> = files(&bak.0, "wal-").into_iter().filter(|(n, _)| !t.0.join(n).exists()).collect();
+    let removed: Vec<(String, u64)> = files(&bak.0, "wal-")
+        .into_iter()
+        .filter(|(n, _)| !t.0.join(n).exists())
+        .collect();
     // An unlink that did not complete (crash between publication and cleanup): the covered segments come back.
     for (n, _) in &removed {
         fs::copy(bak.0.join(n), t.0.join(n)).unwrap();
@@ -196,8 +248,14 @@ fn t15_a5_obsolete_segments_stay_on_disk_after_recovery() {
         removed.len(),
         wal_total(&t.0)
     );
-    assert!(!removed.is_empty(), "fixture : le snapshot doit avoir supprimé des segments");
-    assert_eq!(still, 0, "la recovery supprime désormais les segments couverts par le snapshot");
+    assert!(
+        !removed.is_empty(),
+        "fixture : le snapshot doit avoir supprimé des segments"
+    );
+    assert_eq!(
+        still, 0,
+        "la recovery supprime désormais les segments couverts par le snapshot"
+    );
     let _ = (after, sh, wal);
 }
 
@@ -208,16 +266,28 @@ fn t15_a6_recovery_append_can_rotate_and_costs_an_unfunded_header() {
     let before = files(&t.0, "wal-");
     let size = before.last().unwrap().1;
     std::env::set_var("SOLID_ENGINE_WAL_ROTATE_BYTES", (size + 10).to_string());
-    std::env::set_var("SOLID_ENGINE_WAL_SEGMENT_HARD_BYTES", (size + 10).to_string());
+    std::env::set_var(
+        "SOLID_ENGINE_WAL_SEGMENT_HARD_BYTES",
+        (size + 10).to_string(),
+    );
     let r = recover(&t.0);
     std::env::remove_var("SOLID_ENGINE_WAL_ROTATE_BYTES");
     std::env::remove_var("SOLID_ENGINE_WAL_SEGMENT_HARD_BYTES");
     let (sh, wal) = r.unwrap();
     let after = files(&t.0, "wal-");
-    let delta: u64 = after.iter().map(|f| f.1).sum::<u64>() - before.iter().map(|f| f.1).sum::<u64>();
+    let delta: u64 =
+        after.iter().map(|f| f.1).sum::<u64>() - before.iter().map(|f| f.1).sum::<u64>();
     println!("T15-A6 plafond de segment juste au-dessus de {size} o : {} -> {} segments ; delta total {delta} o = 4x52 + {} o d'en-tête", before.len(), after.len(), delta - 4 * 52);
-    assert_eq!(after.len(), before.len() + 1, "l'écriture de recovery a déclenché une rotation");
-    assert_eq!(delta, 4 * 52 + MAGIC_LEN, "la rotation de recovery ajoute 8 o non couverts par les 52 o de lease");
+    assert_eq!(
+        after.len(),
+        before.len() + 1,
+        "l'écriture de recovery a déclenché une rotation"
+    );
+    assert_eq!(
+        delta,
+        4 * 52 + MAGIC_LEN,
+        "la rotation de recovery ajoute 8 o non couverts par les 52 o de lease"
+    );
     drop((sh, wal));
 }
 
@@ -225,9 +295,9 @@ fn t15_a6_recovery_append_can_rotate_and_costs_an_unfunded_header() {
 #[derive(Clone, Debug)]
 struct Disk {
     l: u64,
-    p: u64,       // bytes present (WAL + snapshot)
+    p: u64,        // bytes present (WAL + snapshot)
     obsolete: u64, // part of p reclaimable by a snapshot
-    o: u64,       // lease credits of Claimed jobs
+    o: u64,        // lease credits of Claimed jobs
     ready: u64,
     claimed: u64,
     snap: u64, // size of a new snapshot
@@ -290,20 +360,43 @@ impl Disk {
 #[test]
 fn t15_c_reduced_cap_between_restarts() {
     // Before: P + O = 120 (of which 30 obsolete), 10 Ready. Restart with L = 100: recovery writes nothing net (Retry 52 <= credit 52).
-    let base = Disk { l: 100, p: 120, obsolete: 30, o: 0, ready: 10, claimed: 0, snap: 15, snap_reserve: 0 };
-    println!("T15-C départ : U={} > L={} (reconstruit sans rien libérer ni supprimer)", base.u(), base.l);
+    let base = Disk {
+        l: 100,
+        p: 120,
+        obsolete: 30,
+        o: 0,
+        ready: 10,
+        claimed: 0,
+        snap: 15,
+        snap_reserve: 0,
+    };
+    println!(
+        "T15-C départ : U={} > L={} (reconstruit sans rien libérer ni supprimer)",
+        base.u(),
+        base.l
+    );
     let mut strict = base.clone();
     let (done, left) = strict.drain();
     println!("T15-C politique « refuser les admissions consommatrices » sans réserve de snapshot : {done} jobs terminés, {left} Ready bloqués, U={}", strict.u());
-    assert!(left > 0, "interblocage : snapshot refusé (U+S > L), claims refusés (U+112 > L)");
+    assert!(
+        left > 0,
+        "interblocage : snapshot refusé (U+S > L), claims refusés (U+112 > L)"
+    );
 
-    let mut reserve = Disk { snap_reserve: 20, ..base.clone() };
+    let mut reserve = Disk {
+        snap_reserve: 20,
+        ..base.clone()
+    };
     let (done, left) = reserve.drain();
     println!("T15-C avec réserve de snapshot de 20 o : snapshot admis (U transitoire jusqu'à {}), {done} jobs terminés, {left} Ready restants, U={} > L={}", base.u() + 15, reserve.u(), reserve.l);
     assert!(left > 0, "la réserve récupère 30 o obsolètes mais ne peut pas rendre U <= L si l'état vivant dépasse L");
 
     let floor = reserve.u() + 112;
-    let mut ok = Disk { l: floor + 10 * 100, snap_reserve: 20, ..base.clone() };
+    let mut ok = Disk {
+        l: floor + 10 * 100,
+        snap_reserve: 20,
+        ..base.clone()
+    };
     let (done, left) = ok.drain();
     println!("T15-C plafond relevé à {} (état vivant reconstruit + marge) : {done} jobs terminés, {left} Ready restants", ok.l);
     assert_eq!(left, 0);

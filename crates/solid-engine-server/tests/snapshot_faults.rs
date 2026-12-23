@@ -21,7 +21,15 @@ fn config(dir: &Path) -> Config {
 }
 
 fn push(c: &mut Client<std::net::TcpStream>, id: u128) -> bool {
-    let p = PushRequest { job_id: id, channel_id: 1, priority: 0, max_attempts: 0, delay_ms: 0, partition_key: vec![], payload: vec![9; 32] };
+    let p = PushRequest {
+        job_id: id,
+        channel_id: 1,
+        priority: 0,
+        max_attempts: 0,
+        delay_ms: 0,
+        partition_key: vec![],
+        payload: vec![9; 32],
+    };
     matches!(c.call(&Request::PushJob(p)), Ok(Response::Push(_)))
 }
 
@@ -43,17 +51,28 @@ fn files(dir: &Path) -> Vec<PathBuf> {
 }
 
 fn assert_all_present(dir: &Path, acked: &[u128], tag: &str) {
-    let server = Server::start(config(dir)).unwrap_or_else(|e| panic!("{tag}: la récupération échoue : {e:?}"));
+    let server = Server::start(config(dir))
+        .unwrap_or_else(|e| panic!("{tag}: la récupération échoue : {e:?}"));
     let mut c = Client::connect_tcp(server.tcp_addr().unwrap()).unwrap();
     for id in acked {
-        assert!(matches!(c.call(&Request::GetJob { job_id: *id }).unwrap(), Response::Job(_)), "{tag}: job acquitté {id} perdu");
+        assert!(
+            matches!(
+                c.call(&Request::GetJob { job_id: *id }).unwrap(),
+                Response::Job(_)
+            ),
+            "{tag}: job acquitté {id} perdu"
+        );
     }
     server.shutdown();
 }
 
 #[test]
 fn snapshot_faults_keep_acked_jobs() {
-    let dir = std::env::temp_dir().join(format!("solid-engine-snapfault-{}-{}", std::process::id(), now_ms()));
+    let dir = std::env::temp_dir().join(format!(
+        "solid-engine-snapfault-{}-{}",
+        std::process::id(),
+        now_ms()
+    ));
     let _ = std::fs::remove_dir_all(&dir);
     std::fs::create_dir_all(&dir).unwrap();
     let mut acked: Vec<u128> = vec![];
@@ -70,7 +89,10 @@ fn snapshot_faults_keep_acked_jobs() {
         }
         server.shutdown();
     }
-    let snaps = files(&dir).iter().filter(|p| p.extension().is_some_and(|e| e == "snap")).count();
+    let snaps = files(&dir)
+        .iter()
+        .filter(|p| p.extension().is_some_and(|e| e == "snap"))
+        .count();
     assert!(snaps >= 1, "aucun snapshot publié");
     assert_all_present(&dir, &acked, "nominal");
 
@@ -93,7 +115,10 @@ fn snapshot_faults_keep_acked_jobs() {
         }
         INJECT_IO_ERROR.store(false, Ordering::SeqCst);
         SNAPSHOT_DELAY_MS.store(0, Ordering::SeqCst);
-        assert!(refused > 0, "l'erreur injectée n'a jamais été propagée au client");
+        assert!(
+            refused > 0,
+            "l'erreur injectée n'a jamais été propagée au client"
+        );
         server.shutdown();
     }
     assert_all_present(&dir, &acked, "après erreur d'I/O");

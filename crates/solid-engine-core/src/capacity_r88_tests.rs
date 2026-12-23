@@ -30,8 +30,14 @@ fn s1_abort_before_begin() {
     let e = c.start_cycle(1, &p, 100, 100).unwrap();
     assert!(p.abort_cycle(&c, e));
     assert!(p.begin(&c).is_none());
-    assert_eq!((c.global_token(), state(&p), p.inflight_cycle()), (0, P_IDLE, None));
-    assert!(!p.abort_cycle(&c, e), "abandon rejoué : sans effet, pas de double restitution");
+    assert_eq!(
+        (c.global_token(), state(&p), p.inflight_cycle()),
+        (0, P_IDLE, None)
+    );
+    assert!(
+        !p.abort_cycle(&c, e),
+        "abandon rejoué : sans effet, pas de double restitution"
+    );
 }
 
 /// 2. begin wins before abort.
@@ -42,7 +48,10 @@ fn s2_begin_before_abort() {
     let e = c.start_cycle(1, &p, 100, 100).unwrap();
     let id = p.begin(&c).unwrap();
     assert!(!p.abort_cycle(&c, e));
-    assert!(held(&c, 1, e) && p.inflight_cycle() == Some(id), "InFlight conserve le jeton");
+    assert!(
+        held(&c, 1, e) && p.inflight_cycle() == Some(id),
+        "InFlight conserve le jeton"
+    );
     p.finish(&c, id, true);
     assert_eq!(c.global_token(), 0);
 }
@@ -53,9 +62,18 @@ fn s4_abort_won_release_delayed() {
     let c = ctl();
     let (p1, p0) = (shard(&c, 1), shard(&c, 0));
     let e = c.start_cycle(1, &p1, 100, 100).unwrap();
-    assert!(p1.wanted_epoch.compare_exchange(e, ARB_DECIDED, SeqCst, SeqCst).is_ok()); // abort: arbitration won
-    assert!(p1.begin(&c).is_none(), "begin perd, même avant la fin de l'abandon");
-    assert!(c.start_cycle(0, &p0, 100, 100).is_none(), "jeton encore détenu : K=1");
+    assert!(p1
+        .wanted_epoch
+        .compare_exchange(e, ARB_DECIDED, SeqCst, SeqCst)
+        .is_ok()); // abort: arbitration won
+    assert!(
+        p1.begin(&c).is_none(),
+        "begin perd, même avant la fin de l'abandon"
+    );
+    assert!(
+        c.start_cycle(0, &p0, 100, 100).is_none(),
+        "jeton encore détenu : K=1"
+    );
     assert!(held(&c, 1, e));
     let _ = p1.state.compare_exchange(P_WANTED, P_IDLE, SeqCst, SeqCst); // abort: continuation
     p1.release_token_of(&c, e);
@@ -71,13 +89,22 @@ fn s5_begin_won_inflight_publication_delayed() {
     let c = ctl();
     let p = shard(&c, 1);
     let e = c.start_cycle(1, &p, 100, 100).unwrap();
-    assert!(p.wanted_epoch.compare_exchange(e, ARB_DECIDED, SeqCst, SeqCst).is_ok()); // begin: arbitration won
+    assert!(p
+        .wanted_epoch
+        .compare_exchange(e, ARB_DECIDED, SeqCst, SeqCst)
+        .is_ok()); // begin: arbitration won
     assert!(!p.abort_cycle(&c, e));
     assert!(held(&c, 1, e) && state(&p) == P_WANTED);
     // shard shutdown during the window: a cycle whose begin won the arbitration is never abandoned (nor is the token returned)
     p.mark_terminal(&c);
-    assert!(held(&c, 1, e) && state(&p) == P_WANTED, "mark_terminal ne touche pas un cycle déjà décidé");
-    assert!(p.state.compare_exchange(P_WANTED, P_INFLIGHT, SeqCst, SeqCst).is_ok()); // begin: continuation
+    assert!(
+        held(&c, 1, e) && state(&p) == P_WANTED,
+        "mark_terminal ne touche pas un cycle déjà décidé"
+    );
+    assert!(p
+        .state
+        .compare_exchange(P_WANTED, P_INFLIGHT, SeqCst, SeqCst)
+        .is_ok()); // begin: continuation
     assert!(held(&c, 1, e));
 }
 
@@ -91,7 +118,11 @@ fn s6_state_transition_fails_after_arbitration() {
     assert!(p.abort_cycle(&c, e));
     assert_eq!(c.global_token(), 0, "responsabilité du jeton non perdue");
     assert!(!p.abort_cycle(&c, e));
-    assert_eq!(state(&p), P_INFLIGHT, "l'état d'un cycle non Wanted n'est pas touché");
+    assert_eq!(
+        state(&p),
+        P_INFLIGHT,
+        "l'état d'un cycle non Wanted n'est pas touché"
+    );
 }
 
 /// 7. reuse after abandonment; 9/10. late calls from an old generation.
@@ -103,10 +134,21 @@ fn s7_s9_s10_reuse_after_abort_and_stale_generation_calls() {
     assert!(p.abort_cycle(&c, e1));
     let e2 = c.start_cycle(1, &p, 100, 100).unwrap();
     assert!(e2 > e1);
-    assert!(!p.abort_cycle(&c, e1), "abort tardif (e1) sans effet sur e2");
-    assert!(p.wanted_epoch.compare_exchange(e1, ARB_DECIDED, SeqCst, SeqCst).is_err(), "begin tardif (e1) : CAS d'arbitrage perdu");
+    assert!(
+        !p.abort_cycle(&c, e1),
+        "abort tardif (e1) sans effet sur e2"
+    );
+    assert!(
+        p.wanted_epoch
+            .compare_exchange(e1, ARB_DECIDED, SeqCst, SeqCst)
+            .is_err(),
+        "begin tardif (e1) : CAS d'arbitrage perdu"
+    );
     assert!(held(&c, 1, e2) && p.wanted());
-    assert!(!c.release_token(token_value(1, e1)), "restitution tardive rejetée");
+    assert!(
+        !c.release_token(token_value(1, e1)),
+        "restitution tardive rejetée"
+    );
     assert!(held(&c, 1, e2));
     assert!(p.begin(&c).is_some());
     assert!(held(&c, 1, e2));
@@ -141,7 +183,10 @@ fn s11_two_donors_k1() {
     let e0 = c.start_cycle(0, &p0, 100, 100).unwrap();
     assert!(c.start_cycle(1, &p1, 100, 100).is_none());
     assert!(p0.begin(&c).is_some());
-    assert!(c.start_cycle(1, &p1, 100, 100).is_none(), "InFlight conserve le jeton : K=1");
+    assert!(
+        c.start_cycle(1, &p1, 100, 100).is_none(),
+        "InFlight conserve le jeton : K=1"
+    );
     assert!(held(&c, 0, e0));
 }
 
@@ -162,7 +207,11 @@ fn s12_non_donor_cycle_unchanged() {
     assert!(p.abort_cycle(&c, e));
     assert_eq!(p.wanted_epoch.load(SeqCst), ARB_DECIDED);
     p.request(&c);
-    assert_eq!(p.wanted_epoch.load(SeqCst), 0, "décision périmée effacée par le publieur non-donneur");
+    assert_eq!(
+        p.wanted_epoch.load(SeqCst),
+        0,
+        "décision périmée effacée par le publieur non-donneur"
+    );
     assert!(p.begin(&c).is_some());
     assert_eq!(c.global_token(), 0, "aucun jeton impliqué");
 }
@@ -187,14 +236,23 @@ fn s3_concurrent_begin_abort_exactly_one_winner() {
             p2.abort_cycle(&c2, e)
         });
         let (began, aborted) = (t1.join().unwrap(), t2.join().unwrap());
-        assert!(began.is_some() ^ aborted, "tour {round} : ({began:?}, {aborted})");
+        assert!(
+            began.is_some() ^ aborted,
+            "tour {round} : ({began:?}, {aborted})"
+        );
         if let Some(id) = began {
             b += 1;
-            assert!(held(&c, 1, e) && state(&p) == P_INFLIGHT && p.inflight_cycle() == Some(id), "tour {round} : begin gagnant, jeton conservé");
+            assert!(
+                held(&c, 1, e) && state(&p) == P_INFLIGHT && p.inflight_cycle() == Some(id),
+                "tour {round} : begin gagnant, jeton conservé"
+            );
             p.finish(&c, id, true);
         } else {
             a += 1;
-            assert!(c.global_token() == 0 && state(&p) == P_IDLE && p.inflight_cycle().is_none(), "tour {round} : abandon, jeton rendu");
+            assert!(
+                c.global_token() == 0 && state(&p) == P_IDLE && p.inflight_cycle().is_none(),
+                "tour {round} : abandon, jeton rendu"
+            );
         }
         assert_eq!(c.global_token(), 0);
     }
@@ -231,14 +289,26 @@ fn g1_stale_begin_cannot_consume_partially_published_cycle() {
         assert!(p2.abort_cycle(&c2, a));
         assert_eq!(c2.global_token(), 0);
         assert_eq!(c2.wake_epoch.fetch_add(1, SeqCst) + 1, b);
-        assert!(c2.global_token.compare_exchange(0, token_value(1, b), SeqCst, SeqCst).is_ok());
+        assert!(c2
+            .global_token
+            .compare_exchange(0, token_value(1, b), SeqCst, SeqCst)
+            .is_ok());
         p2.token_epoch.store(b, SeqCst);
         p2.wanted_epoch.store(b, SeqCst); // partial publication: state still Idle
     });
     assert!(p.begin(&c).is_none());
     clear_hook();
-    assert_eq!(p.wanted_epoch.load(SeqCst), b, "l'arbitrage de B n'a pas été consommé");
-    assert!(p.state.compare_exchange(P_IDLE, P_WANTED, SeqCst, SeqCst).is_ok(), "fin de la publication de B");
+    assert_eq!(
+        p.wanted_epoch.load(SeqCst),
+        b,
+        "l'arbitrage de B n'a pas été consommé"
+    );
+    assert!(
+        p.state
+            .compare_exchange(P_IDLE, P_WANTED, SeqCst, SeqCst)
+            .is_ok(),
+        "fin de la publication de B"
+    );
     let id = p.begin(&c).expect("B démarre normalement");
     assert!(held(&c, 1, b) && p.inflight_cycle() == Some(id));
     p.finish(&c, id, true);
@@ -255,7 +325,10 @@ fn g2_zero_epoch_read_before_donor_publication_does_not_skip_arbitration() {
     set_hook(1, move || {
         c2.start_cycle(1, &p2, 100, 100).unwrap();
     });
-    assert!(p.begin(&c).is_none(), "epoch périmé : appel perdu, cycle B intact");
+    assert!(
+        p.begin(&c).is_none(),
+        "epoch périmé : appel perdu, cycle B intact"
+    );
     clear_hook();
     let e = p.wanted_epoch.load(SeqCst);
     assert!(e != 0 && e != ARB_DECIDED && held(&c, 1, e) && state(&p) == P_WANTED);
@@ -280,7 +353,10 @@ fn g3_stale_begin_after_full_reuse_is_lost() {
     clear_hook();
     let b = p.wanted_epoch.load(SeqCst);
     assert!(b > a && b != ARB_DECIDED && held(&c, 1, b) && state(&p) == P_WANTED);
-    assert!(!p.abort_cycle(&c, a), "abandon d'une ancienne génération : sans effet");
+    assert!(
+        !p.abort_cycle(&c, a),
+        "abandon d'une ancienne génération : sans effet"
+    );
     assert!(held(&c, 1, b));
 }
 
@@ -294,10 +370,19 @@ fn g4_epoch_domain_excludes_arb_decided_and_exhaustion_is_refused() {
     let last = c.start_cycle(1, &p, 100, 100).unwrap();
     assert_eq!(last, TOKEN_EPOCH_MASK);
     assert!(p.abort_cycle(&c, last));
-    assert!(c.start_cycle(1, &p, 100, 100).is_none(), "epoch > masque : refusé");
+    assert!(
+        c.start_cycle(1, &p, 100, 100).is_none(),
+        "epoch > masque : refusé"
+    );
     assert_eq!(c.global_token(), 0);
     c.wake_epoch.store(u64::MAX - 1, SeqCst);
-    assert!(c.start_cycle(1, &p, 100, 100).is_none(), "epoch = u64::MAX (ARB_DECIDED) : refusé");
+    assert!(
+        c.start_cycle(1, &p, 100, 100).is_none(),
+        "epoch = u64::MAX (ARB_DECIDED) : refusé"
+    );
     assert_eq!((c.global_token(), state(&p)), (0, P_IDLE));
-    assert!(!p.abort_cycle(&c, ARB_DECIDED), "abort refuse ARB_DECIDED comme epoch");
+    assert!(
+        !p.abort_cycle(&c, ARB_DECIDED),
+        "abort refuse ARB_DECIDED comme epoch"
+    );
 }

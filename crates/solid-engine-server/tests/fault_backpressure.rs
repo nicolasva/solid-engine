@@ -24,7 +24,11 @@ fn push(id: u128) -> Request {
 fn start() -> Server {
     // One-byte budget: each batch waits for the previous one to be written (most constrained case).
     std::env::set_var("SOLID_ENGINE_WAL_MAX_PENDING_BYTES", "1");
-    let dir = std::env::temp_dir().join(format!("solid-engine-bytes-{}-{}", std::process::id(), now_ms()));
+    let dir = std::env::temp_dir().join(format!(
+        "solid-engine-bytes-{}-{}",
+        std::process::id(),
+        now_ms()
+    ));
     let mut cfg = Config::default();
     cfg.engine.shards = 2;
     cfg.server.tcp_addr = Some("127.0.0.1:0".into());
@@ -40,9 +44,15 @@ fn byte_budget_makes_progress_then_reports_writer_failure() {
     let mut c = Client::connect_tcp(server.tcp_addr().unwrap()).unwrap();
     let t0 = Instant::now();
     for id in 1..=2_000u128 {
-        assert!(matches!(c.call(&push(id)).unwrap(), Response::Push(_)), "push {id}");
+        assert!(
+            matches!(c.call(&push(id)).unwrap(), Response::Push(_)),
+            "push {id}"
+        );
     }
-    assert!(t0.elapsed() < Duration::from_secs(30), "le budget bloque la progression");
+    assert!(
+        t0.elapsed() < Duration::from_secs(30),
+        "le budget bloque la progression"
+    );
 
     INJECT_IO_ERROR.store(true, Ordering::SeqCst);
     let deadline = Instant::now() + Duration::from_secs(5);
@@ -52,7 +62,10 @@ fn byte_budget_makes_progress_then_reports_writer_failure() {
             Response::Error(e) if e.code == ErrorCode::Internal => break,
             _ => {}
         }
-        assert!(Instant::now() < deadline, "l'attente du budget masque l'erreur du writer");
+        assert!(
+            Instant::now() < deadline,
+            "l'attente du budget masque l'erreur du writer"
+        );
         id += 1;
     }
     INJECT_IO_ERROR.store(false, Ordering::SeqCst);

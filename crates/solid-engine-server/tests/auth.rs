@@ -47,7 +47,9 @@ fn tcp_requires_the_token_before_any_command() {
     let mut c = Client::connect_tcp(&addr).unwrap();
     assert_eq!(c.authenticate(b"s3cret").unwrap(), Response::Authed);
     assert!(matches!(c.call(&push(2)).unwrap(), Response::Push(_)));
-    assert!(matches!(c.call(&Request::GetJob { job_id: 1 }).unwrap(), Response::Error(e) if e.code == ErrorCode::NotFound));
+    assert!(
+        matches!(c.call(&Request::GetJob { job_id: 1 }).unwrap(), Response::Error(e) if e.code == ErrorCode::NotFound)
+    );
     server.shutdown();
 }
 
@@ -76,7 +78,10 @@ fn unix_socket_is_not_subject_to_the_tcp_token_but_to_its_permissions() {
         c.server.unix_socket = Some(sock.display().to_string());
         c.server.unix_socket_mode = Some(0o600);
     });
-    assert_eq!(std::fs::metadata(&sock).unwrap().permissions().mode() & 0o777, 0o600);
+    assert_eq!(
+        std::fs::metadata(&sock).unwrap().permissions().mode() & 0o777,
+        0o600
+    );
     let mut u = Client::connect_unix(&sock).unwrap();
     assert_eq!(u.call(&Request::Ping).unwrap(), Response::Pong);
     let mut t = Client::connect_tcp(&addr).unwrap();
@@ -103,7 +108,8 @@ fn commands_pipelined_in_the_same_packet_never_run_before_a_valid_auth() {
         write_frame(&mut buf, &first.to_frame(1)).unwrap();
         write_frame(&mut buf, &push(77).to_frame(2)).unwrap();
         s.write_all(&buf).unwrap();
-        s.set_read_timeout(Some(std::time::Duration::from_millis(500))).unwrap();
+        s.set_read_timeout(Some(std::time::Duration::from_millis(500)))
+            .unwrap();
         let mut codes = vec![];
         while let Ok(f) = read_frame(&mut s, 1 << 20) {
             codes.push(Response::decode(f.msg_type, &f.body).unwrap());
@@ -112,15 +118,23 @@ fn commands_pipelined_in_the_same_packet_never_run_before_a_valid_auth() {
     };
     // PUSH then valid AUTH in the same packet, and invalid AUTH then PUSH: the PUSH is never executed.
     assert!(matches!(probe(push(76))[..], [Response::Error(_)]));
-    assert!(matches!(probe(Request::Auth(b"bad".to_vec()))[..], [Response::Error(_)]));
+    assert!(matches!(
+        probe(Request::Auth(b"bad".to_vec()))[..],
+        [Response::Error(_)]
+    ));
     let mut c = Client::connect_tcp(&addr).unwrap();
     c.authenticate(b"s3cret").unwrap();
     for id in [76u128, 77] {
-        assert!(matches!(c.call(&Request::GetJob { job_id: id }).unwrap(), Response::Error(e) if e.code == ErrorCode::NotFound));
+        assert!(
+            matches!(c.call(&Request::GetJob { job_id: id }).unwrap(), Response::Error(e) if e.code == ErrorCode::NotFound)
+        );
     }
     // Valid AUTH followed by PUSH in the same packet: both are processed in order.
     let ok = probe(Request::Auth(b"s3cret".to_vec()));
-    assert!(matches!(ok[..], [Response::Authed, Response::Push(_)]), "{ok:?}");
+    assert!(
+        matches!(ok[..], [Response::Authed, Response::Push(_)]),
+        "{ok:?}"
+    );
     server.shutdown();
 }
 
@@ -129,5 +143,9 @@ fn shutdown_returns_promptly_with_no_incoming_connection() {
     let (server, _addr) = start(|_| {});
     let t = std::time::Instant::now();
     server.shutdown();
-    assert!(t.elapsed() < std::time::Duration::from_millis(500), "shutdown a pris {:?}", t.elapsed());
+    assert!(
+        t.elapsed() < std::time::Duration::from_millis(500),
+        "shutdown a pris {:?}",
+        t.elapsed()
+    );
 }

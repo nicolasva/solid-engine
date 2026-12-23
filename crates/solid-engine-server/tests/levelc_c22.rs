@@ -18,7 +18,11 @@ use std::time::{Duration, Instant};
 type Res<T> = std::result::Result<T, String>;
 
 fn dir(tag: &str) -> PathBuf {
-    let d = std::env::temp_dir().join(format!("solid-levelc22-{tag}-{}-{}", std::process::id(), now_ms()));
+    let d = std::env::temp_dir().join(format!(
+        "solid-levelc22-{tag}-{}-{}",
+        std::process::id(),
+        now_ms()
+    ));
     let _ = std::fs::remove_dir_all(&d);
     d
 }
@@ -32,7 +36,9 @@ fn start(mode: Durability, d: &Path) -> Res<(Server, TcpStream)> {
     if mode != Durability::Memory {
         cfg.storage.data_dir = Some(d.to_string_lossy().into());
     }
-    let server = std::panic::catch_unwind(|| Server::start(cfg)).map_err(|_| "panic".to_string())?.map_err(|e| e.to_string())?;
+    let server = std::panic::catch_unwind(|| Server::start(cfg))
+        .map_err(|_| "panic".to_string())?
+        .map_err(|e| e.to_string())?;
     let s = TcpStream::connect(server.tcp_addr().unwrap()).unwrap();
     Ok((server, s))
 }
@@ -43,11 +49,22 @@ fn stop(server: Server) {
         server.shutdown();
         let _ = tx.send(());
     });
-    assert!(rx.recv_timeout(Duration::from_secs(15)).is_ok(), "arrêt bloqué");
+    assert!(
+        rx.recv_timeout(Duration::from_secs(15)).is_ok(),
+        "arrêt bloqué"
+    );
 }
 
 fn push_req(id: u128) -> Request {
-    Request::PushJob(PushRequest { job_id: id, channel_id: 1, priority: 0, max_attempts: 0, delay_ms: 0, partition_key: vec![], payload: vec![7; 16] })
+    Request::PushJob(PushRequest {
+        job_id: id,
+        channel_id: 1,
+        priority: 0,
+        max_attempts: 0,
+        delay_ms: 0,
+        partition_key: vec![],
+        payload: vec![7; 16],
+    })
 }
 fn send(s: &mut TcpStream, rid: u64, req: &Request) {
     write_frame(s, &req.to_frame(rid)).unwrap();
@@ -98,7 +115,12 @@ fn claim_records(b: &[u8]) -> Vec<ClaimRec> {
 }
 fn all_wal(d: &Path) -> Vec<u8> {
     let mut v: Vec<PathBuf> = std::fs::read_dir(d.join("shard-0"))
-        .map(|r| r.flatten().map(|e| e.path()).filter(|p| p.file_name().unwrap().to_string_lossy().starts_with("wal-")).collect())
+        .map(|r| {
+            r.flatten()
+                .map(|e| e.path())
+                .filter(|p| p.file_name().unwrap().to_string_lossy().starts_with("wal-"))
+                .collect()
+        })
         .unwrap_or_default();
     v.sort();
     v.iter().flat_map(|p| std::fs::read(p).unwrap()).collect()
@@ -113,7 +135,11 @@ fn evid(name: &str, bytes: &[u8]) {
 /// Coverage oracle: a successful, actually executed sync, with extent `>= seq`, logged strictly between the
 /// release of the held sync and the receipt of the response.
 fn covers(evs: &[levelc::Event], seq: u64, release_tick: u64, receipt_tick: u64) -> bool {
-    evs.iter().any(|e| e.tick > release_tick && e.tick < receipt_tick && matches!(e.ev, Ev::SyncRet { upto, performed: true, ok: true } if upto >= seq))
+    evs.iter().any(|e| {
+        e.tick > release_tick
+            && e.tick < receipt_tick
+            && matches!(e.ev, Ev::SyncRet { upto, performed: true, ok: true } if upto >= seq)
+    })
 }
 
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -139,18 +165,50 @@ fn held_case(mode: Durability, kind: CK) {
     let (server, mut s) = start(mode, &d).unwrap();
     let n: u128 = if kind == CK::Batch { 4 } else { 1 };
     if kind == CK::Dispatch {
-        assert!(matches!(rt(&mut s, 1, &Request::Subscribe { channel_id: 1, lease_ms: 60_000, credits: 10 }, Duration::from_secs(3)), Some(Response::Subscribed)));
+        assert!(matches!(
+            rt(
+                &mut s,
+                1,
+                &Request::Subscribe {
+                    channel_id: 1,
+                    lease_ms: 60_000,
+                    credits: 10
+                },
+                Duration::from_secs(3)
+            ),
+            Some(Response::Subscribed)
+        ));
     } else {
         for j in 1..=n {
-            assert!(matches!(rt(&mut s, j as u64, &push_req(j), Duration::from_secs(3)), Some(Response::Push(_))));
+            assert!(matches!(
+                rt(&mut s, j as u64, &push_req(j), Duration::from_secs(3)),
+                Some(Response::Push(_))
+            ));
         }
         std::thread::sleep(Duration::from_millis(150));
     }
     levelc::record_only();
     HOLD_SYNC.store(1, SeqCst);
     match kind {
-        CK::Next => send(&mut s, 50, &Request::ClaimNextJob { channel_id: 1, lease_ms: 60_000, wait_ms: 0 }),
-        CK::Batch => send(&mut s, 50, &Request::ClaimBatch { channel_id: 1, lease_ms: 60_000, max: 4, wait_ms: 0 }),
+        CK::Next => send(
+            &mut s,
+            50,
+            &Request::ClaimNextJob {
+                channel_id: 1,
+                lease_ms: 60_000,
+                wait_ms: 0,
+            },
+        ),
+        CK::Batch => send(
+            &mut s,
+            50,
+            &Request::ClaimBatch {
+                channel_id: 1,
+                lease_ms: 60_000,
+                max: 4,
+                wait_ms: 0,
+            },
+        ),
         CK::Dispatch => send(&mut s, 60, &push_req(1)),
     }
     // Before release: only Push responses (Balanced, historical) are allowed; no reservation.
@@ -176,26 +234,41 @@ fn held_case(mode: Durability, kind: CK) {
     std::thread::sleep(Duration::from_millis(100));
     stop(server);
     let (mut identities_ok, mut covered) = (true, true);
-    let expected = if mode == Durability::Memory { 0 } else { got.len() };
+    let expected = if mode == Durability::Memory {
+        0
+    } else {
+        got.len()
+    };
     if mode != Durability::Memory {
         let wal = all_wal(&d);
         evid(&format!("{name}.wal"), &wal);
         let recs = claim_records(&wal);
         for c in &got {
-            match recs.iter().find(|r| r.job == c.job_id && r.reservation == c.reservation_id && r.fencing == c.fencing_token) {
+            match recs.iter().find(|r| {
+                r.job == c.job_id
+                    && r.reservation == c.reservation_id
+                    && r.fencing == c.fencing_token
+            }) {
                 Some(r) => covered &= covers(&evs, r.seq, release_tick, receipt_tick),
                 None => identities_ok = false,
             }
         }
     }
-    let ok_hold = if mode == Durability::Memory { early_claims >= 1 } else { early_claims == 0 };
+    let ok_hold = if mode == Durability::Memory {
+        early_claims >= 1
+    } else {
+        early_claims == 0
+    };
     println!(
         "RESULT c22_held {name} reservations_avant_liberation={early_claims} reservations_apres_liberation={} identites_wal_exactes={identities_ok} couverture_sync_exacte={covered} verifiees={expected} conforme={}",
         got.len(),
         ok_hold && (mode == Durability::Memory || (!got.is_empty() && identities_ok && covered))
     );
     assert!(ok_hold, "{name}: réservation reçue pendant le sync retenu");
-    assert!(mode == Durability::Memory || (!got.is_empty() && identities_ok && covered), "{name}");
+    assert!(
+        mode == Durability::Memory || (!got.is_empty() && identities_ok && covered),
+        "{name}"
+    );
     let _ = std::fs::remove_dir_all(&d);
 }
 
@@ -225,8 +298,15 @@ fn c22_push_balanced_not_delayed() {
     let ms = t.elapsed().as_millis();
     HOLD_SYNC.store(0, SeqCst);
     stop(server);
-    println!("RESULT c22_push_balanced reponse_pendant_sync_retenu={} delai_ms={ms} conforme={}", matches!(r, Some(Response::Push(_))), matches!(r, Some(Response::Push(_))));
-    assert!(matches!(r, Some(Response::Push(_))), "push Balanced retardé par le sync");
+    println!(
+        "RESULT c22_push_balanced reponse_pendant_sync_retenu={} delai_ms={ms} conforme={}",
+        matches!(r, Some(Response::Push(_))),
+        matches!(r, Some(Response::Push(_)))
+    );
+    assert!(
+        matches!(r, Some(Response::Push(_))),
+        "push Balanced retardé par le sync"
+    );
     let _ = std::fs::remove_dir_all(&d);
 }
 
@@ -238,7 +318,10 @@ fn c22_group_commit() {
     levelc::reset();
     let (server, mut s) = start(mode, &d).unwrap();
     for j in 1..=n {
-        assert!(matches!(rt(&mut s, j as u64, &push_req(j), Duration::from_secs(3)), Some(Response::Push(_))));
+        assert!(matches!(
+            rt(&mut s, j as u64, &push_req(j), Duration::from_secs(3)),
+            Some(Response::Push(_))
+        ));
     }
     std::thread::sleep(Duration::from_millis(150));
     let addr = server.tcp_addr().unwrap();
@@ -246,7 +329,15 @@ fn c22_group_commit() {
     levelc::record_only();
     HOLD_SYNC.store(1, SeqCst);
     for (i, c) in conns.iter_mut().enumerate() {
-        send(c, 100 + i as u64, &Request::ClaimNextJob { channel_id: 1, lease_ms: 60_000, wait_ms: 0 });
+        send(
+            c,
+            100 + i as u64,
+            &Request::ClaimNextJob {
+                channel_id: 1,
+                lease_ms: 60_000,
+                wait_ms: 0,
+            },
+        );
     }
     let mut early = 0;
     for c in conns.iter_mut() {
@@ -270,12 +361,35 @@ fn c22_group_commit() {
     evid("group.wal", &wal);
     let recs = claim_records(&wal);
     let covered = got.iter().all(|c| {
-        recs.iter().find(|r| r.job == c.job_id && r.reservation == c.reservation_id && r.fencing == c.fencing_token).is_some_and(|r| covers(&evs, r.seq, release_tick, receipt_tick))
+        recs.iter()
+            .find(|r| {
+                r.job == c.job_id
+                    && r.reservation == c.reservation_id
+                    && r.fencing == c.fencing_token
+            })
+            .is_some_and(|r| covers(&evs, r.seq, release_tick, receipt_tick))
     });
-    let syncs = evs.iter().filter(|e| e.tick > release_tick && matches!(e.ev, Ev::SyncRet { performed: true, ok: true, .. })).count();
+    let syncs = evs
+        .iter()
+        .filter(|e| {
+            e.tick > release_tick
+                && matches!(
+                    e.ev,
+                    Ev::SyncRet {
+                        performed: true,
+                        ok: true,
+                        ..
+                    }
+                )
+        })
+        .count();
     println!("RESULT c22_group_commit claims={} reponses_avant_liberation={early} syncs_executes_apres_liberation={syncs} reservations_par_sync={:.1} couverture_exacte={covered}", got.len(), got.len() as f64 / syncs.max(1) as f64);
     assert_eq!((early, got.len() as u128, covered), (0, n, true));
-    assert!(syncs < got.len(), "aucun regroupement : {syncs} syncs pour {} claims", got.len());
+    assert!(
+        syncs < got.len(),
+        "aucun regroupement : {syncs} syncs pour {} claims",
+        got.len()
+    );
     let _ = std::fs::remove_dir_all(&d);
 }
 
@@ -295,14 +409,26 @@ fn c22_faults() {
             levelc::reset();
             let (server, mut s) = start(Durability::Balanced, &d).unwrap();
             for j in 1..=3u128 {
-                assert!(matches!(rt(&mut s, j as u64, &push_req(j), Duration::from_secs(3)), Some(Response::Push(_))));
+                assert!(matches!(
+                    rt(&mut s, j as u64, &push_req(j), Duration::from_secs(3)),
+                    Some(Response::Push(_))
+                ));
             }
             std::thread::sleep(Duration::from_millis(150));
             levelc::arm(Rule::new(0, op, 1, Kind::Eio, phase));
             let req = if kind == CK::Next {
-                Request::ClaimNextJob { channel_id: 1, lease_ms: 60_000, wait_ms: 0 }
+                Request::ClaimNextJob {
+                    channel_id: 1,
+                    lease_ms: 60_000,
+                    wait_ms: 0,
+                }
             } else {
-                Request::ClaimBatch { channel_id: 1, lease_ms: 60_000, max: 3, wait_ms: 0 }
+                Request::ClaimBatch {
+                    channel_id: 1,
+                    lease_ms: 60_000,
+                    max: 3,
+                    wait_ms: 0,
+                }
             };
             let r = rt(&mut s, 50, &req, Duration::from_millis(1500));
             let fired = levelc::fired(0, op);
@@ -310,7 +436,10 @@ fn c22_faults() {
             stop(server);
             levelc::reset();
             println!("RESULT c22_fault {name}_{kind:?} faute_declenchee={fired} reponse={} reservations_recues={received} conforme={}", match &r { Some(Response::Error(_)) => "erreur", None => "silence", _ => "autre" }, fired && received == 0);
-            assert!(fired && received == 0, "{name} {kind:?}: succès durable injustifié ({r:?})");
+            assert!(
+                fired && received == 0,
+                "{name} {kind:?}: succès durable injustifié ({r:?})"
+            );
             let _ = std::fs::remove_dir_all(&d);
         }
     }
@@ -319,8 +448,16 @@ fn c22_faults() {
 /// Negative controls: the coverage oracle rejects an early authorization (synthetic logs).
 #[test]
 fn c22_oracle_negative_controls() {
-    let ev = |tick, e| levelc::Event { tick, shard: 0, ev: e };
-    let sync_ok = |upto| Ev::SyncRet { upto, performed: true, ok: true };
+    let ev = |tick, e| levelc::Event {
+        tick,
+        shard: 0,
+        ev: e,
+    };
+    let sync_ok = |upto| Ev::SyncRet {
+        upto,
+        performed: true,
+        ok: true,
+    };
     // Sync after the response was received: early authorization.
     assert!(!covers(&[ev(12, sync_ok(5))], 5, 10, 11));
     // Sync prior to the release (old sync, not the covering one).
@@ -328,8 +465,32 @@ fn c22_oracle_negative_controls() {
     // Insufficient coverage (upto < claim sequence).
     assert!(!covers(&[ev(15, sync_ok(4))], 5, 10, 20));
     // Failed or unexecuted sync.
-    assert!(!covers(&[ev(15, Ev::SyncRet { upto: 9, performed: true, ok: false })], 5, 10, 20));
-    assert!(!covers(&[ev(15, Ev::SyncRet { upto: 9, performed: false, ok: true })], 5, 10, 20));
+    assert!(!covers(
+        &[ev(
+            15,
+            Ev::SyncRet {
+                upto: 9,
+                performed: true,
+                ok: false
+            }
+        )],
+        5,
+        10,
+        20
+    ));
+    assert!(!covers(
+        &[ev(
+            15,
+            Ev::SyncRet {
+                upto: 9,
+                performed: false,
+                ok: true
+            }
+        )],
+        5,
+        10,
+        20
+    ));
     // Cas conforme.
     assert!(covers(&[ev(15, sync_ok(5))], 5, 10, 20));
     println!("RESULT c22_oracle_negative_controls 5 rejets, 1 acceptation conforme=true");
@@ -340,14 +501,26 @@ fn c22_oracle_negative_controls() {
 #[test]
 #[ignore]
 fn c22_perf() {
-    let env = |k: &str, d: usize| std::env::var(k).ok().and_then(|v| v.parse().ok()).unwrap_or(d);
+    let env = |k: &str, d: usize| {
+        std::env::var(k)
+            .ok()
+            .and_then(|v| v.parse().ok())
+            .unwrap_or(d)
+    };
     let (clients, jobs) = (env("C22_CLIENTS", 8), env("C22_JOBS", 8000));
-    let mode = if std::env::var("C22_MODE").as_deref() == Ok("strict") { Durability::Strict } else { Durability::Balanced };
+    let mode = if std::env::var("C22_MODE").as_deref() == Ok("strict") {
+        Durability::Strict
+    } else {
+        Durability::Balanced
+    };
     let d = dir("perf");
     levelc::reset();
     let (server, mut s) = start(mode, &d).unwrap();
     for j in 1..=jobs as u128 {
-        assert!(matches!(rt(&mut s, j as u64, &push_req(j), Duration::from_secs(5)), Some(Response::Push(_))));
+        assert!(matches!(
+            rt(&mut s, j as u64, &push_req(j), Duration::from_secs(5)),
+            Some(Response::Push(_))
+        ));
     }
     std::thread::sleep(Duration::from_millis(200));
     let addr = server.tcp_addr().unwrap();
@@ -361,12 +534,30 @@ fn c22_perf() {
                 loop {
                     let t = Instant::now();
                     rid += 1;
-                    let r = rt(&mut c, rid, &Request::ClaimNextJob { channel_id: 1, lease_ms: 60_000, wait_ms: 0 }, Duration::from_secs(10));
-                    let Some(Response::Claim(Some(j))) = r else { break };
+                    let r = rt(
+                        &mut c,
+                        rid,
+                        &Request::ClaimNextJob {
+                            channel_id: 1,
+                            lease_ms: 60_000,
+                            wait_ms: 0,
+                        },
+                        Duration::from_secs(10),
+                    );
+                    let Some(Response::Claim(Some(j))) = r else {
+                        break;
+                    };
                     lat.push(t.elapsed().as_micros() as u64);
                     rid += 1;
-                    let res = Reservation { job_id: j.job_id, reservation_id: j.reservation_id, fencing_token: j.fencing_token };
-                    assert!(matches!(rt(&mut c, rid, &Request::AckJob(res), Duration::from_secs(10)), Some(Response::Ack)));
+                    let res = Reservation {
+                        job_id: j.job_id,
+                        reservation_id: j.reservation_id,
+                        fencing_token: j.fencing_token,
+                    };
+                    assert!(matches!(
+                        rt(&mut c, rid, &Request::AckJob(res), Duration::from_secs(10)),
+                        Some(Response::Ack)
+                    ));
                 }
                 lat
             })
@@ -378,8 +569,23 @@ fn c22_perf() {
     stop(server);
     lat.sort();
     let q = |p: f64| lat[((lat.len() - 1) as f64 * p) as usize];
-    let syncs = evs.iter().filter(|e| matches!(e.ev, Ev::SyncRet { performed: true, ok: true, .. })).count();
-    let appends = evs.iter().filter(|e| matches!(e.ev, Ev::AppendRet { ok: true, .. })).count();
+    let syncs = evs
+        .iter()
+        .filter(|e| {
+            matches!(
+                e.ev,
+                Ev::SyncRet {
+                    performed: true,
+                    ok: true,
+                    ..
+                }
+            )
+        })
+        .count();
+    let appends = evs
+        .iter()
+        .filter(|e| matches!(e.ev, Ev::AppendRet { ok: true, .. }))
+        .count();
     println!(
         "RESULT c22_perf mode={mode:?} clients={clients} jobs={jobs} claims={} duree_s={el:.3} debit_claim_ack_par_s={:.0} syncs={syncs} appends={appends} reservations_par_sync={:.2} claim_p50_us={} p95_us={} p99_us={}",
         lat.len(),
@@ -410,18 +616,33 @@ fn c23_writer_death() {
         }
     }
     let _: Option<Result<(), ()>> = None;
-    for (name, mode, nth, claim_at) in [("strict_push3", Durability::Strict, 3u32, false), ("balanced_claim", Durability::Balanced, 1u32, true)] {
+    for (name, mode, nth, claim_at) in [
+        ("strict_push3", Durability::Strict, 3u32, false),
+        ("balanced_claim", Durability::Balanced, 1u32, true),
+    ] {
         let d = dir(name);
         levelc::reset();
         let (server, mut s) = start(mode, &d).unwrap();
         for j in 1..=2u128 {
-            assert!(matches!(rt(&mut s, j as u64, &push_req(j), Duration::from_secs(5)), Some(Response::Push(_))));
+            assert!(matches!(
+                rt(&mut s, j as u64, &push_req(j), Duration::from_secs(5)),
+                Some(Response::Push(_))
+            ));
         }
         std::thread::sleep(Duration::from_millis(100));
         levelc::arm(Rule::new(0, Op::Append, nth, Kind::Panic, Phase::Before));
         let t0 = Instant::now();
         let first = if claim_at {
-            rt(&mut s, 10, &Request::ClaimNextJob { channel_id: 1, lease_ms: 60_000, wait_ms: 0 }, Duration::from_secs(12))
+            rt(
+                &mut s,
+                10,
+                &Request::ClaimNextJob {
+                    channel_id: 1,
+                    lease_ms: 60_000,
+                    wait_ms: 0,
+                },
+                Duration::from_secs(12),
+            )
         } else {
             rt(&mut s, 10, &push_req(3), Duration::from_secs(12))
         };
@@ -429,16 +650,29 @@ fn c23_writer_death() {
         let mut later = vec![];
         for i in 0..3u64 {
             let t = Instant::now();
-            let r = rt(&mut s, 20 + i, &push_req(100 + i as u128), Duration::from_secs(6));
+            let r = rt(
+                &mut s,
+                20 + i,
+                &push_req(100 + i as u128),
+                Duration::from_secs(6),
+            );
             later.push(format!("{}@{}ms", kind_of(&r), t.elapsed().as_millis()));
         }
         let mut s2 = TcpStream::connect(server.tcp_addr().unwrap()).unwrap();
         let t = Instant::now();
         let r2 = rt(&mut s2, 30, &push_req(200), Duration::from_secs(6));
         let newconn = format!("{}@{}ms", kind_of(&r2), t.elapsed().as_millis());
-        let st = rt(&mut s2, 31, &Request::GetQueueStats { channel_id: Some(1) }, Duration::from_secs(6));
+        let st = rt(
+            &mut s2,
+            31,
+            &Request::GetQueueStats {
+                channel_id: Some(1),
+            },
+            Duration::from_secs(6),
+        );
         let fired = levelc::fired(0, Op::Append);
-        let stopped = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| stop(server))).is_ok();
+        let stopped =
+            std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| stop(server))).is_ok();
         levelc::reset();
         println!(
             "RESULT c23 {name} faute_declenchee={fired} requete_en_vol={}@{d1}ms requetes_suivantes={later:?} nouvelle_connexion={newconn} stats={} arret_sans_panique={stopped}",

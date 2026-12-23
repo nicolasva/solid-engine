@@ -13,7 +13,11 @@ use std::time::Duration;
 const N: u128 = 40;
 
 fn temp_dir(tag: &str) -> PathBuf {
-    let p = std::env::temp_dir().join(format!("solid-engine-{tag}-{}-{}", std::process::id(), now_ms()));
+    let p = std::env::temp_dir().join(format!(
+        "solid-engine-{tag}-{}-{}",
+        std::process::id(),
+        now_ms()
+    ));
     let _ = std::fs::remove_dir_all(&p);
     std::fs::create_dir_all(&p).unwrap();
     p
@@ -30,13 +34,19 @@ fn config(dir: &Path, durability: Durability, shards: usize) -> Config {
 }
 
 fn res(j: &ClaimedJob) -> Reservation {
-    Reservation { job_id: j.job_id, reservation_id: j.reservation_id, fencing_token: j.fencing_token }
+    Reservation {
+        job_id: j.job_id,
+        reservation_id: j.reservation_id,
+        fencing_token: j.fencing_token,
+    }
 }
 
 fn states(c: &mut Client<std::net::TcpStream>) -> BTreeMap<u128, (JobState, u32)> {
     (1..=N)
         .map(|id| {
-            let Response::Job(v) = c.call(&Request::GetJob { job_id: id }).unwrap() else { panic!("job {id} introuvable") };
+            let Response::Job(v) = c.call(&Request::GetJob { job_id: id }).unwrap() else {
+                panic!("job {id} introuvable")
+            };
             (id, (v.state, v.attempts))
         })
         .collect()
@@ -44,7 +54,14 @@ fn states(c: &mut Client<std::net::TcpStream>) -> BTreeMap<u128, (JobState, u32)
 
 fn claim_all(c: &mut Client<std::net::TcpStream>, lease_ms: u32) -> Vec<ClaimedJob> {
     let mut v = vec![];
-    while let Response::Claim(Some(j)) = c.call(&Request::ClaimNextJob { channel_id: 1, lease_ms, wait_ms: 0 }).unwrap() {
+    while let Response::Claim(Some(j)) = c
+        .call(&Request::ClaimNextJob {
+            channel_id: 1,
+            lease_ms,
+            wait_ms: 0,
+        })
+        .unwrap()
+    {
         v.push(j);
     }
     v
@@ -56,9 +73,11 @@ fn is_ready_or_scheduled(s: JobState) -> bool {
 
 #[test]
 fn lifecycle_survives_restarts_multishard() {
-    for (tag, mode, shards) in
-        [("lc-strict-2", Durability::Strict, 2), ("lc-balanced-2", Durability::Balanced, 2), ("lc-strict-4", Durability::Strict, 4)]
-    {
+    for (tag, mode, shards) in [
+        ("lc-strict-2", Durability::Strict, 2),
+        ("lc-balanced-2", Durability::Balanced, 2),
+        ("lc-strict-4", Durability::Strict, 4),
+    ] {
         run(tag, mode, shards);
     }
 }
@@ -70,21 +89,57 @@ fn run(tag: &str, mode: Durability, shards: usize) {
         let server = Server::start(config(&dir, mode, shards)).unwrap();
         let mut c = Client::connect_tcp(server.tcp_addr().unwrap()).unwrap();
         for id in 1..=N {
-            let p = PushRequest { job_id: id, channel_id: 1, priority: 0, max_attempts: 2, delay_ms: 0, partition_key: vec![], payload: vec![1; 8] };
-            assert!(matches!(c.call(&Request::PushJob(p)).unwrap(), Response::Push(_)), "{tag}: push {id}");
+            let p = PushRequest {
+                job_id: id,
+                channel_id: 1,
+                priority: 0,
+                max_attempts: 2,
+                delay_ms: 0,
+                partition_key: vec![],
+                payload: vec![1; 8],
+            };
+            assert!(
+                matches!(c.call(&Request::PushJob(p)).unwrap(), Response::Push(_)),
+                "{tag}: push {id}"
+            );
         }
         let claimed = claim_all(&mut c, 400);
-        assert_eq!(claimed.len() as u128, N, "{tag}: tous les jobs sont réclamables");
+        assert_eq!(
+            claimed.len() as u128,
+            N,
+            "{tag}: tous les jobs sont réclamables"
+        );
         let mut expiring = vec![];
         let mut kept = vec![];
         for (i, j) in claimed.iter().enumerate() {
             let r = res(j);
             match i % 5 {
                 0 => assert_eq!(c.call(&Request::AckJob(r)).unwrap(), Response::Ack),
-                1 => assert_eq!(c.call(&Request::NackJob { reservation: r, kind: NackKind::Fail }).unwrap(), Response::Nack),
-                2 => assert_eq!(c.call(&Request::NackJob { reservation: r, kind: NackKind::Retry { delay_ms: Some(0) } }).unwrap(), Response::Nack),
+                1 => assert_eq!(
+                    c.call(&Request::NackJob {
+                        reservation: r,
+                        kind: NackKind::Fail
+                    })
+                    .unwrap(),
+                    Response::Nack
+                ),
+                2 => assert_eq!(
+                    c.call(&Request::NackJob {
+                        reservation: r,
+                        kind: NackKind::Retry { delay_ms: Some(0) }
+                    })
+                    .unwrap(),
+                    Response::Nack
+                ),
                 3 => {
-                    assert!(matches!(c.call(&Request::ExtendLease { reservation: r, lease_ms: 600_000 }).unwrap(), Response::ExtendLease { .. }));
+                    assert!(matches!(
+                        c.call(&Request::ExtendLease {
+                            reservation: r,
+                            lease_ms: 600_000
+                        })
+                        .unwrap(),
+                        Response::ExtendLease { .. }
+                    ));
                     kept.push(j.job_id);
                 }
                 _ => expiring.push(j.clone()),
@@ -93,7 +148,14 @@ fn run(tag: &str, mode: Durability, shards: usize) {
         std::thread::sleep(Duration::from_millis(700));
         // Late ACK: the lease has expired, the reservation is stale, even without a restart.
         for j in &expiring {
-            assert!(matches!(c.call(&Request::AckJob(res(j))).unwrap(), Response::Error(_)), "{tag}: ack tardif de {} accepté", j.job_id);
+            assert!(
+                matches!(
+                    c.call(&Request::AckJob(res(j))).unwrap(),
+                    Response::Error(_)
+                ),
+                "{tag}: ack tardif de {} accepté",
+                j.job_id
+            );
         }
         let s = states(&mut c);
         for (i, j) in claimed.iter().enumerate() {
@@ -101,9 +163,21 @@ fn run(tag: &str, mode: Durability, shards: usize) {
             match i % 5 {
                 0 => assert_eq!((st, att), (JobState::Completed, 1)),
                 1 => assert_eq!((st, att), (JobState::Dead, 1)),
-                2 => assert!(is_ready_or_scheduled(st) && att == 1, "{tag}: nack retry {} → {st:?}", j.job_id),
-                3 => assert_eq!((st, att), (JobState::Claimed, 1), "{tag}: bail prolongé perdu"),
-                _ => assert!(is_ready_or_scheduled(st) && att == 1, "{tag}: bail expiré {} → {st:?}", j.job_id),
+                2 => assert!(
+                    is_ready_or_scheduled(st) && att == 1,
+                    "{tag}: nack retry {} → {st:?}",
+                    j.job_id
+                ),
+                3 => assert_eq!(
+                    (st, att),
+                    (JobState::Claimed, 1),
+                    "{tag}: bail prolongé perdu"
+                ),
+                _ => assert!(
+                    is_ready_or_scheduled(st) && att == 1,
+                    "{tag}: bail expiré {} → {st:?}",
+                    j.job_id
+                ),
             }
         }
         late = expiring;
@@ -116,17 +190,33 @@ fn run(tag: &str, mode: Durability, shards: usize) {
         let mut c = Client::connect_tcp(server.tcp_addr().unwrap()).unwrap();
         let s = states(&mut c);
         for id in &stale_ids {
-            assert!(is_ready_or_scheduled(s[id].0) && s[id].1 == 1, "{tag}: réservation prolongée non invalidée pour {id}");
+            assert!(
+                is_ready_or_scheduled(s[id].0) && s[id].1 == 1,
+                "{tag}: réservation prolongée non invalidée pour {id}"
+            );
         }
         for j in &late {
-            assert!(matches!(c.call(&Request::AckJob(res(j))).unwrap(), Response::Error(_)), "{tag}: ack périmé accepté après redémarrage");
+            assert!(
+                matches!(
+                    c.call(&Request::AckJob(res(j))).unwrap(),
+                    Response::Error(_)
+                ),
+                "{tag}: ack périmé accepté après redémarrage"
+            );
         }
         // Second attempt: all retryable jobs are claimed then rejected → Dead (max_attempts = 2).
         let again = claim_all(&mut c, 60_000);
         assert!(!again.is_empty());
         for j in &again {
             assert_eq!(j.attempts, 2, "{tag}: tentative {}", j.job_id);
-            assert_eq!(c.call(&Request::NackJob { reservation: res(j), kind: NackKind::Retry { delay_ms: Some(0) } }).unwrap(), Response::Nack);
+            assert_eq!(
+                c.call(&Request::NackJob {
+                    reservation: res(j),
+                    kind: NackKind::Retry { delay_ms: Some(0) }
+                })
+                .unwrap(),
+                Response::Nack
+            );
         }
         let s = states(&mut c);
         server.shutdown();
@@ -142,7 +232,11 @@ fn run(tag: &str, mode: Durability, shards: usize) {
     for _ in 0..2 {
         let server = Server::start(config(&dir, mode, shards)).unwrap();
         let mut c = Client::connect_tcp(server.tcp_addr().unwrap()).unwrap();
-        assert_eq!(states(&mut c), after_first, "{tag}: état instable après redémarrage");
+        assert_eq!(
+            states(&mut c),
+            after_first,
+            "{tag}: état instable après redémarrage"
+        );
         server.shutdown();
     }
 }

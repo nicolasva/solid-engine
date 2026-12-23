@@ -39,7 +39,13 @@ pub struct StorageConfig {
 
 impl Default for StorageConfig {
     fn default() -> Self {
-        Self { durability: Durability::Memory, data_dir: None, sync_interval_ms: 10, snapshot_every_records: 100_000, snapshot_single_flight: false }
+        Self {
+            durability: Durability::Memory,
+            data_dir: None,
+            sync_interval_ms: 10,
+            snapshot_every_records: 100_000,
+            snapshot_single_flight: false,
+        }
     }
 }
 
@@ -103,10 +109,12 @@ pub struct ServerConfig {
     pub auth_token_file: Option<String>,
 }
 
-
 impl Default for EngineConfig {
     fn default() -> Self {
-        Self { shards: 4, mailbox_capacity: 4096 }
+        Self {
+            shards: 4,
+            mailbox_capacity: 4096,
+        }
     }
 }
 
@@ -196,7 +204,9 @@ impl Config {
             .checked_add(crate::CLAIMED_JOB_FIXED_BYTES)
             .and_then(|h| h.checked_add(self.limits.max_payload_bytes));
         if !single.is_some_and(|n| n <= cap) {
-            return Err("limits.max_payload_bytes + 52 must be <= limits.claim_response_max_bytes".into());
+            return Err(
+                "limits.max_payload_bytes + 52 must be <= limits.claim_response_max_bytes".into(),
+            );
         }
         Ok(())
     }

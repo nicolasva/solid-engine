@@ -10,17 +10,28 @@ use std::net::TcpStream;
 use std::time::Instant;
 
 fn env_usize(k: &str, d: usize) -> usize {
-    std::env::var(k).ok().and_then(|v| v.parse().ok()).unwrap_or(d)
+    std::env::var(k)
+        .ok()
+        .and_then(|v| v.parse().ok())
+        .unwrap_or(d)
 }
 
 fn pct(v: &mut [u64], p: f64) -> u64 {
     v.sort_unstable();
-    if v.is_empty() { 0 } else { v[((v.len() - 1) as f64 * p) as usize] }
+    if v.is_empty() {
+        0
+    } else {
+        v[((v.len() - 1) as f64 * p) as usize]
+    }
 }
 
 type Out = (usize, Vec<u64>, Vec<Vec<Reservation>>, u64);
 
-fn run(clients: usize, addr: std::net::SocketAddr, f: impl Fn(usize, &mut Client<TcpStream>) -> Out + Send + Sync + 'static) -> (f64, Vec<Out>) {
+fn run(
+    clients: usize,
+    addr: std::net::SocketAddr,
+    f: impl Fn(usize, &mut Client<TcpStream>) -> Out + Send + Sync + 'static,
+) -> (f64, Vec<Out>) {
     let f = std::sync::Arc::new(f);
     let barrier = std::sync::Arc::new(std::sync::Barrier::new(clients + 1));
     let hs: Vec<_> = (0..clients)
@@ -49,15 +60,31 @@ struct Scenario {
 }
 
 fn scenario(addr: std::net::SocketAddr, clients: usize, sc: Scenario) {
-    let Scenario { name, round_jobs, payload, max, secs, maxr } = sc;
+    let Scenario {
+        name,
+        round_jobs,
+        payload,
+        max,
+        secs,
+        maxr,
+    } = sc;
     let per = round_jobs / clients;
     let bs = if payload > 1024 { 16 } else { 100 };
-    let (mut claim_s, mut total, mut calls, mut rounds, mut lat, mut bytes) = (0.0f64, 0usize, 0usize, 0usize, Vec::<u64>::new(), 0u64);
+    let (mut claim_s, mut total, mut calls, mut rounds, mut lat, mut bytes) =
+        (0.0f64, 0usize, 0usize, 0usize, Vec::<u64>::new(), 0u64);
     while claim_s < secs && rounds < maxr {
         run(clients, addr, move |_, c| {
             for _ in 0..per / bs {
                 let batch: Vec<_> = (0..bs)
-                    .map(|_| PushRequest { job_id: 0, channel_id: 1, priority: 0, max_attempts: 3, delay_ms: 0, partition_key: vec![], payload: vec![7u8; payload] })
+                    .map(|_| PushRequest {
+                        job_id: 0,
+                        channel_id: 1,
+                        priority: 0,
+                        max_attempts: 3,
+                        delay_ms: 0,
+                        partition_key: vec![],
+                        payload: vec![7u8; payload],
+                    })
                     .collect();
                 match c.call(&Request::PushBatch(batch)).unwrap() {
                     Response::PushBatch(_) => {}
@@ -70,7 +97,15 @@ fn scenario(addr: std::net::SocketAddr, clients: usize, sc: Scenario) {
             let (mut n, mut lat, mut held, mut b) = (0, vec![], vec![], 0u64);
             loop {
                 let t = Instant::now();
-                match c.call(&Request::ClaimBatch { channel_id: 1, lease_ms: 600_000, max, wait_ms: 0 }).unwrap() {
+                match c
+                    .call(&Request::ClaimBatch {
+                        channel_id: 1,
+                        lease_ms: 600_000,
+                        max,
+                        wait_ms: 0,
+                    })
+                    .unwrap()
+                {
                     Response::ClaimBatch(js) => {
                         lat.push(t.elapsed().as_micros() as u64);
                         if js.is_empty() {
@@ -78,7 +113,15 @@ fn scenario(addr: std::net::SocketAddr, clients: usize, sc: Scenario) {
                         }
                         n += js.len();
                         b += js.iter().map(|j| j.payload.len() as u64).sum::<u64>();
-                        held.push(js.iter().map(|j| Reservation { job_id: j.job_id, reservation_id: j.reservation_id, fencing_token: j.fencing_token }).collect());
+                        held.push(
+                            js.iter()
+                                .map(|j| Reservation {
+                                    job_id: j.job_id,
+                                    reservation_id: j.reservation_id,
+                                    fencing_token: j.fencing_token,
+                                })
+                                .collect(),
+                        );
                     }
                     r => panic!("{r:?}"),
                 }
@@ -129,7 +172,12 @@ fn c22_perf2() {
         "strict" => Durability::Strict,
         _ => Durability::Memory,
     };
-    let (shards, clients, secs, maxr) = (env_usize("AB_SHARDS", 4), env_usize("AB_CLIENTS", 8), env_usize("AB_SECS", 4) as f64, env_usize("AB_MAXR", 40));
+    let (shards, clients, secs, maxr) = (
+        env_usize("AB_SHARDS", 4),
+        env_usize("AB_CLIENTS", 8),
+        env_usize("AB_SECS", 4) as f64,
+        env_usize("AB_MAXR", 40),
+    );
     let d = std::env::temp_dir().join(format!("c22perf2-{}-{}", std::process::id(), now_ms()));
     std::fs::create_dir_all(&d).unwrap();
     let mut cf = Config::default();
@@ -141,13 +189,38 @@ fn c22_perf2() {
     }
     let s = Server::start(cf).unwrap();
     let addr = s.tcp_addr().unwrap();
-    println!("PF env mode={mode:?} shards={shards} clients={clients} secs={secs} maxr={maxr} os={}", std::env::consts::OS);
+    println!(
+        "PF env mode={mode:?} shards={shards} clients={clients} secs={secs} maxr={maxr} os={}",
+        std::env::consts::OS
+    );
     let only = std::env::var("AB_ONLY").unwrap_or_default();
     if only.is_empty() || only == "small" {
-        scenario(addr, clients, Scenario { name: "claim_batch256_small", round_jobs: 100_000, payload: 8, max: 256, secs, maxr });
+        scenario(
+            addr,
+            clients,
+            Scenario {
+                name: "claim_batch256_small",
+                round_jobs: 100_000,
+                payload: 8,
+                max: 256,
+                secs,
+                maxr,
+            },
+        );
     }
     if only.is_empty() || only == "64k" {
-        scenario(addr, clients, Scenario { name: "claim_batch100_64k", round_jobs: 800, payload: 65536, max: 100, secs, maxr });
+        scenario(
+            addr,
+            clients,
+            Scenario {
+                name: "claim_batch100_64k",
+                round_jobs: 800,
+                payload: 65536,
+                max: 100,
+                secs,
+                maxr,
+            },
+        );
     }
     s.shutdown();
     let _ = std::fs::remove_dir_all(&d);

@@ -14,7 +14,11 @@ type Client = Cli<std::net::TcpStream>;
 /// Since WD6, a recovered state incompatible with `max_payload_bytes` is refused at open.
 fn assert_refused_at_open(c: Config) {
     let e = Server::start(c).err().expect("ouverture refusée (WD6)");
-    assert!(e.to_string().contains("recovered state incompatible with the current configuration"), "{e}");
+    assert!(
+        e.to_string()
+            .contains("recovered state incompatible with the current configuration"),
+        "{e}"
+    );
 }
 const SH: usize = 4;
 
@@ -41,11 +45,22 @@ fn cfg(d: Option<&Path>, max_payload: usize, cap: usize) -> Config {
 }
 
 fn key_for(shard: usize) -> Vec<u8> {
-    (0u32..).map(|i| i.to_le_bytes().to_vec()).find(|k| shard_for(1, k, SH) == shard).unwrap()
+    (0u32..)
+        .map(|i| i.to_le_bytes().to_vec())
+        .find(|k| shard_for(1, k, SH) == shard)
+        .unwrap()
 }
 
 fn push(id: u128, shard: usize, len: usize) -> Request {
-    Request::PushJob(PushRequest { job_id: id, channel_id: 1, priority: 0, max_attempts: 5, delay_ms: 0, partition_key: key_for(shard), payload: vec![9; len] })
+    Request::PushJob(PushRequest {
+        job_id: id,
+        channel_id: 1,
+        priority: 0,
+        max_attempts: 5,
+        delay_ms: 0,
+        partition_key: key_for(shard),
+        payload: vec![9; len],
+    })
 }
 
 fn conn(s: &Server) -> Client {
@@ -53,18 +68,26 @@ fn conn(s: &Server) -> Client {
 }
 
 fn cost(j: &[ClaimedJob]) -> usize {
-    CLAIM_BODY_HEADER_BYTES + j.iter().map(|x| claimed_job_cost(x.payload.len()).unwrap()).sum::<usize>()
+    CLAIM_BODY_HEADER_BYTES
+        + j.iter()
+            .map(|x| claimed_job_cost(x.payload.len()).unwrap())
+            .sum::<usize>()
 }
 
 #[test]
 fn fan_hyper_claim_fanout() {
     const CAP: usize = 1400; // part locale = 1396 / 4 = 349
-    // F1: a single 500 B job (cost 548 > 349 but <= 1396): must be reserved, not refused as "too big".
+                             // F1: a single 500 B job (cost 548 > 349 but <= 1396): must be reserved, not refused as "too big".
     let s = Server::start(cfg(None, 600, CAP)).unwrap();
     let e = s.engine().clone();
     let mut c = conn(&s);
-    assert!(matches!(c.call(&push(1, 0, 500)).unwrap(), Response::Push(_)));
-    let got = e.try_claim_fanout(1, 60_000, 8).expect("budget local insuffisant confondu avec PayloadTooLarge");
+    assert!(matches!(
+        c.call(&push(1, 0, 500)).unwrap(),
+        Response::Push(_)
+    ));
+    let got = e
+        .try_claim_fanout(1, 60_000, 8)
+        .expect("budget local insuffisant confondu avec PayloadTooLarge");
     println!("FAN F1 claimed={} cost={}", got.len(), cost(&got));
     assert_eq!(got.len(), 1);
     s.shutdown();
@@ -78,7 +101,10 @@ fn fan_hyper_claim_fanout() {
     for sh in 0..SH {
         for k in 0..12 {
             let len = [10, 500, 120, 300][(k + sh) % 4];
-            assert!(matches!(c.call(&push(id, sh, len)).unwrap(), Response::Push(_)));
+            assert!(matches!(
+                c.call(&push(id, sh, len)).unwrap(),
+                Response::Push(_)
+            ));
             id += 1;
             total += 1;
         }
@@ -112,7 +138,11 @@ fn fan_hyper_claim_fanout() {
     let mut id = 1u128;
     for sh in 0..SH {
         for k in 0..60 {
-            assert!(matches!(c.call(&push(id, sh, [10, 500, 120, 300][(k + sh) % 4])).unwrap(), Response::Push(_)));
+            assert!(matches!(
+                c.call(&push(id, sh, [10, 500, 120, 300][(k + sh) % 4]))
+                    .unwrap(),
+                Response::Push(_)
+            ));
             id += 1;
         }
     }
@@ -141,14 +171,21 @@ fn fan_hyper_claim_fanout() {
 
     // F4: empty shards, no reservation.
     let s = Server::start(cfg(None, 600, CAP)).unwrap();
-    assert!(s.engine().try_claim_fanout(1, 60_000, 8).unwrap().is_empty());
+    assert!(s
+        .engine()
+        .try_claim_fanout(1, 60_000, 8)
+        .unwrap()
+        .is_empty());
     s.shutdown();
 
     // F5: intrinsically too-big job (config narrowed afterwards): PayloadTooLarge, no effect, then progress once widened.
     let d = dir("f5");
     let s = Server::start(cfg(Some(&d), 4096, 8 << 20)).unwrap();
     let mut c = conn(&s);
-    assert!(matches!(c.call(&push(1, 0, 3000)).unwrap(), Response::Push(_)));
+    assert!(matches!(
+        c.call(&push(1, 0, 3000)).unwrap(),
+        Response::Push(_)
+    ));
     s.shutdown();
     assert_refused_at_open(cfg(Some(&d), 100, 200));
 }
@@ -162,7 +199,10 @@ fn fan_dispatch_fanout() {
     let mut id = 1u128;
     for sh in 0..SH {
         for _ in 0..6 {
-            assert!(matches!(c.call(&push(id, sh, 300)).unwrap(), Response::Push(_)));
+            assert!(matches!(
+                c.call(&push(id, sh, 300)).unwrap(),
+                Response::Push(_)
+            ));
             id += 1;
         }
     }
@@ -174,7 +214,11 @@ fn fan_dispatch_fanout() {
         }
         for b in &bodies {
             maxlen = maxlen.max(b.len());
-            assert!(b.len() <= CAP, "trame Dispatch de {} octets > {CAP}", b.len());
+            assert!(
+                b.len() <= CAP,
+                "trame Dispatch de {} octets > {CAP}",
+                b.len()
+            );
             n += b.count();
         }
     }
@@ -186,7 +230,10 @@ fn fan_dispatch_fanout() {
     let d = dir("d2");
     let s = Server::start(cfg(Some(&d), 4096, 8 << 20)).unwrap();
     let mut c = conn(&s);
-    assert!(matches!(c.call(&push(1, 0, 3000)).unwrap(), Response::Push(_)));
+    assert!(matches!(
+        c.call(&push(1, 0, 3000)).unwrap(),
+        Response::Push(_)
+    ));
     s.shutdown();
     assert_refused_at_open(cfg(Some(&d), 100, 200));
 }
@@ -202,7 +249,11 @@ fn fan_claim_stream_hyper_entry_point() {
     let mut id = 1u128;
     for sh in 0..SH {
         for k in 0..10 {
-            assert!(matches!(c.call(&push(id, sh, [10, 500, 120, 300][(k + sh) % 4])).unwrap(), Response::Push(_)));
+            assert!(matches!(
+                c.call(&push(id, sh, [10, 500, 120, 300][(k + sh) % 4]))
+                    .unwrap(),
+                Response::Push(_)
+            ));
             id += 1;
         }
     }

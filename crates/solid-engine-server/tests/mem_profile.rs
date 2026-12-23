@@ -18,8 +18,15 @@ const BATCH: u32 = 250;
 fn num(line: &str, key: &str) -> Option<u64> {
     let pat = format!("{key}=");
     let pat2 = format!("{key}: ");
-    let i = line.find(&pat).map(|i| i + pat.len()).or_else(|| line.find(&pat2).map(|i| i + pat2.len()))?;
-    line[i..].split(|c: char| !c.is_ascii_digit()).next()?.parse().ok()
+    let i = line
+        .find(&pat)
+        .map(|i| i + pat.len())
+        .or_else(|| line.find(&pat2).map(|i| i + pat2.len()))?;
+    line[i..]
+        .split(|c: char| !c.is_ascii_digit())
+        .next()?
+        .parse()
+        .ok()
 }
 
 fn status(pid: u32) -> HashMap<String, u64> {
@@ -27,7 +34,11 @@ fn status(pid: u32) -> HashMap<String, u64> {
     if let Ok(s) = std::fs::read_to_string(format!("/proc/{pid}/status")) {
         for l in s.lines() {
             if let Some((k, v)) = l.split_once(':') {
-                if let Some(n) = v.split_whitespace().next().and_then(|x| x.parse::<u64>().ok()) {
+                if let Some(n) = v
+                    .split_whitespace()
+                    .next()
+                    .and_then(|x| x.parse::<u64>().ok())
+                {
                     m.insert(k.to_string(), n);
                 }
             }
@@ -75,11 +86,29 @@ const PROC_KEYS: [&str; 12] = [
 #[ignore]
 fn mem_profile() {
     let envs = |k: &str, d: &str| std::env::var(k).unwrap_or_else(|_| d.to_string());
-    let envn = |k: &str, d: u64| std::env::var(k).ok().and_then(|v| v.parse().ok()).unwrap_or(d);
+    let envn = |k: &str, d: u64| {
+        std::env::var(k)
+            .ok()
+            .and_then(|v| v.parse().ok())
+            .unwrap_or(d)
+    };
     let label = envs("MEM_LABEL", "run");
-    let (secs, rest, rate) = (envn("MEM_SECS", 20), envn("MEM_REST", 0), envn("MEM_RATE", 500_000));
-    let (payload, ret_ms, every) = (envn("MEM_PAYLOAD", 16) as usize, envn("MEM_RET_MS", 3_600_000), envn("MEM_EVERY", 100_000));
-    let (sf, dur, shards, consume) = (envs("MEM_SF", "true"), envs("MEM_DUR", "balanced"), envn("MEM_SHARDS", 4), envn("MEM_CONSUME", 1));
+    let (secs, rest, rate) = (
+        envn("MEM_SECS", 20),
+        envn("MEM_REST", 0),
+        envn("MEM_RATE", 500_000),
+    );
+    let (payload, ret_ms, every) = (
+        envn("MEM_PAYLOAD", 16) as usize,
+        envn("MEM_RET_MS", 3_600_000),
+        envn("MEM_EVERY", 100_000),
+    );
+    let (sf, dur, shards, consume) = (
+        envs("MEM_SF", "true"),
+        envs("MEM_DUR", "balanced"),
+        envn("MEM_SHARDS", 4),
+        envn("MEM_CONSUME", 1),
+    );
     let dir = std::env::temp_dir().join(format!("se-mem-{}-{}", std::process::id(), now_ms()));
     std::fs::create_dir_all(&dir).unwrap();
     let sock = dir.join("e.sock");
@@ -106,7 +135,11 @@ fn mem_profile() {
         }
         None => Command::new(env!("CARGO_BIN_EXE_solid-engine-server")),
     };
-    cmd.arg("--config").arg(&cfg).env("SOLID_ENGINE_MEM_STATS", "1").env("SOLID_ENGINE_MEM_STATS_MS", "1000").stderr(Stdio::piped());
+    cmd.arg("--config")
+        .arg(&cfg)
+        .env("SOLID_ENGINE_MEM_STATS", "1")
+        .env("SOLID_ENGINE_MEM_STATS_MS", "1000")
+        .stderr(Stdio::piped());
     for kv in envs("MEM_ENV", "").split(',').filter(|s| !s.is_empty()) {
         let (k, v) = kv.split_once('=').unwrap();
         cmd.env(k, v);
@@ -172,7 +205,10 @@ fn mem_profile() {
                     match c.call(&Request::PushBatch(reqs)) {
                         Ok(Response::PushBatch(rs)) => {
                             local.push(t_call.elapsed().as_micros() as u64);
-                            acked.fetch_add(rs.iter().filter(|r| r.is_ok()).count() as u64, Ordering::Relaxed);
+                            acked.fetch_add(
+                                rs.iter().filter(|r| r.is_ok()).count() as u64,
+                                Ordering::Relaxed,
+                            );
                         }
                         _ => break,
                     }
@@ -191,15 +227,27 @@ fn mem_profile() {
         std::thread::spawn(move || {
             let mut idle = 0;
             loop {
-                match c.call(&Request::ClaimBatch { channel_id: 1, lease_ms: 600_000, max: BATCH, wait_ms: 0 }) {
+                match c.call(&Request::ClaimBatch {
+                    channel_id: 1,
+                    lease_ms: 600_000,
+                    max: BATCH,
+                    wait_ms: 0,
+                }) {
                     Ok(Response::ClaimBatch(js)) if !js.is_empty() => {
                         idle = 0;
                         let rs: Vec<_> = js
                             .iter()
-                            .map(|j| Reservation { job_id: j.job_id, reservation_id: j.reservation_id, fencing_token: j.fencing_token })
+                            .map(|j| Reservation {
+                                job_id: j.job_id,
+                                reservation_id: j.reservation_id,
+                                fencing_token: j.fencing_token,
+                            })
                             .collect();
                         if let Ok(Response::AckBatch(res)) = c.call(&Request::AckBatch(rs)) {
-                            confirmed.fetch_add(res.iter().filter(|r| r.is_none()).count() as u64, Ordering::Relaxed);
+                            confirmed.fetch_add(
+                                res.iter().filter(|r| r.is_none()).count() as u64,
+                                Ordering::Relaxed,
+                            );
                         } else {
                             break;
                         }
@@ -222,7 +270,10 @@ fn mem_profile() {
     let mut hwm_max = 0;
     let total = secs + rest;
     for t in 1..=total {
-        std::thread::sleep(Duration::from_secs(1).saturating_sub(t0.elapsed().saturating_sub(Duration::from_secs(t - 1))));
+        std::thread::sleep(
+            Duration::from_secs(1)
+                .saturating_sub(t0.elapsed().saturating_sub(Duration::from_secs(t - 1))),
+        );
         if t == secs {
             stop.store(true, Ordering::Relaxed);
         }
@@ -230,7 +281,12 @@ fn mem_profile() {
         let kb = |k: &str| st.get(k).copied().unwrap_or(0) * 1024;
         hwm_max = hwm_max.max(kb("VmHWM"));
         let g = diag.lock().unwrap();
-        let sum = |k: &str| g.reports.values().map(|r| r.get(k).copied().unwrap_or(0)).sum::<u64>();
+        let sum = |k: &str| {
+            g.reports
+                .values()
+                .map(|r| r.get(k).copied().unwrap_or(0))
+                .sum::<u64>()
+        };
         let p = |k: &str| g.proc.get(k).copied().unwrap_or(0);
         println!(
             "MEMS {label} t={t} phase={} acked={} confirmed={} rss={:.0} hwm={:.0} anon={:.0} file={:.0} | active={} done={} done_cap={} done_tbl={:.0} ret_n={} ret_cap={} ret_mb={:.0} rehash={} | in_use={:.0} free_held={:.0} arena={:.0} mmapped={:.0} trims={} | snap_n={} snap_len_max={:.0} snap_cap_max={:.0} snap_live_cap={:.0} snap_live_cap_max={:.0} snap_copy_live={:.0} snap_total_live_max={:.0}",
@@ -263,8 +319,22 @@ fn mem_profile() {
             mb(p("snap_total_live_max")),
         );
     }
-    println!("MEMGATE {label} {}", diag.lock().unwrap().last_proc.split_whitespace().filter(|w| w.starts_with("snap_")).collect::<Vec<_>>().join(" "));
-    println!("MEMFINAL {label} vmhwm_mb={:.0} acked={} confirmed={}", mb(hwm_max), acked.load(Ordering::Relaxed), confirmed.load(Ordering::Relaxed));
+    println!(
+        "MEMGATE {label} {}",
+        diag.lock()
+            .unwrap()
+            .last_proc
+            .split_whitespace()
+            .filter(|w| w.starts_with("snap_"))
+            .collect::<Vec<_>>()
+            .join(" ")
+    );
+    println!(
+        "MEMFINAL {label} vmhwm_mb={:.0} acked={} confirmed={}",
+        mb(hwm_max),
+        acked.load(Ordering::Relaxed),
+        confirmed.load(Ordering::Relaxed)
+    );
     stop.store(true, Ordering::Relaxed);
     for p in producers {
         let _ = p.join();
@@ -272,10 +342,20 @@ fn mem_profile() {
     {
         let mut v = lat.lock().unwrap().clone();
         v.sort_unstable();
-        let q = |f: f64| v.get(((v.len() as f64 * f) as usize).min(v.len().saturating_sub(1))).copied().unwrap_or(0) as f64 / 1000.0;
+        let q = |f: f64| {
+            v.get(((v.len() as f64 * f) as usize).min(v.len().saturating_sub(1)))
+                .copied()
+                .unwrap_or(0) as f64
+                / 1000.0
+        };
         println!(
             "MEMLAT {label} n={} p50_ms={:.2} p95_ms={:.2} p99_ms={:.2} p999_ms={:.2} max_ms={:.2}",
-            v.len(), q(0.5), q(0.95), q(0.99), q(0.999), v.last().copied().unwrap_or(0) as f64 / 1000.0
+            v.len(),
+            q(0.5),
+            q(0.95),
+            q(0.99),
+            q(0.999),
+            v.last().copied().unwrap_or(0) as f64 / 1000.0
         );
     }
     child.kill().unwrap();
@@ -302,7 +382,12 @@ fn dur_ms(s: &str) -> f64 {
 }
 
 /// After SIGKILL: retained WAL/snapshot volume, records to replay, recovery time and service resume time.
-fn recover_report(label: &str, dir: &std::path::Path, cfg: &std::path::Path, sock: &std::path::Path) {
+fn recover_report(
+    label: &str,
+    dir: &std::path::Path,
+    cfg: &std::path::Path,
+    sock: &std::path::Path,
+) {
     fn walk(d: &std::path::Path, out: &mut Vec<std::path::PathBuf>) {
         for e in std::fs::read_dir(d).unwrap().flatten() {
             let p = e.path();
@@ -320,12 +405,21 @@ fn recover_report(label: &str, dir: &std::path::Path, cfg: &std::path::Path, soc
     for p in &files {
         let name = p.file_name().unwrap().to_string_lossy().to_string();
         let len = std::fs::metadata(p).map(|m| m.len()).unwrap_or(0);
-        let shard = p.parent().unwrap().file_name().unwrap().to_string_lossy().trim_start_matches("shard-").to_string();
+        let shard = p
+            .parent()
+            .unwrap()
+            .file_name()
+            .unwrap()
+            .to_string_lossy()
+            .trim_start_matches("shard-")
+            .to_string();
         if name.starts_with("wal-") {
             wal += len;
         } else if name.starts_with("snap-") && name.ends_with(".snap") {
             snap += len;
-            let seq: u64 = name["snap-".len()..name.len() - ".snap".len()].parse().unwrap_or(0);
+            let seq: u64 = name["snap-".len()..name.len() - ".snap".len()]
+                .parse()
+                .unwrap_or(0);
             let e = snap_seq.entry(shard).or_insert(0);
             *e = (*e).max(seq);
         }
@@ -361,7 +455,10 @@ fn recover_report(label: &str, dir: &std::path::Path, cfg: &std::path::Path, soc
     std::thread::sleep(Duration::from_millis(200));
     let v = info.lock().unwrap().clone();
     let rec_max = v.iter().map(|x| x.1).fold(0.0, f64::max);
-    let replayed: u64 = v.iter().map(|(s, _, last)| last.saturating_sub(*snap_seq.get(s).unwrap_or(&0))).sum();
+    let replayed: u64 = v
+        .iter()
+        .map(|(s, _, last)| last.saturating_sub(*snap_seq.get(s).unwrap_or(&0)))
+        .sum();
     println!(
         "MEMREC {label} wal_mb={:.0} snap_mb={:.0} shards_recovered={} replayed_records={} recover_max_ms={:.0} ready_ms={:.0}",
         wal as f64 / 1048576.0,

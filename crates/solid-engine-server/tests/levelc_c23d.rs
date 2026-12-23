@@ -18,7 +18,15 @@ type Log = Arc<Mutex<Vec<(u128, std::result::Result<(), String>)>>>;
 static SERIAL: Mutex<()> = Mutex::new(());
 
 fn req(id: u128) -> PushRequest {
-    PushRequest { job_id: id, channel_id: 1, priority: 0, max_attempts: 0, delay_ms: 0, partition_key: vec![], payload: vec![1; 32] }
+    PushRequest {
+        job_id: id,
+        channel_id: 1,
+        priority: 0,
+        max_attempts: 0,
+        delay_ms: 0,
+        partition_key: vec![],
+        payload: vec![1; 32],
+    }
 }
 
 fn start(tag: &str, shards: usize, mailbox: Option<usize>) -> (Arc<Engine>, PathBuf) {
@@ -33,23 +41,38 @@ fn start(tag: &str, shards: usize, mailbox: Option<usize>) -> (Arc<Engine>, Path
     cfg.storage.sync_interval_ms = 5;
     cfg.storage.data_dir = Some(root.to_string_lossy().into());
     cfg.jobs.retry.jitter = 0.0;
-    (Engine::start_with_capacity(cfg, Some(1 << 30)).unwrap(), root)
+    (
+        Engine::start_with_capacity(cfg, Some(1 << 30)).unwrap(),
+        root,
+    )
 }
 
 /// Identifiers whose routing (`push_shard`, empty partition key) designates `shard`.
 fn ids_for(shard: usize, n_shards: usize, count: usize, from: u128) -> Vec<u128> {
-    (from..).filter(|id| shard_for(1, &id.to_le_bytes(), n_shards) == shard).take(count).collect()
+    (from..)
+        .filter(|id| shard_for(1, &id.to_le_bytes(), n_shards) == shard)
+        .take(count)
+        .collect()
 }
 
 fn submit(e: &Engine, log: &Log, id: u128) -> bool {
     let l = log.clone();
-    e.push_async(req(id), move |r| l.lock().unwrap().push((id, r.map(|_| ()).map_err(|e| e.message))));
+    e.push_async(req(id), move |r| {
+        l.lock()
+            .unwrap()
+            .push((id, r.map(|_| ()).map_err(|e| e.message)))
+    });
     // Admitted = no callback already invoked (synchronous refusal otherwise).
     !log.lock().unwrap().iter().any(|(j, _)| *j == id)
 }
 
 fn responses(log: &Log, id: u128) -> Vec<std::result::Result<(), String>> {
-    log.lock().unwrap().iter().filter(|(j, _)| *j == id).map(|(_, r)| r.clone()).collect()
+    log.lock()
+        .unwrap()
+        .iter()
+        .filter(|(j, _)| *j == id)
+        .map(|(_, r)| r.clone())
+        .collect()
 }
 
 fn settle(ms: u64) {
@@ -58,7 +81,9 @@ fn settle(ms: u64) {
 
 fn wait_for(log: &Log, ids: &[u128]) {
     let t = Instant::now();
-    while t.elapsed() < Duration::from_secs(10) && !ids.iter().all(|i| !responses(log, *i).is_empty()) {
+    while t.elapsed() < Duration::from_secs(10)
+        && !ids.iter().all(|i| !responses(log, *i).is_empty())
+    {
         settle(2);
     }
 }
@@ -103,7 +128,10 @@ struct Window {
 fn panic_window(tag: &str, n: usize, sync_callers: bool) -> Window {
     let (e, root) = start(tag, 2, None);
     let log: Log = Default::default();
-    let warm: Vec<u128> = ids_for(0, 2, 4, 1).into_iter().chain(ids_for(1, 2, 4, 1)).collect();
+    let warm: Vec<u128> = ids_for(0, 2, 4, 1)
+        .into_iter()
+        .chain(ids_for(1, 2, 4, 1))
+        .collect();
     for i in &warm {
         submit(&e, &log, *i);
     }
@@ -147,7 +175,13 @@ fn panic_window(tag: &str, n: usize, sync_callers: bool) -> Window {
         go.wait();
     }
     settle(1500);
-    let answered_in_window = if sync_callers { sync_results.len() } else { ids.iter().filter(|i| !responses(&log, **i).is_empty()).count() };
+    let answered_in_window = if sync_callers {
+        sync_results.len()
+    } else {
+        ids.iter()
+            .filter(|i| !responses(&log, **i).is_empty())
+            .count()
+    };
     let lost = ids.len() - answered_in_window;
     // Negative control: a command sent after `drop(rx)` is refused exactly once.
     let control = ids_for(0, 2, 1, 5000)[0];
@@ -168,31 +202,50 @@ fn panic_window(tag: &str, n: usize, sync_callers: bool) -> Window {
         sync_results.iter().map(|(_, r)| r.clone().err().unwrap_or_default()).take(1).collect::<Vec<_>>()
     );
     let _ = std::fs::remove_dir_all(&root);
-    Window { admitted, answered_in_window, lost, control_ok_once, healthy_ok, clean }
+    Window {
+        admitted,
+        answered_in_window,
+        lost,
+        control_ok_once,
+        healthy_ok,
+        clean,
+    }
 }
 
 /// Step 0 (shutdown after panic), one sender, `call_async`: response lost (PASS-DET: violation manifested).
 #[test]
 fn wd02_panic_window_async_single() {
-    let _g = SERIAL.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+    let _g = SERIAL
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
     let w = panic_window("a1", 1, false);
-    assert!(w.admitted == 1 && w.answered_in_window == 0 && w.lost == 1, "perte attendue (violation) non manifestée");
+    assert!(
+        w.admitted == 1 && w.answered_in_window == 0 && w.lost == 1,
+        "perte attendue (violation) non manifestée"
+    );
     assert!(w.control_ok_once && w.healthy_ok && w.clean);
 }
 
 /// Several senders (8 threads) during the window: all admitted responses are lost.
 #[test]
 fn wd02_panic_window_async_multi() {
-    let _g = SERIAL.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+    let _g = SERIAL
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
     let w = panic_window("a8", 8, false);
-    assert!(w.admitted == 8 && w.lost == 8, "perte attendue (violation) non manifestée");
+    assert!(
+        w.admitted == 8 && w.lost == 8,
+        "perte attendue (violation) non manifestée"
+    );
     assert!(w.control_ok_once && w.healthy_ok && w.clean);
 }
 
 /// Synchronous `Engine::call`: the caller receives an error (finalization by failure), no blocking.
 #[test]
 fn wd02_panic_window_sync_callers_are_unblocked_by_error() {
-    let _g = SERIAL.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+    let _g = SERIAL
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
     let w = panic_window("s4", 4, true);
     assert!(w.admitted == 4 && w.answered_in_window == 4 && w.lost == 0);
     assert!(w.control_ok_once && w.healthy_ok && w.clean);
@@ -201,7 +254,9 @@ fn wd02_panic_window_sync_callers_are_unblocked_by_error() {
 /// Step 1: normal shutdown. The window also exists without panic: a command admitted during shutdown is destroyed without a response.
 #[test]
 fn wd02_normal_shutdown_window() {
-    let _g = SERIAL.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+    let _g = SERIAL
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
     let (e, root) = start("norm", 2, None);
     let log: Log = Default::default();
     let warm = ids_for(0, 2, 4, 1);
@@ -222,21 +277,36 @@ fn wd02_normal_shutdown_window() {
     go.wait();
     stopper.join().unwrap();
     settle(500);
-    let lost = ids.iter().filter(|i| responses(&log, **i).is_empty()).count();
+    let lost = ids
+        .iter()
+        .filter(|i| responses(&log, **i).is_empty())
+        .count();
     clear_hook();
-    println!("RESULT wd02 normal_shutdown admis={admitted} perdus={lost} arret_termine={}", done.load(SeqCst));
+    println!(
+        "RESULT wd02 normal_shutdown admis={admitted} perdus={lost} arret_termine={}",
+        done.load(SeqCst)
+    );
     drop(e);
     let _ = std::fs::remove_dir_all(&root);
-    assert!(admitted == 3 && lost == 3, "perte attendue (violation) non manifestée à l'arrêt normal");
+    assert!(
+        admitted == 3 && lost == 3,
+        "perte attendue (violation) non manifestée à l'arrêt normal"
+    );
 }
 
 /// Concurrent closing without barrier (non-deterministic): four senders flood shard 0 during the panic; we count
 /// admitted requests left without a response. No assertion on the value (the window is a few instructions).
 #[test]
 fn wd02_concurrent_flood_characterization() {
-    let _g = SERIAL.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+    let _g = SERIAL
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
     let (e, root) = start("flood", 2, None);
-    let (sub, ans, quit) = (Arc::new(AtomicU64::new(0)), Arc::new(AtomicU64::new(0)), Arc::new(AtomicBool::new(false)));
+    let (sub, ans, quit) = (
+        Arc::new(AtomicU64::new(0)),
+        Arc::new(AtomicU64::new(0)),
+        Arc::new(AtomicBool::new(false)),
+    );
     let ids = ids_for(0, 2, 4, 10_000_000);
     let hs: Vec<_> = ids
         .iter()
@@ -271,7 +341,10 @@ fn wd02_concurrent_flood_characterization() {
     settle(1500);
     let (s, a) = (sub.load(SeqCst), ans.load(SeqCst));
     stop(e);
-    println!("RESULT wd02 flood soumis={s} repondus={a} sans_reponse={}", s - a);
+    println!(
+        "RESULT wd02 flood soumis={s} repondus={a} sans_reponse={}",
+        s - a
+    );
     let _ = std::fs::remove_dir_all(&root);
 }
 
@@ -279,7 +352,9 @@ fn wd02_concurrent_flood_characterization() {
 /// shard panic after send). Without writer `finish` after panic (MNc), the batch is released AFTER the return: detection.
 #[test]
 fn m_nc_1_all_callbacks_answered_when_shutdown_returns() {
-    let _g = SERIAL.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+    let _g = SERIAL
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
     let (e, root) = start("mnc1", 1, None);
     let log: Log = Default::default();
     let warm: Vec<u128> = (1..=4).collect();
@@ -296,9 +371,15 @@ fn m_nc_1_all_callbacks_answered_when_shutdown_returns() {
     let t = Instant::now();
     let clean = stop(e);
     let elapsed = t.elapsed();
-    let at_return = ids.iter().filter(|i| !responses(&log, **i).is_empty()).count();
+    let at_return = ids
+        .iter()
+        .filter(|i| !responses(&log, **i).is_empty())
+        .count();
     settle(1500);
-    let finally = ids.iter().filter(|i| responses(&log, **i).len() == 1).count();
+    let finally = ids
+        .iter()
+        .filter(|i| responses(&log, **i).len() == 1)
+        .count();
     println!(
         "RESULT mnc1 soumis={} repondus_au_retour_de_shutdown={at_return} repondus_une_fois_apres_attente={finally} duree_shutdown_ms={} arret_propre={clean}",
         ids.len(),
@@ -306,14 +387,20 @@ fn m_nc_1_all_callbacks_answered_when_shutdown_returns() {
     );
     let _ = std::fs::remove_dir_all(&root);
     assert!(clean && finally == ids.len());
-    assert_eq!(at_return, ids.len(), "M-NC-1 : réponses manquantes au retour de shutdown");
+    assert_eq!(
+        at_return,
+        ids.len(),
+        "M-NC-1 : réponses manquantes au retour de shutdown"
+    );
 }
 
 /// Bound harness at REDUCED capacity (writer channel 8, group 4, mailbox 64): does NOT qualify the real capacity (65,536 / 1,024).
 /// Three successive fills behind a held writer; retained responsibilities stay under the bound and return to zero.
 #[test]
 fn bound_reduced_capacity_harness() {
-    let _g = SERIAL.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+    let _g = SERIAL
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
     fault::WAL_CHANNEL_CAP_OVERRIDE.store(8, SeqCst);
     fault::WAL_BATCH_CAP_OVERRIDE.store(4, SeqCst);
     let (mailbox, lot) = (64usize, 256usize); // lot = writer's MAX_BATCH
@@ -323,7 +410,8 @@ fn bound_reduced_capacity_harness() {
     let (sub, ans) = (Arc::new(AtomicU64::new(0)), Arc::new(AtomicU64::new(0)));
     // Conservation BY IDENTITY: one cell per request (round, rank), incremented on response; exactly 1 expected per submitted request.
     const SLOT: usize = 4_000_000;
-    let seen: Arc<Vec<std::sync::atomic::AtomicU8>> = Arc::new((0..3 * SLOT).map(|_| Default::default()).collect());
+    let seen: Arc<Vec<std::sync::atomic::AtomicU8>> =
+        Arc::new((0..3 * SLOT).map(|_| Default::default()).collect());
     let mut submitted_idx: Vec<(usize, usize)> = Vec::new();
     for round in 0..3u128 {
         fault::WRITER_COMMIT_DELAY_MS.store(1500, SeqCst);
@@ -331,22 +419,36 @@ fn bound_reduced_capacity_harness() {
         let mut k = 0u128;
         while t.elapsed() < Duration::from_millis(1200) {
             k += 1;
-            assert!((k as usize) < SLOT, "ronde trop longue pour le tableau d'identités");
+            assert!(
+                (k as usize) < SLOT,
+                "ronde trop longue pour le tableau d'identités"
+            );
             sub.fetch_add(1, SeqCst);
-            let (a2, s2, idx) = (ans.clone(), seen.clone(), round as usize * SLOT + k as usize);
+            let (a2, s2, idx) = (
+                ans.clone(),
+                seen.clone(),
+                round as usize * SLOT + k as usize,
+            );
             e.push_async(req(round * 10_000_000 + k), move |_| {
                 s2[idx].fetch_add(1, SeqCst);
                 a2.fetch_add(1, SeqCst);
             });
         }
-        submitted_idx.push((round as usize * SLOT + 1, round as usize * SLOT + k as usize));
+        submitted_idx.push((
+            round as usize * SLOT + 1,
+            round as usize * SLOT + k as usize,
+        ));
         let held = sub.load(SeqCst) - ans.load(SeqCst);
         peaks.push(held);
         let t = Instant::now();
         while sub.load(SeqCst) != ans.load(SeqCst) && t.elapsed() < Duration::from_secs(20) {
             settle(5);
         }
-        assert_eq!(sub.load(SeqCst), ans.load(SeqCst), "round {round} : responsabilités non rendues");
+        assert_eq!(
+            sub.load(SeqCst),
+            ans.load(SeqCst),
+            "round {round} : responsabilités non rendues"
+        );
     }
     let clean = stop(e);
     let (mut exact, mut missing, mut dup, mut stray) = (0usize, 0usize, 0usize, 0usize);
@@ -361,10 +463,16 @@ fn bound_reduced_capacity_harness() {
         }
     }
     println!("RESULT bound identite exactement_une_fois={exact} manquantes={missing} doublons={dup} hors_plage={stray}");
-    assert!(missing == 0 && dup == 0 && stray == 0, "conservation par identité violée");
+    assert!(
+        missing == 0 && dup == 0 && stray == 0,
+        "conservation par identité violée"
+    );
     fault::WAL_CHANNEL_CAP_OVERRIDE.store(0, SeqCst);
     fault::WAL_BATCH_CAP_OVERRIDE.store(0, SeqCst);
     println!("RESULT bound pics_retenus={peaks:?} borne_logique={bound} soumis={} repondus={} arret_propre={clean}", sub.load(SeqCst), ans.load(SeqCst));
     let _ = std::fs::remove_dir_all(&root);
-    assert!(clean && peaks.iter().all(|p| (*p as usize) <= bound), "borne dépassée");
+    assert!(
+        clean && peaks.iter().all(|p| (*p as usize) <= bound),
+        "borne dépassée"
+    );
 }

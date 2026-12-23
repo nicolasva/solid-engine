@@ -99,7 +99,13 @@ impl Budget {
             return None;
         }
         self.w.fetch_add(n, SeqCst);
-        Some(Token { b: self.clone(), n, st: St::Reserved, origin: Origin::Fresh, persisted: 0 })
+        Some(Token {
+            b: self.clone(),
+            n,
+            st: St::Reserved,
+            origin: Origin::Fresh,
+            persisted: 0,
+        })
     }
 
     fn obligate(&self, class: Class, n: u64) -> bool {
@@ -120,7 +126,13 @@ impl Budget {
     fn engage(self: &Arc<Self>, n: u64) -> Token {
         self.w.fetch_add(n, SeqCst);
         sub(&self.o, n, "O(engage)");
-        Token { b: self.clone(), n, st: St::Reserved, origin: Origin::Obligation, persisted: 0 }
+        Token {
+            b: self.clone(),
+            n,
+            st: St::Reserved,
+            origin: Origin::Obligation,
+            persisted: 0,
+        }
     }
 
     /// Reconstruction at restart: existing obligations are not subject to admission.
@@ -133,7 +145,11 @@ impl Budget {
         if !fs_ok {
             return Err(()); // remove_file error: no byte returned
         }
-        if seg.removed.compare_exchange(false, true, SeqCst, SeqCst).is_err() {
+        if seg
+            .removed
+            .compare_exchange(false, true, SeqCst, SeqCst)
+            .is_err()
+        {
             return Ok(false); // already deleted: never two releases
         }
         sub(&self.p, seg.size, "P");
@@ -155,7 +171,12 @@ impl Budget {
     }
 
     fn snap(&self) -> (u64, u64, u64, u64) {
-        (self.total.load(SeqCst), self.p.load(SeqCst), self.w.load(SeqCst), self.o.load(SeqCst))
+        (
+            self.total.load(SeqCst),
+            self.p.load(SeqCst),
+            self.w.load(SeqCst),
+            self.o.load(SeqCst),
+        )
     }
 }
 
@@ -282,11 +303,22 @@ fn tc1_reservations_concurrentes_sans_surallocation() {
         let granted: u64 = res.iter().flat_map(|(t, _)| t.iter()).map(|t| t.n).sum();
         assert!(granted <= l, "surallocation {granted} > {l}");
         quiet(&b, granted, 0, granted, 0, "après réservations");
-        assert!(l - granted < 5000, "sous-utilisation anormale : reste {}", l - granted);
+        assert!(
+            l - granted < 5000,
+            "sous-utilisation anormale : reste {}",
+            l - granted
+        );
         assert!(b.peak[0].load(SeqCst) <= l);
         max_granted = max_granted.max(granted);
         drop(res); // cancellation before mutation
-        quiet(&b, 0, 0, 0, 0, "après annulation de toutes les réservations");
+        quiet(
+            &b,
+            0,
+            0,
+            0,
+            0,
+            "après annulation de toutes les réservations",
+        );
     }
     println!("TCONC tc1 300 rondes × 16 threads : 0 surallocation (max accordé {max_granted} ≤ {l}), restitution exacte après annulation");
 }
@@ -332,7 +364,10 @@ fn tc2_refus_ne_modifie_aucun_compteur() {
     assert_eq!(bad, 0, "un refus a modifié un compteur");
     quiet(&b, l - 5, 0, l - 5, 0, "après refus");
     let last = b.reserve(Class::Admission, 5);
-    assert!(last.is_some(), "la capacité restante exacte doit être accordée");
+    assert!(
+        last.is_some(),
+        "la capacité restante exacte doit être accordée"
+    );
     drop(last);
     drop(hold);
     quiet(&b, 0, 0, 0, 0, "fin");
@@ -371,10 +406,19 @@ fn tc3_annulation_avant_mutation_restitution_exacte() {
     stop.store(true, SeqCst);
     let maxt = obs.join().unwrap();
     assert!(maxt <= l);
-    quiet(&b, l / 2, 0, l / 2, 0, "après 1,6 M réservations/annulations");
+    quiet(
+        &b,
+        l / 2,
+        0,
+        l / 2,
+        0,
+        "après 1,6 M réservations/annulations",
+    );
     drop(hold);
     quiet(&b, 0, 0, 0, 0, "fin");
-    println!("TCONC tc3 1,6 M réserver+annuler : restitution exacte, total max observé {maxt} ≤ {l}");
+    println!(
+        "TCONC tc3 1,6 M réserver+annuler : restitution exacte, total max observé {maxt} ≤ {l}"
+    );
 }
 
 #[test]
@@ -391,7 +435,14 @@ fn tc4_cycle_de_vie_des_etats() {
     let mut t = b.reserve(Class::Admission, 100).unwrap();
     t.commit();
     t.written(60).unwrap();
-    quiet(&b, 160, 160, 0, 0, "Written (réel < réservé : surplus restitué)");
+    quiet(
+        &b,
+        160,
+        160,
+        0,
+        0,
+        "Written (réel < réservé : surplus restitué)",
+    );
     // overrun: actual > reserved -> conversion refused, counters unchanged
     let mut t = b.reserve(Class::Admission, 50).unwrap();
     t.commit();
@@ -405,7 +456,14 @@ fn tc4_cycle_de_vie_des_etats() {
     t.commit();
     drop(t);
     assert_eq!(b.abandoned.load(SeqCst), 1);
-    quiet(&b, 240, 210, 30, 0, "Committed abandonné : rien rendu, bug signalé");
+    quiet(
+        &b,
+        240,
+        210,
+        30,
+        0,
+        "Committed abandonné : rien rendu, bug signalé",
+    );
     println!("TCONC tc4 Reserved→Committed→Written : comptes exacts à chaque étape ; Drop(Reserved) rend ; Drop(Committed) = bug détecté, rien rendu ; dépassement refusé sans modifier les compteurs");
 }
 
@@ -471,7 +529,10 @@ fn tc6_suppression_une_seule_liberation_meme_sous_concurrence() {
         let mut t = b.reserve(Class::Admission, size).unwrap();
         t.commit();
         t.written(size).unwrap();
-        segs.push(Arc::new(Segment { size, removed: false.into() }));
+        segs.push(Arc::new(Segment {
+            size,
+            removed: false.into(),
+        }));
     }
     let sum: u64 = segs.iter().map(|s| s.size).sum();
     quiet(&b, sum, sum, 0, 0, "avant suppression");
@@ -481,7 +542,13 @@ fn tc6_suppression_une_seule_liberation_meme_sous_concurrence() {
     let dups = Arc::new(AtomicU64::new(0));
     let hs: Vec<_> = (0..16)
         .map(|t| {
-            let (b, segs, wins, errs, dups) = (b.clone(), segs.clone(), wins.clone(), errs.clone(), dups.clone());
+            let (b, segs, wins, errs, dups) = (
+                b.clone(),
+                segs.clone(),
+                wins.clone(),
+                errs.clone(),
+                dups.clone(),
+            );
             thread::spawn(move || {
                 let mut r = Rng(5 + t * 13);
                 // in parallel with reservations/cancellations
@@ -531,7 +598,8 @@ fn tc7_ecriture_partielle_et_failstop_sans_liberation_prematuree() {
     let unconfirmed: Arc<Mutex<Vec<Token>>> = Arc::new(Mutex::new(vec![]));
     let stop = Arc::new(AtomicBool::new(false));
     let obs = {
-        let (b, persisted, pending, stop) = (b.clone(), persisted.clone(), pending.clone(), stop.clone());
+        let (b, persisted, pending, stop) =
+            (b.clone(), persisted.clone(), pending.clone(), stop.clone());
         thread::spawn(move || {
             let (mut n, mut bad) = (0u64, 0u64);
             while !stop.load(SeqCst) {
@@ -550,14 +618,21 @@ fn tc7_ecriture_partielle_et_failstop_sans_liberation_prematuree() {
     };
     let hs: Vec<_> = (0..4)
         .map(|sh| {
-            let (b, persisted, pending, unconfirmed) = (b.clone(), persisted.clone(), pending.clone(), unconfirmed.clone());
+            let (b, persisted, pending, unconfirmed) = (
+                b.clone(),
+                persisted.clone(),
+                pending.clone(),
+                unconfirmed.clone(),
+            );
             thread::spawn(move || {
                 let mut r = Rng(1234 + sh);
                 let fail_at = 1000 + r.below(20_000);
                 let mut written = 0u64;
                 for i in 0..30_000u64 {
                     let n = 50 + r.below(4000);
-                    let Some(mut t) = b.reserve(Class::Admission, n) else { continue };
+                    let Some(mut t) = b.reserve(Class::Admission, n) else {
+                        continue;
+                    };
                     t.commit();
                     if i == fail_at {
                         let part = r.below(n + 1);
@@ -579,8 +654,16 @@ fn tc7_ecriture_partielle_et_failstop_sans_liberation_prematuree() {
     // writer stopped (confirmed), then release of the never-written remainder only
     thread::sleep(Duration::from_millis(50));
     let (w_before, p_before) = (b.w.load(SeqCst), b.p.load(SeqCst));
-    let want_rem: u64 = unconfirmed.lock().unwrap().iter().map(|t| t.remaining()).sum();
-    assert_eq!(w_before, want_rem, "W avant confirmation = reste non écrit des shards en échec");
+    let want_rem: u64 = unconfirmed
+        .lock()
+        .unwrap()
+        .iter()
+        .map(|t| t.remaining())
+        .sum();
+    assert_eq!(
+        w_before, want_rem,
+        "W avant confirmation = reste non écrit des shards en échec"
+    );
     let phys: u64 = res.iter().map(|(w, p)| w + p).sum();
     assert_eq!(p_before, phys);
     let mut toks = unconfirmed.lock().unwrap();
@@ -591,7 +674,10 @@ fn tc7_ecriture_partielle_et_failstop_sans_liberation_prematuree() {
     drop(toks);
     stop.store(true, SeqCst);
     let (samples, bad) = obs.join().unwrap();
-    assert_eq!(bad, 0, "libération prématurée ou octets persistants non comptés");
+    assert_eq!(
+        bad, 0,
+        "libération prématurée ou octets persistants non comptés"
+    );
     quiet(&b, phys, phys, 0, 0, "après confirmation du fail-stop");
     assert_eq!(b.abandoned.load(SeqCst), 0);
     println!("TCONC tc7 4 shards, 1 fail-stop chacun avec écriture partielle : P={phys} (octets persistants toujours comptés), reste {want_rem} o conservé dans W jusqu'à confirmation puis restitué ; 0 anomalie sur {samples} échantillons");
@@ -626,7 +712,14 @@ fn tc8_stress_oracle_independant() {
     };
     let hs: Vec<_> = (0..THREADS)
         .map(|t| {
-            let (b, pool, unconfirmed, held_o, bar, ops_done) = (b.clone(), pool.clone(), unconfirmed.clone(), held_o.clone(), bar.clone(), ops_done.clone());
+            let (b, pool, unconfirmed, held_o, bar, ops_done) = (
+                b.clone(),
+                pool.clone(),
+                unconfirmed.clone(),
+                held_o.clone(),
+                bar.clone(),
+                ops_done.clone(),
+            );
             thread::spawn(move || {
                 let mut r = Rng(0xC0FFEE + t as u64 * 7_777);
                 for _ in 0..EPOCHS {
@@ -639,7 +732,10 @@ fn tc8_stress_oracle_independant() {
                                     tk.commit();
                                     let real = 1 + r.below(n);
                                     tk.written(real).unwrap();
-                                    pool.lock().unwrap().push(Arc::new(Segment { size: real, removed: false.into() }));
+                                    pool.lock().unwrap().push(Arc::new(Segment {
+                                        size: real,
+                                        removed: false.into(),
+                                    }));
                                 }
                             }
                             60..=64 => {
@@ -648,7 +744,10 @@ fn tc8_stress_oracle_independant() {
                                     let part = r.below(n + 1);
                                     tk.fail_partial(part);
                                     if part > 0 {
-                                        pool.lock().unwrap().push(Arc::new(Segment { size: part, removed: false.into() }));
+                                        pool.lock().unwrap().push(Arc::new(Segment {
+                                            size: part,
+                                            removed: false.into(),
+                                        }));
                                     }
                                     unconfirmed.lock().unwrap().push(tk);
                                 }
@@ -675,7 +774,10 @@ fn tc8_stress_oracle_independant() {
                                         held_o[t].fetch_sub(n, SeqCst);
                                         tk.commit();
                                         tk.written(n).unwrap();
-                                        pool.lock().unwrap().push(Arc::new(Segment { size: n, removed: false.into() }));
+                                        pool.lock().unwrap().push(Arc::new(Segment {
+                                            size: n,
+                                            removed: false.into(),
+                                        }));
                                     }
                                 }
                             }
@@ -689,7 +791,11 @@ fn tc8_stress_oracle_independant() {
                             _ => {
                                 let seg = {
                                     let p = pool.lock().unwrap();
-                                    if p.is_empty() { None } else { Some(p[r.below(p.len() as u64) as usize].clone()) }
+                                    if p.is_empty() {
+                                        None
+                                    } else {
+                                        Some(p[r.below(p.len() as u64) as usize].clone())
+                                    }
                                 };
                                 if let Some(s) = seg {
                                     let _ = b.delete(&s, r.below(10) != 0);
@@ -713,10 +819,22 @@ fn tc8_stress_oracle_independant() {
         bar.wait();
         let (total, p, w, o) = b.snap();
         let mut pl = pool.lock().unwrap();
-        let phys: u64 = pl.iter().filter(|s| !s.removed.load(SeqCst)).map(|s| s.size).sum();
+        let phys: u64 = pl
+            .iter()
+            .filter(|s| !s.removed.load(SeqCst))
+            .map(|s| s.size)
+            .sum();
         let want_o: u64 = held_o.iter().map(|x| x.load(SeqCst)).sum();
-        let want_w: u64 = unconfirmed.lock().unwrap().iter().map(|t| t.remaining()).sum();
-        assert_eq!(p, phys, "époque {ep}: P != octets des segments non supprimés");
+        let want_w: u64 = unconfirmed
+            .lock()
+            .unwrap()
+            .iter()
+            .map(|t| t.remaining())
+            .sum();
+        assert_eq!(
+            p, phys,
+            "époque {ep}: P != octets des segments non supprimés"
+        );
         assert_eq!(o, want_o, "époque {ep}: O != obligations détenues");
         assert_eq!(w, want_w, "époque {ep}: W != restes non confirmés");
         assert_eq!(total, p + w + o, "époque {ep}: total != P+W+O");
@@ -731,8 +849,15 @@ fn tc8_stress_oracle_independant() {
     let (samples, bad) = sampler.join().unwrap();
     assert_eq!(bad, 0);
     assert_eq!(b.abandoned.load(SeqCst), 0);
-    assert!(b.peak[0].load(SeqCst) <= b.lim[0] && b.peak[1].load(SeqCst) <= b.lim[1] && b.peak[2].load(SeqCst) <= b.lim[2]);
-    assert!(b.refused.load(SeqCst) > 0, "la charge n'a jamais atteint la limite : test non probant");
+    assert!(
+        b.peak[0].load(SeqCst) <= b.lim[0]
+            && b.peak[1].load(SeqCst) <= b.lim[1]
+            && b.peak[2].load(SeqCst) <= b.lim[2]
+    );
+    assert!(
+        b.refused.load(SeqCst) > 0,
+        "la charge n'a jamais atteint la limite : test non probant"
+    );
     println!(
         "TCONC tc8 stress {} opérations ({THREADS} threads, {checks} points de quiescence) : oracle indépendant (segments, obligations, restes) = compteurs à chaque point ; refus={} ; pics par classe {:?} ≤ limites {:?} ; échantillons du total ≤ L+E : {samples}, violations {bad}",
         ops_done.load(SeqCst),
@@ -807,7 +932,12 @@ fn tc10_redemarrage_au_dessus_du_plafond() {
         ("au-dessus du hard", 900_000, 1000, "Hard"),
         ("au-dessus de L", 1_100_000, 1000, "Emergency"),
         ("au-dessus de L+E", 1_300_000, 1000, "InsufficientCapacity"),
-        ("plafond réduit : obligations > capacité", 900_000, 10_000, "InsufficientCapacity"),
+        (
+            "plafond réduit : obligations > capacité",
+            900_000,
+            10_000,
+            "InsufficientCapacity",
+        ),
     ] {
         let b = Budget::new(lim);
         b.total.fetch_add(p_disk, SeqCst);
@@ -831,10 +961,17 @@ fn tc10_redemarrage_au_dessus_du_plafond() {
     let b = Budget::new(lim);
     b.total.fetch_add(1_100_000, SeqCst);
     b.p.fetch_add(1_100_000, SeqCst);
-    let seg = Segment { size: 250_000, removed: false.into() };
+    let seg = Segment {
+        size: 250_000,
+        removed: false.into(),
+    };
     assert_eq!(b.state(), "Emergency");
     assert_eq!(b.delete(&seg, false), Err(()));
-    assert_eq!(b.state(), "Emergency", "suppression échouée : l'état ne change pas");
+    assert_eq!(
+        b.state(),
+        "Emergency",
+        "suppression échouée : l'état ne change pas"
+    );
     assert_eq!(b.delete(&seg, true), Ok(true));
     assert_eq!(b.state(), "Hard");
 }
@@ -887,7 +1024,10 @@ fn tc11_comparaison_atomique_contre_verrou() {
                         let mut t = b.reserve(Class::Admission, n).unwrap();
                         t.commit();
                         t.written(n).unwrap();
-                        let seg = Segment { size: n, removed: false.into() };
+                        let seg = Segment {
+                            size: n,
+                            removed: false.into(),
+                        };
                         b.delete(&seg, true).unwrap();
                     }
                 })
@@ -896,7 +1036,10 @@ fn tc11_comparaison_atomique_contre_verrou() {
         hs.into_iter().for_each(|h| h.join().unwrap());
         let ta = t0.elapsed();
         quiet(&b, 0, 0, 0, 0, "atomique");
-        let l = Arc::new(Locked { m: Mutex::new((0, 0, 0, 0)), lim: u64::MAX / 4 });
+        let l = Arc::new(Locked {
+            m: Mutex::new((0, 0, 0, 0)),
+            lim: u64::MAX / 4,
+        });
         let t0 = Instant::now();
         let hs: Vec<_> = (0..threads)
             .map(|_| {
@@ -904,7 +1047,10 @@ fn tc11_comparaison_atomique_contre_verrou() {
                 thread::spawn(move || {
                     for i in 0..per {
                         let n = 100 + i % 900;
-                        let seg = Segment { size: n, removed: false.into() };
+                        let seg = Segment {
+                            size: n,
+                            removed: false.into(),
+                        };
                         assert!(l.cycle(n, &seg));
                     }
                 })

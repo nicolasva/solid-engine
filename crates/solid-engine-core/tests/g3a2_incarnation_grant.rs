@@ -14,7 +14,15 @@ fn cfg() -> Arc<Config> {
 }
 
 fn req(id: u128) -> PushRequest {
-    PushRequest { job_id: id, channel_id: 1, priority: 0, max_attempts: 0, delay_ms: 0, partition_key: vec![], payload: vec![1; 8] }
+    PushRequest {
+        job_id: id,
+        channel_id: 1,
+        priority: 0,
+        max_attempts: 0,
+        delay_ms: 0,
+        partition_key: vec![],
+        payload: vec![1; 8],
+    }
 }
 
 fn durable_grant(shard: u16, inc: u32) -> IncarnationGrant {
@@ -26,17 +34,26 @@ fn durable_grant(shard: u16, inc: u32) -> IncarnationGrant {
 fn wi1_second_establishment_refused() {
     let mut s = Shard::new(2, cfg());
     s.establish_incarnation(durable_grant(2, 5)).unwrap();
-    assert_eq!(s.establish_incarnation(durable_grant(2, 9)), Err(GrantError::AlreadyEstablished));
+    assert_eq!(
+        s.establish_incarnation(durable_grant(2, 9)),
+        Err(GrantError::AlreadyEstablished)
+    );
     assert_eq!(s.incarnation(), 5);
     // Decrease: refused too.
-    assert_eq!(s.establish_incarnation(durable_grant(2, 1)), Err(GrantError::AlreadyEstablished));
+    assert_eq!(
+        s.establish_incarnation(durable_grant(2, 1)),
+        Err(GrantError::AlreadyEstablished)
+    );
     assert_eq!(s.incarnation(), 5);
 }
 
 /// WI-2: incarnation 0 cannot be issued.
 #[test]
 fn wi2_zero_unissuable() {
-    assert_eq!(IncarnationGrant::for_test_durable(0, 0).unwrap_err(), GrantError::Zero);
+    assert_eq!(
+        IncarnationGrant::for_test_durable(0, 0).unwrap_err(),
+        GrantError::Zero
+    );
 }
 
 /// WI-3: establishment refused after the first fencing token is issued (admissions open); state unchanged.
@@ -47,7 +64,10 @@ fn wi3_refused_after_admissions_open() {
     s.push(req(1), 1000).unwrap();
     let r = s.claim(1, 1000, 1000).unwrap();
     assert!(r.is_some());
-    assert_eq!(s.establish_incarnation(durable_grant(0, 3)), Err(GrantError::AdmissionsOpen));
+    assert_eq!(
+        s.establish_incarnation(durable_grant(0, 3)),
+        Err(GrantError::AdmissionsOpen)
+    );
     assert_eq!(s.incarnation(), 0);
 }
 
@@ -65,7 +85,10 @@ fn wi3b_before_admissions_accepted() {
 #[test]
 fn wi4_shard_binding() {
     let mut s = Shard::new(1, cfg());
-    assert_eq!(s.establish_incarnation(durable_grant(2, 4)), Err(GrantError::ShardMismatch));
+    assert_eq!(
+        s.establish_incarnation(durable_grant(2, 4)),
+        Err(GrantError::ShardMismatch)
+    );
     assert_eq!(s.incarnation(), 0);
 }
 
@@ -97,7 +120,11 @@ fn wi7_legacy_api_accepts_downgrade_production_api_does_not() {
     let mut legacy = Shard::new(0, cfg());
     legacy.set_incarnation(5);
     legacy.set_incarnation(1);
-    assert_eq!(legacy.incarnation(), 1, "témoin : l'ancienne API permet la baisse");
+    assert_eq!(
+        legacy.incarnation(),
+        1,
+        "témoin : l'ancienne API permet la baisse"
+    );
     let mut prod = Shard::new(0, cfg());
     prod.establish_incarnation(durable_grant(0, 5)).unwrap();
     assert!(prod.establish_incarnation(durable_grant(0, 1)).is_err());

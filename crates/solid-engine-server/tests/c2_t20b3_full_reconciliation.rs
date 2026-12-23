@@ -17,7 +17,15 @@ use std::time::{Duration, Instant};
 type Cl = Client<std::net::TcpStream>;
 
 fn push(id: u128, ch: u16, max_attempts: u32) -> Request {
-    Request::PushJob(PushRequest { job_id: id, channel_id: ch, priority: 0, max_attempts, delay_ms: 0, partition_key: vec![], payload: vec![1; 32] })
+    Request::PushJob(PushRequest {
+        job_id: id,
+        channel_id: ch,
+        priority: 0,
+        max_attempts,
+        delay_ms: 0,
+        partition_key: vec![],
+        payload: vec![1; 32],
+    })
 }
 
 fn dir(tag: &str) -> PathBuf {
@@ -51,14 +59,28 @@ fn begin() {
 fn wait<F: Fn() -> bool>(what: &str, f: F) {
     let t = Instant::now();
     while !f() {
-        assert!(t.elapsed() < Duration::from_secs(15), "délai dépassé : {what}");
+        assert!(
+            t.elapsed() < Duration::from_secs(15),
+            "délai dépassé : {what}"
+        );
         std::thread::sleep(Duration::from_millis(10));
     }
 }
 
 fn claim(c: &mut Cl, ch: u16, lease_ms: u32) -> Option<Reservation> {
-    match c.call(&Request::ClaimNextJob { channel_id: ch, lease_ms, wait_ms: 0 }).unwrap() {
-        Response::Claim(Some(j)) => Some(Reservation { job_id: j.job_id, reservation_id: j.reservation_id, fencing_token: j.fencing_token }),
+    match c
+        .call(&Request::ClaimNextJob {
+            channel_id: ch,
+            lease_ms,
+            wait_ms: 0,
+        })
+        .unwrap()
+    {
+        Response::Claim(Some(j)) => Some(Reservation {
+            job_id: j.job_id,
+            reservation_id: j.reservation_id,
+            fencing_token: j.fencing_token,
+        }),
         _ => None,
     }
 }
@@ -71,7 +93,9 @@ fn poke(c: &mut Cl) {
 }
 
 fn lease_heap_sum(shards: usize) -> u64 {
-    (0..shards).map(|i| obs::maintenance(i as u16).leases_now).sum()
+    (0..shards)
+        .map(|i| obs::maintenance(i as u16).leases_now)
+        .sum()
 }
 
 fn copy_dir(from: &Path, to: &Path) {
@@ -88,7 +112,9 @@ fn copy_dir(from: &Path, to: &Path) {
 }
 
 fn fulls(root: &Path, shards: usize, claimed: Option<u64>) -> Vec<Full> {
-    (0..shards).map(|i| obs::reconcile_full(i as u16, &sd(root, i), claimed.filter(|_| shards == 1))).collect()
+    (0..shards)
+        .map(|i| obs::reconcile_full(i as u16, &sd(root, i), claimed.filter(|_| shards == 1)))
+        .collect()
 }
 
 fn show(tag: &str, fs: &[Full]) {
@@ -101,7 +127,9 @@ fn show(tag: &str, fs: &[Full]) {
 }
 
 fn total_files(root: &Path, shards: usize) -> u64 {
-    (0..shards).map(|i| obs::files(&sd(root, i)).values().sum::<u64>()).sum()
+    (0..shards)
+        .map(|i| obs::files(&sd(root, i)).values().sum::<u64>())
+        .sum()
 }
 
 /// Number of jobs still claimable (all Ready/Scheduled jobs back from recovery).
@@ -122,15 +150,24 @@ fn b3_1_nominal_restart_one_shard() {
     for i in 1..=200 {
         assert!(matches!(c.call(&push(i, 1, 3)).unwrap(), Response::Push(_)));
     }
-    let mut held: Vec<_> = (0..30).map(|_| claim(&mut c, 1, 600_000).unwrap()).collect();
+    let mut held: Vec<_> = (0..30)
+        .map(|_| claim(&mut c, 1, 600_000).unwrap())
+        .collect();
     for r in held.drain(..10) {
-        assert!(matches!(c.call(&Request::AckJob(r)).unwrap(), Response::Ack));
+        assert!(matches!(
+            c.call(&Request::AckJob(r)).unwrap(),
+            Response::Ack
+        ));
     }
     wait("tas", || obs::maintenance(0).leases_now == 30);
     let a = fulls(&root, 1, Some(20));
     show("B3.1 avant", &a);
     assert!(a[0].divergences.is_empty());
-    assert_eq!((a[0].obligation_exact, a[0].obligation_heap), (Some(20 * LEASE_OBLIGATION), 30 * LEASE_OBLIGATION), "tas = majorant, exact connu");
+    assert_eq!(
+        (a[0].obligation_exact, a[0].obligation_heap),
+        (Some(20 * LEASE_OBLIGATION), 30 * LEASE_OBLIGATION),
+        "tas = majorant, exact connu"
+    );
     drop(c);
     server.shutdown();
     let before = total_files(&root, 1);
@@ -142,12 +179,25 @@ fn b3_1_nominal_restart_one_shard() {
     let b = fulls(&root, 1, Some(0));
     show("B3.1 après", &b);
     assert!(b[0].divergences.is_empty());
-    assert_eq!(b[0].wal.physical, b[0].wal.file_bytes, "comptabilité reconstruite = fichiers");
-    assert_eq!(b[0].physical_total - before, 20 * 52, "20 Claimed expirés en Retry au redémarrage (I4), 10 acquittés sans coût");
+    assert_eq!(
+        b[0].wal.physical, b[0].wal.file_bytes,
+        "comptabilité reconstruite = fichiers"
+    );
+    assert_eq!(
+        b[0].physical_total - before,
+        20 * 52,
+        "20 Claimed expirés en Retry au redémarrage (I4), 10 acquittés sans coût"
+    );
     // Recovery replays 30 claims into the heap and does not purge expired or acknowledged entries before their deadline:
     // the heap overestimates (30 entries) whereas the exact live obligation is 0.
-    println!("B3.1 tas après recovery {} entrées pour 0 lease vivante", b[0].lease_heap);
-    assert!(b[0].lease_heap >= 20 && b[0].obligation_exact == Some(0), "surestimation à documenter, pas un état vivant");
+    println!(
+        "B3.1 tas après recovery {} entrées pour 0 lease vivante",
+        b[0].lease_heap
+    );
+    assert!(
+        b[0].lease_heap >= 20 && b[0].obligation_exact == Some(0),
+        "surestimation à documenter, pas un état vivant"
+    );
     assert_eq!(drain(&mut c, 1), 190, "aucun job perdu");
     server.shutdown();
     let _ = std::fs::remove_dir_all(&root);
@@ -160,7 +210,10 @@ fn b3_2_restart_four_shards() {
     let server = start(&root, 4, 100_000_000);
     let mut c = Client::connect_tcp(server.tcp_addr().unwrap()).unwrap();
     for i in 1..=280u128 {
-        assert!(matches!(c.call(&push(i, (i % 7) as u16, 3)).unwrap(), Response::Push(_)));
+        assert!(matches!(
+            c.call(&push(i, (i % 7) as u16, 3)).unwrap(),
+            Response::Push(_)
+        ));
     }
     let mut held = vec![];
     'o: for _ in 0..40 {
@@ -175,15 +228,21 @@ fn b3_2_restart_four_shards() {
     }
     assert_eq!(held.len(), 40);
     for r in held.drain(..10) {
-        assert!(matches!(c.call(&Request::AckJob(r)).unwrap(), Response::Ack));
+        assert!(matches!(
+            c.call(&Request::AckJob(r)).unwrap(),
+            Response::Ack
+        ));
     }
     wait("tas", || lease_heap_sum(4) >= 30);
     let a = fulls(&root, 4, None);
     show("B3.2 avant", &a);
-    a.iter().for_each(|f| assert!(f.divergences.is_empty(), "{:?}", f.divergences));
+    a.iter()
+        .for_each(|f| assert!(f.divergences.is_empty(), "{:?}", f.divergences));
     drop(c);
     server.shutdown();
-    let before: Vec<u64> = (0..4).map(|i| obs::files(&sd(&root, i)).values().sum()).collect();
+    let before: Vec<u64> = (0..4)
+        .map(|i| obs::files(&sd(&root, i)).values().sum())
+        .collect();
     obs::reset();
     let server = start(&root, 4, 100_000_000);
     let mut c = Client::connect_tcp(server.tcp_addr().unwrap()).unwrap();
@@ -199,7 +258,11 @@ fn b3_2_restart_four_shards() {
         assert_eq!(d % 52, 0, "s{i} : seulement des Retry de 52 o");
         cost += d;
     }
-    assert_eq!(cost, 30 * 52, "30 Claimed vivants au crash, répartis sur les shards");
+    assert_eq!(
+        cost,
+        30 * 52,
+        "30 Claimed vivants au crash, répartis sur les shards"
+    );
     let n: u64 = (0..7).map(|ch| drain(&mut c, ch)).sum();
     assert_eq!(n, 270);
     server.shutdown();
@@ -298,17 +361,31 @@ fn snapshot_campaign(tag: &str, retain: &str, expect_gens: u64) {
     let f = fulls(&root, 1, None);
     show(tag, &f);
     let m = obs::maintenance(0);
-    println!("{tag} snapshots finis {} ; supprimés {} fichiers / {} o ; pic {} o ; état stable {} o", m.finish_ok, m.removed.len(), m.removed_bytes, m.peak_total, m.steady_total);
+    println!(
+        "{tag} snapshots finis {} ; supprimés {} fichiers / {} o ; pic {} o ; état stable {} o",
+        m.finish_ok,
+        m.removed.len(),
+        m.removed_bytes,
+        m.peak_total,
+        m.steady_total
+    );
     assert!(f[0].divergences.is_empty(), "{:?}", f[0].divergences);
     assert_eq!(f[0].tmp_files, 0, "aucun .tmp résiduel après publication");
     assert_eq!(f[0].snap_files, expect_gens, "générations conservées");
-    assert!(f[0].wal_bytes > 0 && f[0].physical_total > f[0].wal_bytes, "physique total distinct du WAL");
+    assert!(
+        f[0].wal_bytes > 0 && f[0].physical_total > f[0].wal_bytes,
+        "physique total distinct du WAL"
+    );
     drop(c);
     server.shutdown();
     obs::reset();
     let server = start(&root, 1, 150);
     let mut c = Client::connect_tcp(server.tcp_addr().unwrap()).unwrap();
-    assert_eq!(drain(&mut c, 1), 940, "snapshot + records postérieurs : aucun job perdu");
+    assert_eq!(
+        drain(&mut c, 1),
+        940,
+        "snapshot + records postérieurs : aucun job perdu"
+    );
     // The restart replays then relaunches a snapshot that removes segments after the rebase: the expectation accounts for it.
     std::thread::sleep(Duration::from_millis(600));
     let r = obs::reconcile_full(0, &sd(&root, 0), None);
@@ -348,12 +425,20 @@ fn b3_7_torn_tail_is_refused_and_bytes_are_preserved() {
     server.shutdown();
     // Partial write: the last record (the 10th claim) is truncated.
     let seg = {
-        let mut v: Vec<_> = obs::files(&sd(&root, 0)).into_keys().filter(|n| n.starts_with("wal-")).collect();
+        let mut v: Vec<_> = obs::files(&sd(&root, 0))
+            .into_keys()
+            .filter(|n| n.starts_with("wal-"))
+            .collect();
         v.sort();
         sd(&root, 0).join(v.pop().unwrap())
     };
     let len = std::fs::metadata(&seg).unwrap().len();
-    std::fs::OpenOptions::new().write(true).open(&seg).unwrap().set_len(len - 10).unwrap();
+    std::fs::OpenOptions::new()
+        .write(true)
+        .open(&seg)
+        .unwrap()
+        .set_len(len - 10)
+        .unwrap();
     // Q-C10 option A: startup is refused and the tail bytes are kept.
     let bytes = std::fs::read(&seg).unwrap();
     let mut cfg = Config::default();
@@ -362,7 +447,11 @@ fn b3_7_torn_tail_is_refused_and_bytes_are_preserved() {
     cfg.storage.durability = Durability::Strict;
     cfg.storage.data_dir = Some(root.to_string_lossy().into());
     assert!(Server::start(cfg).is_err(), "queue incomplète acceptée");
-    assert_eq!(std::fs::read(&seg).unwrap(), bytes, "octets modifiés par le refus");
+    assert_eq!(
+        std::fs::read(&seg).unwrap(),
+        bytes,
+        "octets modifiés par le refus"
+    );
     let _ = std::fs::remove_dir_all(&root);
 }
 
@@ -379,7 +468,19 @@ fn b3_8_published_snapshot_unlink_failure_keeps_residual_counted() {
     let (mut sh, mut wal): (Shard, _) = recover_shard_at(&root, 0, cfg.clone(), 1_000_000).unwrap();
     wal.set_rotation(1_200, 1_200);
     for i in 1..=60u128 {
-        sh.push(PushRequest { job_id: i, channel_id: 1, priority: 0, max_attempts: 0, delay_ms: 0, partition_key: vec![], payload: vec![1; 32] }, 1_000_000).unwrap();
+        sh.push(
+            PushRequest {
+                job_id: i,
+                channel_id: 1,
+                priority: 0,
+                max_attempts: 0,
+                delay_ms: 0,
+                partition_key: vec![],
+                payload: vec![1; 32],
+            },
+            1_000_000,
+        )
+        .unwrap();
         wal.append(&sh.take_log()).unwrap();
     }
     wal.sync().unwrap();
@@ -392,19 +493,38 @@ fn b3_8_published_snapshot_unlink_failure_keeps_residual_counted() {
     assert!(wal.snapshot_finish(seq).is_err());
     set_remove_fail_nth(0);
     let after = obs::files(&root);
-    let freed: u64 = before.iter().filter(|(n, _)| !after.contains_key(*n)).map(|(_, b)| *b).sum();
-    let naive_all_freed: u64 = before.iter().filter(|(n, _)| n.starts_with("wal-")).map(|(_, b)| *b).sum();
+    let freed: u64 = before
+        .iter()
+        .filter(|(n, _)| !after.contains_key(*n))
+        .map(|(_, b)| *b)
+        .sum();
+    let naive_all_freed: u64 = before
+        .iter()
+        .filter(|(n, _)| n.starts_with("wal-"))
+        .map(|(_, b)| *b)
+        .sum();
     let counted: u64 = after.values().sum();
     println!(
         "B3.8 avant {} o ; libéré réellement {freed} o ; hypothèse « tous les unlinks réussis » libérerait {naive_all_freed} o ; comptabilisé {counted} o",
         before.values().sum::<u64>()
     );
-    assert_eq!(counted, before.values().sum::<u64>() - freed, "le comptable ne libère que ce qui a disparu");
-    assert!(freed < naive_all_freed, "arrêt au premier échec : des segments obsolètes restent comptés");
+    assert_eq!(
+        counted,
+        before.values().sum::<u64>() - freed,
+        "le comptable ne libère que ce qui a disparu"
+    );
+    assert!(
+        freed < naive_all_freed,
+        "arrêt au premier échec : des segments obsolètes restent comptés"
+    );
     drop(wal);
     drop(sh);
     let (sh2, _w2): (Shard, _) = recover_shard_at(&root, 0, cfg, 2_000_000).unwrap();
-    assert_eq!(sh2.sizes()[0], 60, "snapshot + segments résiduels : aucun job perdu ni doublé");
+    assert_eq!(
+        sh2.sizes()[0],
+        60,
+        "snapshot + segments résiduels : aucun job perdu ni doublé"
+    );
     let _ = std::fs::remove_dir_all(&root);
 }
 
@@ -419,10 +539,16 @@ fn b3_9_fail_stop_then_restart_releases_lost_ops() {
     }
     INJECT_IO_ERROR.store(true, Ordering::SeqCst);
     let r = c.call(&push(100, 1, 3)).unwrap();
-    assert!(matches!(&r, Response::Error(e) if e.code == ErrorCode::Internal), "{r:?}");
+    assert!(
+        matches!(&r, Response::Error(e) if e.code == ErrorCode::Internal),
+        "{r:?}"
+    );
     INJECT_IO_ERROR.store(false, Ordering::SeqCst);
     for i in 101..=105 {
-        assert!(matches!(c.call(&push(i, 1, 3)).unwrap(), Response::Error(_)));
+        assert!(matches!(
+            c.call(&push(i, 1, 3)).unwrap(),
+            Response::Error(_)
+        ));
     }
     wait("gel", || obs::reconcile(0, &sd(&root, 0)).frozen > 0);
     let a = fulls(&root, 1, None);
@@ -436,11 +562,24 @@ fn b3_9_fail_stop_then_restart_releases_lost_ops() {
     let mut c = Client::connect_tcp(server.tcp_addr().unwrap()).unwrap();
     let b = fulls(&root, 1, Some(0));
     show("B3.9 redémarré", &b);
-    println!("B3.9 gelé avant {frozen} o -> {} o après recovery ; fichiers {files_a} -> {} o", b[0].wal.frozen, b[0].physical_total);
-    assert_eq!((b[0].wal.frozen, b[0].wal.uncertain, b[0].wal.failed), (0, 0, false), "crédits gelés réconciliés sur les fichiers");
+    println!(
+        "B3.9 gelé avant {frozen} o -> {} o après recovery ; fichiers {files_a} -> {} o",
+        b[0].wal.frozen, b[0].physical_total
+    );
+    assert_eq!(
+        (b[0].wal.frozen, b[0].wal.uncertain, b[0].wal.failed),
+        (0, 0, false),
+        "crédits gelés réconciliés sur les fichiers"
+    );
     assert_eq!(b[0].wal.physical, b[0].wal.file_bytes);
-    assert_eq!(b[0].physical_total, files_a, "les opérations perdues n'ont laissé aucun octet");
-    assert!(matches!(c.call(&push(100, 1, 3)).unwrap(), Response::Push(_)), "l'opération perdue n'existe pas après recovery");
+    assert_eq!(
+        b[0].physical_total, files_a,
+        "les opérations perdues n'ont laissé aucun octet"
+    );
+    assert!(
+        matches!(c.call(&push(100, 1, 3)).unwrap(), Response::Push(_)),
+        "l'opération perdue n'existe pas après recovery"
+    );
     assert_eq!(drain(&mut c, 1), 21);
     server.shutdown();
     let _ = std::fs::remove_dir_all(&root);
@@ -452,9 +591,14 @@ fn sequential_workload(root: &Path) -> std::collections::BTreeMap<String, u64> {
     for i in 1..=100 {
         assert!(matches!(c.call(&push(i, 1, 3)).unwrap(), Response::Push(_)));
     }
-    let held: Vec<_> = (0..10).map(|_| claim(&mut c, 1, 600_000).unwrap()).collect();
+    let held: Vec<_> = (0..10)
+        .map(|_| claim(&mut c, 1, 600_000).unwrap())
+        .collect();
     for r in held.into_iter().take(5) {
-        assert!(matches!(c.call(&Request::AckJob(r)).unwrap(), Response::Ack));
+        assert!(matches!(
+            c.call(&Request::AckJob(r)).unwrap(),
+            Response::Ack
+        ));
     }
     std::thread::sleep(Duration::from_millis(400));
     drop(c);
@@ -474,8 +618,16 @@ fn b3_10_observer_off_and_on_equivalent() {
     let on = sequential_workload(&r2);
     println!("B3.10 off {off:?}\nB3.10 on  {on:?}");
     let split = |m: &std::collections::BTreeMap<String, u64>| {
-        let snaps: Vec<_> = m.iter().filter(|(n, _)| n.starts_with("snap-")).map(|(n, b)| (n.clone(), *b)).collect();
-        let wal: u64 = m.iter().filter(|(n, _)| n.starts_with("wal-")).map(|(_, b)| *b - 8).sum();
+        let snaps: Vec<_> = m
+            .iter()
+            .filter(|(n, _)| n.starts_with("snap-"))
+            .map(|(n, b)| (n.clone(), *b))
+            .collect();
+        let wal: u64 = m
+            .iter()
+            .filter(|(n, _)| n.starts_with("wal-"))
+            .map(|(_, b)| *b - 8)
+            .sum();
         (snaps, wal)
     };
     let ((s_off, w_off), (s_on, w_on)) = (split(&off), split(&on));
@@ -483,7 +635,10 @@ fn b3_10_observer_off_and_on_equivalent() {
     if std::env::var("SOLID_ENGINE_SNAPSHOT_WORKER").is_ok() {
         // Asynchronous worker: the rotation boundary and the unlink of a covered segment (a 95 B record) depend on timing,
         // with or without an observer.
-        assert!(w_off.abs_diff(w_on) <= 2 * 95, "WAL off {w_off} / on {w_on}");
+        assert!(
+            w_off.abs_diff(w_on) <= 2 * 95,
+            "WAL off {w_off} / on {w_on}"
+        );
     } else {
         assert_eq!(off, on, "inline : fichiers identiques (noms et longueurs)");
     }

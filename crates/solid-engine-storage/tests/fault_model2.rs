@@ -11,7 +11,11 @@ use solid_engine_core::*;
 use solid_engine_storage::{recover_shard as recover_raw, StorageError, Wal, INJECT_IO_ERROR};
 
 /// C2.1: `recover_shard` returns a non-operational state; explicit transition to incarnation 1 for the bench.
-fn recover_shard(dir: &Path, id: u16, cfg: Arc<Config>) -> std::result::Result<(Shard, Wal), StorageError> {
+fn recover_shard(
+    dir: &Path,
+    id: u16,
+    cfg: Arc<Config>,
+) -> std::result::Result<(Shard, Wal), StorageError> {
     let (mut shard, wal) = recover_raw(dir, id, cfg)?;
     shard.set_incarnation(1);
     Ok((shard, wal))
@@ -65,7 +69,11 @@ struct TempDir(PathBuf);
 impl TempDir {
     fn new(tag: &str) -> Self {
         static N: AtomicU64 = AtomicU64::new(0);
-        let p = std::env::temp_dir().join(format!("se-camp32-{tag}-{}-{}", std::process::id(), N.fetch_add(1, Ordering::Relaxed)));
+        let p = std::env::temp_dir().join(format!(
+            "se-camp32-{tag}-{}-{}",
+            std::process::id(),
+            N.fetch_add(1, Ordering::Relaxed)
+        ));
         let _ = fs::remove_dir_all(&p);
         fs::create_dir_all(&p).unwrap();
         Self(p)
@@ -106,7 +114,12 @@ fn copy_dir(from: &Path, to: &Path) {
 }
 
 fn truncate(path: &Path, len: u64) {
-    OpenOptions::new().write(true).open(path).unwrap().set_len(len).unwrap();
+    OpenOptions::new()
+        .write(true)
+        .open(path)
+        .unwrap()
+        .set_len(len)
+        .unwrap();
 }
 
 /// Reference model: an independent reimplementation of the lifecycle rules.
@@ -132,8 +145,12 @@ type View = BTreeMap<u128, (JobState, u32)>;
 
 impl Model {
     fn tick(&mut self, now: u64) {
-        let mut due: Vec<(u64, u128)> =
-            self.jobs.iter().filter(|(_, j)| j.state == JobState::Scheduled && j.sched <= now).map(|(k, j)| (j.sched, *k)).collect();
+        let mut due: Vec<(u64, u128)> = self
+            .jobs
+            .iter()
+            .filter(|(_, j)| j.state == JobState::Scheduled && j.sched <= now)
+            .map(|(k, j)| (j.sched, *k))
+            .collect();
         due.sort();
         for (_, id) in due {
             self.seq += 1;
@@ -141,8 +158,12 @@ impl Model {
             j.state = JobState::Ready;
             j.rseq = self.seq;
         }
-        let mut exp: Vec<(u64, u128)> =
-            self.jobs.iter().filter(|(_, j)| j.state == JobState::Claimed && j.deadline <= now).map(|(k, j)| (j.deadline, *k)).collect();
+        let mut exp: Vec<(u64, u128)> = self
+            .jobs
+            .iter()
+            .filter(|(_, j)| j.state == JobState::Claimed && j.deadline <= now)
+            .map(|(k, j)| (j.deadline, *k))
+            .collect();
         exp.sort();
         for (_, id) in exp {
             self.retry_or_die(id, None, now);
@@ -160,11 +181,18 @@ impl Model {
     }
 
     fn holds(&self, r: &Reservation) -> bool {
-        self.jobs.get(&r.job_id).is_some_and(|j| j.state == JobState::Claimed && j.res_id == r.reservation_id && j.fence == r.fencing_token)
+        self.jobs.get(&r.job_id).is_some_and(|j| {
+            j.state == JobState::Claimed
+                && j.res_id == r.reservation_id
+                && j.fence == r.fencing_token
+        })
     }
 
     fn view(&self) -> View {
-        self.jobs.iter().map(|(k, j)| (*k, (j.state, j.attempts))).collect()
+        self.jobs
+            .iter()
+            .map(|(k, j)| (*k, (j.state, j.attempts)))
+            .collect()
     }
 
     /// Expected view after a restart (real clock ≫ virtual time): reservations are
@@ -216,7 +244,9 @@ struct Sh {
 
 impl Sh {
     fn seg_len(&self) -> u64 {
-        fs::metadata(files(&self.dir.0, "wal-").pop().unwrap()).unwrap().len()
+        fs::metadata(files(&self.dir.0, "wal-").pop().unwrap())
+            .unwrap()
+            .len()
     }
 
     fn new(tag: &str) -> Self {
@@ -233,7 +263,11 @@ impl Sh {
             claims: vec![],
             history: vec![View::new()],
         };
-        s.entries.push(Entry { len: s.seg_len(), seq: s.wal.last_seq(), view: View::new() });
+        s.entries.push(Entry {
+            len: s.seg_len(),
+            seq: s.wal.last_seq(),
+            view: View::new(),
+        });
         s
     }
 
@@ -256,13 +290,35 @@ impl Sh {
                 assert!(!self.shard.push(req, now).unwrap().duplicate, "seed {seed}");
                 self.model.seq += 1;
                 let rseq = self.model.seq;
-                self.model.jobs.insert(id, J { state: JobState::Ready, attempts: 0, max, res_id: 0, fence: 0, deadline: 0, sched: 0, rseq });
+                self.model.jobs.insert(
+                    id,
+                    J {
+                        state: JobState::Ready,
+                        attempts: 0,
+                        max,
+                        res_id: 0,
+                        fence: 0,
+                        deadline: 0,
+                        sched: 0,
+                        rseq,
+                    },
+                );
             }
             4..=6 => {
                 let lease = [100u32, 300, 1000, 2000][rng.below(4) as usize];
-                let want = self.model.jobs.iter().filter(|(_, j)| j.state == JobState::Ready).min_by_key(|(_, j)| j.rseq).map(|(k, _)| *k);
+                let want = self
+                    .model
+                    .jobs
+                    .iter()
+                    .filter(|(_, j)| j.state == JobState::Ready)
+                    .min_by_key(|(_, j)| j.rseq)
+                    .map(|(k, _)| *k);
                 let got = self.shard.claim(1, lease, now).unwrap();
-                assert_eq!(got.as_ref().map(|c| c.job_id), want, "seed {seed} t={now}: ordre FIFO du claim");
+                assert_eq!(
+                    got.as_ref().map(|c| c.job_id),
+                    want,
+                    "seed {seed} t={now}: ordre FIFO du claim"
+                );
                 if let Some(c) = got {
                     let j = self.model.jobs.get_mut(&c.job_id).unwrap();
                     j.state = JobState::Claimed;
@@ -270,8 +326,15 @@ impl Sh {
                     j.fence = solid_engine_core::incarnation::next_fence(j.fence, 1).unwrap();
                     j.res_id = c.reservation_id;
                     j.deadline = now + lease as u64;
-                    assert_eq!(c.lease_deadline, j.deadline, "seed {seed}: échéance du bail");
-                    assert_eq!((c.fencing_token, c.attempts), (j.fence, j.attempts), "seed {seed}: fencing/tentatives");
+                    assert_eq!(
+                        c.lease_deadline, j.deadline,
+                        "seed {seed}: échéance du bail"
+                    );
+                    assert_eq!(
+                        (c.fencing_token, c.attempts),
+                        (j.fence, j.attempts),
+                        "seed {seed}: fencing/tentatives"
+                    );
                     self.claims.push(c);
                 }
             }
@@ -281,12 +344,21 @@ impl Sh {
                     return;
                 }
                 let c = &self.claims[rng.below(self.claims.len() as u64) as usize];
-                let r = Reservation { job_id: c.job_id, reservation_id: c.reservation_id, fencing_token: c.fencing_token };
+                let r = Reservation {
+                    job_id: c.job_id,
+                    reservation_id: c.reservation_id,
+                    fencing_token: c.fencing_token,
+                };
                 let valid = self.model.holds(&r);
                 match rng.below(5) {
                     0 | 1 => {
                         let res = self.shard.ack(r, now);
-                        assert_eq!(res.is_ok(), valid, "seed {seed} t={now}: ack({}) valide={valid}", r.job_id);
+                        assert_eq!(
+                            res.is_ok(),
+                            valid,
+                            "seed {seed} t={now}: ack({}) valide={valid}",
+                            r.job_id
+                        );
                         if valid {
                             self.model.jobs.get_mut(&r.job_id).unwrap().state = JobState::Completed;
                         }
@@ -295,25 +367,44 @@ impl Sh {
                         let kind = match rng.below(3) {
                             0 => NackKind::Fail,
                             1 => NackKind::Retry { delay_ms: None },
-                            _ => NackKind::Retry { delay_ms: Some(rng.below(900)) },
+                            _ => NackKind::Retry {
+                                delay_ms: Some(rng.below(900)),
+                            },
                         };
                         let res = self.shard.nack(r, kind, now);
-                        assert_eq!(res.is_ok(), valid, "seed {seed} t={now}: nack valide={valid}");
+                        assert_eq!(
+                            res.is_ok(),
+                            valid,
+                            "seed {seed} t={now}: nack valide={valid}"
+                        );
                         if valid {
                             match kind {
-                                NackKind::Fail => self.model.jobs.get_mut(&r.job_id).unwrap().state = JobState::Dead,
-                                NackKind::Retry { delay_ms } => self.model.retry_or_die(r.job_id, delay_ms, now),
+                                NackKind::Fail => {
+                                    self.model.jobs.get_mut(&r.job_id).unwrap().state =
+                                        JobState::Dead
+                                }
+                                NackKind::Retry { delay_ms } => {
+                                    self.model.retry_or_die(r.job_id, delay_ms, now)
+                                }
                             }
                         }
                     }
                     _ => {
                         let lease = [100u32, 1000, 2000][rng.below(3) as usize];
                         let res = self.shard.extend_lease(r, lease, now);
-                        assert_eq!(res.is_ok(), valid, "seed {seed} t={now}: extend valide={valid}");
+                        assert_eq!(
+                            res.is_ok(),
+                            valid,
+                            "seed {seed} t={now}: extend valide={valid}"
+                        );
                         if valid {
                             let j = self.model.jobs.get_mut(&r.job_id).unwrap();
                             j.deadline = j.deadline.max(now + lease as u64);
-                            assert_eq!(res.unwrap(), j.deadline, "seed {seed}: bail jamais raccourci");
+                            assert_eq!(
+                                res.unwrap(),
+                                j.deadline,
+                                "seed {seed}: bail jamais raccourci"
+                            );
                         }
                     }
                 }
@@ -323,9 +414,17 @@ impl Sh {
                     return;
                 }
                 let id = 1 + rng.below(self.next_id as u64 - 1) as u128;
-                let valid = self.model.jobs.get(&id).is_some_and(|j| matches!(j.state, JobState::Ready | JobState::Scheduled));
+                let valid = self
+                    .model
+                    .jobs
+                    .get(&id)
+                    .is_some_and(|j| matches!(j.state, JobState::Ready | JobState::Scheduled));
                 let res = self.shard.cancel(id, now);
-                assert_eq!(res.is_ok(), valid, "seed {seed} t={now}: cancel({id}) valide={valid}");
+                assert_eq!(
+                    res.is_ok(),
+                    valid,
+                    "seed {seed} t={now}: cancel({id}) valide={valid}"
+                );
                 if valid {
                     self.model.jobs.get_mut(&id).unwrap().state = JobState::Cancelled;
                 }
@@ -337,15 +436,27 @@ impl Sh {
     fn check_live(&mut self, now: u64, seed: u64) {
         self.model.tick(now);
         let got = observed(&mut self.shard, self.next_id.saturating_sub(1), now);
-        assert_eq!(got, self.model.view(), "seed {seed} t={now}: état vivant ≠ modèle");
+        assert_eq!(
+            got,
+            self.model.view(),
+            "seed {seed} t={now}: état vivant ≠ modèle"
+        );
     }
 
     fn persist(&mut self, sync: bool, seed: u64) -> std::io::Result<()> {
         let log = self.shard.take_log();
         let before = self.wal.last_seq();
         self.wal.append(&log)?;
-        assert_eq!(self.wal.last_seq(), before + log.len() as u64, "seed {seed}: séquence WAL non contiguë");
-        self.entries.push(Entry { len: self.seg_len(), seq: self.wal.last_seq(), view: self.model.recovered() });
+        assert_eq!(
+            self.wal.last_seq(),
+            before + log.len() as u64,
+            "seed {seed}: séquence WAL non contiguë"
+        );
+        self.entries.push(Entry {
+            len: self.seg_len(),
+            seq: self.wal.last_seq(),
+            view: self.model.recovered(),
+        });
         self.history.push(self.model.recovered());
         if sync {
             self.wal.sync()?;
@@ -356,11 +467,20 @@ impl Sh {
 }
 
 fn check_recover(d: &Path, want: &View, want_seq: Option<u64>, upto: u128, what: &str, seed: u64) {
-    let (mut shard, wal) = recover_shard(d, 0, cfg()).unwrap_or_else(|e| panic!("seed {seed} {what}: {e:?}"));
-    assert_eq!(&observed(&mut shard, upto, 4_000_000_000_000), want, "seed {seed} {what}");
+    let (mut shard, wal) =
+        recover_shard(d, 0, cfg()).unwrap_or_else(|e| panic!("seed {seed} {what}: {e:?}"));
+    assert_eq!(
+        &observed(&mut shard, upto, 4_000_000_000_000),
+        want,
+        "seed {seed} {what}"
+    );
     if let Some(s) = want_seq {
         // finish_recovery journals Retry/Dead/promotions: the sequence can only advance.
-        assert!(wal.last_seq() >= s, "seed {seed} {what}: séquence récupérée {} < préfixe {s}", wal.last_seq());
+        assert!(
+            wal.last_seq() >= s,
+            "seed {seed} {what}: séquence récupérée {} < préfixe {s}",
+            wal.last_seq()
+        );
     }
 }
 
@@ -381,7 +501,11 @@ fn record_boundaries(path: &Path) -> Vec<u64> {
 }
 
 fn prefix_entry(sh: &Sh, len: u64) -> &Entry {
-    sh.entries.iter().rev().find(|e| e.len <= len).unwrap_or(&sh.entries[0])
+    sh.entries
+        .iter()
+        .rev()
+        .find(|e| e.len <= len)
+        .unwrap_or(&sh.entries[0])
 }
 
 fn crash_checks(sh: &Sh, rng: &mut Rng, seed: u64, tag: &str) {
@@ -397,7 +521,14 @@ fn crash_checks(sh: &Sh, rng: &mut Rng, seed: u64, tag: &str) {
         let d = copy(what);
         truncate(&files(&d.0, "wal-").pop().unwrap(), l);
         let e = prefix_entry(sh, l);
-        check_recover(&d.0, &e.view, Some(e.seq), upto, &format!("{tag} {what}"), seed);
+        check_recover(
+            &d.0,
+            &e.view,
+            Some(e.seq),
+            upto,
+            &format!("{tag} {what}"),
+            seed,
+        );
     }
     // Partial writes at arbitrary positions.
     for _ in 0..4 {
@@ -409,13 +540,27 @@ fn crash_checks(sh: &Sh, rng: &mut Rng, seed: u64, tag: &str) {
         if l > MAGIC_LEN && !bounds.contains(&l) {
             let seg = files(&d.0, "wal-").pop().unwrap();
             let before = fs::read(&seg).unwrap();
-            assert!(recover_shard(&d.0, 0, cfg()).is_err(), "seed {seed} {tag} partial len={l}: queue douteuse acceptée");
-            assert_eq!(fs::read(&seg).unwrap(), before, "seed {seed} {tag} partial len={l}: octets modifiés");
+            assert!(
+                recover_shard(&d.0, 0, cfg()).is_err(),
+                "seed {seed} {tag} partial len={l}: queue douteuse acceptée"
+            );
+            assert_eq!(
+                fs::read(&seg).unwrap(),
+                before,
+                "seed {seed} {tag} partial len={l}: octets modifiés"
+            );
             hit(9);
             continue;
         }
         let e = prefix_entry(sh, l);
-        check_recover(&d.0, &e.view, Some(e.seq), upto, &format!("{tag} partial len={l}"), seed);
+        check_recover(
+            &d.0,
+            &e.view,
+            Some(e.seq),
+            upto,
+            &format!("{tag} partial len={l}"),
+            seed,
+        );
         hit(9);
     }
     // Interrupted restarts: successive recoveries, each followed by a new, shorter cut.
@@ -428,13 +573,23 @@ fn crash_checks(sh: &Sh, rng: &mut Rng, seed: u64, tag: &str) {
         let mut eff = prefix_entry(sh, len);
         for round in 0..3 {
             // Cuts on record boundaries only: the others are refused (Q-C10 option A).
-            let bounds: Vec<u64> = record_boundaries(&seg).into_iter().filter(|&x| x <= cur).collect();
+            let bounds: Vec<u64> = record_boundaries(&seg)
+                .into_iter()
+                .filter(|&x| x <= cur)
+                .collect();
             let l = bounds[rng.below(bounds.len() as u64) as usize];
             truncate(&seg, l);
             if l < eff.len {
                 eff = prefix_entry(sh, l);
             }
-            check_recover(&d.0, &eff.view, None, upto, &format!("{tag} chain#{round} len={l}"), seed);
+            check_recover(
+                &d.0,
+                &eff.view,
+                None,
+                upto,
+                &format!("{tag} chain#{round} len={l}"),
+                seed,
+            );
             cur = fs::metadata(&seg).unwrap().len();
             hit(10);
         }
@@ -443,7 +598,15 @@ fn crash_checks(sh: &Sh, rng: &mut Rng, seed: u64, tag: &str) {
         let id = sh.next_id;
         shard
             .push(
-                PushRequest { job_id: id, channel_id: 1, priority: 0, max_attempts: 2, delay_ms: 0, partition_key: vec![], payload: vec![] },
+                PushRequest {
+                    job_id: id,
+                    channel_id: 1,
+                    priority: 0,
+                    max_attempts: 2,
+                    delay_ms: 0,
+                    partition_key: vec![],
+                    payload: vec![],
+                },
                 now_ms(),
             )
             .unwrap();
@@ -469,7 +632,10 @@ fn crash_checks(sh: &Sh, rng: &mut Rng, seed: u64, tag: &str) {
             Err(_) => hit(11),
             Ok((mut shard, _)) => {
                 let got = observed(&mut shard, upto, 4_000_000_000_000);
-                assert!(sh.history.contains(&got), "seed {seed} {tag}: bit flip à {pos} → état jamais produit par le modèle");
+                assert!(
+                    sh.history.contains(&got),
+                    "seed {seed} {tag}: bit flip à {pos} → état jamais produit par le modèle"
+                );
                 hit(12);
             }
         }
@@ -481,7 +647,9 @@ fn snapshot_crash_matrix(before: &Path, sh: &Sh, expect: &View, seed: u64) {
     let after = &sh.dir.0;
     let upto = sh.next_id.saturating_sub(1);
     // No-op snapshot (no record since the previous one): nothing to cut.
-    let Some(snap) = files(after, "snap-").pop().filter(|p| files(before, "snap-").pop().as_ref().map(|b| b.file_name()) != Some(p.file_name())) else {
+    let Some(snap) = files(after, "snap-").pop().filter(|p| {
+        files(before, "snap-").pop().as_ref().map(|b| b.file_name()) != Some(p.file_name())
+    }) else {
         return;
     };
     let new_seg = files(after, "wal-").pop().unwrap();
@@ -494,7 +662,14 @@ fn snapshot_crash_matrix(before: &Path, sh: &Sh, expect: &View, seed: u64) {
     let d = TempDir::new("snap-tmp");
     copy_dir(before, &d.0);
     let data = fs::read(&snap).unwrap();
-    fs::write(d.0.join(format!("{}.tmp", snap.file_name().unwrap().to_string_lossy())), &data[..data.len() / 2]).unwrap();
+    fs::write(
+        d.0.join(format!(
+            "{}.tmp",
+            snap.file_name().unwrap().to_string_lossy()
+        )),
+        &data[..data.len() / 2],
+    )
+    .unwrap();
     variants.push(("tmp_partiel", 7, d));
     // Snapshot published, old segment still there, new segment missing.
     let d = TempDir::new("snap-pub");
@@ -517,8 +692,15 @@ fn snapshot_crash_matrix(before: &Path, sh: &Sh, expect: &View, seed: u64) {
         truncate(&p, k);
         // Q-C10: an interrupted segment creation and a truncated segment are indistinguishable; refusal, bytes intact.
         let before = fs::read(&p).unwrap();
-        assert!(recover_shard(&d.0, 0, cfg()).is_err(), "seed {seed}: en-tête magique partiel ({k} o) accepté");
-        assert_eq!(fs::read(&p).unwrap(), before, "seed {seed}: octets modifiés par le refus");
+        assert!(
+            recover_shard(&d.0, 0, cfg()).is_err(),
+            "seed {seed}: en-tête magique partiel ({k} o) accepté"
+        );
+        assert_eq!(
+            fs::read(&p).unwrap(),
+            before,
+            "seed {seed}: octets modifiés par le refus"
+        );
         hit(6);
     }
     // Old snapshot not yet deleted (if present before).
@@ -530,7 +712,14 @@ fn snapshot_crash_matrix(before: &Path, sh: &Sh, expect: &View, seed: u64) {
     }
     for (what, h, d) in variants {
         // The snapshot covers exactly the current state: whatever the variant, the recovered state is that one.
-        check_recover(&d.0, expect, Some(want_seq), upto, &format!("snapshot {what}"), seed);
+        check_recover(
+            &d.0,
+            expect,
+            Some(want_seq),
+            upto,
+            &format!("snapshot {what}"),
+            seed,
+        );
         hit(h);
     }
     // Corrupted snapshot once the earlier WAL is deleted: explicit error, never an invented state.
@@ -545,7 +734,10 @@ fn snapshot_crash_matrix(before: &Path, sh: &Sh, expect: &View, seed: u64) {
         Err(_) => hit(13),
         Ok((mut shard, _)) => {
             let got = observed(&mut shard, upto, 4_000_000_000_000);
-            assert!(sh.history.contains(&got), "seed {seed}: snapshot corrompu → état jamais produit");
+            assert!(
+                sh.history.contains(&got),
+                "seed {seed}: snapshot corrompu → état jamais produit"
+            );
         }
     }
 }
@@ -556,7 +748,15 @@ fn one_seed(seed: u64) {
     let n_shards = 1 + rng.below(3) as usize;
     let mut shards: Vec<Sh> = (0..n_shards).map(|i| Sh::new(&format!("s{i}"))).collect();
     let n_ops = 30 + rng.below(70);
-    let fault_at = if rng.below(3) == 0 { Some((rng.below(n_ops), rng.below(n_shards as u64) as usize, rng.below(2))) } else { None };
+    let fault_at = if rng.below(3) == 0 {
+        Some((
+            rng.below(n_ops),
+            rng.below(n_shards as u64) as usize,
+            rng.below(2),
+        ))
+    } else {
+        None
+    };
     let mut now = 1_000u64;
     let mut snap_checks: Vec<(TempDir, usize, View)> = vec![];
     'steps: for step in 0..n_ops {
@@ -572,7 +772,10 @@ fn one_seed(seed: u64) {
                     INJECT_IO_ERROR.store(true, Ordering::SeqCst);
                     let r = sh.persist(false, seed);
                     INJECT_IO_ERROR.store(false, Ordering::SeqCst);
-                    assert!(r.is_err(), "seed {seed}: erreur d'écriture injectée non propagée");
+                    assert!(
+                        r.is_err(),
+                        "seed {seed}: erreur d'écriture injectée non propagée"
+                    );
                     hit(1);
                     break 'steps;
                 }
@@ -581,7 +784,10 @@ fn one_seed(seed: u64) {
                     INJECT_IO_ERROR.store(true, Ordering::SeqCst);
                     let r = sh.wal.sync();
                     INJECT_IO_ERROR.store(false, Ordering::SeqCst);
-                    assert!(r.is_err(), "seed {seed}: erreur de fsync injectée non propagée");
+                    assert!(
+                        r.is_err(),
+                        "seed {seed}: erreur de fsync injectée non propagée"
+                    );
                     hit(2);
                     break 'steps;
                 }
@@ -596,7 +802,11 @@ fn one_seed(seed: u64) {
                 sh.wal.snapshot(&sh.shard.encode_snapshot()).unwrap();
                 hit(3);
                 let expect = sh.model.recovered();
-                sh.entries = vec![Entry { len: sh.seg_len(), seq: sh.wal.last_seq(), view: expect.clone() }];
+                sh.entries = vec![Entry {
+                    len: sh.seg_len(),
+                    seq: sh.wal.last_seq(),
+                    view: expect.clone(),
+                }];
                 sh.synced = 0;
                 snapshot_crash_matrix(&before.0, sh, &expect, seed);
                 snap_checks.push((before, i, expect));
@@ -609,13 +819,26 @@ fn one_seed(seed: u64) {
     // Isolation: each shard recovers its own state, independently of the others, in the same test directory.
     for sh in shards.iter() {
         let e = &sh.entries[sh.entries.len() - 1];
-        check_recover(&sh.dir.0, &e.view, Some(e.seq), sh.next_id.saturating_sub(1), "isolation shard", seed);
+        check_recover(
+            &sh.dir.0,
+            &e.view,
+            Some(e.seq),
+            sh.next_id.saturating_sub(1),
+            "isolation shard",
+            seed,
+        );
     }
 }
 
 fn seeds() -> std::ops::Range<u64> {
-    let n: u64 = std::env::var("CAMP32_SEEDS").ok().and_then(|v| v.parse().ok()).unwrap_or(200);
-    let base: u64 = std::env::var("CAMP32_BASE").ok().and_then(|v| v.parse().ok()).unwrap_or(0);
+    let n: u64 = std::env::var("CAMP32_SEEDS")
+        .ok()
+        .and_then(|v| v.parse().ok())
+        .unwrap_or(200);
+    let base: u64 = std::env::var("CAMP32_BASE")
+        .ok()
+        .and_then(|v| v.parse().ok())
+        .unwrap_or(0);
     base..base + n
 }
 

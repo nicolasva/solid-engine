@@ -26,7 +26,12 @@ fn out_of(q: &Arc<OutQueue>) -> (Out, std::sync::mpsc::Receiver<OutCarrier>) {
 }
 
 fn frame(body: usize) -> Frame {
-    Frame { msg_type: 1, flags: 0, request_id: 1, body: vec![0; body] }
+    Frame {
+        msg_type: 1,
+        flags: 0,
+        request_id: 1,
+        body: vec![0; body],
+    }
 }
 
 fn bytes(q: &OutQueue) -> usize {
@@ -100,10 +105,18 @@ fn u4_resv_single_release_at_drop() {
     let r = out.wait_reserve(300).expect("réservation");
     assert_eq!(r.n, 300);
     assert_eq!(bytes(&q), 300, "capacité engagée tant que le porteur vit");
-    let r2 = out.try_reserve_up_to(100, 10_000).expect("jusqu'à la place libre");
-    assert_eq!(r2.n, 700, "n = min(libre, hi), jamais hi quand la place manque");
+    let r2 = out
+        .try_reserve_up_to(100, 10_000)
+        .expect("jusqu'à la place libre");
+    assert_eq!(
+        r2.n, 700,
+        "n = min(libre, hi), jamais hi quand la place manque"
+    );
     assert_eq!(bytes(&q), 1000);
-    assert!(out.try_reserve_up_to(1, 5).is_none(), "plus de place : aucune réservation");
+    assert!(
+        out.try_reserve_up_to(1, 5).is_none(),
+        "plus de place : aucune réservation"
+    );
     drop(r);
     assert_eq!(bytes(&q), 700, "une seule restitution de 300");
     drop(r2);
@@ -119,7 +132,11 @@ fn u5_send_charges_frame_before_resv_released() {
     let cost = frame_cost(&frame(100));
     let r = out.wait_reserve(500).unwrap();
     out.send(frame(100)).unwrap();
-    assert_eq!(bytes(&q), 500 + cost, "pic transitoire : réservation + trame, jamais moins que la trame");
+    assert_eq!(
+        bytes(&q),
+        500 + cost,
+        "pic transitoire : réservation + trame, jamais moins que la trame"
+    );
     assert!(bytes(&q) >= cost);
     drop(r);
     assert_eq!(bytes(&q), cost, "après libération : seulement la trame");
@@ -156,13 +173,19 @@ fn u7_closed_queue_unblocks_waiters_and_no_underflow() {
     let h1 = std::thread::spawn(move || o2.wait_reserve(10).is_none());
     let h2 = std::thread::spawn(move || o3.wait_room());
     std::thread::sleep(Duration::from_millis(150));
-    assert!(!h1.is_finished() && !h2.is_finished(), "attentes en cours tant que la file est ouverte");
+    assert!(
+        !h1.is_finished() && !h2.is_finished(),
+        "attentes en cours tant que la file est ouverte"
+    );
     drop(rx);
     q.close();
     let t = Instant::now();
     assert!(h1.join().unwrap(), "wait_reserve renvoie None");
     assert!(!h2.join().unwrap(), "wait_room renvoie false");
-    assert!(t.elapsed() < Duration::from_secs(2), "déblocage borné (tranche de 50 ms)");
+    assert!(
+        t.elapsed() < Duration::from_secs(2),
+        "déblocage borné (tranche de 50 ms)"
+    );
     drop(held);
     assert_eq!(bytes(&q), 0, "pas de sous-flux après destruction tardive");
     assert!(out.send(frame(10)).is_err(), "receveur absent");
@@ -176,11 +199,23 @@ fn u8_config_boundary_and_maximum() {
     let mut cfg = Config::default();
     let mib32 = 32 << 20;
     cfg.limits.claim_response_max_bytes = mib32;
-    assert!(cfg.validate().is_ok(), "32 Mio est la valeur maximale autorisée");
+    assert!(
+        cfg.validate().is_ok(),
+        "32 Mio est la valeur maximale autorisée"
+    );
     let need = mib32 + OUT_SLACK;
-    assert!(validate_out_budget_with(&cfg, need).is_ok(), "frontière exacte");
-    assert!(validate_out_budget_with(&cfg, need - 1).is_err(), "une valeur inférieure est refusée");
-    assert!(validate_out_budget_with(&cfg, mib32).is_err(), "budget par défaut (32 Mio) < 32 Mio + 64 Kio : refus explicite");
+    assert!(
+        validate_out_budget_with(&cfg, need).is_ok(),
+        "frontière exacte"
+    );
+    assert!(
+        validate_out_budget_with(&cfg, need - 1).is_err(),
+        "une valeur inférieure est refusée"
+    );
+    assert!(
+        validate_out_budget_with(&cfg, mib32).is_err(),
+        "budget par défaut (32 Mio) < 32 Mio + 64 Kio : refus explicite"
+    );
     assert!(validate_out_budget_with(&cfg, usize::MAX).is_ok());
     // saturation de l'addition
     cfg.limits.claim_response_max_bytes = usize::MAX;
@@ -188,7 +223,9 @@ fn u8_config_boundary_and_maximum() {
     // default: 8 MiB + 64 KiB are compatible with 32 MiB
     let d = Config::default();
     assert!(validate_out_budget_with(&d, 32 << 20).is_ok());
-    assert!(validate_out_budget_with(&d, d.limits.claim_response_max_bytes + OUT_SLACK - 1).is_err());
+    assert!(
+        validate_out_budget_with(&d, d.limits.claim_response_max_bytes + OUT_SLACK - 1).is_err()
+    );
 }
 
 /// D832: an admissible response is not permanently impossible to produce for lack of budget: for any
@@ -208,9 +245,23 @@ fn u9_reserve_never_exceeds_budget_for_valid_configs() {
             }
             let need = cap + OUT_SLACK;
             for req in [
-                Request::ClaimNextJob { channel_id: 1, lease_ms: 1, wait_ms: 0 },
-                Request::ClaimBatch { channel_id: 1, lease_ms: 1, max: u32::MAX, wait_ms: 0 },
-                Request::ClaimBatch { channel_id: 1, lease_ms: 1, max: 1, wait_ms: 0 },
+                Request::ClaimNextJob {
+                    channel_id: 1,
+                    lease_ms: 1,
+                    wait_ms: 0,
+                },
+                Request::ClaimBatch {
+                    channel_id: 1,
+                    lease_ms: 1,
+                    max: u32::MAX,
+                    wait_ms: 0,
+                },
+                Request::ClaimBatch {
+                    channel_id: 1,
+                    lease_ms: 1,
+                    max: 1,
+                    wait_ms: 0,
+                },
             ] {
                 let r = claim_reserve(&cfg, &req);
                 assert!(r <= need, "cap={cap} mp={mp} reserve={r} > need={need}");
@@ -218,7 +269,10 @@ fn u9_reserve_never_exceeds_budget_for_valid_configs() {
                     assert!(r > 0, "réservation préalable nulle pour une réponse potentiellement grande (cap={cap} mp={mp})");
                 }
                 let q = queue(100, need);
-                assert!(q.try_reserve(r), "réservation impossible dans une file vide (cap={cap} mp={mp})");
+                assert!(
+                    q.try_reserve(r),
+                    "réservation impossible dans une file vide (cap={cap} mp={mp})"
+                );
                 checked += 1;
             }
         }
@@ -283,7 +337,10 @@ impl Write for SlowW {
             g = self.st.cv.wait(g).unwrap();
         }
         if g.2 {
-            return Err(std::io::Error::new(std::io::ErrorKind::BrokenPipe, "p4c2 : writer en échec"));
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::BrokenPipe,
+                "p4c2 : writer en échec",
+            ));
         }
         g.0 += b.len();
         Ok(b.len())
@@ -319,14 +376,37 @@ fn conn_with_big_job(payload: usize, first: usize) -> Conn {
     cfg.engine.shards = 1;
     let engine = Engine::start(cfg).unwrap();
     engine
-        .push(PushRequest { job_id: 1, channel_id: 1, priority: 0, max_attempts: 0, delay_ms: 0, partition_key: vec![], payload: vec![7; payload] })
+        .push(PushRequest {
+            job_id: 1,
+            channel_id: 1,
+            priority: 0,
+            max_attempts: 0,
+            delay_ms: 0,
+            partition_key: vec![],
+            payload: vec![7; payload],
+        })
         .unwrap();
     p4c2_observe::reset();
     let (tx, rx) = channel();
     let st = Arc::new(Wst::default());
-    let w = SlowW { st: st.clone(), first };
+    let w = SlowW {
+        st: st.clone(),
+        first,
+    };
     let e = engine.clone();
-    let h = std::thread::spawn(move || serve_connection(e, Rd { rx, buf: Vec::new(), pos: 0 }, w, None, None));
+    let h = std::thread::spawn(move || {
+        serve_connection(
+            e,
+            Rd {
+                rx,
+                buf: Vec::new(),
+                pos: 0,
+            },
+            w,
+            None,
+            None,
+        )
+    });
     // serve_connection enregistre sa file avant de lancer ses threads
     let t = Instant::now();
     let q = loop {
@@ -336,13 +416,22 @@ fn conn_with_big_job(payload: usize, first: usize) -> Conn {
         assert!(t.elapsed() < Duration::from_secs(5));
         std::thread::sleep(Duration::from_millis(1));
     };
-    Conn { engine, tx: Some(tx), st, h: Some(h), q }
+    Conn {
+        engine,
+        tx: Some(tx),
+        st,
+        h: Some(h),
+        q,
+    }
 }
 
 fn wait_for(what: &str, f: impl Fn() -> bool) {
     let t = Instant::now();
     while !f() {
-        assert!(t.elapsed() < Duration::from_secs(10), "barrière non atteinte : {what}");
+        assert!(
+            t.elapsed() < Duration::from_secs(10),
+            "barrière non atteinte : {what}"
+        );
         std::thread::sleep(Duration::from_millis(2));
     }
 }
@@ -353,23 +442,45 @@ fn wait_for(what: &str, f: impl Fn() -> bool) {
 #[test]
 fn u10_partial_write_keeps_full_buffer_accounted_until_complete() {
     let c = conn_with_big_job(20_000, 1000);
-    c.tx.as_ref().unwrap().send(req_bytes(&Request::ClaimBatch { channel_id: 1, lease_ms: 60_000, max: 1, wait_ms: 0 }, 5)).unwrap();
+    c.tx.as_ref()
+        .unwrap()
+        .send(req_bytes(
+            &Request::ClaimBatch {
+                channel_id: 1,
+                lease_ms: 60_000,
+                max: 1,
+                wait_ms: 0,
+            },
+            5,
+        ))
+        .unwrap();
     wait_for("premier write partiel", || c.st.inner.lock().unwrap().0 > 0);
     wait_for("second write en attente", || c.st.calls.load(SeqCst) >= 2);
     let resp_min = 20_000;
     let during = bytes(&c.q);
     let offset = c.st.inner.lock().unwrap().0;
     println!("P4C2 U10 offset_accepte={offset} bytes_pendant={during}");
-    assert!(offset > 0 && offset < resp_min, "écriture partielle prouvée : {offset} < {resp_min}");
-    assert!(during >= resp_min, "le coût complet reste imputé pendant l'écriture partielle (bytes={during})");
+    assert!(
+        offset > 0 && offset < resp_min,
+        "écriture partielle prouvée : {offset} < {resp_min}"
+    );
+    assert!(
+        during >= resp_min,
+        "le coût complet reste imputé pendant l'écriture partielle (bytes={during})"
+    );
     {
         let mut g = c.st.inner.lock().unwrap();
         g.1 = true;
         c.st.cv.notify_all();
     }
-    wait_for("restitution après écriture complète", || bytes(&c.q) == 0);
+    wait_for("restitution après écriture complète", || {
+        bytes(&c.q) == 0
+    });
     let total = c.st.inner.lock().unwrap().0;
-    assert!((20_000..20_200).contains(&total), "réponse complète livrée : {total} octets");
+    assert!(
+        (20_000..20_200).contains(&total),
+        "réponse complète livrée : {total} octets"
+    );
     let mut c = c;
     c.tx.take();
     c.h.take().unwrap().join().unwrap();
@@ -382,14 +493,31 @@ fn u10_partial_write_keeps_full_buffer_accounted_until_complete() {
 #[test]
 fn u11_disconnect_during_partial_write() {
     let mut c = conn_with_big_job(20_000, 1000);
-    c.tx.as_ref().unwrap().send(req_bytes(&Request::ClaimBatch { channel_id: 1, lease_ms: 60_000, max: 1, wait_ms: 0 }, 6)).unwrap();
+    c.tx.as_ref()
+        .unwrap()
+        .send(req_bytes(
+            &Request::ClaimBatch {
+                channel_id: 1,
+                lease_ms: 60_000,
+                max: 1,
+                wait_ms: 0,
+            },
+            6,
+        ))
+        .unwrap();
     wait_for("écriture partielle", || c.st.calls.load(SeqCst) >= 2);
     c.tx.take();
     c.h.take().unwrap().join().unwrap(); // reader terminated, writer still blocked
     assert!(!c.st.dead.load(SeqCst), "writer encore vivant");
-    assert!(bytes(&c.q) >= 20_000, "tampon vivant : capacité non restituée");
+    assert!(
+        bytes(&c.q) >= 20_000,
+        "tampon vivant : capacité non restituée"
+    );
     let st = c.engine.get(1).unwrap();
-    assert_eq!(st.attempts, 1, "le claim exécuté n'est pas annulé par la déconnexion");
+    assert_eq!(
+        st.attempts, 1,
+        "le claim exécuté n'est pas annulé par la déconnexion"
+    );
     {
         let mut g = c.st.inner.lock().unwrap();
         g.1 = true;
@@ -405,7 +533,18 @@ fn u11_disconnect_during_partial_write() {
 #[test]
 fn u12_writer_failure_after_partial_write() {
     let mut c = conn_with_big_job(20_000, 1000);
-    c.tx.as_ref().unwrap().send(req_bytes(&Request::ClaimBatch { channel_id: 1, lease_ms: 60_000, max: 1, wait_ms: 0 }, 7)).unwrap();
+    c.tx.as_ref()
+        .unwrap()
+        .send(req_bytes(
+            &Request::ClaimBatch {
+                channel_id: 1,
+                lease_ms: 60_000,
+                max: 1,
+                wait_ms: 0,
+            },
+            7,
+        ))
+        .unwrap();
     wait_for("écriture partielle", || c.st.calls.load(SeqCst) >= 2);
     {
         let mut g = c.st.inner.lock().unwrap();
@@ -415,10 +554,16 @@ fn u12_writer_failure_after_partial_write() {
     wait_for("file fermée", || c.q.closed.load(SeqCst));
     wait_for("writer détruit", || c.st.dead.load(SeqCst));
     // the reader unblocks on the next frame (known F-3: it used to block on read), then terminates
-    let _ = c.tx.as_ref().unwrap().send(req_bytes(&Request::GetJob { job_id: 1 }, 8));
+    let _ =
+        c.tx.as_ref()
+            .unwrap()
+            .send(req_bytes(&Request::GetJob { job_id: 1 }, 8));
     c.tx.take();
     c.h.take().unwrap().join().unwrap();
     let j = c.engine.get(1).unwrap();
-    assert_eq!(j.attempts, 1, "lease préservé : aucune résolution par la mort du writer");
+    assert_eq!(
+        j.attempts, 1,
+        "lease préservé : aucune résolution par la mort du writer"
+    );
     c.engine.shutdown();
 }

@@ -23,7 +23,10 @@ fn thread_census() -> String {
     let mut m = std::collections::BTreeMap::<String, usize>::new();
     if let Ok(rd) = std::fs::read_dir("/proc/self/task") {
         for e in rd.flatten() {
-            let n = std::fs::read_to_string(e.path().join("comm")).unwrap_or_default().trim().to_string();
+            let n = std::fs::read_to_string(e.path().join("comm"))
+                .unwrap_or_default()
+                .trim()
+                .to_string();
             *m.entry(n).or_default() += 1;
         }
     }
@@ -44,7 +47,10 @@ fn c25_f1_disconnected_batch_waiter_tcp() {
 fn run(batch: bool) {
     let mut cfg = Config::default();
     cfg.server.tcp_addr = Some("127.0.0.1:0".into());
-    if let Some(n) = std::env::var("C25_SHARDS").ok().and_then(|v| v.parse().ok()) {
+    if let Some(n) = std::env::var("C25_SHARDS")
+        .ok()
+        .and_then(|v| v.parse().ok())
+    {
         cfg.engine.shards = n;
     } else if std::env::var("SOLID_ENGINE_REACTOR_DIRECT").is_ok() {
         cfg.engine.shards = 2;
@@ -54,21 +60,52 @@ fn run(batch: bool) {
     let addr = server.tcp_addr().unwrap().to_string();
     let mut gone = TcpStream::connect(&addr).unwrap();
     if batch {
-        write_frame(&mut gone, &Request::ClaimBatch { channel_id: 1, lease_ms: 400, max: 4, wait_ms: 20_000 }.to_frame(1)).unwrap();
+        write_frame(
+            &mut gone,
+            &Request::ClaimBatch {
+                channel_id: 1,
+                lease_ms: 400,
+                max: 4,
+                wait_ms: 20_000,
+            }
+            .to_frame(1),
+        )
+        .unwrap();
         // No Ping barrier: a synchronous path would not answer before the wait ends.
         std::thread::sleep(Duration::from_millis(300));
     } else {
-        write_frame(&mut gone, &Request::ClaimNextJob { channel_id: 1, lease_ms: 400, wait_ms: 20_000 }.to_frame(1)).unwrap();
+        write_frame(
+            &mut gone,
+            &Request::ClaimNextJob {
+                channel_id: 1,
+                lease_ms: 400,
+                wait_ms: 20_000,
+            }
+            .to_frame(1),
+        )
+        .unwrap();
         write_frame(&mut gone, &Request::Ping.to_frame(2)).unwrap();
         gone.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
         let f = read_frame(&mut gone, 1 << 20).unwrap();
-        assert_eq!(Response::decode(f.msg_type, &f.body).unwrap(), Response::Pong);
+        assert_eq!(
+            Response::decode(f.msg_type, &f.body).unwrap(),
+            Response::Pong
+        );
     }
     let census_before = thread_census();
     drop(gone);
     std::thread::sleep(Duration::from_millis(500));
     let mut c = Client::connect_tcp(&addr).unwrap();
-    c.call(&Request::PushJob(PushRequest { job_id: 41, channel_id: 1, priority: 0, max_attempts: 0, delay_ms: 0, partition_key: vec![], payload: vec![1] })).unwrap();
+    c.call(&Request::PushJob(PushRequest {
+        job_id: 41,
+        channel_id: 1,
+        priority: 0,
+        max_attempts: 0,
+        delay_ms: 0,
+        partition_key: vec![],
+        payload: vec![1],
+    }))
+    .unwrap();
     let t = Instant::now();
     let mut ghost = false;
     while t.elapsed() < Duration::from_millis(300) {
@@ -78,7 +115,10 @@ fn run(batch: bool) {
         }
         std::thread::sleep(Duration::from_millis(5));
     }
-    println!("C25-F1-CENSUS before_close={census_before} after_push={}", thread_census());
+    println!(
+        "C25-F1-CENSUS before_close={census_before} after_push={}",
+        thread_census()
+    );
     println!(
         "C25-F1-TCP batch={batch} shards={} reactors={:?} direct={} ghost_reservation_after_disconnect={ghost}",
         shards,

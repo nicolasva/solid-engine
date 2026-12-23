@@ -69,7 +69,12 @@ fn e11() {
     let mut empty = 0;
     while got.len() < ids.len() && empty < 20 {
         match c
-            .call(&Request::ClaimBatch { channel_id: 1, lease_ms: 30_000, max: 64, wait_ms: 100 })
+            .call(&Request::ClaimBatch {
+                channel_id: 1,
+                lease_ms: 30_000,
+                max: 64,
+                wait_ms: 100,
+            })
             .unwrap()
         {
             Response::ClaimBatch(js) if !js.is_empty() => {
@@ -85,7 +90,9 @@ fn e11() {
                     got.insert(j.job_id);
                 }
                 match c.call(&Request::AckBatch(res)).unwrap() {
-                    Response::AckBatch(v) => assert!(v.iter().all(|e| e.is_none()), "ack err {v:?}"),
+                    Response::AckBatch(v) => {
+                        assert!(v.iter().all(|e| e.is_none()), "ack err {v:?}")
+                    }
                     o => panic!("ack: {o:?}"),
                 }
             }
@@ -100,12 +107,21 @@ fn e11() {
             o => panic!("get {i}: {o:?}"),
         }
     }
-    eprintln!("E11 claimed_acked={} top_shard_completed={}", got.len(), per[&top].len());
+    eprintln!(
+        "E11 claimed_acked={} top_shard_completed={}",
+        got.len(),
+        per[&top].len()
+    );
     server.shutdown();
     if let Some(d) = dir.filter(|_| mode != "memory") {
         let p = std::path::Path::new(&d).join(format!("shard-{top}"));
         let bytes: u64 = std::fs::read_dir(&p)
-            .map(|r| r.flatten().filter_map(|e| e.metadata().ok()).map(|m| m.len()).sum())
+            .map(|r| {
+                r.flatten()
+                    .filter_map(|e| e.metadata().ok())
+                    .map(|m| m.len())
+                    .sum()
+            })
             .unwrap_or(0);
         eprintln!("E11 wal_dir_shard_{top}={} bytes={bytes}", p.display());
     }

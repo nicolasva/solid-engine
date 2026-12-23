@@ -17,7 +17,10 @@ fn wal_files(dir: &Path, out: &mut Vec<PathBuf>) {
         let path = entry.unwrap().path();
         if path.is_dir() {
             wal_files(&path, out);
-        } else if std::fs::read(&path).map(|d| d.starts_with(MAGIC)).unwrap_or(false) {
+        } else if std::fs::read(&path)
+            .map(|d| d.starts_with(MAGIC))
+            .unwrap_or(false)
+        {
             out.push(path);
         }
     }
@@ -61,8 +64,14 @@ fn start(dir: &Path, mode: Durability) -> (Server, String) {
 fn claim_all(c: &mut Client<std::net::TcpStream>, total: usize) -> Vec<ClaimedJob> {
     let mut all = Vec::new();
     while all.len() < total {
-        let Response::ClaimBatch(mut jobs) =
-            c.call(&Request::ClaimBatch { channel_id: 1, lease_ms: 600_000, max: 1024, wait_ms: 0 }).unwrap()
+        let Response::ClaimBatch(mut jobs) = c
+            .call(&Request::ClaimBatch {
+                channel_id: 1,
+                lease_ms: 600_000,
+                max: 1024,
+                wait_ms: 0,
+            })
+            .unwrap()
         else {
             panic!()
         };
@@ -73,11 +82,26 @@ fn claim_all(c: &mut Client<std::net::TcpStream>, total: usize) -> Vec<ClaimedJo
 }
 
 fn reservations(jobs: &[ClaimedJob]) -> Vec<Reservation> {
-    jobs.iter().map(|j| Reservation { job_id: j.job_id, reservation_id: j.reservation_id, fencing_token: j.fencing_token }).collect()
+    jobs.iter()
+        .map(|j| Reservation {
+            job_id: j.job_id,
+            reservation_id: j.reservation_id,
+            fencing_token: j.fencing_token,
+        })
+        .collect()
 }
 
 fn acks(records: &[Record]) -> Vec<u128> {
-    records.iter().filter_map(|r| if let Record::Ack { job_id, .. } = r { Some(*job_id) } else { None }).collect()
+    records
+        .iter()
+        .filter_map(|r| {
+            if let Record::Ack { job_id, .. } = r {
+                Some(*job_id)
+            } else {
+                None
+            }
+        })
+        .collect()
 }
 
 fn run(mode: Durability, tag: &str) {
@@ -87,37 +111,81 @@ fn run(mode: Durability, tag: &str) {
     let (server, addr) = start(&dir, mode);
     let mut c = Client::connect_tcp(&addr).unwrap();
     for id in 1..=n as u128 {
-        let r = Request::PushJob(PushRequest { job_id: id, channel_id: 1, priority: 0, max_attempts: 0, delay_ms: 0, partition_key: vec![], payload: vec![1] });
+        let r = Request::PushJob(PushRequest {
+            job_id: id,
+            channel_id: 1,
+            priority: 0,
+            max_attempts: 0,
+            delay_ms: 0,
+            partition_key: vec![],
+            payload: vec![1],
+        });
         assert!(matches!(c.call(&r).unwrap(), Response::Push(_)));
     }
     let jobs = claim_all(&mut c, n);
     let ids: BTreeSet<u128> = jobs.iter().map(|j| j.job_id).collect();
     assert_eq!(ids.len(), n);
     for size in [1025usize, 1500] {
-        let Response::Error(e) = c.call(&Request::AckBatch(reservations(&jobs[..size]))).unwrap() else { panic!("{size} must be refused") };
+        let Response::Error(e) = c
+            .call(&Request::AckBatch(reservations(&jobs[..size])))
+            .unwrap()
+        else {
+            panic!("{size} must be refused")
+        };
         assert_eq!(e.code, ErrorCode::BadRequest);
     }
-    let stats = |c: &mut Client<std::net::TcpStream>| match c.call(&Request::GetQueueStats { channel_id: Some(1) }).unwrap() {
+    let stats = |c: &mut Client<std::net::TcpStream>| match c
+        .call(&Request::GetQueueStats {
+            channel_id: Some(1),
+        })
+        .unwrap()
+    {
         Response::Stats(s) => s,
         other => panic!("{other:?}"),
     };
     let st = stats(&mut c);
-    assert_eq!((st.claimed, st.completed), (n as u64, 0), "{tag}: reservations kept after refusal");
+    assert_eq!(
+        (st.claimed, st.completed),
+        (n as u64, 0),
+        "{tag}: reservations kept after refusal"
+    );
     let live = decode_wal(&dir);
-    assert_eq!(live.iter().filter(|r| matches!(r, Record::Push { .. })).count(), n);
-    assert_eq!(live.iter().filter(|r| matches!(r, Record::Claim { .. })).count(), n);
-    assert!(acks(&live).is_empty(), "{tag}: a refused AckBatch must leave no acknowledgement record");
+    assert_eq!(
+        live.iter()
+            .filter(|r| matches!(r, Record::Push { .. }))
+            .count(),
+        n
+    );
+    assert_eq!(
+        live.iter()
+            .filter(|r| matches!(r, Record::Claim { .. }))
+            .count(),
+        n
+    );
+    assert!(
+        acks(&live).is_empty(),
+        "{tag}: a refused AckBatch must leave no acknowledgement record"
+    );
 
     let held = reservations(&jobs);
     for part in [&held[..1024], &held[1024..]] {
-        let Response::AckBatch(results) = c.call(&Request::AckBatch(part.to_vec())).unwrap() else { panic!() };
-        assert!(results.iter().all(Option::is_none), "{tag}: valid batches are applied");
+        let Response::AckBatch(results) = c.call(&Request::AckBatch(part.to_vec())).unwrap() else {
+            panic!()
+        };
+        assert!(
+            results.iter().all(Option::is_none),
+            "{tag}: valid batches are applied"
+        );
     }
     drop(c);
     server.shutdown();
     let acked = acks(&decode_wal(&dir));
     assert_eq!(acked.len(), n, "{tag}: one acknowledgement record per job");
-    assert_eq!(acked.iter().copied().collect::<BTreeSet<_>>(), ids, "{tag}: identities match the reservations");
+    assert_eq!(
+        acked.iter().copied().collect::<BTreeSet<_>>(),
+        ids,
+        "{tag}: identities match the reservations"
+    );
     let _ = std::fs::remove_dir_all(&dir);
 }
 

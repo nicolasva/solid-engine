@@ -16,7 +16,10 @@ fn env(k: &str, d: &str) -> String {
 #[test]
 #[ignore]
 fn c23b_push_async_light() {
-    let (threads, secs): (usize, u64) = (env("C23P_THREADS", "8").parse().unwrap(), env("C23P_SECS", "4").parse().unwrap());
+    let (threads, secs): (usize, u64) = (
+        env("C23P_THREADS", "8").parse().unwrap(),
+        env("C23P_SECS", "4").parse().unwrap(),
+    );
     let tag = env("C23P_TAG", "x");
     let mut cfg = Config::default();
     cfg.engine.shards = 1;
@@ -37,7 +40,15 @@ fn c23b_push_async_light() {
                     let tx = tx.clone();
                     let s = Instant::now();
                     e.push_async(
-                        PushRequest { job_id: id, channel_id: 1, priority: 0, max_attempts: 0, delay_ms: 0, partition_key: vec![], payload: vec![7; 16] },
+                        PushRequest {
+                            job_id: id,
+                            channel_id: 1,
+                            priority: 0,
+                            max_attempts: 0,
+                            delay_ms: 0,
+                            partition_key: vec![],
+                            payload: vec![7; 16],
+                        },
                         move |r| {
                             let _ = tx.send(r.is_ok());
                         },
@@ -57,7 +68,11 @@ fn c23b_push_async_light() {
     let el = t0.elapsed().as_secs_f64();
     e.shutdown();
     lat.sort();
-    let q = |p: f64| lat.get(((lat.len().max(1) - 1) as f64 * p) as usize).copied().unwrap_or(0);
+    let q = |p: f64| {
+        lat.get(((lat.len().max(1) - 1) as f64 * p) as usize)
+            .copied()
+            .unwrap_or(0)
+    };
     println!(
         "RESULT c23p tag={tag} threads={threads} ops={} duree_s={el:.2} debit_ops_par_s={:.0} p50_ns={} p99_ns={}",
         lat.len(),

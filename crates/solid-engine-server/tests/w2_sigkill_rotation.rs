@@ -17,14 +17,26 @@ use std::time::{Duration, Instant};
 
 static SERIAL: Mutex<()> = Mutex::new(());
 const BOUNDARIES: [u8; 7] = [5, 6, 7, 11, 12, 8, 13];
-const ROT: [(&str, &str); 2] = [("SOLID_ENGINE_WAL_ROTATE_BYTES", "1500"), ("SOLID_ENGINE_WAL_SEGMENT_HARD_BYTES", "3000")];
+const ROT: [(&str, &str); 2] = [
+    ("SOLID_ENGINE_WAL_ROTATE_BYTES", "1500"),
+    ("SOLID_ENGINE_WAL_SEGMENT_HARD_BYTES", "3000"),
+];
 
 fn push_req(id: u128) -> Request {
-    Request::PushJob(PushRequest { job_id: id, channel_id: 1, priority: 0, max_attempts: 0, delay_ms: 0, partition_key: vec![], payload: vec![9; 32] })
+    Request::PushJob(PushRequest {
+        job_id: id,
+        channel_id: 1,
+        priority: 0,
+        max_attempts: 0,
+        delay_ms: 0,
+        partition_key: vec![],
+        payload: vec![9; 32],
+    })
 }
 
 fn fresh_dir(tag: &str) -> PathBuf {
-    let dir = std::env::temp_dir().join(format!("se-w2k-{tag}-{}-{}", std::process::id(), now_ms()));
+    let dir =
+        std::env::temp_dir().join(format!("se-w2k-{tag}-{}-{}", std::process::id(), now_ms()));
     let _ = std::fs::remove_dir_all(&dir);
     std::fs::create_dir_all(&dir).unwrap();
     dir
@@ -71,11 +83,21 @@ fn connect(sock: &Path, child: &mut Child) -> Option<Client<std::os::unix::net::
 /// Independent physical inventory: name -> (dev, ino, nlink, bytes). Includes `.init` files.
 fn inventory(dir: &Path) -> BTreeMap<String, (u64, u64, u64, Vec<u8>)> {
     let mut m = BTreeMap::new();
-    let Ok(rd) = std::fs::read_dir(dir.join("data").join("shard-0")) else { return m };
+    let Ok(rd) = std::fs::read_dir(dir.join("data").join("shard-0")) else {
+        return m;
+    };
     for e in rd {
         let e = e.unwrap();
         let md = std::fs::symlink_metadata(e.path()).unwrap();
-        m.insert(e.file_name().to_string_lossy().into(), (md.dev(), md.ino(), md.nlink(), std::fs::read(e.path()).unwrap_or_default()));
+        m.insert(
+            e.file_name().to_string_lossy().into(),
+            (
+                md.dev(),
+                md.ino(),
+                md.nlink(),
+                std::fs::read(e.path()).unwrap_or_default(),
+            ),
+        );
     }
     m
 }
@@ -91,18 +113,31 @@ fn recover(dir: &Path, mode: Durability, max: u128, tag: &str) -> u128 {
     cfg.storage.durability = mode;
     cfg.storage.data_dir = Some(dir.join("data").to_string_lossy().into());
     cfg.storage.snapshot_every_records = 20;
-    let server = Server::start(cfg).unwrap_or_else(|e| panic!("{tag}: la récupération échoue : {e:?}"));
+    let server =
+        Server::start(cfg).unwrap_or_else(|e| panic!("{tag}: la récupération échoue : {e:?}"));
     let mut c = Client::connect_tcp(server.tcp_addr().unwrap()).unwrap();
     let (mut present, mut gap) = (0u128, None);
     for id in 1..=max {
-        if matches!(c.call(&Request::GetJob { job_id: id }).unwrap(), Response::Job(_)) {
-            assert!(gap.is_none(), "{tag}: job {id} présent après le trou {gap:?}");
+        if matches!(
+            c.call(&Request::GetJob { job_id: id }).unwrap(),
+            Response::Job(_)
+        ) {
+            assert!(
+                gap.is_none(),
+                "{tag}: job {id} présent après le trou {gap:?}"
+            );
             present += 1;
         } else if gap.is_none() {
             gap = Some(id);
         }
     }
-    assert!(matches!(c.call(&push_req(max + 1_000_000)).unwrap(), Response::Push(_)), "{tag}: push après récupération");
+    assert!(
+        matches!(
+            c.call(&push_req(max + 1_000_000)).unwrap(),
+            Response::Push(_)
+        ),
+        "{tag}: push après récupération"
+    );
     server.shutdown();
     present
 }
@@ -121,7 +156,10 @@ fn one_run(mode_s: &str, mode: Durability, boundary: u8, run: usize) -> Outcome 
     let marker = dir.join("pause.marker");
     let envs = [
         ("SOLID_ENGINE_TEST_ROTATION_PAUSE_AT", boundary.to_string()),
-        ("SOLID_ENGINE_TEST_ROTATION_PAUSE_FILE", marker.display().to_string()),
+        (
+            "SOLID_ENGINE_TEST_ROTATION_PAUSE_FILE",
+            marker.display().to_string(),
+        ),
         ("SOLID_ENGINE_TEST_ROTATION_CRASH_NTH", "2".to_string()),
     ];
     let (mut child, sock) = spawn(&dir, mode_s, &envs);
@@ -140,10 +178,17 @@ fn one_run(mode_s: &str, mode: Durability, boundary: u8, run: usize) -> Outcome 
     });
     let deadline = Instant::now() + Duration::from_secs(30);
     while !marker.exists() {
-        assert!(Instant::now() < deadline, "{tag}: frontière non atteinte (aucun marqueur)");
+        assert!(
+            Instant::now() < deadline,
+            "{tag}: frontière non atteinte (aucun marqueur)"
+        );
         std::thread::sleep(Duration::from_millis(5));
     }
-    assert_eq!(std::fs::read_to_string(&marker).unwrap().trim(), boundary.to_string(), "{tag}: marqueur");
+    assert_eq!(
+        std::fs::read_to_string(&marker).unwrap().trim(),
+        boundary.to_string(),
+        "{tag}: marqueur"
+    );
     std::thread::sleep(Duration::from_millis(150));
     let before = inventory(&dir);
     child.kill().unwrap();
@@ -153,28 +198,47 @@ fn one_run(mode_s: &str, mode: Durability, boundary: u8, run: usize) -> Outcome 
     let acked = acked.load(Ordering::SeqCst) as u128;
     // Expected state at the boundary: the newly created temporary / final file
     let (init_names, final_names): (Vec<_>, Vec<_>) = (
-        before.keys().filter(|n| n.ends_with(".log.init")).cloned().collect(),
+        before
+            .keys()
+            .filter(|n| n.ends_with(".log.init"))
+            .cloned()
+            .collect(),
         before.keys().filter(|n| is_final(n)).cloned().collect(),
     );
     match boundary {
         5 => assert!(init_names.is_empty(), "{tag}: état à 5"),
-        6 => assert!(init_names.len() == 1 && before[&init_names[0]].3.is_empty(), "{tag}: état à 6 {init_names:?}"),
-        7 | 11 => assert!(init_names.len() == 1 && before[&init_names[0]].3.len() == 8, "{tag}: état à {boundary}"),
+        6 => assert!(
+            init_names.len() == 1 && before[&init_names[0]].3.is_empty(),
+            "{tag}: état à 6 {init_names:?}"
+        ),
+        7 | 11 => assert!(
+            init_names.len() == 1 && before[&init_names[0]].3.len() == 8,
+            "{tag}: état à {boundary}"
+        ),
         12 => {
             assert_eq!(init_names.len(), 1, "{tag}");
-            let twin = final_names.iter().filter(|f| before[*f].1 == before[&init_names[0]].1).count();
+            let twin = final_names
+                .iter()
+                .filter(|f| before[*f].1 == before[&init_names[0]].1)
+                .count();
             assert_eq!(twin, 1, "{tag}: jumeau (même inode)");
         }
         _ => assert!(init_names.is_empty(), "{tag}: état à {boundary}"),
     }
     for f in &final_names {
         let b = &before[f].3;
-        assert!(b.len() >= 8 && &b[..8] == b"SEWAL\0\0\x01", "{tag}: définitif {f} sans en-tête complet");
+        assert!(
+            b.len() >= 8 && &b[..8] == b"SEWAL\0\0\x01",
+            "{tag}: définitif {f} sans en-tête complet"
+        );
     }
     // Second interruption during recovery (applicable only if recovery reaches the boundary).
     let mut second_reached = false;
     if run.is_multiple_of(2) {
-        let envs2 = [("SOLID_ENGINE_TEST_SNAPSHOT_CRASH_AT", boundary.to_string()), ("SOLID_ENGINE_TEST_ROTATION_CRASH_NTH", "1".to_string())];
+        let envs2 = [
+            ("SOLID_ENGINE_TEST_SNAPSHOT_CRASH_AT", boundary.to_string()),
+            ("SOLID_ENGINE_TEST_ROTATION_CRASH_NTH", "1".to_string()),
+        ];
         let (mut ch2, sock2) = spawn(&dir, mode_s, &envs2);
         let c2 = connect(&sock2, &mut ch2);
         drop(c2);
@@ -198,12 +262,18 @@ fn one_run(mode_s: &str, mode: Durability, boundary: u8, run: usize) -> Outcome 
     for f in &final_names {
         if let Some(a) = after.get(f) {
             assert_eq!(a.1, before[f].1, "{tag}: inode de {f} modifié");
-            assert!(a.3.starts_with(&before[f].3), "{tag}: octets de {f} réécrits");
+            assert!(
+                a.3.starts_with(&before[f].3),
+                "{tag}: octets de {f} réécrits"
+            );
         }
     }
     for (n, v) in &after {
         if is_final(n) {
-            assert!(v.3.len() >= 8 && &v.3[..8] == b"SEWAL\0\0\x01", "{tag}: définitif {n} incomplet après récupération");
+            assert!(
+                v.3.len() >= 8 && &v.3[..8] == b"SEWAL\0\0\x01",
+                "{tag}: définitif {n} incomplet après récupération"
+            );
         }
     }
     let finals = after.keys().filter(|n| is_final(n)).count();
@@ -215,23 +285,42 @@ fn one_run(mode_s: &str, mode: Durability, boundary: u8, run: usize) -> Outcome 
             std::fs::write(copy.join(n), &v.3).unwrap();
         }
     }
-    let (_s, wal) = solid_engine_storage::recover_shard(&copy, 0, Arc::new(Config::default())).unwrap_or_else(|e| panic!("{tag}: copie : {e:?}"));
+    let (_s, wal) = solid_engine_storage::recover_shard(&copy, 0, Arc::new(Config::default()))
+        .unwrap_or_else(|e| panic!("{tag}: copie : {e:?}"));
     let facts = wal.segment_facts().unwrap().len();
-    let copy_finals = std::fs::read_dir(&copy).unwrap().filter(|e| is_final(&e.as_ref().unwrap().file_name().to_string_lossy())).count();
-    assert_eq!(facts, copy_finals, "{tag}: crédits reconstruits = segments définitifs");
+    let copy_finals = std::fs::read_dir(&copy)
+        .unwrap()
+        .filter(|e| is_final(&e.as_ref().unwrap().file_name().to_string_lossy()))
+        .count();
+    assert_eq!(
+        facts, copy_finals,
+        "{tag}: crédits reconstruits = segments définitifs"
+    );
     drop(wal);
     if mode == Durability::Strict {
-        assert!(present >= acked, "{tag}: ACK strict perdu (acked={acked}, présents={present})");
+        assert!(
+            present >= acked,
+            "{tag}: ACK strict perdu (acked={acked}, présents={present})"
+        );
     }
     let tmp_left = after.keys().filter(|n| n.ends_with(".log.init")).count();
     let _ = std::fs::remove_dir_all(&dir);
     let _ = std::fs::remove_dir_all(&copy);
-    Outcome { acked, present, second_reached, tmp_left, finals }
+    Outcome {
+        acked,
+        present,
+        second_reached,
+        tmp_left,
+        finals,
+    }
 }
 
 fn campaign(mode_s: &str, mode: Durability) {
     let _serial = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
-    let runs: usize = std::env::var("W2_RUNS").ok().and_then(|v| v.parse().ok()).unwrap_or(20);
+    let runs: usize = std::env::var("W2_RUNS")
+        .ok()
+        .and_then(|v| v.parse().ok())
+        .unwrap_or(20);
     for run in 0..runs {
         let b = BOUNDARIES[run % BOUNDARIES.len()];
         let o = one_run(mode_s, mode, b, run);

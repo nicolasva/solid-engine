@@ -104,7 +104,10 @@ impl Id {
 }
 
 fn offset_below(purge_at: u64, t: u64) -> Option<u32> {
-    purge_at.checked_sub(t).filter(|d| *d < WIDE as u64).map(|d| d as u32)
+    purge_at
+        .checked_sub(t)
+        .filter(|d| *d < WIDE as u64)
+        .map(|d| d as u32)
 }
 
 impl Done {
@@ -288,7 +291,11 @@ impl Shard {
             log: Vec::new(),
             capacity: None,
             pressure: None,
-            tickets: Tickets { n: 0, bytes: 0, ctl: None },
+            tickets: Tickets {
+                n: 0,
+                bytes: 0,
+                ctl: None,
+            },
         }
     }
 
@@ -301,9 +308,16 @@ impl Shard {
     }
 
     /// Single binding to the recovery context (see `incarnation::file::bind_recovery`).
-    pub(crate) fn bind_recovery_context(&mut self, authority: u64, canon: std::path::PathBuf) -> std::result::Result<(), crate::incarnation::file::EstablishError> {
+    pub(crate) fn bind_recovery_context(
+        &mut self,
+        authority: u64,
+        canon: std::path::PathBuf,
+    ) -> std::result::Result<(), crate::incarnation::file::EstablishError> {
         if self.recovery_ctx.is_some() {
-            return Err(crate::incarnation::file::EstablishError::Corrupt(format!("shard {}: contexte de récupération déjà lié", self.id)));
+            return Err(crate::incarnation::file::EstablishError::Corrupt(format!(
+                "shard {}: contexte de récupération déjà lié",
+                self.id
+            )));
         }
         self.recovery_ctx = Some(Box::new((authority, canon)));
         Ok(())
@@ -311,7 +325,10 @@ impl Shard {
 
     /// AD-5 (G3-a2): establishes the incarnation by consuming an `IncarnationGrant` bound to this shard. Single 0 → n transition:
     /// refused if the shard already has an incarnation or if a fencing token has already been issued (admissions open).
-    pub fn establish_incarnation(&mut self, grant: crate::incarnation::IncarnationGrant) -> std::result::Result<(), crate::incarnation::GrantError> {
+    pub fn establish_incarnation(
+        &mut self,
+        grant: crate::incarnation::IncarnationGrant,
+    ) -> std::result::Result<(), crate::incarnation::GrantError> {
         use crate::incarnation::GrantError;
         if grant.shard() != self.id {
             return Err(GrantError::ShardMismatch);
@@ -321,7 +338,9 @@ impl Shard {
         }
         // G3-b2-R1: a durable grant is only accepted by the Shard object whose state was observed and by the authority
         // to which it was bound; the test grant (instance 0) only exists under `test`/`test-support`.
-        if grant.is_durable() && !(cfg!(any(test, feature = "test-support")) && grant.instance() == 0) {
+        if grant.is_durable()
+            && !(cfg!(any(test, feature = "test-support")) && grant.instance() == 0)
+        {
             if grant.instance() != self.instance {
                 return Err(GrantError::ForeignShardInstance);
             }
@@ -363,7 +382,10 @@ impl Shard {
 
     fn require_operational(&self) -> Result<()> {
         if self.recovered_only {
-            return Err(EngineError::not_executed(ErrorCode::Internal, "shard_not_operational"));
+            return Err(EngineError::not_executed(
+                ErrorCode::Internal,
+                "shard_not_operational",
+            ));
         }
         self.require_established()
     }
@@ -373,7 +395,10 @@ impl Shard {
     /// which issue neither a fencing token nor a new admission.
     fn require_established(&self) -> Result<()> {
         if self.durable_unestablished {
-            return Err(EngineError::not_executed(ErrorCode::Internal, "shard_not_established"));
+            return Err(EngineError::not_executed(
+                ErrorCode::Internal,
+                "shard_not_established",
+            ));
         }
         Ok(())
     }
@@ -391,8 +416,18 @@ impl Shard {
 
     /// Greatest incarnation observed in tokens (active and terminal jobs): used for durable establishment.
     pub fn max_fence_incarnation(&self) -> u32 {
-        let active = self.jobs.values().map(|j| crate::incarnation::token_incarnation(j.fencing_token)).max().unwrap_or(0);
-        let done = self.done.iter().map(|(_, d)| crate::incarnation::token_incarnation(d.fencing_token)).max().unwrap_or(0);
+        let active = self
+            .jobs
+            .values()
+            .map(|j| crate::incarnation::token_incarnation(j.fencing_token))
+            .max()
+            .unwrap_or(0);
+        let done = self
+            .done
+            .iter()
+            .map(|(_, d)| crate::incarnation::token_incarnation(d.fencing_token))
+            .max()
+            .unwrap_or(0);
         active.max(done)
     }
 
@@ -412,7 +447,10 @@ impl Shard {
     }
 
     pub fn set_capacity(&mut self, c: Option<Arc<crate::capacity::CapacityController>>) {
-        self.pressure = c.as_ref().filter(|c| c.pressure_enabled()).map(|c| c.pressure_handle(self.id));
+        self.pressure = c
+            .as_ref()
+            .filter(|c| c.pressure_enabled())
+            .map(|c| c.pressure_handle(self.id));
         self.tickets.ctl = c.clone();
         self.capacity = c;
     }
@@ -422,7 +460,12 @@ impl Shard {
     }
 
     /// C1c: controller and pressure state of the shard, only if the under-pressure snapshot is active.
-    pub fn pressure(&self) -> Option<(&Arc<crate::capacity::CapacityController>, &Arc<crate::capacity::ShardPressure>)> {
+    pub fn pressure(
+        &self,
+    ) -> Option<(
+        &Arc<crate::capacity::CapacityController>,
+        &Arc<crate::capacity::ShardPressure>,
+    )> {
         self.capacity.as_ref().zip(self.pressure.as_ref())
     }
 
@@ -430,17 +473,53 @@ impl Shard {
     pub fn take_credit(&mut self) -> Option<crate::capacity::Credit> {
         let n = std::mem::take(&mut self.tickets.n);
         let bytes = std::mem::take(&mut self.tickets.bytes);
-        self.capacity.as_ref().and_then(|c| crate::capacity::Credit::new(c.clone(), n, bytes))
+        self.capacity
+            .as_ref()
+            .and_then(|c| crate::capacity::Credit::new(c.clone(), n, bytes))
     }
 
     /// Applies a mutation and journals it: a single path for live and replay.
     fn commit(&mut self, rec: Record) {
         if !self.logging {
             // Nothing to journal: the payload moves into the job without a copy.
-            if let Record::Push { job_id, channel_id, priority, max_attempts, created_at, scheduled_at, payload } = rec {
-                self.insert_pushed(PushedJob { job_id, channel: ChannelRef::legacy(channel_id), priority, max_attempts, created_at, scheduled_at, payload });
-            } else if let Record::PushExact { job_id, channel, priority, max_attempts, created_at, scheduled_at, payload } = rec {
-                self.insert_pushed(PushedJob { job_id, channel, priority, max_attempts, created_at, scheduled_at, payload });
+            if let Record::Push {
+                job_id,
+                channel_id,
+                priority,
+                max_attempts,
+                created_at,
+                scheduled_at,
+                payload,
+            } = rec
+            {
+                self.insert_pushed(PushedJob {
+                    job_id,
+                    channel: ChannelRef::legacy(channel_id),
+                    priority,
+                    max_attempts,
+                    created_at,
+                    scheduled_at,
+                    payload,
+                });
+            } else if let Record::PushExact {
+                job_id,
+                channel,
+                priority,
+                max_attempts,
+                created_at,
+                scheduled_at,
+                payload,
+            } = rec
+            {
+                self.insert_pushed(PushedJob {
+                    job_id,
+                    channel,
+                    priority,
+                    max_attempts,
+                    created_at,
+                    scheduled_at,
+                    payload,
+                });
             } else {
                 self.apply_unchecked(&rec);
             }
@@ -451,8 +530,18 @@ impl Shard {
     }
 
     fn insert_pushed(&mut self, pushed: PushedJob) {
-        let PushedJob { job_id, channel, priority, max_attempts, created_at, scheduled_at, payload } = pushed;
-        let birth = self.alloc_birth().expect("birth_counter_exhausted : refusé en amont par admit_push");
+        let PushedJob {
+            job_id,
+            channel,
+            priority,
+            max_attempts,
+            created_at,
+            scheduled_at,
+            payload,
+        } = pushed;
+        let birth = self
+            .alloc_birth()
+            .expect("birth_counter_exhausted : refusé en amont par admit_push");
         let job = Job {
             id: job_id,
             channel,
@@ -482,7 +571,9 @@ impl Shard {
     /// Allocates a birth token: checked arithmetic, never wraps around or reuses.
     fn alloc_birth(&mut self) -> std::result::Result<u64, String> {
         let birth = self.next_birth;
-        self.next_birth = birth.checked_add(1).ok_or_else(|| "birth_counter_exhausted".to_string())?;
+        self.next_birth = birth
+            .checked_add(1)
+            .ok_or_else(|| "birth_counter_exhausted".to_string())?;
         Ok(birth)
     }
 
@@ -517,13 +608,31 @@ impl Shard {
     /// and the identical repetition of a Push remain accepted.
     pub fn apply(&mut self, rec: &Record) -> std::result::Result<(), String> {
         let push = match rec {
-            Record::Push { job_id, channel_id, created_at, payload, .. } => Some((*job_id, ChannelRef::legacy(*channel_id), *created_at, payload)),
-            Record::PushExact { job_id, channel, created_at, payload, .. } => Some((*job_id, *channel, *created_at, payload)),
+            Record::Push {
+                job_id,
+                channel_id,
+                created_at,
+                payload,
+                ..
+            } => Some((
+                *job_id,
+                ChannelRef::legacy(*channel_id),
+                *created_at,
+                payload,
+            )),
+            Record::PushExact {
+                job_id,
+                channel,
+                created_at,
+                payload,
+                ..
+            } => Some((*job_id, *channel, *created_at, payload)),
             _ => None,
         };
         if let Some((job_id, channel, created_at, payload)) = push {
             if let Some(j) = self.jobs.get(&job_id) {
-                if j.channel_id() == channel && j.created_at == created_at && j.payload == *payload {
+                if j.channel_id() == channel && j.created_at == created_at && j.payload == *payload
+                {
                     return Ok(());
                 }
                 return Err(format!(
@@ -551,24 +660,71 @@ impl Shard {
 
     fn apply_unchecked(&mut self, rec: &Record) {
         match rec {
-            Record::Push { job_id, channel_id, priority, max_attempts, created_at, scheduled_at, payload } => {
-                self.insert_pushed(PushedJob { job_id: *job_id, channel: ChannelRef::legacy(*channel_id), priority: *priority, max_attempts: *max_attempts, created_at: *created_at, scheduled_at: *scheduled_at, payload: payload.clone() });
+            Record::Push {
+                job_id,
+                channel_id,
+                priority,
+                max_attempts,
+                created_at,
+                scheduled_at,
+                payload,
+            } => {
+                self.insert_pushed(PushedJob {
+                    job_id: *job_id,
+                    channel: ChannelRef::legacy(*channel_id),
+                    priority: *priority,
+                    max_attempts: *max_attempts,
+                    created_at: *created_at,
+                    scheduled_at: *scheduled_at,
+                    payload: payload.clone(),
+                });
             }
-            Record::PushExact { job_id, channel, priority, max_attempts, created_at, scheduled_at, payload } => {
-                self.insert_pushed(PushedJob { job_id: *job_id, channel: *channel, priority: *priority, max_attempts: *max_attempts, created_at: *created_at, scheduled_at: *scheduled_at, payload: payload.clone() });
+            Record::PushExact {
+                job_id,
+                channel,
+                priority,
+                max_attempts,
+                created_at,
+                scheduled_at,
+                payload,
+            } => {
+                self.insert_pushed(PushedJob {
+                    job_id: *job_id,
+                    channel: *channel,
+                    priority: *priority,
+                    max_attempts: *max_attempts,
+                    created_at: *created_at,
+                    scheduled_at: *scheduled_at,
+                    payload: payload.clone(),
+                });
             }
-            Record::Claim { job_id, reservation_id, fencing_token, lease_deadline } => {
-                let Some(job) = self.jobs.get_mut(job_id) else { return };
+            Record::Claim {
+                job_id,
+                reservation_id,
+                fencing_token,
+                lease_deadline,
+            } => {
+                let Some(job) = self.jobs.get_mut(job_id) else {
+                    return;
+                };
                 job.attempts += 1;
                 job.fencing_token = *fencing_token;
                 job.reservation_id = *reservation_id;
                 job.lease_deadline = *lease_deadline;
-                self.next_reservation = self.next_reservation.max((reservation_id & RESERVATION_MASK) + 1);
+                self.next_reservation = self
+                    .next_reservation
+                    .max((reservation_id & RESERVATION_MASK) + 1);
                 self.set_state(*job_id, JobState::Claimed);
-                self.leases.push(Reverse((*lease_deadline, *job_id, *fencing_token)));
+                self.leases
+                    .push(Reverse((*lease_deadline, *job_id, *fencing_token)));
             }
-            Record::Extend { job_id, lease_deadline } => {
-                let Some(job) = self.jobs.get_mut(job_id) else { return };
+            Record::Extend {
+                job_id,
+                lease_deadline,
+            } => {
+                let Some(job) = self.jobs.get_mut(job_id) else {
+                    return;
+                };
                 job.lease_deadline = job.lease_deadline.max(*lease_deadline);
                 let (deadline, fence) = (job.lease_deadline, job.fencing_token);
                 self.leases.push(Reverse((deadline, *job_id, fence)));
@@ -579,8 +735,14 @@ impl Shard {
                     self.finish(*job_id, at + self.cfg.jobs.completed_retention_ms);
                 }
             }
-            Record::Retry { job_id, at, scheduled_at } => {
-                let Some(job) = self.jobs.get_mut(job_id) else { return };
+            Record::Retry {
+                job_id,
+                at,
+                scheduled_at,
+            } => {
+                let Some(job) = self.jobs.get_mut(job_id) else {
+                    return;
+                };
                 job.lease_deadline = 0;
                 job.scheduled_at = *scheduled_at;
                 if scheduled_at <= at {
@@ -608,8 +770,12 @@ impl Shard {
     /// End of recovery: reservations of the previous incarnation are invalidated
     /// (journaled) before any new allocation, then jobs are rescheduled.
     pub fn finish_recovery(&mut self, now: u64) {
-        let claimed: Vec<u128> =
-            self.jobs.values().filter(|j| j.state == JobState::Claimed).map(|j| j.id).collect();
+        let claimed: Vec<u128> = self
+            .jobs
+            .values()
+            .filter(|j| j.state == JobState::Claimed)
+            .map(|j| j.id)
+            .collect();
         for id in claimed {
             self.retry_or_die(id, Some(0), now);
         }
@@ -620,8 +786,19 @@ impl Shard {
     /// Sizes of internal structures, to diagnose memory:
     /// (jobs, table capacity, retention, leases, scheduled, ready queue entries).
     pub fn sizes(&self) -> [usize; 6] {
-        let ready = self.queues.values().map(|q| q.ready.values().map(|d| d.len()).sum::<usize>()).sum();
-        [self.jobs.len() + self.done.len(), self.jobs.capacity() + self.done.capacity(), self.retention_len, self.leases.len(), self.scheduled.len(), ready]
+        let ready = self
+            .queues
+            .values()
+            .map(|q| q.ready.values().map(|d| d.len()).sum::<usize>())
+            .sum();
+        [
+            self.jobs.len() + self.done.len(),
+            self.jobs.capacity() + self.done.capacity(),
+            self.retention_len,
+            self.leases.len(),
+            self.scheduled.len(),
+            ready,
+        ]
     }
 
     /// Estimated memory breakdown of terminal jobs and retention (diagnostic).
@@ -644,7 +821,12 @@ impl Shard {
             retention_slices: self.retention.len(),
             retention_entries: self.retention_len,
             retention_capacity: self.retention.values().map(|q| q.capacity()).sum(),
-            retention_bytes: self.retention.values().map(|q| q.capacity() * 16).sum::<usize>() + self.retention.len() * (std::mem::size_of::<VecDeque<u128>>() + 8),
+            retention_bytes: self
+                .retention
+                .values()
+                .map(|q| q.capacity() * 16)
+                .sum::<usize>()
+                + self.retention.len() * (std::mem::size_of::<VecDeque<u128>>() + 8),
         }
     }
 
@@ -677,7 +859,11 @@ impl Shard {
                 break;
             }
             self.scheduled.pop();
-            if self.jobs.get(&id).is_some_and(|j| j.state == JobState::Scheduled && j.seq == seq) {
+            if self
+                .jobs
+                .get(&id)
+                .is_some_and(|j| j.state == JobState::Scheduled && j.seq == seq)
+            {
                 self.make_ready(id);
             }
         }
@@ -699,7 +885,11 @@ impl Shard {
         while let Some(mut slot) = self.retention.first_entry() {
             let q = slot.get_mut();
             while let Some(&id) = q.front() {
-                if self.done.get(&Id::new(id)).is_some_and(|d| d.purge_at > now) {
+                if self
+                    .done
+                    .get(&Id::new(id))
+                    .is_some_and(|d| d.purge_at > now)
+                {
                     break;
                 }
                 q.pop_front();
@@ -709,7 +899,8 @@ impl Shard {
                     if d.created_off == WIDE {
                         self.wide.remove(&Id::new(id));
                     }
-                    let c = &mut self.counts.entry(d.channel_id()).or_insert([0; STATES])[d.state as usize];
+                    let c = &mut self.counts.entry(d.channel_id()).or_insert([0; STATES])
+                        [d.state as usize];
                     *c = c.wrapping_add_signed(-1);
                 }
             }
@@ -722,7 +913,9 @@ impl Shard {
             let jobs = &self.jobs;
             self.leases.retain(|Reverse((t, id, fence))| {
                 jobs.get(id).is_some_and(|j| {
-                    j.state == JobState::Claimed && j.lease_deadline == *t && j.fencing_token == *fence
+                    j.state == JobState::Claimed
+                        && j.lease_deadline == *t
+                        && j.fencing_token == *fence
                 })
             });
             self.leases.shrink_to_fit();
@@ -734,7 +927,8 @@ impl Shard {
             self.jobs.shrink_to(self.jobs.len() * 2 + 1024);
         }
         let was_pending = self.shrink_pending;
-        self.shrink_pending = self.done.capacity() > 4 * self.done.len() + 1024 && self.done.shrink_to(self.done.len() * 2 + 1024);
+        self.shrink_pending = self.done.capacity() > 4 * self.done.len() + 1024
+            && self.done.shrink_to(self.done.len() * 2 + 1024);
         self.shrink_finished |= was_pending && !self.shrink_pending;
     }
 
@@ -749,12 +943,24 @@ impl Shard {
 
     /// Push to any channel reference (Legacy or Exact). `req.channel_id` is ignored: `channel` is authoritative.
     /// An Exact reference produces a type 8 record; the caller guarantees it comes from the durable CHANNELS registry.
-    pub fn push_ref(&mut self, channel: ChannelRef, req: PushRequest, now: u64) -> Result<PushOutcome> {
+    pub fn push_ref(
+        &mut self,
+        channel: ChannelRef,
+        req: PushRequest,
+        now: u64,
+    ) -> Result<PushOutcome> {
         self.tick(now);
         if req.payload.len() > self.cfg.limits.max_payload_bytes {
-            return Err(EngineError::new(ErrorCode::PayloadTooLarge, "payload exceeds max_payload_bytes"));
+            return Err(EngineError::new(
+                ErrorCode::PayloadTooLarge,
+                "payload exceeds max_payload_bytes",
+            ));
         }
-        let id = if req.job_id == 0 { self.generate_id(now) } else { req.job_id };
+        let id = if req.job_id == 0 {
+            self.generate_id(now)
+        } else {
+            req.job_id
+        };
         // C2.3 D2-local: a known id (active or retained trace) is only a duplicate within the same channel; otherwise conflict, no effect.
         let known = match self.jobs.get(&id) {
             Some(j) => Some(j.channel_id()),
@@ -764,7 +970,10 @@ impl Shard {
             if ch != channel {
                 return Err(id_conflict());
             }
-            return Ok(PushOutcome { job_id: id, duplicate: true });
+            return Ok(PushOutcome {
+                job_id: id,
+                duplicate: true,
+            });
         }
         self.admit_push(channel, req, id, now)
     }
@@ -777,24 +986,37 @@ impl Shard {
         }
         self.tick(now);
         if req.payload.len() > self.cfg.limits.max_payload_bytes {
-            return Err(EngineError::new(ErrorCode::PayloadTooLarge, "payload exceeds max_payload_bytes"));
+            return Err(EngineError::new(
+                ErrorCode::PayloadTooLarge,
+                "payload exceeds max_payload_bytes",
+            ));
         }
         let id = req.job_id;
         if id == 0 || self.jobs.contains_key(&id) || self.done.contains_key(&Id::new(id)) {
             return Ok(AutoPush::Collision(req));
         }
-        self.admit_push(ChannelRef::legacy(req.channel_id), req, id, now).map(AutoPush::Done)
+        self.admit_push(ChannelRef::legacy(req.channel_id), req, id, now)
+            .map(AutoPush::Done)
     }
 
     /// C2.4-c3: like `push_marked`, for any reference (`req.channel_id` ignored). An already known automatic identifier
     /// is never a duplicate: no insertion, the request is returned (`Collision`).
-    pub fn push_ref_marked(&mut self, channel: ChannelRef, req: PushRequest, auto: bool, now: u64) -> Result<AutoPush> {
+    pub fn push_ref_marked(
+        &mut self,
+        channel: ChannelRef,
+        req: PushRequest,
+        auto: bool,
+        now: u64,
+    ) -> Result<AutoPush> {
         if !auto {
             return self.push_ref(channel, req, now).map(AutoPush::Done);
         }
         self.tick(now);
         if req.payload.len() > self.cfg.limits.max_payload_bytes {
-            return Err(EngineError::new(ErrorCode::PayloadTooLarge, "payload exceeds max_payload_bytes"));
+            return Err(EngineError::new(
+                ErrorCode::PayloadTooLarge,
+                "payload exceeds max_payload_bytes",
+            ));
         }
         let id = req.job_id;
         if id == 0 || self.jobs.contains_key(&id) || self.done.contains_key(&Id::new(id)) {
@@ -805,14 +1027,25 @@ impl Shard {
 
     /// Push of a job without an identifier: `next` supplies candidate identifiers (None = exhausted). An already known candidate
     /// (active or terminal) is discarded, never declared a duplicate; at most `AUTO_ID_ATTEMPTS` candidates are tried.
-    pub fn push_auto(&mut self, req: PushRequest, now: u64, mut next: impl FnMut() -> Option<u128>) -> Result<PushOutcome> {
+    pub fn push_auto(
+        &mut self,
+        req: PushRequest,
+        now: u64,
+        mut next: impl FnMut() -> Option<u128>,
+    ) -> Result<PushOutcome> {
         self.tick(now);
         if req.payload.len() > self.cfg.limits.max_payload_bytes {
-            return Err(EngineError::new(ErrorCode::PayloadTooLarge, "payload exceeds max_payload_bytes"));
+            return Err(EngineError::new(
+                ErrorCode::PayloadTooLarge,
+                "payload exceeds max_payload_bytes",
+            ));
         }
         for _ in 0..AUTO_ID_ATTEMPTS {
             let Some(id) = next() else {
-                return Err(EngineError::new(ErrorCode::Internal, "auto_id_counter_exhausted"));
+                return Err(EngineError::new(
+                    ErrorCode::Internal,
+                    "auto_id_counter_exhausted",
+                ));
             };
             if id == 0 || self.jobs.contains_key(&id) || self.done.contains_key(&Id::new(id)) {
                 continue;
@@ -822,42 +1055,84 @@ impl Shard {
         Err(EngineError::new(ErrorCode::Internal, "auto_id_collisions"))
     }
 
-    fn admit_push(&mut self, channel: ChannelRef, req: PushRequest, id: u128, now: u64) -> Result<PushOutcome> {
+    fn admit_push(
+        &mut self,
+        channel: ChannelRef,
+        req: PushRequest,
+        id: u128,
+        now: u64,
+    ) -> Result<PushOutcome> {
         self.require_established()?;
         // The Exact record (type 8) is 2 bytes longer: the capacity reservation stays exact.
         let extra = if channel.is_exact() { 2 } else { 0 };
         if !self.can_alloc_birth() {
-            return Err(EngineError::new(ErrorCode::Internal, "birth_counter_exhausted"));
+            return Err(EngineError::new(
+                ErrorCode::Internal,
+                "birth_counter_exhausted",
+            ));
         }
         if self.jobs.len() + self.done.len() >= self.cfg.limits.max_jobs_per_shard {
-            return Err(EngineError::new(ErrorCode::Overloaded, "shard job limit reached"));
+            return Err(EngineError::new(
+                ErrorCode::Overloaded,
+                "shard job limit reached",
+            ));
         }
         if self.logging {
             if let Some(c) = &self.capacity {
                 // Reservation before any mutation; `commit` is infallible: no rollback to plan for.
                 if !c.try_reserve(req.payload.len() + extra) {
                     c.on_refusal(self.id, req.payload.len() + extra);
-                    return Err(EngineError::new(ErrorCode::Overloaded, "wal_capacity_exhausted"));
+                    return Err(EngineError::new(
+                        ErrorCode::Overloaded,
+                        "wal_capacity_exhausted",
+                    ));
                 }
                 self.tickets.n += 1;
-                self.tickets.bytes += crate::capacity::PUSH_FIXED + (req.payload.len() + extra) as u64;
+                self.tickets.bytes +=
+                    crate::capacity::PUSH_FIXED + (req.payload.len() + extra) as u64;
             }
         }
-        let max_attempts =
-            if req.max_attempts == 0 { self.cfg.jobs.default_max_attempts } else { req.max_attempts };
+        let max_attempts = if req.max_attempts == 0 {
+            self.cfg.jobs.default_max_attempts
+        } else {
+            req.max_attempts
+        };
         self.counters.pushed += 1;
         // F-R2: only the creation date is bounded (never the clock, nor leases, retries or retentions). Without a clock step back
         // (`created_at == now`) the record is identical to the old one. Otherwise the intended deadline is kept, except for a delay > 0 which must
         // stay strictly after `created_at`: the Scheduled/Ready state is derived from `scheduled_at > created_at` on replay.
         let created_at = now.max(self.purge_hw);
         let due = now.saturating_add(req.delay_ms);
-        let scheduled_at = if created_at == now || req.delay_ms == 0 { due } else { due.max(created_at.saturating_add(1)) };
+        let scheduled_at = if created_at == now || req.delay_ms == 0 {
+            due
+        } else {
+            due.max(created_at.saturating_add(1))
+        };
         let priority = req.priority;
         self.commit(match channel.legacy_id() {
-            Some(channel_id) => Record::Push { job_id: id, channel_id, priority, max_attempts, created_at, scheduled_at, payload: req.payload },
-            None => Record::PushExact { job_id: id, channel, priority, max_attempts, created_at, scheduled_at, payload: req.payload },
+            Some(channel_id) => Record::Push {
+                job_id: id,
+                channel_id,
+                priority,
+                max_attempts,
+                created_at,
+                scheduled_at,
+                payload: req.payload,
+            },
+            None => Record::PushExact {
+                job_id: id,
+                channel,
+                priority,
+                max_attempts,
+                created_at,
+                scheduled_at,
+                payload: req.payload,
+            },
         });
-        Ok(PushOutcome { job_id: id, duplicate: false })
+        Ok(PushOutcome {
+            job_id: id,
+            duplicate: false,
+        })
     }
 
     /// Cap (bytes) on the body of a `ClaimBatch` response or a `Dispatch` frame.
@@ -865,11 +1140,21 @@ impl Shard {
         self.cfg.limits.claim_response_max_bytes
     }
 
-    pub fn claim(&mut self, channel_id: u16, lease_ms: u32, now: u64) -> Result<Option<ClaimedJob>> {
+    pub fn claim(
+        &mut self,
+        channel_id: u16,
+        lease_ms: u32,
+        now: u64,
+    ) -> Result<Option<ClaimedJob>> {
         self.claim_ref(ChannelRef::legacy(channel_id), lease_ms, now)
     }
 
-    pub fn claim_ref(&mut self, channel: ChannelRef, lease_ms: u32, now: u64) -> Result<Option<ClaimedJob>> {
+    pub fn claim_ref(
+        &mut self,
+        channel: ChannelRef,
+        lease_ms: u32,
+        now: u64,
+    ) -> Result<Option<ClaimedJob>> {
         self.claim_ref_with(channel, lease_ms, now, |c, payload| ClaimedJob {
             job_id: c.job_id,
             reservation_id: c.reservation_id,
@@ -900,11 +1185,18 @@ impl Shard {
     ) -> Result<Option<R>> {
         // P4-c2 (D866/D867): same cap as ClaimBatch, checked before any mutation, within the owner's turn.
         // A job that cannot be represented stays intact (refusal not executed), never a false empty.
-        let budget = self.cfg.limits.claim_response_max_bytes.saturating_sub(crate::CLAIM_BODY_HEADER_BYTES);
+        let budget = self
+            .cfg
+            .limits
+            .claim_response_max_bytes
+            .saturating_sub(crate::CLAIM_BODY_HEADER_BYTES);
         match self.claim_ref_budgeted(channel, lease_ms, now, budget, f)? {
             ClaimStep::Claimed(r) => Ok(Some(r)),
             ClaimStep::Empty => Ok(None),
-            ClaimStep::OverBudget => Err(EngineError::not_executed(ErrorCode::PayloadTooLarge, CLAIM_TOO_LARGE_MSG)),
+            ClaimStep::OverBudget => Err(EngineError::not_executed(
+                ErrorCode::PayloadTooLarge,
+                CLAIM_TOO_LARGE_MSG,
+            )),
         }
     }
 
@@ -931,11 +1223,18 @@ impl Shard {
     ) -> Result<ClaimStep<R>> {
         self.require_operational()?;
         self.tick(now);
-        let lease_ms = if lease_ms == 0 { self.cfg.jobs.default_lease_ms } else { lease_ms }
-            .min(self.cfg.jobs.max_lease_ms);
+        let lease_ms = if lease_ms == 0 {
+            self.cfg.jobs.default_lease_ms
+        } else {
+            lease_ms
+        }
+        .min(self.cfg.jobs.max_lease_ms);
         // Refusal before any effect: the reservation counter never wraps.
         if self.next_reservation > RESERVATION_MASK {
-            return Err(EngineError::not_executed(ErrorCode::Internal, "reservation_counter_exhausted"));
+            return Err(EngineError::not_executed(
+                ErrorCode::Internal,
+                "reservation_counter_exhausted",
+            ));
         }
         let id = match self.pop_ready_within(channel, budget) {
             Popped::Id(id) => id,
@@ -946,14 +1245,28 @@ impl Shard {
         let Ok(fencing_token) = next_fence(self.jobs[&id].fencing_token, self.incarnation) else {
             // The job becomes ready again with no record or state change: no reservation is created.
             self.make_ready(id);
-            return Err(EngineError::not_executed(ErrorCode::Internal, "fencing_epoch_exhausted"));
+            return Err(EngineError::not_executed(
+                ErrorCode::Internal,
+                "fencing_epoch_exhausted",
+            ));
         };
         self.fence_issued = true;
         let reservation_id = ((self.id as u64) << 48) | self.next_reservation;
         let lease_deadline = now + lease_ms as u64;
-        self.commit(Record::Claim { job_id: id, reservation_id, fencing_token, lease_deadline });
+        self.commit(Record::Claim {
+            job_id: id,
+            reservation_id,
+            fencing_token,
+            lease_deadline,
+        });
         let job = &self.jobs[&id];
-        let meta = ClaimMeta { job_id: id, reservation_id, fencing_token, lease_deadline, attempts: job.attempts };
+        let meta = ClaimMeta {
+            job_id: id,
+            reservation_id,
+            fencing_token,
+            lease_deadline,
+            attempts: job.attempts,
+        };
         let out = f(&meta, &job.payload);
         self.counters.claims += 1;
         Ok(ClaimStep::Claimed(out))
@@ -963,7 +1276,10 @@ impl Shard {
         self.require_operational()?;
         self.tick(now);
         self.validate(&r)?;
-        self.commit(Record::Ack { job_id: r.job_id, at: now });
+        self.commit(Record::Ack {
+            job_id: r.job_id,
+            at: now,
+        });
         self.counters.acks += 1;
         Ok(())
     }
@@ -985,10 +1301,19 @@ impl Shard {
         self.require_operational()?;
         self.tick(now);
         self.validate(&r)?;
-        let lease_ms = if lease_ms == 0 { self.cfg.jobs.default_lease_ms } else { lease_ms }
-            .min(self.cfg.jobs.max_lease_ms);
-        let deadline = self.jobs[&r.job_id].lease_deadline.max(now + lease_ms as u64);
-        self.commit(Record::Extend { job_id: r.job_id, lease_deadline: deadline });
+        let lease_ms = if lease_ms == 0 {
+            self.cfg.jobs.default_lease_ms
+        } else {
+            lease_ms
+        }
+        .min(self.cfg.jobs.max_lease_ms);
+        let deadline = self.jobs[&r.job_id]
+            .lease_deadline
+            .max(now + lease_ms as u64);
+        self.commit(Record::Extend {
+            job_id: r.job_id,
+            lease_deadline: deadline,
+        });
         Ok(deadline)
     }
 
@@ -996,7 +1321,10 @@ impl Shard {
     pub fn get(&mut self, job_id: u128, now: u64) -> Result<JobView> {
         let v = self.get_ref(job_id, now)?;
         let channel_id = v.channel.legacy_id().ok_or_else(|| {
-            EngineError::new(ErrorCode::InvalidState, "exact channel job is not addressable through the legacy view")
+            EngineError::new(
+                ErrorCode::InvalidState,
+                "exact channel job is not addressable through the legacy view",
+            )
         })?;
         Ok(JobView {
             job_id: v.job_id,
@@ -1055,7 +1383,10 @@ impl Shard {
             None => self.done.get(&Id::new(job_id)).ok_or_else(not_found)?.state,
         };
         if !matches!(state, JobState::Ready | JobState::Scheduled) {
-            return Err(EngineError::new(ErrorCode::InvalidState, format!("cannot cancel a {state:?} job")));
+            return Err(EngineError::new(
+                ErrorCode::InvalidState,
+                format!("cannot cancel a {state:?} job"),
+            ));
         }
         self.commit(Record::Cancel { job_id, at: now });
         Ok(())
@@ -1064,31 +1395,71 @@ impl Shard {
     /// Side-effect-free read that also reports the birth token (0 for a terminal trace).
     pub fn observe(&mut self, job_id: u128, now: u64) -> Result<Observation> {
         let view = self.get(job_id, now)?;
-        let birth = if self.done.contains_key(&Id::new(job_id)) { 0 } else { self.jobs.get(&job_id).map_or(0, |j| j.birth) };
-        Ok(Observation { view, incarnation: self.incarnation, birth })
+        let birth = if self.done.contains_key(&Id::new(job_id)) {
+            0
+        } else {
+            self.jobs.get(&job_id).map_or(0, |j| j.birth)
+        };
+        Ok(Observation {
+            view,
+            incarnation: self.incarnation,
+            birth,
+        })
     }
 
     /// Cancellation conditioned on the observed identity: comparison and mutation in the same shard turn. A stale
     /// token (other incarnation, other birth, other channel, vanished job) never mutates.
     pub fn cancel_if(&mut self, obs: &Observation, now: u64) -> Result<()> {
-        self.cancel_if_inner(obs.view.job_id, obs.incarnation, obs.birth, ChannelRef::legacy(obs.view.channel_id), now)
+        self.cancel_if_inner(
+            obs.view.job_id,
+            obs.incarnation,
+            obs.birth,
+            ChannelRef::legacy(obs.view.channel_id),
+            now,
+        )
     }
 
     /// Read of the job within the `(channel, job_id)` scope: a job of another channel is treated as absent from this scope.
-    pub fn observe_ref(&mut self, channel: ChannelRef, job_id: u128, now: u64) -> Result<ObservationRef> {
+    pub fn observe_ref(
+        &mut self,
+        channel: ChannelRef,
+        job_id: u128,
+        now: u64,
+    ) -> Result<ObservationRef> {
         let view = self.get_ref(job_id, now)?;
         if view.channel != channel {
             return Err(not_found());
         }
-        let birth = if self.done.contains_key(&Id::new(job_id)) { 0 } else { self.jobs.get(&job_id).map_or(0, |j| j.birth) };
-        Ok(ObservationRef { view, incarnation: self.incarnation, birth })
+        let birth = if self.done.contains_key(&Id::new(job_id)) {
+            0
+        } else {
+            self.jobs.get(&job_id).map_or(0, |j| j.birth)
+        };
+        Ok(ObservationRef {
+            view,
+            incarnation: self.incarnation,
+            birth,
+        })
     }
 
     pub fn cancel_if_ref(&mut self, obs: &ObservationRef, now: u64) -> Result<()> {
-        self.cancel_if_inner(obs.view.job_id, obs.incarnation, obs.birth, obs.view.channel, now)
+        self.cancel_if_inner(
+            obs.view.job_id,
+            obs.incarnation,
+            obs.birth,
+            obs.view.channel,
+            now,
+        )
     }
 
-    fn cancel_if_inner(&mut self, job_id: u128, incarnation: u32, birth: u64, channel: ChannelRef, now: u64) -> Result<()> {
+    fn cancel_if_inner(
+        &mut self,
+        job_id: u128,
+        incarnation: u32,
+        birth: u64,
+        channel: ChannelRef,
+        now: u64,
+    ) -> Result<()> {
         self.require_established()?;
         self.tick(now);
         let changed = |why: &str| IdentityError::IdentityChanged.into_engine_error(why);
@@ -1098,7 +1469,9 @@ impl Shard {
         let state = match self.jobs.get(&job_id) {
             Some(j) => {
                 if birth == 0 || j.birth != birth || j.channel_id() != channel {
-                    return Err(changed("job was recreated or replaced since the observation"));
+                    return Err(changed(
+                        "job was recreated or replaced since the observation",
+                    ));
                 }
                 j.state
             }
@@ -1109,7 +1482,10 @@ impl Shard {
             },
         };
         if !matches!(state, JobState::Ready | JobState::Scheduled) {
-            return Err(EngineError::new(ErrorCode::InvalidState, format!("cannot cancel a {state:?} job")));
+            return Err(EngineError::new(
+                ErrorCode::InvalidState,
+                format!("cannot cancel a {state:?} job"),
+            ));
         }
         self.commit(Record::Cancel { job_id, at: now });
         Ok(())
@@ -1148,12 +1524,21 @@ impl Shard {
         let v3 = self.has_exact();
         // Exact size: 24 header bytes (+8 in V3), then 92 fixed bytes per job (+2 in V3) and the payloads.
         let payloads: usize = self.jobs.values().map(|j| j.payload.len()).sum();
-        let expected = 24 + 8 * v3 as usize + (92 + 2 * v3 as usize) * (self.jobs.len() + self.done.len()) + payloads;
+        let expected = 24
+            + 8 * v3 as usize
+            + (92 + 2 * v3 as usize) * (self.jobs.len() + self.done.len())
+            + payloads;
         let mut w = Wr(Vec::with_capacity(expected));
         if v3 {
             w.u64(SNAPSHOT_V3_SENTINEL);
         }
-        let channel = |w: &mut Wr, c: ChannelRef| if v3 { w.u32(c.to_wire()) } else { w.u16(c.legacy_id().expect("non-V3 : aucune référence Exact")) };
+        let channel = |w: &mut Wr, c: ChannelRef| {
+            if v3 {
+                w.u32(c.to_wire())
+            } else {
+                w.u16(c.legacy_id().expect("non-V3 : aucune référence Exact"))
+            }
+        };
         w.u64(self.next_reservation);
         w.u64(self.next_seq);
         w.u64((self.jobs.len() + self.done.len()) as u64);
@@ -1204,22 +1589,36 @@ impl Shard {
     /// Largest payload held by an active job (Ready, Scheduled, Claimed): `(job_id, bytes)`.
     /// Used to check the compatibility of a recovered state with the current limits (no content exposed).
     pub fn largest_job_payload(&self) -> Option<(u128, usize)> {
-        self.jobs.iter().map(|(id, j)| (*id, j.payload.len())).max_by_key(|(id, n)| (*n, std::cmp::Reverse(*id)))
+        self.jobs
+            .iter()
+            .map(|(id, j)| (*id, j.payload.len()))
+            .max_by_key(|(id, n)| (*n, std::cmp::Reverse(*id)))
     }
 
     /// True if at least one job (active or terminal trace) carries an Exact reference.
     pub fn has_exact(&self) -> bool {
-        self.counts.iter().any(|(c, n)| c.is_exact() && n.iter().any(|&x| x != 0))
+        self.counts
+            .iter()
+            .any(|(c, n)| c.is_exact() && n.iter().any(|&x| x != 0))
     }
 
     /// Exact references carried by at least one job, without duplicates, sorted.
     pub fn exact_channels(&self) -> Vec<ChannelRef> {
-        let mut v: Vec<_> = self.counts.iter().filter(|(c, n)| c.is_exact() && n.iter().any(|&x| x != 0)).map(|(c, _)| *c).collect();
+        let mut v: Vec<_> = self
+            .counts
+            .iter()
+            .filter(|(c, n)| c.is_exact() && n.iter().any(|&x| x != 0))
+            .map(|(c, _)| *c)
+            .collect();
         v.sort();
         v
     }
 
-    pub fn from_snapshot(id: u16, cfg: Arc<Config>, data: &[u8]) -> std::result::Result<Self, String> {
+    pub fn from_snapshot(
+        id: u16,
+        cfg: Arc<Config>,
+        data: &[u8],
+    ) -> std::result::Result<Self, String> {
         let mut shard = Self::new(id, cfg);
         let mut r = Rd(data);
         let v3 = Self::snapshot_blob_is_v3(data);
@@ -1255,7 +1654,14 @@ impl Shard {
             let purge_at = r.u64()?;
             let payload_len = r.u32()?;
             let payload = r.bytes()?;
-            jobs.push((Job { payload_len, payload, ..j }, purge_at));
+            jobs.push((
+                Job {
+                    payload_len,
+                    payload,
+                    ..j
+                },
+                purge_at,
+            ));
         }
         r.finish()?;
         // FIFO order is restored thanks to the sequence number.
@@ -1265,11 +1671,20 @@ impl Shard {
             let (id, seq, ch, prio) = (j.id, j.seq, j.channel_id(), j.priority);
             shard.bump(ch, j.state, 1);
             match j.state {
-                JobState::Ready => {
-                    shard.queues.entry(ch).or_default().ready.entry(prio).or_default().push_back((id, seq))
-                }
+                JobState::Ready => shard
+                    .queues
+                    .entry(ch)
+                    .or_default()
+                    .ready
+                    .entry(prio)
+                    .or_default()
+                    .push_back((id, seq)),
                 JobState::Scheduled => shard.scheduled.push(Reverse((j.scheduled_at, id, seq))),
-                JobState::Claimed => shard.leases.push(Reverse((j.lease_deadline, id, j.fencing_token))),
+                JobState::Claimed => {
+                    shard
+                        .leases
+                        .push(Reverse((j.lease_deadline, id, j.fencing_token)))
+                }
                 _ => {
                     shard.insert_done(id, &j, purge_at);
                     expiring.push((purge_at, id));
@@ -1289,9 +1704,15 @@ impl Shard {
 
     fn validate(&self, r: &Reservation) -> Result<()> {
         let Some(j) = self.jobs.get(&r.job_id) else {
-            return Err(if self.done.contains_key(&Id::new(r.job_id)) { stale() } else { not_found() });
+            return Err(if self.done.contains_key(&Id::new(r.job_id)) {
+                stale()
+            } else {
+                not_found()
+            });
         };
-        if j.state != JobState::Claimed || j.reservation_id != r.reservation_id || j.fencing_token != r.fencing_token
+        if j.state != JobState::Claimed
+            || j.reservation_id != r.reservation_id
+            || j.fencing_token != r.fencing_token
         {
             return Err(stale());
         }
@@ -1308,11 +1729,18 @@ impl Shard {
             return;
         }
         let delay = delay_ms.unwrap_or_else(|| self.backoff(attempts));
-        self.commit(Record::Retry { job_id: id, at: now, scheduled_at: now.saturating_add(delay) });
+        self.commit(Record::Retry {
+            job_id: id,
+            at: now,
+            scheduled_at: now.saturating_add(delay),
+        });
     }
 
     fn kill(&mut self, id: u128, now: u64) {
-        self.commit(Record::Dead { job_id: id, at: now });
+        self.commit(Record::Dead {
+            job_id: id,
+            at: now,
+        });
     }
 
     fn insert_done(&mut self, id: u128, j: &Job, purge_at: u64) {
@@ -1327,11 +1755,17 @@ impl Shard {
         if d.created_off == WIDE {
             return self.wide[&id];
         }
-        (d.purge_at - d.created_off as u64, d.purge_at - d.scheduled_off as u64)
+        (
+            d.purge_at - d.created_off as u64,
+            d.purge_at - d.scheduled_off as u64,
+        )
     }
 
     fn expire_at(&mut self, id: u128, purge_at: u64) {
-        self.retention.entry(purge_at >> RETENTION_SLOT_SHIFT).or_default().push_back(id);
+        self.retention
+            .entry(purge_at >> RETENTION_SLOT_SHIFT)
+            .or_default()
+            .push_back(id);
         self.retention_len += 1;
     }
 
@@ -1348,9 +1782,9 @@ impl Shard {
         let raw = match r.strategy {
             BackoffStrategy::Immediate => return 0,
             BackoffStrategy::Fixed => r.base_delay_ms,
-            BackoffStrategy::Exponential => {
-                r.base_delay_ms.saturating_mul(1u64 << (attempt.saturating_sub(1)).min(32))
-            }
+            BackoffStrategy::Exponential => r
+                .base_delay_ms
+                .saturating_mul(1u64 << (attempt.saturating_sub(1)).min(32)),
         };
         let delay = raw.min(r.max_delay_ms);
         let jitter = r.jitter;
@@ -1371,16 +1805,26 @@ impl Shard {
         let job = self.jobs.get_mut(&id).unwrap();
         job.seq = seq;
         let (ch, prio) = (job.channel_id(), job.priority);
-        self.queues.entry(ch).or_default().ready.entry(prio).or_default().push_back((id, seq));
+        self.queues
+            .entry(ch)
+            .or_default()
+            .ready
+            .entry(prio)
+            .or_default()
+            .push_back((id, seq));
         self.became_ready = true;
     }
 
     /// Removes the next ready job if its encoded cost fits in `budget`. The head is examined only
     /// once: if it does not fit (or if its cost overflows), it stays in place, with no effect.
     fn pop_ready_within(&mut self, channel: ChannelRef, budget: usize) -> Popped {
-        let Some(queue) = self.queues.get_mut(&channel) else { return Popped::Empty };
+        let Some(queue) = self.queues.get_mut(&channel) else {
+            return Popped::Empty;
+        };
         loop {
-            let Some(mut entry) = queue.ready.last_entry() else { return Popped::Empty };
+            let Some(mut entry) = queue.ready.last_entry() else {
+                return Popped::Empty;
+            };
             let Some(&(id, seq)) = entry.get().front() else {
                 entry.remove();
                 continue;
@@ -1447,11 +1891,15 @@ impl Shard {
 }
 
 fn stale() -> EngineError {
-    EngineError::new(ErrorCode::StaleReservation, "reservation is no longer active")
+    EngineError::new(
+        ErrorCode::StaleReservation,
+        "reservation is no longer active",
+    )
 }
 
 /// Provisional encoding (D7 trade-off): no new code on the wire; `BadRequest` with a stable message prefix.
-pub const ID_CONFLICT_MSG: &str = "id_conflict: job_id already used in this shard by another channel";
+pub const ID_CONFLICT_MSG: &str =
+    "id_conflict: job_id already used in this shard by another channel";
 
 fn id_conflict() -> EngineError {
     debug_assert!(ID_CONFLICT_MSG.starts_with(IdentityError::IdConflict.prefix()));
@@ -1471,13 +1919,18 @@ mod tests {
     #[test]
     fn real_type_sizes_with_channel_ref() {
         use std::mem::{align_of, size_of};
-        let slot = Shard::new(0, Arc::new(Config::default())).mem_report().done_slot_size;
+        let slot = Shard::new(0, Arc::new(Config::default()))
+            .mem_report()
+            .done_slot_size;
         println!(
             "SIZES Job={} (align {}) Done={} (align {}) (Id,Done)={} done_slot_size={} ready_key(u128,u64)={} ChannelRef={} queues_key(u16)={}",
             size_of::<Job>(), align_of::<Job>(), size_of::<Done>(), align_of::<Done>(), size_of::<(Id, Done)>(), slot,
             size_of::<(u128, u64)>(), size_of::<ChannelRef>(), size_of::<u16>()
         );
-        assert!(size_of::<Job>() <= 128 && size_of::<Done>() <= 48, "régression de taille par rapport aux références mesurées en R5");
+        assert!(
+            size_of::<Job>() <= 128 && size_of::<Done>() <= 48,
+            "régression de taille par rapport aux références mesurées en R5"
+        );
     }
 
     fn shard_with(f: impl FnOnce(&mut Config)) -> Shard {
@@ -1500,7 +1953,11 @@ mod tests {
     }
 
     fn res(c: &ClaimedJob) -> Reservation {
-        Reservation { job_id: c.job_id, reservation_id: c.reservation_id, fencing_token: c.fencing_token }
+        Reservation {
+            job_id: c.job_id,
+            reservation_id: c.reservation_id,
+            fencing_token: c.fencing_token,
+        }
     }
 
     #[test]
@@ -1509,7 +1966,9 @@ mod tests {
         for (id, p) in [(1, 0), (2, 0), (3, 9)] {
             s.push(push(id, p, 0), 0).unwrap();
         }
-        let order: Vec<u128> = (0..3).map(|_| s.claim(1, 0, 0).unwrap().unwrap().job_id).collect();
+        let order: Vec<u128> = (0..3)
+            .map(|_| s.claim(1, 0, 0).unwrap().unwrap().job_id)
+            .collect();
         assert_eq!(order, vec![3, 1, 2]);
         assert!(s.claim(1, 0, 0).unwrap().is_none());
     }
@@ -1530,7 +1989,10 @@ mod tests {
         // The lease expires: the job is re-assigned with a higher token.
         let new = s.claim(1, 1000, 1000).unwrap().unwrap();
         assert!(new.fencing_token > old.fencing_token);
-        assert_eq!(s.ack(res(&old), 1001).unwrap_err().code, ErrorCode::StaleReservation);
+        assert_eq!(
+            s.ack(res(&old), 1001).unwrap_err().code,
+            ErrorCode::StaleReservation
+        );
         s.ack(res(&new), 1001).unwrap();
         assert_eq!(s.get(1, 1001).unwrap().state, JobState::Completed);
         assert_eq!(s.stats(None, 1001).lease_expirations, 1);
@@ -1563,14 +2025,17 @@ mod tests {
         });
         s.push(push(1, 0, 0), 0).unwrap();
         let c = s.claim(1, 0, 0).unwrap().unwrap();
-        s.nack(res(&c), NackKind::Retry { delay_ms: None }, 0).unwrap();
+        s.nack(res(&c), NackKind::Retry { delay_ms: None }, 0)
+            .unwrap();
         assert_eq!(s.get(1, 0).unwrap().scheduled_at, 100);
         assert!(s.claim(1, 0, 99).unwrap().is_none());
         let c = s.claim(1, 0, 100).unwrap().unwrap();
-        s.nack(res(&c), NackKind::Retry { delay_ms: None }, 100).unwrap();
+        s.nack(res(&c), NackKind::Retry { delay_ms: None }, 100)
+            .unwrap();
         assert_eq!(s.get(1, 100).unwrap().scheduled_at, 300);
         let c = s.claim(1, 0, 300).unwrap().unwrap();
-        s.nack(res(&c), NackKind::Retry { delay_ms: None }, 300).unwrap();
+        s.nack(res(&c), NackKind::Retry { delay_ms: None }, 300)
+            .unwrap();
         assert_eq!(s.get(1, 300).unwrap().state, JobState::Dead);
         assert_eq!(s.stats(None, 300).dead, 1);
     }
@@ -1634,7 +2099,11 @@ mod tests {
         assert!(s.take_shrink_finished());
         assert!(!s.take_shrink_finished());
         assert_eq!(s.done.len(), 0);
-        assert!(s.done.capacity() <= 4 * 1024, "capacité résiduelle {} (avant : {full})", s.done.capacity());
+        assert!(
+            s.done.capacity() <= 4 * 1024,
+            "capacité résiduelle {} (avant : {full})",
+            s.done.capacity()
+        );
     }
 
     #[test]
@@ -1648,7 +2117,11 @@ mod tests {
         let mut r = Shard::from_snapshot(0, s.cfg.clone(), &s.encode_snapshot()).unwrap();
         for id in 1..=3u128 {
             let due = 100 * id as u64 + 1000;
-            assert_eq!(r.get(id, due - 1).unwrap().state, JobState::Completed, "job {id} purgé trop tôt");
+            assert_eq!(
+                r.get(id, due - 1).unwrap().state,
+                JobState::Completed,
+                "job {id} purgé trop tôt"
+            );
             if id == 1 {
                 assert_eq!(r.get(1, due).unwrap_err().code, ErrorCode::NotFound);
             }
@@ -1679,8 +2152,14 @@ mod tests {
 
     #[test]
     fn offsets_switch_to_wide_exactly_at_u32_max() {
-        assert_eq!(offset_below(10_000_000_000, 10_000_000_000 - (WIDE as u64 - 1)), Some(WIDE - 1));
-        assert_eq!(offset_below(10_000_000_000, 10_000_000_000 - WIDE as u64), None);
+        assert_eq!(
+            offset_below(10_000_000_000, 10_000_000_000 - (WIDE as u64 - 1)),
+            Some(WIDE - 1)
+        );
+        assert_eq!(
+            offset_below(10_000_000_000, 10_000_000_000 - WIDE as u64),
+            None
+        );
         assert_eq!(offset_below(5, 6), None);
         assert_eq!(offset_below(5, 5), Some(0));
     }
@@ -1733,7 +2212,10 @@ mod tests {
             new.set_incarnation(2);
             new.push(push(7, 0, 0), 0).unwrap();
             let t2 = new.claim(1, 60_000, 0).unwrap().unwrap();
-            assert_eq!(t1.reservation_id, t2.reservation_id, "précondition : même réservation (compteur identique)");
+            assert_eq!(
+                t1.reservation_id, t2.reservation_id,
+                "précondition : même réservation (compteur identique)"
+            );
             assert_ne!(t1.fencing_token, t2.fencing_token);
             assert_eq!(t2.fencing_token >> 32, 2);
             let before = new.get(7, 1).unwrap();
@@ -1745,7 +2227,10 @@ mod tests {
             };
             assert_eq!(r.unwrap_err().code, ErrorCode::StaleReservation);
             let after = new.get(7, 1).unwrap();
-            assert_eq!((before.state, before.attempts, before.fencing_token), (after.state, after.attempts, after.fencing_token));
+            assert_eq!(
+                (before.state, before.attempts, before.fencing_token),
+                (after.state, after.attempts, after.fencing_token)
+            );
             assert_eq!(before.state, JobState::Claimed);
             new.ack(res(&t2), 2).unwrap();
         }
@@ -1760,15 +2245,22 @@ mod tests {
         s.jobs.get_mut(&1).unwrap().fencing_token = (1 << 32) + 0xFFFF_FFFE;
         let c = s.claim(1, 10, 0).unwrap().unwrap();
         assert_eq!(c.fencing_token, (1 << 32) + 0xFFFF_FFFF);
-        s.nack(res(&c), NackKind::Retry { delay_ms: Some(0) }, 1).unwrap();
+        s.nack(res(&c), NackKind::Retry { delay_ms: Some(0) }, 1)
+            .unwrap();
         s.set_logging(true);
         let _ = s.take_log();
         let attempts = s.get(1, 2).unwrap().attempts;
         let e = s.claim(1, 10, 2).unwrap_err();
-        assert_eq!((e.code, e.message.as_str()), (ErrorCode::Internal, "fencing_epoch_exhausted"));
+        assert_eq!(
+            (e.code, e.message.as_str()),
+            (ErrorCode::Internal, "fencing_epoch_exhausted")
+        );
         assert!(s.take_log().is_empty(), "aucun record");
         let v = s.get(1, 2).unwrap();
-        assert_eq!((v.state, v.attempts, v.fencing_token), (JobState::Ready, attempts, (1 << 32) + 0xFFFF_FFFF));
+        assert_eq!(
+            (v.state, v.attempts, v.fencing_token),
+            (JobState::Ready, attempts, (1 << 32) + 0xFFFF_FFFF)
+        );
         // reservation counter: last usable, then refusal without wrap
         let mut s = shard_with(|_| {});
         s.set_incarnation(1);
@@ -1791,8 +2283,16 @@ mod tests {
         s.ack(res(&c), 0).unwrap(); // a terminal id stays known (done table)
         let known = [10u128, 11];
         let mut n = 9u128;
-        let out = s.push_auto(push(0, 0, 0), 0, || { n += 1; Some(n) }).unwrap();
-        assert!(!out.duplicate && !known.contains(&out.job_id) && out.job_id == 12, "ids 10 et 11 écartés");
+        let out = s
+            .push_auto(push(0, 0, 0), 0, || {
+                n += 1;
+                Some(n)
+            })
+            .unwrap();
+        assert!(
+            !out.duplicate && !known.contains(&out.job_id) && out.job_id == 12,
+            "ids 10 et 11 écartés"
+        );
         // generator exhaustion and attempt bounds
         let e = s.push_auto(push(0, 0, 0), 0, || None).unwrap_err();
         assert_eq!(e.message, "auto_id_counter_exhausted");
@@ -1814,8 +2314,15 @@ mod tests {
         r.set_incarnation(3);
         r.finish_recovery(1_000_000);
         let c2 = r.claim(1, 10, 1_000_000).unwrap().unwrap();
-        assert_eq!(c2.fencing_token, 3 << 32, "token historique dominé par la nouvelle incarnation");
+        assert_eq!(
+            c2.fencing_token,
+            3 << 32,
+            "token historique dominé par la nouvelle incarnation"
+        );
         assert_eq!(r.max_fence_incarnation(), 3);
-        assert_eq!(r.ack(res(&c), 1_000_001).unwrap_err().code, ErrorCode::StaleReservation);
+        assert_eq!(
+            r.ack(res(&c), 1_000_001).unwrap_err().code,
+            ErrorCode::StaleReservation
+        );
     }
 }

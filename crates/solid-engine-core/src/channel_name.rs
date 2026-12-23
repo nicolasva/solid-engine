@@ -21,7 +21,10 @@ impl std::fmt::Display for NameError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
             Self::Empty => write!(f, "channel name is empty"),
-            Self::TooLong { len } => write!(f, "channel name is {len} bytes (max {CHANNEL_NAME_MAX_BYTES})"),
+            Self::TooLong { len } => write!(
+                f,
+                "channel name is {len} bytes (max {CHANNEL_NAME_MAX_BYTES})"
+            ),
             Self::Forbidden { code_point, offset } => {
                 write!(f, "channel name contains forbidden code point U+{code_point:04X} at byte {offset} (categories Cc, Cf, Zl, Zp)")
             }
@@ -31,7 +34,17 @@ impl std::fmt::Display for NameError {
 impl std::error::Error for NameError {}
 
 fn is_forbidden(cp: u32) -> bool {
-    FORBIDDEN.binary_search_by(|&(a, b)| if cp < a { std::cmp::Ordering::Greater } else if cp > b { std::cmp::Ordering::Less } else { std::cmp::Ordering::Equal }).is_ok()
+    FORBIDDEN
+        .binary_search_by(|&(a, b)| {
+            if cp < a {
+                std::cmp::Ordering::Greater
+            } else if cp > b {
+                std::cmp::Ordering::Less
+            } else {
+                std::cmp::Ordering::Equal
+            }
+        })
+        .is_ok()
 }
 
 pub fn validate_channel_name(name: &str) -> Result<(), NameError> {
@@ -43,7 +56,10 @@ pub fn validate_channel_name(name: &str) -> Result<(), NameError> {
     }
     for (offset, c) in name.char_indices() {
         if is_forbidden(c as u32) {
-            return Err(NameError::Forbidden { code_point: c as u32, offset });
+            return Err(NameError::Forbidden {
+                code_point: c as u32,
+                offset,
+            });
         }
     }
     Ok(())
@@ -73,8 +89,14 @@ mod tests {
     #[test]
     fn table_matches_generated_totals() {
         let total: u32 = FORBIDDEN.iter().map(|&(a, b)| b - a + 1).sum();
-        assert_eq!(total as usize, crate::channel_name_data::FORBIDDEN_CODE_POINTS);
-        assert!(FORBIDDEN.windows(2).all(|w| w[0].1 < w[1].0), "ranges sorted and disjoint");
+        assert_eq!(
+            total as usize,
+            crate::channel_name_data::FORBIDDEN_CODE_POINTS
+        );
+        assert!(
+            FORBIDDEN.windows(2).all(|w| w[0].1 < w[1].0),
+            "ranges sorted and disjoint"
+        );
         assert_eq!(crate::channel_name_data::UNICODE_UCD_SHA256.len(), 64);
     }
 
@@ -90,7 +112,21 @@ mod tests {
 
     #[test]
     fn valid_names() {
-        for n in ["q222", "q270", "Q222", "é", "e\u{301}", "日本語", "a b", " lead", "\u{1F600}", "\u{E000}", "\u{A0}", "\u{2000}", "\u{FFFF}"] {
+        for n in [
+            "q222",
+            "q270",
+            "Q222",
+            "é",
+            "e\u{301}",
+            "日本語",
+            "a b",
+            " lead",
+            "\u{1F600}",
+            "\u{E000}",
+            "\u{A0}",
+            "\u{2000}",
+            "\u{FFFF}",
+        ] {
             assert_eq!(validate_channel_name(n), Ok(()), "{n:?}");
         }
         // no normalization: NFC and NFD are two distinct names, both valid
@@ -100,11 +136,36 @@ mod tests {
     #[test]
     fn forbidden_names() {
         assert_eq!(validate_channel_name(""), Err(NameError::Empty));
-        for (n, cp) in [("a\u{0}b", 0), ("a\nb", 10), ("a\u{7F}", 0x7F), ("a\u{85}", 0x85), ("a\u{AD}", 0xAD), ("a\u{200B}", 0x200B), ("a\u{200D}", 0x200D), ("a\u{2028}", 0x2028), ("a\u{2029}", 0x2029), ("\u{FEFF}a", 0xFEFF), ("a\u{E0001}", 0xE0001)] {
-            assert!(matches!(validate_channel_name(n), Err(NameError::Forbidden { code_point, .. }) if code_point == cp), "{n:?}");
+        for (n, cp) in [
+            ("a\u{0}b", 0),
+            ("a\nb", 10),
+            ("a\u{7F}", 0x7F),
+            ("a\u{85}", 0x85),
+            ("a\u{AD}", 0xAD),
+            ("a\u{200B}", 0x200B),
+            ("a\u{200D}", 0x200D),
+            ("a\u{2028}", 0x2028),
+            ("a\u{2029}", 0x2029),
+            ("\u{FEFF}a", 0xFEFF),
+            ("a\u{E0001}", 0xE0001),
+        ] {
+            assert!(
+                matches!(validate_channel_name(n), Err(NameError::Forbidden { code_point, .. }) if code_point == cp),
+                "{n:?}"
+            );
         }
         // range bounds: just before and just after are valid
-        for n in ["\u{20}", "\u{A0}", "\u{AE}", "\u{2027}", "\u{202F}", "\u{205F}", "\u{2065}", "\u{E0000}", "\u{E0080}"] {
+        for n in [
+            "\u{20}",
+            "\u{A0}",
+            "\u{AE}",
+            "\u{2027}",
+            "\u{202F}",
+            "\u{205F}",
+            "\u{2065}",
+            "\u{E0000}",
+            "\u{E0080}",
+        ] {
             // U+2065 is unassigned (Cn): allowed
             assert_eq!(validate_channel_name(n), Ok(()), "{n:?}");
         }
@@ -113,11 +174,20 @@ mod tests {
     #[test]
     fn length_limits_in_bytes() {
         assert_eq!(validate_channel_name(&"a".repeat(255)), Ok(()));
-        assert_eq!(validate_channel_name(&"a".repeat(256)), Err(NameError::TooLong { len: 256 }));
+        assert_eq!(
+            validate_channel_name(&"a".repeat(256)),
+            Err(NameError::TooLong { len: 256 })
+        );
         // 127 x "é" (2 bytes) = 254 bytes; 128 = 256
         assert_eq!(validate_channel_name(&"é".repeat(127)), Ok(()));
-        assert_eq!(validate_channel_name(&"é".repeat(128)), Err(NameError::TooLong { len: 256 }));
-        assert_eq!(validate_channel_name(&format!("{}日", "a".repeat(252))), Ok(()));
+        assert_eq!(
+            validate_channel_name(&"é".repeat(128)),
+            Err(NameError::TooLong { len: 256 })
+        );
+        assert_eq!(
+            validate_channel_name(&format!("{}日", "a".repeat(252))),
+            Ok(())
+        );
         assert!(validate_channel_name(&format!("{}日", "a".repeat(253))).is_err());
     }
 

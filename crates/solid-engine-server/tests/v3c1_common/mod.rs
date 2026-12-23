@@ -17,11 +17,22 @@ pub const SET: [(&str, &str); 6] = [
 ];
 
 pub fn pk_for(shard: usize) -> Vec<u8> {
-    (0..=255u8).map(|n| vec![n]).find(|k| shard_for(1, k, SHARDS) == shard).unwrap()
+    (0..=255u8)
+        .map(|n| vec![n])
+        .find(|k| shard_for(1, k, SHARDS) == shard)
+        .unwrap()
 }
 
 pub fn req(id: u128, shard: usize, payload: usize) -> PushRequest {
-    PushRequest { job_id: id, channel_id: 1, priority: 0, max_attempts: 0, delay_ms: 0, partition_key: pk_for(shard), payload: vec![1; payload] }
+    PushRequest {
+        job_id: id,
+        channel_id: 1,
+        priority: 0,
+        max_attempts: 0,
+        delay_ms: 0,
+        partition_key: pk_for(shard),
+        payload: vec![1; payload],
+    }
 }
 
 pub fn start(root: &std::path::Path, cap: u64) -> Arc<Engine> {
@@ -48,7 +59,14 @@ pub fn wait(what: &str, secs: u64, mut f: impl FnMut() -> bool) {
 }
 
 pub fn settle(e: &Engine) {
-    let key = |d: &Diag| (d.used, d.released_bytes, d.pending_sync_bytes, d.capacity_snapshots_completed);
+    let key = |d: &Diag| {
+        (
+            d.used,
+            d.released_bytes,
+            d.pending_sync_bytes,
+            d.capacity_snapshots_completed,
+        )
+    };
     let (mut last, mut stable) = (key(&diag(e)), 0);
     let t = Instant::now();
     while stable < 5 {
@@ -131,9 +149,20 @@ pub fn healthy_donor_serves_c_ex(e: &Engine, expect_cycles: u64, probe_b: bool) 
     settle(e);
     let d = diag(e);
     assert_eq!(d.pressure_token, 0, "jeton libre");
-    assert_eq!(d.pressure_token_acquired, d.pressure_token_released, "acquisitions = libérations");
+    assert_eq!(
+        d.pressure_token_acquired, d.pressure_token_released,
+        "acquisitions = libérations"
+    );
     assert_eq!(d.pressure_token_acquired, expect_cycles);
-    assert_eq!((d.pressure_wanted_timeout, d.stale_proof, d.double_release_rejected, d.release_rejected), (0, 0, 0, 0));
+    assert_eq!(
+        (
+            d.pressure_wanted_timeout,
+            d.stale_proof,
+            d.double_release_rejected,
+            d.release_rejected
+        ),
+        (0, 0, 0, 0)
+    );
     assert_eq!(d.pressure_inflight_stalled, 0);
     assert!(d.released_bytes > d1.released_bytes, "récupération réelle");
 }
