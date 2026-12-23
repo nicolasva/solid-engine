@@ -1632,7 +1632,7 @@ mod c1_selection {
                 continue;
             }
             let name = path.file_name().unwrap().to_string_lossy().into_owned();
-            let parsed = parse_segment(&fs::read(path).unwrap(), 0, i + 1 == segs.len(), max_payload, &name).map_err(|e| format!("{e:?}"))?;
+            let parsed = parse_segment(&fs::read(path).unwrap(), 0, max_payload, &name).map_err(|e| format!("{e:?}"))?;
             for (seq, rec) in &parsed.records {
                 if *seq < expected {
                     continue;
@@ -2032,7 +2032,7 @@ mod c1_selection {
     }
 
     // AN-C-WAL-03: a valid last segment truncated to fewer than 8 bytes is refused without any modification
-    // (the repair branch `valid_len < MAGIC.len()` is never reached: `parse_segment` never returns `torn`).
+    // (recovery has no repair branch: `parse_segment` refuses a segment shorter than its header).
     #[test]
     fn wal03_last_segment_truncated_below_magic_is_refused_untouched() {
         let f = fixture("wal03");

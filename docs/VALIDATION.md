@@ -57,7 +57,3 @@ No deadlock has been observed, which is not a proof of absence of deadlocks.
 - At 512 workers the bench suffers `Connection reset` whose cause is not identified.
 - Shard counts up to 32 were tested; the configuration limit is 65 535 shards and has not been exercised.
 - `SOLID_ENGINE_SNAPSHOT_WORKER` is experimental and must not be enabled in production.
-
-## Known documentation/code debt
-
-- `crates/solid-engine-storage/src/lib.rs`: since Q-C10 `parse_segment` never reports a torn tail, so the repair branch of recovery (`torn == true`, truncation) is unreachable and should be removed in a dedicated change that preserves the WAL recovery contract.

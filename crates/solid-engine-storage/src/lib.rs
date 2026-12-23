@@ -1784,13 +1784,11 @@ fn reclaim_init_temp(tmp: &Path, fin: &Path) -> io::Result<()> {
 struct ParsedSegment {
     records: Vec<(u64, Record)>,
     valid_len: usize,
-    torn: bool,
 }
 
 fn parse_segment(
     data: &[u8],
     shard_id: u16,
-    _is_last: bool,
     max_payload: usize,
     name: &str,
 ) -> Result<ParsedSegment, StorageError> {
@@ -1835,7 +1833,7 @@ fn parse_segment(
         records.push((seq, rec));
         off += total;
     }
-    Ok(ParsedSegment { records, valid_len: off, torn: false })
+    Ok(ParsedSegment { records, valid_len: off })
 }
 
 fn read_snapshot(path: &Path, shard_id: u16) -> Result<(u64, Vec<u8>), StorageError> {
@@ -2074,7 +2072,7 @@ fn recover_shard_impl(dir: &Path, shard_id: u16, cfg: Arc<Config>, opts: Recover
 
     let segments = list(dir, "wal-", ".log")?;
     let mut expected = snapshot_seq + 1;
-    let mut last_valid: Option<(PathBuf, usize, u64, bool)> = None;
+    let mut last_valid: Option<(PathBuf, usize, u64)> = None;
     // Recovery counters (off the ACK path): classes, bytes walked, classification time.
     let (mut n_skip, mut n_req, mut n_unk, mut walk_bytes, mut classify_ns) = (0u32, 0u32, 0u32, 0u64, 0u128);
     let t_replay = Instant::now();
@@ -2099,7 +2097,7 @@ fn recover_shard_impl(dir: &Path, shard_id: u16, cfg: Arc<Config>, opts: Recover
                 }
             }
         }
-        let parsed = parse_segment(&data, shard_id, is_last, max_payload, &name)?;
+        let parsed = parse_segment(&data, shard_id, max_payload, &name)?;
         for (seq, rec) in &parsed.records {
             if *seq < expected {
                 continue; // already included in the snapshot
@@ -2119,7 +2117,7 @@ fn recover_shard_impl(dir: &Path, shard_id: u16, cfg: Arc<Config>, opts: Recover
             expected += 1;
         }
         if is_last {
-            last_valid = Some((path.clone(), parsed.valid_len, *first, parsed.torn));
+            last_valid = Some((path.clone(), parsed.valid_len, *first));
         }
     }
     #[cfg(feature = "snapshot-fault-injection")]
@@ -2154,7 +2152,7 @@ fn recover_shard_impl(dir: &Path, shard_id: u16, cfg: Arc<Config>, opts: Recover
     }
 
     // AD-5 / E.3: the state is read and validated; the incarnation is durably established before any recovery
-    // write (cleanup of .tmp files, tail repair, WAL opening, invalidation of reservations).
+    // write (cleanup of .tmp files, WAL opening, invalidation of reservations).
     if let Some(auth) = authority {
         let (grant, origin) = incarnation::establish(auth, dir, &shard).map_err(|e| match e {
             incarnation::EstablishError::Io(e) => StorageError::Io(e),
@@ -2178,20 +2176,7 @@ fn recover_shard_impl(dir: &Path, shard_id: u16, cfg: Arc<Config>, opts: Recover
     }
 
     let (file, segment_first_seq, segment_bytes) = match last_valid {
-        Some((path, valid_len, first, torn)) => {
-            if torn {
-                let f = OpenOptions::new().write(true).open(&path)?;
-                if valid_len < SEGMENT_MAGIC.len() {
-                    f.set_len(0)?;
-                    (&f).write_all(SEGMENT_MAGIC)?;
-                } else {
-                    f.set_len(valid_len as u64)?;
-                }
-                f.sync_all()?;
-            }
-            let bytes = valid_len.max(SEGMENT_MAGIC.len()) as u64;
-            (OpenOptions::new().append(true).open(path)?, first, bytes)
-        }
+        Some((path, valid_len, first)) => (OpenOptions::new().append(true).open(path)?, first, valid_len as u64),
         None => (create_segment(dir, expected, None)?, expected, SEGMENT_MAGIC.len() as u64),
     };
     let (rotate_bytes, hard_bytes) = rotation_from_env();
