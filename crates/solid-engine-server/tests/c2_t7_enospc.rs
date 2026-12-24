@@ -2,6 +2,9 @@
 //! REFUSES to run outside a size-limited tmpfs: `SE_T7_DIR` variable required, type `tmpfs` and
 //! size <= 64 MiB checked with `stat -f`. Results on stdout only (never written to the full volume).
 //! Central criterion: every operation confirmed in strict mode is found again after recovery.
+mod full_disk;
+#[path = "full_disk/mount.rs"]
+mod mount;
 use solid_engine_core::config::{Config, Durability};
 use solid_engine_core::*;
 use solid_engine_protocol::client::Client;
@@ -61,6 +64,13 @@ fn cfg(root: &Path, shards: usize, snapshot_every: u64) -> Config {
     cfg.storage.snapshot_every_records = snapshot_every;
     cfg.jobs.completed_retention_ms = 3_600_000;
     cfg
+}
+
+/// Restart after a full disk, with the operator procedure for the incomplete records.
+fn restart(root: &Path, shards: usize) -> Server {
+    full_disk::start_after_full_disk(&root.join("data"), shards, || {
+        Server::start(cfg(root, shards, 300)).map_err(|e| e.to_string())
+    })
 }
 
 fn preq(id: u128, payload: usize) -> PushRequest {
@@ -1014,7 +1024,12 @@ fn f8_enospc(base: &Path, keep: &Path) {
     );
     let stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
     let tl = timeline(base, &root, shards, stop.clone());
-    let srv = Server::start(cfg(&root, shards, 300)).expect("Server::start");
+    // Without a free byte the start can be refused (the new incarnation must be durable first): the space is then freed.
+    let srv = Server::start(cfg(&root, shards, 300)).unwrap_or_else(|refusal| {
+        println!("C2F8 C démarrage sans espace refusé : {refusal}");
+        let _ = std::fs::remove_file(base.join("ballast"));
+        restart(&root, shards)
+    });
     println!("C2F8 C Server::start = OK (processus démarré)");
     std::thread::sleep(Duration::from_millis(1500));
     let mut c: C = Client::connect_tcp(srv.tcp_addr().unwrap()).unwrap();
@@ -1074,7 +1089,7 @@ fn f8_enospc(base: &Path, keep: &Path) {
     srv.shutdown();
     println!("C2F8 F après arrêt : {}", listing(&root, shards));
     // Restart with space: everything must be found, including pushes accepted by healthy shards.
-    let srv = Server::start(cfg(&root, shards, 300)).expect("restart");
+    let srv = restart(&root, shards);
     std::thread::sleep(Duration::from_millis(1500));
     let mut c: C = Client::connect_tcp(srv.tcp_addr().unwrap()).unwrap();
     let found = o
@@ -1150,8 +1165,12 @@ fn c2_f8_failstop() {
     assert!(f.is_empty(), "BLOQUANT {f:?}");
 }
 
-// F8-H: containment of a failing shard. shard-0 is a symlink to a small separate
-// tmpfs (SE_ISO_SMALL); the other shards stay on SE_T7_DIR (free space).
+// F8-H: containment of a failing shard. shard-0 is on a small separate tmpfs (SE_ISO_SMALL);
+// the other shards stay on SE_T7_DIR (free space).
+//
+// Contract while a shard has failed: push, claim and acknowledgment continue on the healthy shards. Lookups and
+// cancellations by identifier, and the statistics, need the answer of every shard: they return `Internal` for every
+// job, never a wrong `NotFound`, and change nothing. A restart gives every confirmed job back.
 fn is_job(s: &str) -> bool {
     s.starts_with("Job(")
 }
@@ -1165,11 +1184,8 @@ fn c2_f8h_isolation() {
     guard(&small);
     let shards = 4;
     let root = base.join("iso");
-    let _ = std::fs::remove_dir_all(&root);
-    let _ = std::fs::remove_dir_all(small.join("shard-0"));
-    std::fs::create_dir_all(root.join("data")).unwrap();
-    std::fs::create_dir_all(small.join("shard-0")).unwrap();
-    std::os::unix::fs::symlink(small.join("shard-0"), root.join("data/shard-0")).unwrap();
+    mount::create(&root, &[(0, small.clone())]);
+    ballast(&small, 400_000);
 
     let srv = Server::start(cfg(&root, shards, 300)).expect("Server::start");
     let mut c: C = Client::connect_tcp(srv.tcp_addr().unwrap()).unwrap();
@@ -1201,7 +1217,7 @@ fn c2_f8h_isolation() {
         s0_ids.len(),
         free_bytes(&small)
     );
-    std::thread::sleep(Duration::from_millis(500));
+    wait_failed(&mut c, id_for_shard(0, shards, next));
 
     let (s1, s2, s3) = (healthy[0], healthy[1], healthy[2]);
     let mut bad = Vec::new();
@@ -1218,67 +1234,78 @@ fn c2_f8h_isolation() {
         ("I1 GetJob job confirmé s1", s1),
         ("I1 GetJob job confirmé s2", s2),
         ("I1 GetJob job confirmé s3", s3),
+        ("I1 GetJob job confirmé s0", s0_ids[0]),
+        ("I3 GetJob inconnu", 9_999_999_999),
     ] {
         let g = get(&mut c, id);
-        check(n, g.clone(), is_job(&g));
+        check(n, g.clone(), g.contains("Internal"));
     }
-    let g = get(&mut c, s0_ids[0]);
-    println!("C2F8H I1' GetJob job du shard-0 en échec (Internal attendu) : {g}");
-    let r = show(&c.call(&Request::CancelJob { job_id: s3 }));
-    check("I2 CancelJob job de s3", r.clone(), r.starts_with("Cancel"));
-    let g = get(&mut c, 9_999_999_999);
+    for (n, id) in [
+        ("I2 CancelJob job de s3", s3),
+        ("I3 CancelJob inconnu", 9_999_999_999),
+    ] {
+        let r = show(&c.call(&Request::CancelJob { job_id: id }));
+        check(n, r.clone(), r.contains("Internal"));
+    }
+    let r = show(&c.call(&Request::GetQueueStats {
+        channel_id: Some(1),
+    }));
+    check("I3 Stats", r.clone(), r.contains("Internal"));
+    let late = id_for_shard(1, shards, 5_000);
+    check("I2 PushJob sur s1", late.to_string(), push_ok(&mut c, late));
+    let r = c.call(&Request::ClaimNextJob {
+        channel_id: 1,
+        lease_ms: 600_000,
+        wait_ms: 0,
+    });
+    let Ok(Response::Claim(Some(claimed))) = r else {
+        panic!("Claim sans job alors que trois shards sains en ont : {r:?}")
+    };
     check(
-        "I3 GetJob inconnu sans faux NotFound",
-        g.clone(),
-        !g.contains("NotFound"),
+        "I2 Claim d'un shard sain",
+        claimed.job_id.to_string(),
+        healthy.contains(&claimed.job_id) || claimed.job_id == late,
     );
-    let r = show(&c.call(&Request::CancelJob {
-        job_id: 9_999_999_999,
+    let ack = c.call(&Request::AckJob(Reservation {
+        job_id: claimed.job_id,
+        reservation_id: claimed.reservation_id,
+        fencing_token: claimed.fencing_token,
     }));
     check(
-        "I3 CancelJob inconnu sans faux NotFound",
-        r.clone(),
-        !r.contains("NotFound"),
-    );
-    println!(
-        "C2F8H Stats (observation, strict ou partiel à définir) : {}",
-        show(&c.call(&Request::GetQueueStats {
-            channel_id: Some(1)
-        }))
-    );
-    println!(
-        "C2F8H Claim (shard sain attendu) : {}",
-        show(&c.call(&Request::ClaimNextJob {
-            channel_id: 1,
-            lease_ms: 30_000,
-            wait_ms: 0
-        }))
+        "I2 Ack sur un shard sain",
+        show(&ack),
+        ack.is_ok_and(|r| !matches!(r, Response::Error(_))),
     );
     srv.shutdown();
 
-    // I4: repair of shard-0 (space freed); a full restart is required (fail-stop is sticky).
-    for e in std::fs::read_dir(small.join("shard-0")).unwrap() {
-        let p = e.unwrap().path();
-        if p.extension().is_some_and(|x| x == "tmp") {
-            let _ = std::fs::remove_file(p);
-        }
-    }
-    let srv = Server::start(cfg(&root, shards, 300)).expect("restart");
+    // I4: the space is freed; a full restart is required (fail-stop is sticky).
+    let _ = std::fs::remove_file(small.join("ballast"));
+    let srv = restart(&root, shards);
     std::thread::sleep(Duration::from_millis(500));
     let mut c: C = Client::connect_tcp(srv.tcp_addr().unwrap()).unwrap();
-    let g = get(&mut c, s2);
-    check("I4 GetJob s2 après réparation s0", g.clone(), is_job(&g));
-    let g = get(&mut c, s0_ids[0]);
-    println!(
-        "C2F8H I4' GetJob job du shard-0 après redémarrage (espace libre = {}) : {g}",
-        free_bytes(&small)
-    );
+    for id in healthy.iter().chain(&s0_ids).chain([&late]) {
+        let g = get(&mut c, *id);
+        let expected = if *id == claimed.job_id {
+            "Completed"
+        } else {
+            "Ready"
+        };
+        check(
+            &format!("I4 GetJob {id} après redémarrage"),
+            g.clone(),
+            is_job(&g) && g.contains(expected),
+        );
+    }
     let st = show(&c.call(&Request::GetQueueStats {
         channel_id: Some(1),
     }));
-    println!("C2F8H I4 Stats après redémarrage : {st}");
+    check(
+        "I4 Stats après redémarrage",
+        st.clone(),
+        st.starts_with("Stats"),
+    );
     srv.shutdown();
-    let _ = std::fs::remove_dir_all(&root);
+    mount::remove(&root);
     let _ = std::fs::remove_dir_all(small.join("shard-0"));
     assert!(bad.is_empty(), "INVARIANTS VIOLÉS : {bad:?}");
 }
@@ -1286,20 +1313,23 @@ fn c2_f8h_isolation() {
 // Mount: the shards listed in `bad` point to a separate tmpfs (one per shard) that can be filled up.
 fn iso_start(base: &Path, smalls: &[(usize, PathBuf)], shards: usize) -> (PathBuf, Server) {
     let root = base.join("iso2");
-    let _ = std::fs::remove_dir_all(&root);
-    std::fs::create_dir_all(root.join("data")).unwrap();
-    for (k, s) in smalls {
+    for (_, s) in smalls {
         guard(s);
-        let _ = std::fs::remove_dir_all(s.join(format!("shard-{k}")));
-        std::fs::create_dir_all(s.join(format!("shard-{k}"))).unwrap();
-        std::os::unix::fs::symlink(
-            s.join(format!("shard-{k}")),
-            root.join(format!("data/shard-{k}")),
-        )
-        .unwrap();
+        let _ = std::fs::remove_file(s.join("ballast"));
     }
+    mount::create(&root, smalls);
     let srv = Server::start(cfg(&root, shards, 300)).expect("Server::start");
     (root, srv)
+}
+
+/// A shard learns the failure of its writer while it handles its next command: that one can still be answered. Waits until the
+/// failure is known; `shard_id` is any identifier of the failed shard.
+fn wait_failed(c: &mut C, shard_id: u128) {
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while push_ok(c, shard_id) || !get(c, shard_id).contains("Internal") {
+        assert!(Instant::now() < deadline, "panne non signalée");
+        std::thread::sleep(Duration::from_millis(5));
+    }
 }
 
 fn push_ok(c: &mut C, id: u128) -> bool {
@@ -1348,18 +1378,34 @@ fn c2_f8h_successive_failures() {
             bad.push(name.into());
         }
     };
+    ballast(&sm0, 400_000);
     let n0 = saturate(&mut c, 0, shards, 10_000);
-    std::thread::sleep(Duration::from_millis(500));
+    wait_failed(&mut c, id_for_shard(0, shards, 90_000));
     println!("C2F8H-A 1. s0 saturé après {n0} pushes");
     let g = get(&mut c, j(2));
-    chk("2. GetJob s2 (s0 en échec)", g.clone(), is_job(&g));
+    chk(
+        "2. GetJob s2 (s0 en échec) -> Internal",
+        g.clone(),
+        g.contains("Internal"),
+    );
+    ballast(&sm2, 400_000);
     let n2 = saturate(&mut c, 2, shards, 20_000);
-    std::thread::sleep(Duration::from_millis(500));
+    wait_failed(&mut c, id_for_shard(2, shards, 90_000));
     println!("C2F8H-A 3. s2 saturé après {n2} pushes");
     let g = get(&mut c, j(3));
-    chk("4. GetJob s3 (s0 et s2 en échec)", g.clone(), is_job(&g));
-    let g = get(&mut c, j(1));
-    chk("4b. GetJob s1", g.clone(), is_job(&g));
+    chk(
+        "4. GetJob s3 (s0 et s2 en échec) -> Internal",
+        g.clone(),
+        g.contains("Internal"),
+    );
+    let more = [1usize, 3].map(|k| id_for_shard(k, shards, 30_000 + 100 * k as u128));
+    for id in more {
+        chk(
+            "4b. PushJob sur un shard sain",
+            id.to_string(),
+            push_ok(&mut c, id),
+        );
+    }
     let g = get(&mut c, j(2));
     chk(
         "5. GetJob job confirmé de s2 -> Internal",
@@ -1374,9 +1420,9 @@ fn c2_f8h_successive_failures() {
     );
     let r = show(&c.call(&Request::CancelJob { job_id: j(3) }));
     chk(
-        "7. CancelJob s3 (s0 et s2 en échec)",
+        "7. CancelJob s3 (s0 et s2 en échec) -> Internal",
         r.clone(),
-        r.starts_with("Cancel"),
+        r.contains("Internal"),
     );
     let r = show(&c.call(&Request::CancelJob { job_id: j(2) }));
     chk(
@@ -1385,13 +1431,41 @@ fn c2_f8h_successive_failures() {
         r.contains("Internal"),
     );
     srv.shutdown();
-    let _ = std::fs::remove_dir_all(&root);
+    for small in [&sm0, &sm2] {
+        let _ = std::fs::remove_file(small.join("ballast"));
+    }
+    let srv = restart(&root, shards);
+    let mut c: C = Client::connect_tcp(srv.tcp_addr().unwrap()).unwrap();
+    for id in (1..shards).map(j).chain(more) {
+        let g = get(&mut c, id);
+        chk(
+            "9. GetJob après redémarrage, aucun Cancel exécuté",
+            g.clone(),
+            is_job(&g) && g.contains("Ready"),
+        );
+    }
+    srv.shutdown();
+    mount::remove(&root);
     let _ = std::fs::remove_dir_all(sm0.join("shard-0"));
     let _ = std::fs::remove_dir_all(sm2.join("shard-2"));
     assert!(bad.is_empty(), "INVARIANTS VIOLÉS : {bad:?}");
 }
 
-// Test B: concurrent cancellations of the same job while s0 is failing.
+/// `CancelJob` of the same job by two simultaneous clients.
+fn double_cancel(addr: std::net::SocketAddr, id: u128) -> Vec<String> {
+    let barrier = std::sync::Barrier::new(2);
+    let cancel = || {
+        let mut c: C = Client::connect_tcp(addr).unwrap();
+        barrier.wait();
+        show(&c.call(&Request::CancelJob { job_id: id }))
+    };
+    std::thread::scope(|s| {
+        let h = [s.spawn(cancel), s.spawn(cancel)];
+        h.map(|h| h.join().unwrap()).into()
+    })
+}
+
+// Test B: concurrent cancellations of the same job while s0 is failing (refused, without effect), then after the restart.
 #[test]
 #[ignore]
 fn c2_f8h_concurrent_cancel() {
@@ -1411,10 +1485,10 @@ fn c2_f8h_concurrent_cancel() {
             ids.push((k, id));
         }
     }
+    ballast(&sm0, 400_000);
     saturate(&mut c, 0, shards, 100_000);
-    std::thread::sleep(Duration::from_millis(500));
+    wait_failed(&mut c, id_for_shard(0, shards, 900_000));
     let mut bad: Vec<String> = Vec::new();
-    let mut outcomes = std::collections::BTreeMap::<String, u32>::new();
     // Half of s3's jobs are cancelled by two simultaneous clients; the others remain intact.
     let targets: Vec<u128> = ids
         .iter()
@@ -1423,42 +1497,38 @@ fn c2_f8h_concurrent_cancel() {
         .step_by(2)
         .collect();
     for id in &targets {
-        let barrier = Arc::new(std::sync::Barrier::new(2));
-        let hs: Vec<_> = (0..2)
-            .map(|_| {
-                let (b, id) = (barrier.clone(), *id);
-                std::thread::spawn(move || {
-                    let mut c: C = Client::connect_tcp(addr).unwrap();
-                    b.wait();
-                    show(&c.call(&Request::CancelJob { job_id: id }))
-                })
-            })
-            .collect();
-        let rs: Vec<String> = hs.into_iter().map(|h| h.join().unwrap()).collect();
-        let oks = rs.iter().filter(|r| r.starts_with("Cancel")).count();
-        for r in &rs {
-            *outcomes.entry(r.chars().take(70).collect()).or_default() += 1;
-        }
-        if oks == 0 {
-            bad.push(format!("aucun Cancel OK pour {id}: {rs:?}"));
-        }
-        let g = get(&mut c, *id);
-        if !(is_job(&g) && g.contains("Cancel")) {
-            bad.push(format!("job {id} non annulé : {g}"));
+        let rs = double_cancel(addr, *id);
+        if !rs.iter().all(|r| r.contains("Internal")) {
+            bad.push(format!("Cancel de {id} pendant la panne : {rs:?}"));
         }
     }
-    for (n, o) in &outcomes {
-        println!("C2F8H-B réponses : {n} x{o}");
-    }
-    for (k, id) in &ids {
-        if *k == 3 && targets.contains(id) {
-            continue;
+    drop(c);
+    srv.shutdown();
+    let _ = std::fs::remove_file(sm0.join("ballast"));
+    let srv = restart(&root, shards);
+    let addr = srv.tcp_addr().unwrap();
+    let mut c: C = Client::connect_tcp(addr).unwrap();
+    let mut expect_state = |c: &mut C, when: &str, id: u128, state: &str| {
+        let g = get(c, id);
+        if !(is_job(&g) && g.contains(state)) {
+            bad.push(format!("{when} : job {id} attendu {state} : {g}"));
         }
-        let g = get(&mut c, *id);
-        if !(is_job(&g) && g.contains("Ready")) {
-            bad.push(format!("job {id} (shard {k}) modifié ou illisible : {g}"));
-        }
+    };
+    for (_, id) in &ids {
+        expect_state(&mut c, "après redémarrage", *id, "Ready");
     }
+    let mut refused = Vec::new();
+    for id in &targets {
+        let rs = double_cancel(addr, *id);
+        if !rs.iter().any(|r| r.starts_with("Cancel")) {
+            refused.push(format!("aucun Cancel OK pour {id}: {rs:?}"));
+        }
+        expect_state(&mut c, "après annulation", *id, "Cancelled");
+    }
+    for (_, id) in ids.iter().filter(|(_, id)| !targets.contains(id)) {
+        expect_state(&mut c, "témoin", *id, "Ready");
+    }
+    bad.extend(refused);
     println!(
         "C2F8H-B {} annulations doubles sur s3, {} jobs témoins ; violations : {}",
         targets.len(),
@@ -1466,7 +1536,7 @@ fn c2_f8h_concurrent_cancel() {
         bad.len()
     );
     srv.shutdown();
-    let _ = std::fs::remove_dir_all(&root);
+    mount::remove(&root);
     let _ = std::fs::remove_dir_all(sm0.join("shard-0"));
     assert!(
         bad.is_empty(),
@@ -1667,7 +1737,7 @@ fn c2_f8i_mutations_after_failstop() {
             let _ = std::fs::remove_file(p);
         }
     }
-    let srv = Server::start(cfg(&root, shards, 300)).expect("restart");
+    let srv = restart(&root, shards);
     std::thread::sleep(Duration::from_millis(800));
     let mut c: C = Client::connect_tcp(srv.tcp_addr().unwrap()).unwrap();
     let mut hist = std::collections::BTreeMap::<String, u32>::new();
@@ -1700,7 +1770,7 @@ fn c2_f8i_mutations_after_failstop() {
         st(&get(&mut c, p1))
     );
     srv.shutdown();
-    let _ = std::fs::remove_dir_all(&root);
+    mount::remove(&root);
     let _ = std::fs::remove_dir_all(small.join("shard-0"));
 }
 
@@ -1796,7 +1866,7 @@ fn c2_r_claim_routing_with_failed_shard() {
     println!("C2R ClaimBatch(100) avec s0 KO : {batch}");
     let batch_ok = matches!(&b, Ok(Response::ClaimBatch(v)) if !v.is_empty());
     srv.shutdown();
-    let _ = std::fs::remove_dir_all(&root);
+    mount::remove(&root);
     let _ = std::fs::remove_dir_all(small.join("shard-0"));
 
     assert_eq!(
@@ -1878,18 +1948,11 @@ fn iso_engine(
     mailbox: usize,
 ) -> (PathBuf, Arc<Engine>) {
     let root = base.join("iso3");
-    let _ = std::fs::remove_dir_all(&root);
-    std::fs::create_dir_all(root.join("data")).unwrap();
-    for (k, s) in smalls {
+    for (_, s) in smalls {
         guard(s);
-        let _ = std::fs::remove_dir_all(s.join(format!("shard-{k}")));
-        std::fs::create_dir_all(s.join(format!("shard-{k}"))).unwrap();
-        std::os::unix::fs::symlink(
-            s.join(format!("shard-{k}")),
-            root.join(format!("data/shard-{k}")),
-        )
-        .unwrap();
+        let _ = std::fs::remove_file(s.join("ballast"));
     }
+    mount::create(&root, smalls);
     let mut c = cfg(&root, shards, 300);
     c.engine.mailbox_capacity = mailbox;
     (root, Engine::start(c).expect("Engine::start"))
@@ -1987,6 +2050,9 @@ fn c2_r_matrix_with_failed_shard() {
     if a1b.is_ok() {
         failures.push("S5 : second ack accepté".into());
     }
+    if a0.is_ok() {
+        failures.push("S5 : ack accepté par le shard en échec".into());
+    }
 
     // S1 (C4): s1..s3 empty -> always Internal, never "no job".
     for (name, f) in sites(16) {
@@ -2001,7 +2067,7 @@ fn c2_r_matrix_with_failed_shard() {
     }
 
     // S2 (C1/C6): s1..s3 have jobs; s0 down. No Internal expected after the fix.
-    let mut pushed = Vec::new();
+    let (mut pushed, mut by_id) = (Vec::new(), std::collections::HashSet::new());
     let (mut delivered, mut next) = (0usize, 100_000u128);
     for (name, f) in sites(16) {
         for i in 0..240 {
@@ -2025,17 +2091,7 @@ fn c2_r_matrix_with_failed_shard() {
         {
             failures.push(format!("S2 {name} : job de s0 livré"));
         }
-    }
-    // Invariant: every job moved to Claimed on a healthy shard was delivered (no job reserved then lost).
-    let claimed = pushed
-        .iter()
-        .filter(|id| matches!(e.get(**id), Ok(v) if v.state == JobState::Claimed))
-        .count();
-    println!("C2R S2 invariant : livrés={delivered} Claimed sur shards sains={claimed}");
-    if claimed != delivered {
-        failures.push(format!(
-            "S2 invariant : livrés {delivered} != Claimed {claimed}"
-        ));
+        by_id.extend(seen);
     }
 
     // S4: Overloaded (shard s1 flooded, mailbox=2) mixed with Internal (s0); characterization, no assertion.
@@ -2044,36 +2100,68 @@ fn c2_r_matrix_with_failed_shard() {
     for t in 0..6u128 {
         let (e, stop) = (e.clone(), stop.clone());
         flood.push(std::thread::spawn(move || {
-            let mut next = 50_000_000 + t * 10_000_000;
+            let (mut next, mut pushed) = (50_000_000 + t * 10_000_000, Vec::new());
             for _ in 0..2_000 {
                 if stop.load(std::sync::atomic::Ordering::Relaxed) {
                     break;
                 }
                 let id = id_for_shard(1, 4, next);
                 next = id + 1;
-                let _ = e.push(preq(id, 50));
+                if e.push(preq(id, 50)).is_ok() {
+                    pushed.push(id);
+                }
             }
+            pushed
         }));
     }
     let mut nx = 900_000u128;
     for i in 0..1500 {
         let id = id_for_shard(2 + (i % 2), shards, nx);
         nx = id + 1;
-        let _ = e.push(preq(id, 50));
+        if e.push(preq(id, 50)).is_ok() {
+            pushed.push(id);
+        }
     }
     for (name, f) in sites(16) {
         let (mut t, mut seen, mut dup) = (Tally::default(), std::collections::HashSet::new(), 0);
         for _ in 0..60 {
             tally(&mut t, f(&e), &mut seen, &mut dup);
         }
+        delivered += t.jobs;
+        by_id.extend(seen);
         println!("C2R S4 (s0 KO + s1 inondé) {name:28} 60 appels : {t:?}");
     }
     stop.store(true, std::sync::atomic::Ordering::Relaxed);
     for h in flood {
-        let _ = h.join();
+        pushed.extend(h.join().unwrap());
     }
     e.shutdown();
-    let _ = std::fs::remove_dir_all(&root);
+    drop(e);
+    let _ = std::fs::remove_file(small.join("ballast"));
+
+    // Invariant: every reserved job was delivered (no job reserved then lost). It is checked after a restart, because the
+    // lookups need every shard: the reservations are then released, but each one has left its attempt.
+    let e = full_disk::start_after_full_disk(&root.join("data"), shards, || {
+        Engine::start(cfg(&root, shards, 300))
+    });
+    let reserved: std::collections::HashSet<u128> = pushed
+        .iter()
+        .copied()
+        .filter(|id| e.get(*id).unwrap().attempts == 1)
+        .collect();
+    println!(
+        "C2R invariant : livrés={delivered} réservés={} parmi {} jobs",
+        reserved.len(),
+        pushed.len()
+    );
+    if reserved.len() != delivered || !by_id.is_subset(&reserved) {
+        failures.push(format!(
+            "invariant : livrés {delivered} != réservés {}",
+            reserved.len()
+        ));
+    }
+    e.shutdown();
+    mount::remove(&root);
     let _ = std::fs::remove_dir_all(small.join("shard-0"));
     assert!(
         failures.is_empty(),
@@ -2111,7 +2199,7 @@ fn c2_r_all_shards_failed() {
         }
     }
     e.shutdown();
-    let _ = std::fs::remove_dir_all(&root);
+    mount::remove(&root);
     let _ = std::fs::remove_dir_all(s0.join("shard-0"));
     let _ = std::fs::remove_dir_all(s1.join("shard-1"));
     assert!(bad.is_empty(), "C9 : {bad:?}");
@@ -2222,7 +2310,7 @@ fn c2_r_c8_internal() {
         &mut failures,
     );
     e.shutdown();
-    let _ = std::fs::remove_dir_all(&root);
+    mount::remove(&root);
     let _ = std::fs::remove_dir_all(small.join("shard-0"));
     assert!(
         failures.is_empty(),
@@ -2364,7 +2452,7 @@ fn c2_ff_tick_after_failstop() {
             let _ = std::fs::remove_file(p);
         }
     }
-    let srv = Server::start(cfg(&root, shards, 300)).expect("restart");
+    let srv = restart(&root, shards);
     std::thread::sleep(Duration::from_millis(800));
     let mut c: C = Client::connect_tcp(srv.tcp_addr().unwrap()).unwrap();
     let mut hist = std::collections::BTreeMap::<String, u32>::new();
@@ -2390,7 +2478,7 @@ fn c2_ff_tick_after_failstop() {
         st(&get(&mut c, longs[1].job_id))
     );
     srv.shutdown();
-    let _ = std::fs::remove_dir_all(&root);
+    mount::remove(&root);
     let _ = std::fs::remove_dir_all(small.join("shard-0"));
 }
 
@@ -2679,7 +2767,7 @@ fn c2_fg_after_failstop() {
             let _ = std::fs::remove_file(p);
         }
     }
-    let srv = Server::start(cfg(&root, shards, 300)).expect("restart");
+    let srv = restart(&root, shards);
     std::thread::sleep(Duration::from_millis(800));
     let mut c: C = Client::connect_tcp(srv.tcp_addr().unwrap()).unwrap();
     let s = |c: &mut C, id: u128| st(&get(c, id));
@@ -2708,7 +2796,7 @@ fn c2_fg_after_failstop() {
             .collect::<Vec<_>>()
     );
     srv.shutdown();
-    let _ = std::fs::remove_dir_all(&root);
+    mount::remove(&root);
     let _ = std::fs::remove_dir_all(small.join("shard-0"));
     println!(
         "C2FG BILAN : {} échec(s) de réponse/CPU : {:?}",

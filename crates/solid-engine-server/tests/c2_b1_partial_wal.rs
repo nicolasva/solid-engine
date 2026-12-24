@@ -1,7 +1,10 @@
 //! C2-F case B, campaign B1: partial WAL write (real ENOSPC on a disposable tmpfs, engine unmodified).
 //! Question: can an operation that received Internal be found after restart, and can an operation
 //! confirmed in strict mode disappear? The WAL is inspected byte by byte (valid prefix, partial tail).
-//! Ignored by default; requires `SE_T7_DIR` and `SE_ISO_SMALL` on tmpfs <= 64 MiB (Linux container).
+//! Ignored by default; requires `SE_T7_DIR` and `SE_ISO_SMALL` on tmpfs <= 64 MiB (Linux, as root).
+mod full_disk;
+#[path = "full_disk/mount.rs"]
+mod mount;
 use solid_engine_core::config::{Config, Durability};
 use solid_engine_core::*;
 use solid_engine_protocol::client::Client;
@@ -170,13 +173,9 @@ struct Report {
 fn scenario(base: &Path, small: &Path, nb: usize, pl: usize, leave: u64) -> Report {
     let tag = format!("nb={nb} pl={pl} leave={leave}");
     let root = base.join("b1");
-    let _ = std::fs::remove_dir_all(&root);
-    std::fs::create_dir_all(root.join("data")).unwrap();
     guard(small);
     let _ = std::fs::remove_file(small.join("ballast"));
-    let _ = std::fs::remove_dir_all(small.join("shard-0"));
-    std::fs::create_dir_all(small.join("shard-0")).unwrap();
-    std::os::unix::fs::symlink(small.join("shard-0"), root.join("data/shard-0")).unwrap();
+    mount::create(&root, &[(0, small.to_path_buf())]);
     let shard_dir = small.join("shard-0");
     let mut fails = vec![];
     let mut fail = |m: String| fails.push(format!("{tag} : {m}"));
@@ -259,7 +258,12 @@ fn scenario(base: &Path, small: &Path, nb: usize, pl: usize, leave: u64) -> Repo
     let _ = std::fs::remove_file(small.join("ballast"));
     let mut states: Vec<BTreeSet<u128>> = vec![];
     for round in 1..=2 {
-        let srv = Server::start(cfg(&root)).expect("restart");
+        let start = || Server::start(cfg(&root)).map_err(|e| e.to_string());
+        let srv = if round == 1 {
+            full_disk::start_after_full_disk(&root.join("data"), 1, start)
+        } else {
+            start().unwrap()
+        };
         let mut c: C = Client::connect_tcp(srv.tcp_addr().unwrap()).unwrap();
         let live: BTreeSet<u128> = outcome
             .keys()

@@ -2,6 +2,7 @@
 //! ceiling: Claim/Ack/Nack/tick/recovery write without reservation (`uncovered` exposed).
 //! `cargo test --release -p solid-engine-server --features snapshot-fault-injection --test c2_t20c1_push_capacity -- --nocapture --test-threads=1`
 //! Environment variables and `INJECT_IO_ERROR` are global: `--test-threads=1`.
+mod full_disk;
 use solid_engine_core::capacity::Diag;
 use solid_engine_core::config::{Config, Durability};
 use solid_engine_core::*;
@@ -31,6 +32,14 @@ fn dir(tag: &str) -> PathBuf {
 }
 
 fn start(root: &Path, mode: Durability, cap: Option<u64>) -> Arc<Engine> {
+    try_start(root, mode, cap).unwrap()
+}
+
+fn try_start(
+    root: &Path,
+    mode: Durability,
+    cap: Option<u64>,
+) -> std::result::Result<Arc<Engine>, String> {
     let mut cfg = Config::default();
     cfg.engine.shards = 1;
     cfg.storage.durability = mode;
@@ -38,7 +47,7 @@ fn start(root: &Path, mode: Durability, cap: Option<u64>) -> Arc<Engine> {
     cfg.storage.snapshot_every_records = 0;
     cfg.storage.data_dir = Some(root.to_string_lossy().into());
     cfg.jobs.retry.jitter = 0.0;
-    Engine::start_with_capacity(cfg, cap).unwrap()
+    Engine::start_with_capacity(cfg, cap)
 }
 
 fn p_wal(root: &Path) -> u64 {
@@ -564,14 +573,16 @@ fn c1_11_enospc_partial_write_with_controller() {
     e.shutdown();
     let _ = std::fs::remove_file(small.join("ballast"));
     // Restart: reconstruction from the bytes actually present, no more frozen credit.
-    let e = start(&root, Durability::Strict, Some(1 << 30));
+    let e = full_disk::start_after_full_disk(&root, 1, || {
+        try_start(&root, Durability::Strict, Some(1 << 30))
+    });
     let d = diag(&e);
     println!(
         "restart : initial {} (WAL présent avant {present}), gelé {}",
         d.initial, d.frozen_margin
     );
-    // Recovery truncates the partial tail (existing behavior): we restart from the bytes actually present
-    // after recovery, between the last durable state and what was on disk before the restart.
+    // The incomplete record was removed before the recovery: we restart from the bytes actually present
+    // after it, between the last durable state and what was on disk before the restart.
     assert!(
         d.initial <= present
             && d.initial >= log[f - 1].3
