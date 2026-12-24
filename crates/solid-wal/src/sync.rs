@@ -86,6 +86,11 @@ pub fn sync_dir_stamped(dir: &Path, clock: &DirSyncClock) -> io::Result<()> {
 }
 
 impl Writer {
+    /// True if records were written since the last successful `sync`.
+    pub fn has_unsynced(&self) -> bool {
+        self.unsynced
+    }
+
     /// `sync_data` of the active segment, only if records were written since the previous one.
     pub fn sync(&mut self) -> io::Result<()> {
         fault::hold_sync(self.shard_id);

@@ -44,6 +44,13 @@ pub use solid_snapshot::SnapshotJob;
 pub use solid_wal::trace as phase_trace;
 pub use solid_wal::{SegEvent, SegmentFact, WalRotations};
 
+/// Durability proof clock of the segment deletions, see `solid_wal::sync`.
+pub mod dirsync {
+    pub use solid_wal::DirSyncClock;
+}
+/// Rotation counters of the process, see `solid_wal::rotation`.
+pub use solid_wal::rotation::{WAL_OVERSIZE_BATCHES, WAL_ROTATIONS_HARD, WAL_ROTATIONS_SNAPSHOT};
+
 /// Snapshot and segment-removal fault injection (`snapshot-fault-injection` feature, never in production).
 #[cfg(feature = "snapshot-fault-injection")]
 #[doc(hidden)]
@@ -57,7 +64,8 @@ pub use solid_wal::fault::levelc;
 #[cfg(feature = "snapshot-fault-injection")]
 #[doc(hidden)]
 pub use solid_wal::fault::{
-    set_remove_fail_nth, DIR_SYNC_FAIL, EXPLICIT_BARRIER_FAIL, GLOBAL_REMOVE_FAIL,
+    set_remove_fail_nth, DIR_SYNC_FAIL, DIR_SYNC_FAIL_LOCAL, EXPLICIT_BARRIER_FAIL,
+    GLOBAL_REMOVE_FAIL,
 };
 /// WAL fault injection for the witnesses (`wal-fault-injection` feature, never in production).
 #[cfg(feature = "wal-fault-injection")]

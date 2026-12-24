@@ -156,6 +156,10 @@ impl Wal {
         self.since_snapshot
     }
 
+    pub fn has_unsynced(&self) -> bool {
+        self.writer.has_unsynced()
+    }
+
     /// Appends a batch of records in a single write (group commit).
     pub fn append(&mut self, records: &[Record]) -> io::Result<()> {
         let mut batch = self.writer.batch()?;
