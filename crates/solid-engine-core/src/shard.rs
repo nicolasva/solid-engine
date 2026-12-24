@@ -883,17 +883,21 @@ impl Shard {
         // Slices follow insertion order: an out-of-order deadline may delay a purge
         // (by at most one slice), never advance it.
         while let Some(mut slot) = self.retention.first_entry() {
+            let slice = *slot.key();
             let q = slot.get_mut();
             while let Some(&id) = q.front() {
-                if self
-                    .done
-                    .get(&Id::new(id))
-                    .is_some_and(|d| d.purge_at > now)
-                {
+                let purge_at = self.done.get(&Id::new(id)).map(|d| d.purge_at);
+                // Entry left by a trace that the replay replaced (identifier reused after its purge): the current
+                // trace has its own entry in a later slice, and must neither be removed nor block this one.
+                let replaced = purge_at.is_some_and(|t| t >> RETENTION_SLOT_SHIFT != slice);
+                if !replaced && purge_at.is_some_and(|t| t > now) {
                     break;
                 }
                 q.pop_front();
                 self.retention_len -= 1;
+                if replaced {
+                    continue;
+                }
                 if let Some(d) = self.done.remove(&Id::new(id)) {
                     self.purge_hw = self.purge_hw.max(d.purge_at);
                     if d.created_off == WIDE {
@@ -2104,6 +2108,44 @@ mod tests {
             "capacité résiduelle {} (avant : {full})",
             s.done.capacity()
         );
+    }
+
+    /// An identifier reused after the purge of its first trace, then replayed: the entry of the replaced trace must not
+    /// block the purge of the later slices, nor remove the current trace early.
+    #[test]
+    fn identifier_reused_after_purge_does_not_block_retention_after_replay() {
+        let mut live = shard_with(|c| {
+            c.jobs.completed_retention_ms = 1000;
+            c.jobs.dead_retention_ms = 100_000;
+        });
+        live.set_logging(true);
+        let mut records = vec![];
+        for (id, at, dead) in [(1u128, 0, false), (1, 2000, true), (2, 2100, false)] {
+            live.tick(at);
+            assert!(!live.push(push(id, 0, 0), at).unwrap().duplicate);
+            let c = live.claim(1, 0, at).unwrap().unwrap();
+            if dead {
+                live.nack(res(&c), NackKind::Fail, at).unwrap();
+            } else {
+                live.ack(res(&c), at).unwrap();
+            }
+            records.extend(live.take_log());
+        }
+        assert_eq!(records.len(), 9, "push, claim, end, three times");
+        let mut s = Shard::new(0, live.cfg.clone());
+        for r in &records {
+            s.apply(r).unwrap();
+        }
+        s.finish_recovery(2200);
+        for sh in [&mut live, &mut s] {
+            sh.tick(50_000);
+            assert_eq!(sh.done.len(), 1, "only the failed job is still retained");
+            assert_eq!(sh.retention_len, 1);
+            assert_eq!(sh.get(1, 50_000).unwrap().state, JobState::Dead);
+            sh.tick(102_000);
+            assert_eq!((sh.done.len(), sh.retention_len), (0, 0));
+            assert!(sh.retention.is_empty());
+        }
     }
 
     #[test]
