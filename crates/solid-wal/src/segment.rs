@@ -110,6 +110,14 @@ fn same_regular_file(f: &File, tmp: &Path) -> bool {
         && nlink_of(&b) == 1
 }
 
+/// True if both names designate the same regular file (device and inode); symbolic links are not followed.
+pub(crate) fn same_file(a: &Path, b: &Path) -> bool {
+    let (Ok(a), Ok(b)) = (fs::symlink_metadata(a), fs::symlink_metadata(b)) else {
+        return false;
+    };
+    a.file_type().is_file() && ident_of(&a).is_some() && ident_of(&a) == ident_of(&b)
+}
+
 /// Physical identity (device, inode) of a file; `None` where the platform does not expose it.
 #[cfg(unix)]
 pub fn ident_of(m: &fs::Metadata) -> Option<(u64, u64)> {

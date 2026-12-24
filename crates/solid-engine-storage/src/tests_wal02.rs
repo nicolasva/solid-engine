@@ -341,6 +341,25 @@ fn wal02_twin_of_published_segment_is_conserved_by_recovery() {
     assert_eq!(wal.segment_facts().unwrap().len(), 2);
 }
 
+/// The second name is kept as long as the segment exists, and disappears with it; a file that is not a twin is kept.
+#[test]
+fn wal02_twin_disappears_with_its_covered_segment() {
+    let t = Tmp::new("twin-purge");
+    seed(&t.0);
+    let (twin, fin) = (t.0.join(segment_init_name(1)), t.0.join(segment_name(1)));
+    fs::hard_link(&fin, &twin).unwrap();
+    let other = t.0.join(segment_init_name(2));
+    fs::write(&other, b"SEW").unwrap();
+    let (mut shard, mut wal) = recover_shard(&t.0, 0, cfg()).unwrap();
+    assert!(twin.exists(), "kept by recovery");
+    shard.push(req(100), now_ms()).unwrap();
+    wal.append(&shard.take_log()).unwrap();
+    wal.snapshot(&shard.encode_snapshot()).unwrap();
+    assert!(!fin.exists(), "covered segment removed");
+    assert!(!twin.exists(), "its second name too");
+    assert!(other.exists());
+}
+
 #[test]
 fn wal02_invalid_definitive_segment_is_still_refused_untouched() {
     for keep in [0usize, 3, 7] {

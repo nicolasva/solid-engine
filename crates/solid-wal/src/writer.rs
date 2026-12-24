@@ -169,6 +169,12 @@ impl Writer {
         } else {
             None
         };
+        // A crash between the `hard_link` and the removal of the temporary file leaves a second name on the segment, and
+        // recovery keeps it. The whole segment is removed here: without this, its bytes would stay allocated for ever.
+        let twin = self.dir.join(segment::init_name(first_seq));
+        if segment::same_file(path, &twin) {
+            fs::remove_file(&twin)?;
+        }
         fault::remove_file(path)?;
         self.unlinks_done += 1;
         self.clock.publish(self.unlinks_done);
