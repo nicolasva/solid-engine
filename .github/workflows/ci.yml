@@ -2,7 +2,7 @@ name: CI
 
 on:
   push:
-    branches: [main, master, fix/snapshot-single-flight]
+    branches: [main, master, fix/snapshot-single-flight, 'qualification/**']
   pull_request:
   workflow_dispatch:
 
@@ -34,6 +34,25 @@ jobs:
           key: standard
       - name: cargo test --release --workspace
         run: cargo test --release --workspace
+
+  msrv:
+    name: version minimale de Rust (rust-version)
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+      # Single source: `rust-version` of the workspace.
+      - name: lecture de rust-version
+        id: msrv
+        run: echo "version=$(sed -nE 's/^rust-version = "([0-9.]+)"$/\1/p' Cargo.toml)" | tee -a "$GITHUB_OUTPUT"
+      - uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: ${{ steps.msrv.outputs.version }}
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: msrv
+      - name: cargo test --release --workspace
+        run: cargo test --release --locked --workspace
 
   fault-injection:
     name: snapshot-fault-injection

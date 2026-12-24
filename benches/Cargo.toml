@@ -2,6 +2,7 @@
 name = "solid-engine-benches"
 version.workspace = true
 edition.workspace = true
+rust-version.workspace = true
 license.workspace = true
 repository.workspace = true
 description = "Micro-benchmarks of the SolidEngine building blocks (WAL, SPSC lanes, MPSC mailboxes)."

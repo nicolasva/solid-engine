@@ -2,6 +2,7 @@
 name = "solid-snapshot"
 version.workspace = true
 edition.workspace = true
+rust-version.workspace = true
 license.workspace = true
 description = "Atomic CRC32-checked shard snapshots: publication (temporary file, sync, rename, stamped directory sync), strict reading and generation retention (SolidEngine)"
 repository.workspace = true

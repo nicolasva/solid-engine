@@ -70,6 +70,8 @@ cargo build --release
 cargo test --workspace
 ```
 
+Rust 1.95 or later is required.
+
 `solid-engine.toml` is your own configuration file (no sample is shipped). Configuration, environment variables and defaults: [docs/CONFIGURATION.md](docs/CONFIGURATION.md). Wire format: [docs/PROTOCOL.md](docs/PROTOCOL.md).
 
 ## Performance highlights

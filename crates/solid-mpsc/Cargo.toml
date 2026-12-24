@@ -2,6 +2,7 @@
 name = "solid-mpsc"
 version.workspace = true
 edition.workspace = true
+rust-version.workspace = true
 license.workspace = true
 description = "Bounded multi-producer single-consumer mailbox: single-use opening, closing linearized with insertion, descriptor wake-up (SolidEngine)"
 repository.workspace = true

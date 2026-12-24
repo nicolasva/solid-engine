@@ -2,6 +2,7 @@
 name = "solid-wal"
 version.workspace = true
 edition.workspace = true
+rust-version.workspace = true
 license.workspace = true
 description = "Segmented write-ahead log with CRC32-framed records, crash-safe segment creation, rotation, group commit and directory-sync proofs (SolidEngine)"
 repository.workspace = true
