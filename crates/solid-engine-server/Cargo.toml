@@ -300,3 +300,15 @@ required-features = ["snapshot-fault-injection"]
 [[test]]
 name = "wal_rotation_threshold"
 required-features = ["snapshot-fault-injection"]
+
+[[test]]
+name = "c25c_carrier_classic"
+required-features = ["snapshot-fault-injection"]
+
+[[test]]
+name = "c25c_out_saturation"
+required-features = ["snapshot-fault-injection"]
+
+[[test]]
+name = "g3b2_r1_spawn_failure"
+required-features = ["spawn-fault-injection"]

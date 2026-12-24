@@ -164,26 +164,30 @@ jobs:
           --all-targets --features "$LIB_FEATURES"
         env:
           RUSTFLAGS: -D warnings
-      # Historical clippy style warnings do not block; any #[allow] does.
       - name: clippy standard
         run: >
           cargo clippy --workspace --all-targets --
-          -D clippy::allow_attributes -D clippy::allow_attributes_without_reason
+          -D warnings -D clippy::allow_attributes -D clippy::allow_attributes_without_reason
       - name: clippy features combinées
         run: >
           cargo clippy -p solid-engine-storage -p solid-engine-server
           --all-targets --features snapshot-fault-injection,wal-diagnostics --
-          -D clippy::allow_attributes -D clippy::allow_attributes_without_reason
+          -D warnings -D clippy::allow_attributes -D clippy::allow_attributes_without_reason
       - name: clippy bibliothèques solid-* (features de validation)
         run: >
           cargo clippy -p solid-wal -p solid-snapshot -p solid-spsc -p solid-mpsc
           --all-targets --features "$LIB_FEATURES" --
-          -D clippy::allow_attributes -D clippy::allow_attributes_without_reason
+          -D warnings -D clippy::allow_attributes -D clippy::allow_attributes_without_reason
       # Standalone workspace: compiled with the pinned stable toolchain; running the targets requires cargo-fuzz (nightly).
       - name: cibles de fuzzing (compilation sans warning)
         run: >
           cargo clippy --manifest-path fuzz/Cargo.toml --
           -D warnings -D clippy::allow_attributes -D clippy::allow_attributes_without_reason
+
+      - name: documentation (rustdoc sans warning)
+        run: cargo doc --workspace --no-deps --locked
+        env:
+          RUSTDOCFLAGS: -D warnings
 
   features:
     name: chaque feature seule (compilation sans warning)
@@ -200,3 +204,61 @@ jobs:
       # Each package with its default features, without them, and with each feature enabled alone (-D warnings).
       - name: scripts/check_each_feature.sh
         run: scripts/check_each_feature.sh
+
+  # An ordinary `cargo test` skips the targets below without a word.
+  feature-tests:
+    name: tests à option (${{ matrix.kind }}, ${{ matrix.os }})
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 60
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, macos-latest]
+        kind: [targets, units]
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: ${{ env.RUST_TOOLCHAIN }}
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: feature-tests-${{ matrix.kind }}
+      - name: scripts/run_feature_tests.sh
+        run: scripts/run_feature_tests.sh ${{ matrix.kind }}
+      - name: scripts/run_isolated_lib_tests.sh
+        if: matrix.kind == 'units'
+        run: scripts/run_isolated_lib_tests.sh --release --locked
+
+  loom:
+    name: modèles Loom et contrôles négatifs
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: ${{ env.RUST_TOOLCHAIN }}
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: loom
+      - name: modèles Loom (10 tests exigés)
+        run: scripts/run_loom.sh
+      - name: mutants de solid-spsc
+        run: scripts/run_negative_controls.sh spsc
+      - name: mutants du serveur
+        run: scripts/run_negative_controls.sh server
+
+  macos:
+    name: macOS (features par défaut)
+    runs-on: macos-latest
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: ${{ env.RUST_TOOLCHAIN }}
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: macos
+      - name: cargo test --release --workspace
+        run: cargo test --release --locked --workspace
