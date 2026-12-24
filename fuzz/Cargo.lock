@@ -301,6 +301,7 @@ dependencies = [
 name = "solid-engine-fuzz"
 version = "0.0.0"
 dependencies = [
+ "crc32fast",
  "libfuzzer-sys",
  "solid-engine-core",
  "solid-engine-protocol",

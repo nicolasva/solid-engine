@@ -15,6 +15,8 @@ solid-engine-core = { path = "../crates/solid-engine-core" }
 solid-engine-protocol = { path = "../crates/solid-engine-protocol" }
 solid-snapshot = { path = "../crates/solid-snapshot" }
 solid-wal = { path = "../crates/solid-wal" }
+# Recomputes the checksums that blind mutation cannot pass.
+crc32fast = "1.5"
 
 # Standalone workspace: libFuzzer stays out of the main workspace builds.
 [workspace]
@@ -37,6 +39,20 @@ bench = false
 [[bin]]
 name = "protocol_frame"
 path = "fuzz_targets/protocol_frame.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "snapshot_crc"
+path = "fuzz_targets/snapshot_crc.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "wal_replay"
+path = "fuzz_targets/wal_replay.rs"
 test = false
 doc = false
 bench = false

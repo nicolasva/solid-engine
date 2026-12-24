@@ -336,6 +336,8 @@ version = "1.2.1"
 dependencies = [
  "crc32fast",
  "solid-engine-core",
+ "solid-engine-protocol",
+ "solid-engine-server",
  "solid-engine-storage",
  "solid-snapshot",
  "solid-wal",

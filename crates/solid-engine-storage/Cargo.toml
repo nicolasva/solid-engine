@@ -38,3 +38,7 @@ required-features = ["wal-fault-injection"]
 [[test]]
 name = "fault_model2"
 required-features = ["wal-fault-injection"]
+
+[[test]]
+name = "recovery_sync"
+required-features = ["wal-fault-injection"]

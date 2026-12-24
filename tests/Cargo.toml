@@ -10,6 +10,8 @@ publish = false
 
 [dev-dependencies]
 solid-engine-core = { path = "../crates/solid-engine-core" }
+solid-engine-protocol = { path = "../crates/solid-engine-protocol" }
+solid-engine-server = { path = "../crates/solid-engine-server" }
 solid-engine-storage = { path = "../crates/solid-engine-storage" }
 solid-snapshot = { path = "../crates/solid-snapshot" }
 solid-wal = { path = "../crates/solid-wal" }
@@ -18,3 +20,7 @@ crc32fast.workspace = true
 [[test]]
 name = "persistent_formats"
 path = "persistent_formats.rs"
+
+[[test]]
+name = "previous_release"
+path = "previous_release.rs"
