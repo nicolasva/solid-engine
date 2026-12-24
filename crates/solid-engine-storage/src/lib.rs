@@ -159,8 +159,7 @@ pub fn lock_data_dir(dir: &Path, shard_count: usize) -> Result<DataDirLock, Stor
             ))
         }
         Err(e) if e.kind() == io::ErrorKind::NotFound => {
-            fs::write(&meta, expected)?;
-            sync_dir(dir)?;
+            meta::create(dir, shard_count)?;
         }
         Err(e) => return Err(e.into()),
     }

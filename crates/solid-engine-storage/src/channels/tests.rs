@@ -442,6 +442,20 @@ fn missing_or_orphan_registry_is_refused_not_reconstructed() {
 }
 
 #[test]
+fn meta_is_created_only_once_its_content_is_synchronized() {
+    let d = Dir::new();
+    for point in ["meta_write", "meta_sync", "meta_rename"] {
+        arm(Some(point));
+        assert!(lock_data_dir(d.path(), SHARDS).is_err(), "{point}");
+        arm(None);
+        assert!(!d.path().join("META").exists(), "{point}");
+    }
+    let _lock = lock_data_dir(d.path(), SHARDS).unwrap();
+    assert_eq!(meta_text(&d), "format=1\nshards=2\n");
+    assert!(!d.path().join(meta::TMP).exists());
+}
+
+#[test]
 fn meta_marker_is_strict_idempotent_and_never_removed() {
     let d = Dir::new();
     let lock = lock_data_dir(d.path(), SHARDS).unwrap();

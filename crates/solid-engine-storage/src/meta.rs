@@ -60,11 +60,21 @@ pub fn install_exact_marker(dir: &Path, shards: usize) -> Result<(), StorageErro
     if read_state(dir, shards)? == MetaState::ExactRequired {
         return Ok(());
     }
+    publish(dir, &exact_content(shards))
+}
+
+/// Durably creates `META` in its historical form, on the first start. The caller holds the directory lock.
+pub(crate) fn create(dir: &Path, shards: usize) -> Result<(), StorageError> {
+    publish(dir, &legacy_content(shards))
+}
+
+/// `META` is never visible with a content that is not synchronized: a power cut leaves the previous state or the new one.
+fn publish(dir: &Path, content: &str) -> Result<(), StorageError> {
     let tmp = dir.join(TMP);
     {
         let mut f = File::create(&tmp)?;
         crate::testfault::fault("meta_write")?;
-        f.write_all(exact_content(shards).as_bytes())?;
+        f.write_all(content.as_bytes())?;
         crate::testfault::fault("meta_sync")?;
         f.sync_all()?;
     }
