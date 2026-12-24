@@ -11,6 +11,7 @@ use solid_engine_server::engine::{
 use solid_engine_server::Server;
 use solid_engine_storage::{INJECT_IO_ERROR, SNAPSHOT_DELAY_MS};
 use std::sync::atomic::Ordering::SeqCst;
+use std::time::{Duration, Instant};
 
 fn config(dir: &std::path::Path) -> Config {
     let mut cfg = Config::default();
@@ -33,14 +34,18 @@ fn global_snapshot_limit_is_respected_fair_and_recoverable() {
     ));
     let _ = std::fs::remove_dir_all(&dir);
     std::fs::create_dir_all(&dir).unwrap();
-    let n = 8000u128;
+    let mut n = 0u128;
     {
         let server = Server::start(config(&dir)).unwrap();
         let mut c = Client::connect_tcp(server.tcp_addr().unwrap()).unwrap();
-        for id in 1..=n {
+        // At least 8,000 jobs, then as many as a busy disk needs to serve each shard while all of them keep asking.
+        let deadline = Instant::now() + Duration::from_secs(30);
+        let starving = || (0..4).any(|i| SNAP_DONE_BY_SHARD[i].load(SeqCst) == 0);
+        while n < 8000 || (starving() && Instant::now() < deadline) {
+            n += 1;
             let p = PushRequest {
-                job_id: id,
-                channel_id: (id % 7) as u16,
+                job_id: n,
+                channel_id: (n % 7) as u16,
                 priority: 0,
                 max_attempts: 0,
                 delay_ms: 0,
@@ -49,10 +54,10 @@ fn global_snapshot_limit_is_respected_fair_and_recoverable() {
             };
             assert!(
                 matches!(c.call(&Request::PushJob(p)).unwrap(), Response::Push(_)),
-                "push {id}"
+                "push {n}"
             );
         }
-        std::thread::sleep(std::time::Duration::from_millis(500));
+        std::thread::sleep(Duration::from_millis(500));
         server.shutdown();
     }
     assert!(
@@ -114,14 +119,14 @@ fn global_snapshot_limit_is_respected_fair_and_recoverable() {
     INJECT_IO_ERROR.store(false, SeqCst);
     SNAPSHOT_DELAY_MS.store(0, SeqCst);
     assert!(errored, "l'erreur injectée n'a pas été propagée");
-    let t = std::time::Instant::now();
+    let t = Instant::now();
     while SNAP_GATE_ACTIVE.load(SeqCst) != 0 {
         assert!(
-            t.elapsed() < std::time::Duration::from_secs(10),
+            t.elapsed() < Duration::from_secs(10),
             "autorisation de snapshot jamais rendue : {}",
             SNAP_GATE_ACTIVE.load(SeqCst)
         );
-        std::thread::sleep(std::time::Duration::from_millis(10));
+        std::thread::sleep(Duration::from_millis(10));
     }
     server.shutdown();
     let _ = std::fs::remove_dir_all(&dir);

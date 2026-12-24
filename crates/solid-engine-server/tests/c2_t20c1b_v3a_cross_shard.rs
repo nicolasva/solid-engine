@@ -2,8 +2,9 @@
 //! `cargo test --release -p solid-engine-server --features snapshot-fault-injection --test c2_t20c1b_v3a_cross_shard -- --nocapture --test-threads=1`
 use solid_engine_core::config::{Config, Durability};
 use solid_engine_core::*;
-use solid_engine_server::Engine;
+use solid_engine_server::{wal_observer, Engine};
 use std::sync::Arc;
+use std::time::{Duration, Instant};
 
 /// The engine routes by `partition_key` when it is non-empty: the shard is pinned with a chosen key.
 fn pk_for(shard: usize) -> Vec<u8> {
@@ -37,7 +38,20 @@ fn start(root: &std::path::Path, cap: u64) -> Arc<Engine> {
 }
 
 fn settle() {
-    std::thread::sleep(std::time::Duration::from_millis(400));
+    std::thread::sleep(Duration::from_millis(400));
+}
+
+/// Waits until the writer of `shard` has finished every snapshot it started.
+fn snapshots_finished(shard: u16) {
+    let deadline = Instant::now() + Duration::from_secs(10);
+    loop {
+        let m = wal_observer::maintenance(shard);
+        if m.finish_ok == m.snap_started {
+            return;
+        }
+        assert!(Instant::now() < deadline, "snapshot de {shard} non terminé");
+        std::thread::sleep(Duration::from_millis(2));
+    }
 }
 
 struct EnvGuard;
@@ -73,14 +87,17 @@ fn v3a_pending_on_idle_b_is_released_by_refusal_on_a() {
     probe.shutdown();
     let _ = std::fs::remove_dir_all(&root);
 
+    wal_observer::reset();
+    wal_observer::enable(true);
     let e = start(&root, init + 95 * 3000);
     let mut id = 1u128;
     let mut seen = 0;
     for _ in 0..2000 {
         let _ = e.push(req(id, chb));
         id += 1;
-        // The snapshot deletes segments after the Push returns: let the writer publish before sampling.
-        std::thread::sleep(std::time::Duration::from_millis(12));
+        // The snapshot starts, then deletes segments, after the Push returns: sample once it is finished.
+        std::thread::sleep(Duration::from_millis(12));
+        snapshots_finished(chb as u16);
         let p = e.capacity_pending_by_shard();
         if p.iter().any(|(s, b)| *s == 1 && *b > 0) {
             seen += 1;
@@ -113,13 +130,13 @@ fn v3a_pending_on_idle_b_is_released_by_refusal_on_a() {
         e.push(r.clone()).is_err(),
         "refusé sur A : capacité globale saturée"
     );
-    let t = std::time::Instant::now();
+    let t = Instant::now();
     while e.capacity_pending_by_shard().iter().any(|(_, b)| *b > 0) {
         assert!(
             t.elapsed().as_secs() < 5,
             "le pending de B n'a pas été restitué"
         );
-        std::thread::sleep(std::time::Duration::from_millis(20));
+        std::thread::sleep(Duration::from_millis(20));
     }
     let d1 = e.capacity_diag().unwrap();
     println!(

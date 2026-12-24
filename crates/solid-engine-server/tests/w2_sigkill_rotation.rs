@@ -177,7 +177,8 @@ fn one_run(mode_s: &str, mode: Durability, boundary: u8, run: usize) -> Outcome 
         }
     });
     let deadline = Instant::now() + Duration::from_secs(30);
-    while !marker.exists() {
+    // The marker is created, then written: wait for its content.
+    while std::fs::read_to_string(&marker).map_or(true, |s| s.is_empty()) {
         assert!(
             Instant::now() < deadline,
             "{tag}: frontière non atteinte (aucun marqueur)"

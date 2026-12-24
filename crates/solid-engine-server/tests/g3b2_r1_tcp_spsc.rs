@@ -8,7 +8,7 @@ use solid_engine_core::config::Durability;
 use solid_engine_core::*;
 use solid_engine_protocol::{Request, Response};
 use solid_engine_server::engine::{spsc_hooks as h, spsc_stats};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 fn rsv(j: &ClaimedJob) -> Reservation {
     Reservation {
@@ -664,8 +664,15 @@ fn d1387_d1392_tcp_window_d2_witness() {
     let mut b = Conn::new(&server);
 
     h::arm();
-    let ta = a.send(1, &Request::CancelJob { job_id: neutral });
-    h::wait_reached();
+    a.send(1, &Request::CancelJob { job_id: neutral });
+    // When the shard was already past the window as it was armed, it answers and goes back to sleep: another request wakes it up.
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while !h::reached() {
+        assert!(Instant::now() < deadline, "fenêtre non atteinte");
+        if a.recv(Duration::from_millis(5)).is_some() {
+            a.send(1, &Request::CancelJob { job_id: neutral });
+        }
+    }
 
     // W1
     let t = b.send(10, &Request::CancelJob { job_id: x });
@@ -692,7 +699,6 @@ fn d1387_d1392_tcp_window_d2_witness() {
     }
     let (rn, _, _) = a.recv(Duration::from_secs(10)).unwrap();
     assert_eq!(rn, 1);
-    let _ = ta;
     let (ac, ap) = (
         first(K_CANCEL, x, STAGE_APPLY, t),
         first(K_PUSH, x, STAGE_APPLY, t),

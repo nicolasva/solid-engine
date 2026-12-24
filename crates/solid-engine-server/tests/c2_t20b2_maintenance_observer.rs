@@ -137,8 +137,9 @@ fn b2_2_autonomous_expiry_cost_within_lease_credit() {
             Response::Push(_)
         ));
     }
+    // Each claim waits for the disk: the first lease must outlast the 40 claims.
     for _ in 0..40 {
-        claim(&mut c, 150).unwrap();
+        claim(&mut c, 6_000).unwrap();
     }
     wait("40 leases", || obs::maintenance(0).leases_now == 40);
     let before = obs::sealed_total(0);

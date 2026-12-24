@@ -10,7 +10,7 @@ use solid_engine_core::config::{Config, Durability};
 use solid_engine_core::*;
 use solid_engine_server::engine::{spsc_hooks, spsc_stats, SpscOpts};
 use std::sync::mpsc::channel;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 const X: u128 = 4242;
 const NEUTRAL: u128 = 7;
@@ -44,8 +44,21 @@ fn w_late_snapshot_cancel_before_push_same_shard() {
 
     spsc_hooks::arm();
     let (ntx, nrx) = channel();
-    e.test_cancel_async(0, NEUTRAL, move |r| ntx.send(r).unwrap()); // neutral MPSC wake-up: brings the shard to the window
-    spsc_hooks::wait_reached();
+    let deadline = Instant::now() + Duration::from_secs(10);
+    // Neutral MPSC wake-up: brings the shard to the window. When the shard was already past the window as it was armed, it
+    // answers and goes back to sleep: another wake-up is needed.
+    let neutral = || {
+        let ntx = ntx.clone();
+        e.test_cancel_async(0, NEUTRAL, move |r| ntx.send(r).unwrap());
+    };
+    neutral();
+    while !spsc_hooks::reached() {
+        assert!(Instant::now() < deadline, "fenêtre non atteinte");
+        if let Ok(r) = nrx.recv_timeout(Duration::from_millis(1)) {
+            assert_eq!(r.unwrap_err().code, ErrorCode::NotFound);
+            neutral();
+        }
+    }
     let before = spsc_stats::snapshot();
 
     let (ctx, crx) = channel();

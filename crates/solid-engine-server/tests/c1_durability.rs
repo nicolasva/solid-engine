@@ -257,9 +257,11 @@ fn s2_sync_dir_failure_then_next_publication() {
     let present = (1..=acked).filter(|i| st.contains_key(i)).count() as u128;
     if strict() {
         assert_eq!(present, acked, "ACK strict perdu");
-    } else {
-        assert!(present + 5000 >= acked);
     }
+    assert!(
+        (1..=present).all(|i| st.contains_key(&i)),
+        "s2 : trou dans les jobs présents"
+    );
     // Subsequent publications (S4...): correct cleanup, exact recovery.
     let next = {
         let server = Server::start(config(&dir)).unwrap();
@@ -368,11 +370,16 @@ fn s4_sigkill_after_each_deletion_keeps_a_complete_chain() {
         }
         let mut c = Client::connect_unix(&sock).unwrap();
         let mut acked = 0u128;
-        while acked < 3000 {
+        // Ranks 1 to 10 are required: on a busy disk the deletions come late, the pushes continue slowly until the crash.
+        let deadline = Instant::now() + Duration::from_secs(30);
+        while acked < 3000 || (nth <= 10 && Instant::now() < deadline) {
             if c.call(&push_req(acked + 1)).is_err() {
                 break;
             }
             acked += 1;
+            if acked >= 3000 {
+                std::thread::sleep(Duration::from_millis(2));
+            }
         }
         let died = child.try_wait().unwrap().is_some() || {
             std::thread::sleep(Duration::from_millis(500));

@@ -1,7 +1,7 @@
 //! C-2.3 corrective audit — real-engine witnesses (validation hooks only, feature `snapshot-fault-injection`).
 //! `cargo test -p solid-engine-server --features levelc-fault,snapshot-fault-injection --test levelc_c23d -- --test-threads=1 --nocapture`
-//! WD-02: a command admitted by `try_send` between the last drain of the shard queue and `drop(rx)` is destroyed without a response.
-//! These witnesses CHARACTERIZE the current behavior (manifested violation = PASS-DET); they will fail once the violation is fixed.
+//! WD-02: a command admitted by `try_send` between the last drain of the shard queue and `drop(rx)` was destroyed without a response.
+//! Fixed by the recovery owner of C-2.3 option B: the same windows now require a response for every admitted command.
 //! Vocabulary: admission = the `push_async` call returns without synchronous refusal; acceptance = `try_send` Ok (deduced: the receiver is
 //! still open, the hook is set before `drop(rx)`); business execution = never (the shard no longer reads); response = callback invocation.
 use solid_engine_core::config::{Config, Durability};
@@ -212,7 +212,7 @@ fn panic_window(tag: &str, n: usize, sync_callers: bool) -> Window {
     }
 }
 
-/// Step 0 (shutdown after panic), one sender, `call_async`: response lost (PASS-DET: violation manifested).
+/// Step 0 (shutdown after panic), one sender, `call_async`: the admitted command is answered.
 #[test]
 fn wd02_panic_window_async_single() {
     let _g = SERIAL
@@ -220,13 +220,13 @@ fn wd02_panic_window_async_single() {
         .unwrap_or_else(std::sync::PoisonError::into_inner);
     let w = panic_window("a1", 1, false);
     assert!(
-        w.admitted == 1 && w.answered_in_window == 0 && w.lost == 1,
-        "perte attendue (violation) non manifestée"
+        w.admitted == 1 && w.answered_in_window == 1 && w.lost == 0,
+        "commande admise sans réponse"
     );
     assert!(w.control_ok_once && w.healthy_ok && w.clean);
 }
 
-/// Several senders (8 threads) during the window: all admitted responses are lost.
+/// Several senders (8 threads) during the window: all admitted commands are answered.
 #[test]
 fn wd02_panic_window_async_multi() {
     let _g = SERIAL
@@ -234,8 +234,8 @@ fn wd02_panic_window_async_multi() {
         .unwrap_or_else(std::sync::PoisonError::into_inner);
     let w = panic_window("a8", 8, false);
     assert!(
-        w.admitted == 8 && w.lost == 8,
-        "perte attendue (violation) non manifestée"
+        w.admitted == 8 && w.answered_in_window == 8 && w.lost == 0,
+        "commande admise sans réponse"
     );
     assert!(w.control_ok_once && w.healthy_ok && w.clean);
 }
@@ -251,7 +251,7 @@ fn wd02_panic_window_sync_callers_are_unblocked_by_error() {
     assert!(w.control_ok_once && w.healthy_ok && w.clean);
 }
 
-/// Step 1: normal shutdown. The window also exists without panic: a command admitted during shutdown is destroyed without a response.
+/// Step 1: normal shutdown. The window also exists without panic: a command admitted during shutdown is answered.
 #[test]
 fn wd02_normal_shutdown_window() {
     let _g = SERIAL
@@ -289,8 +289,8 @@ fn wd02_normal_shutdown_window() {
     drop(e);
     let _ = std::fs::remove_dir_all(&root);
     assert!(
-        admitted == 3 && lost == 3,
-        "perte attendue (violation) non manifestée à l'arrêt normal"
+        admitted == 3 && lost == 0,
+        "commande admise sans réponse à l'arrêt normal"
     );
 }
 
@@ -417,12 +417,9 @@ fn bound_reduced_capacity_harness() {
         fault::WRITER_COMMIT_DELAY_MS.store(1500, SeqCst);
         let t = Instant::now();
         let mut k = 0u128;
-        while t.elapsed() < Duration::from_millis(1200) {
+        // A fast machine fills the identity table before the end of the time.
+        while t.elapsed() < Duration::from_millis(1200) && (k as usize) < SLOT - 1 {
             k += 1;
-            assert!(
-                (k as usize) < SLOT,
-                "ronde trop longue pour le tableau d'identités"
-            );
             sub.fetch_add(1, SeqCst);
             let (a2, s2, idx) = (
                 ans.clone(),

@@ -11,6 +11,7 @@ use solid_engine_protocol::{Request, Response};
 use solid_engine_server::Server;
 use solid_engine_storage::{SNAPSHOT_DELAY_MS, SNAPSHOT_FAIL_AT};
 use std::collections::BTreeMap;
+use std::ops::RangeInclusive;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
@@ -136,15 +137,44 @@ fn push_until_error(c: &mut Conn, from: u128, cap: u128, acked: &mut u128) {
     }
 }
 
-fn assert_acked_present(c: &mut Conn, acked: u128, tag: &str) {
-    let st = views(c, acked + 10);
-    let present = (1..=acked).filter(|i| st.contains_key(i)).count() as u128;
-    if strict() {
-        assert_eq!(present, acked, "{tag}: ACK strict perdu");
-    } else {
+/// Jobs acknowledged during one life of the server, on a single connection to a single shard: their order is the journal order.
+struct Life {
+    acked: RangeInclusive<u128>,
+    /// Number of these jobs found by the first recovery.
+    kept: Option<usize>,
+}
+
+impl Life {
+    fn new(acked: RangeInclusive<u128>) -> Self {
+        Self { acked, kept: None }
+    }
+}
+
+/// `strict`: every acknowledged job is present. `balanced`: a shard that fails can lose the last jobs it acknowledged, however
+/// many they are, but never an older one, and a job found by one recovery is found by all the following ones.
+fn assert_acked_present(c: &mut Conn, lives: &mut [Life], tag: &str) {
+    let st = views(c, *lives.last().unwrap().acked.end());
+    for life in lives {
+        let acked = life.acked.clone().count();
+        let kept = life.acked.clone().filter(|i| st.contains_key(i)).count();
+        println!(
+            "FC {tag} acked={:?} present={kept} missing={}",
+            life.acked,
+            acked - kept
+        );
+        if strict() {
+            assert_eq!(kept, acked, "{tag}: ACK strict perdu");
+        }
         assert!(
-            present + 5000 >= acked,
-            "{tag}: trop d'ACK balanced manquants"
+            life.acked.clone().take(kept).all(|i| st.contains_key(&i)),
+            "{tag}: trou dans les jobs acquittés {:?}",
+            life.acked
+        );
+        assert_eq!(
+            *life.kept.get_or_insert(kept),
+            kept,
+            "{tag}: job récupéré puis perdu ou réapparu dans {:?}",
+            life.acked
         );
     }
 }
@@ -171,13 +201,13 @@ impl Drop for Disarm {
 }
 
 // A failed shard refuses reads: the frozen outage state is checked on a copy, injection disarmed.
-fn verify_on_copy(dir: &Path, acked: u128, tag: &str) {
+fn verify_on_copy(dir: &Path, lives: &mut [Life], tag: &str) {
     let saved = SNAPSHOT_FAIL_AT.swap(0, Ordering::SeqCst);
     let copy = fresh_dir("copy");
     copy_dir(dir, &copy);
     let server = Server::start(config(&copy)).unwrap();
     let mut c = Client::connect_tcp(server.tcp_addr().unwrap()).unwrap();
-    assert_acked_present(&mut c, acked, tag);
+    assert_acked_present(&mut c, lives, tag);
     server.shutdown();
     let _ = std::fs::remove_dir_all(&copy);
     SNAPSHOT_FAIL_AT.store(saved, Ordering::SeqCst);
@@ -218,6 +248,11 @@ fn repeated_failures(boundary: u8, tag: &str) {
     let _d = Disarm;
     let dir = fresh_dir(tag);
     let (mut acked, _) = healthy(&dir, 1, 400);
+    // An orderly shutdown loses nothing, in `balanced` either.
+    let mut lives = vec![Life {
+        acked: 1..=acked,
+        kept: Some(400),
+    }];
     let base = disk(&dir);
     let snaps0 = seqs(&dir, "snap-", ".snap");
     let wal0 = seqs(&dir, "wal-", ".log");
@@ -246,6 +281,9 @@ fn repeated_failures(boundary: u8, tag: &str) {
                     "FC {tag} cycle={cycle} pushes_acked_this_cycle={}",
                     acked - before
                 );
+                if acked > before {
+                    lives.push(Life::new(before + 1..=acked));
+                }
                 std::thread::sleep(Duration::from_millis(200));
                 SNAPSHOT_FAIL_AT.store(0, Ordering::SeqCst);
                 server.shutdown();
@@ -257,7 +295,7 @@ fn repeated_failures(boundary: u8, tag: &str) {
         }
         verify_on_copy(
             &dir,
-            acked,
+            &mut lives,
             &format!("{tag} cycle {cycle} copie de l'état en panne"),
         );
         let d = disk(&dir);
@@ -285,7 +323,7 @@ fn repeated_failures(boundary: u8, tag: &str) {
     let server = Server::start(config(&dir)).unwrap();
     let rec_ms = t.elapsed().as_millis();
     let mut c = Client::connect_tcp(server.tcp_addr().unwrap()).unwrap();
-    assert_acked_present(&mut c, acked, &format!("{tag} rétablissement"));
+    assert_acked_present(&mut c, &mut lives, &format!("{tag} rétablissement"));
     let mut next = acked;
     push_until_error(&mut c, acked + 1, 600, &mut next);
     assert_eq!(next, acked + 600, "{tag}: push refusé après rétablissement");
@@ -417,7 +455,12 @@ fn fc_delayed_publications_measure_wal_growth_and_recovery() {
     let server = Server::start(config(&dir)).unwrap();
     let rec_ms = t.elapsed().as_millis();
     let mut c = Client::connect_tcp(server.tcp_addr().unwrap()).unwrap();
-    assert_acked_present(&mut c, acked, "fc récupération");
+    // The server was stopped in order: nothing is missing, in `balanced` either.
+    let mut life = Life {
+        acked: 1..=acked,
+        kept: Some(acked as usize),
+    };
+    assert_acked_present(&mut c, std::slice::from_mut(&mut life), "fc récupération");
     server.shutdown();
     println!("FC fc recovery_ms={rec_ms} acked={acked}");
     contiguous_gen_chain(&dir, "fc final");

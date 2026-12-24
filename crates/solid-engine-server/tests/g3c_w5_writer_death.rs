@@ -3,6 +3,8 @@
 //! Claim success has its exact WAL record); Known never mutated; no double finalization; AD4 (silence before the proof)
 //! and AD5 (stale reservations after restart). Positive control: the fault is consumed, the Known response arrives after
 //! the fsync is released (hence after the writer's death, which panics right after the successful sync).
+//! Linux only: elsewhere the server ignores `SOLID_ENGINE_SPSC`.
+#![cfg(target_os = "linux")]
 mod g3b2_tcp_common;
 use g3b2_tcp_common as c;
 use solid_engine_core::config::Durability;

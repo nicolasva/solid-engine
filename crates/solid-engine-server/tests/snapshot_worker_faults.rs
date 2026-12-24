@@ -121,11 +121,16 @@ fn worker_crash_at_each_boundary_recovers_consistently() {
         }
         let mut c = Client::connect_unix(&sock).unwrap();
         let mut sent = 0u128;
-        while sent < 2000 {
+        // On a busy disk the boundary is reached late: the pushes continue slowly until the crash.
+        let deadline = Instant::now() + Duration::from_secs(30);
+        while sent < 2000 || Instant::now() < deadline {
             if c.call(&push_req(sent + 1)).is_err() {
                 break;
             }
             sent += 1;
+            if sent >= 2000 {
+                std::thread::sleep(Duration::from_millis(2));
+            }
         }
         let died = child.try_wait().unwrap().is_some() || {
             std::thread::sleep(Duration::from_millis(500));

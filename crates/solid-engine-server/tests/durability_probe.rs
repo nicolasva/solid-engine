@@ -1,8 +1,8 @@
 //! camp34 phase 3D (investigation, `--ignored`): instrumented copy of
 //! `sigkill_during_continuous_snapshots_balanced_single_flight_recovers_consistently` (durability.rs).
-//! Same loop, same durations and same final assertion (5 % threshold unchanged); it adds, per iteration,
-//! the classification of losses based on the WALs and snapshots actually present on disk after the SIGKILL
-//! and the writer lag sampled by the server (SOLID_ENGINE_WAL_LAG, can be disabled with PROBE_LAG=0).
+//! Same loop and same durations; it adds, per iteration, the classification of losses based on the WALs and snapshots
+//! actually present on disk after the SIGKILL and the writer lag sampled by the server (SOLID_ENGINE_WAL_LAG, can be
+//! disabled with PROBE_LAG=0). The share of lost jobs is printed, never checked: `balanced` does not bound it.
 use solid_engine_core::*;
 use solid_engine_protocol::client::Client;
 use solid_engine_protocol::{Request, Response};
@@ -213,6 +213,7 @@ fn balanced_loss_probe() {
     let mut prev: Option<PrevIteration> = None;
     let (mut lost_wal, mut lost_snap, mut lost_neither, mut lost_old) =
         (0usize, 0usize, 0usize, 0usize);
+    let mut holes = 0usize;
     for iter in 0..12u64 {
         let mut daemon = Daemon::start(&dir, lag_on);
         let mut lost_iter = 0usize;
@@ -221,20 +222,28 @@ fn balanced_loss_probe() {
             let mut ids = confirmed.lock().unwrap();
             let mut kept = Vec::with_capacity(ids.len());
             let mut tail_max = 0u128;
+            // Killed iteration, per connection and shard: last job found, first job lost.
+            let mut tail = [[(0u128, u128::MAX); SHARDS]; 4];
             let (mut l_wal, mut l_snap, mut l_neither, mut l_old) =
                 (0usize, 0usize, 0usize, 0usize);
+            let (base_prev, last_conf) = prev.as_ref().map(|p| (p.1, p.4)).unwrap_or((0, [0; 4]));
             for id in ids.iter() {
+                let th = (id.saturating_sub(base_prev) / 100_000).min(3) as usize;
+                let (found_max, lost_min) = &mut tail[th][shard_for(1, &id.to_le_bytes(), SHARDS)];
                 match c.call(&Request::GetJob { job_id: *id }).unwrap() {
-                    Response::Job(_) => kept.push(*id),
+                    Response::Job(_) => {
+                        kept.push(*id);
+                        if *id >= base_prev {
+                            *found_max = (*found_max).max(*id);
+                        }
+                    }
                     _ => {
                         lost_total += 1;
                         lost_iter += 1;
-                        let (base_prev, last_conf) =
-                            prev.as_ref().map(|p| (p.1, p.4)).unwrap_or((0, [0; 4]));
+                        *lost_min = (*lost_min).min(*id);
                         if *id < base_prev {
                             l_old += 1;
                         }
-                        let th = (id.saturating_sub(base_prev) / 100_000).min(3) as usize;
                         tail_max = tail_max.max(last_conf[th].saturating_sub(*id));
                         let d = disk.as_ref().unwrap();
                         if has(&d.push, *id as u32) {
@@ -247,6 +256,11 @@ fn balanced_loss_probe() {
                     }
                 }
             }
+            holes += tail
+                .iter()
+                .flatten()
+                .filter(|(found, lost)| lost < found)
+                .count();
             checked_total += ids.len();
             *ids = kept;
             let Response::Stats(s) = c
@@ -323,8 +337,11 @@ fn balanced_loss_probe() {
         "PB3D_SUM {label}: vérifiés={checked_total} perdus={lost_total} ({:.2} %) [wal_valide_sur_disque={lost_wal} snapshot={lost_snap} absent_du_disque={lost_neither} itérations_précédentes={lost_old}]",
         lost_total as f64 * 100.0 / checked_total.max(1) as f64
     );
-    assert!(
-        lost_total * 20 <= checked_total.max(1),
-        "perte non marginale : {lost_total}/{checked_total}"
+    // What `balanced` guarantees: an acknowledged job can only disappear with the last records of its shard, never written, and a
+    // job found after one restart is found after all the following ones.
+    assert_eq!(
+        (lost_wal, lost_snap, lost_old, holes),
+        (0, 0, 0, 0),
+        "perte d'un job présent sur le disque (WAL, snapshot), d'une itération précédente, ou avec un trou"
     );
 }

@@ -8,7 +8,7 @@ use solid_engine_protocol::{Request, Response};
 use solid_engine_server::Server;
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 const N: u128 = 40;
 
@@ -30,6 +30,8 @@ fn config(dir: &Path, durability: Durability, shards: usize) -> Config {
     cfg.storage.durability = durability;
     cfg.storage.data_dir = Some(dir.join("data").to_string_lossy().into());
     cfg.storage.snapshot_every_records = 25;
+    // Longer than the test: a `Scheduled` job never becomes `Ready` between two readings of the states.
+    cfg.jobs.retry.base_delay_ms = 600_000;
     cfg
 }
 
@@ -41,23 +43,27 @@ fn res(j: &ClaimedJob) -> Reservation {
     }
 }
 
-fn states(c: &mut Client<std::net::TcpStream>) -> BTreeMap<u128, (JobState, u32)> {
-    (1..=N)
-        .map(|id| {
-            let Response::Job(v) = c.call(&Request::GetJob { job_id: id }).unwrap() else {
-                panic!("job {id} introuvable")
-            };
-            (id, (v.state, v.attempts))
-        })
-        .collect()
+fn state(c: &mut Client<std::net::TcpStream>, id: u128) -> (JobState, u32) {
+    let Response::Job(v) = c.call(&Request::GetJob { job_id: id }).unwrap() else {
+        panic!("job {id} introuvable")
+    };
+    (v.state, v.attempts)
 }
 
-fn claim_all(c: &mut Client<std::net::TcpStream>, lease_ms: u32) -> Vec<ClaimedJob> {
+fn states(c: &mut Client<std::net::TcpStream>) -> BTreeMap<u128, (JobState, u32)> {
+    (1..=N).map(|id| (id, state(c, id))).collect()
+}
+
+/// Claims every available job; `lease_ms` gives the lease of the n-th one.
+fn claim_all(
+    c: &mut Client<std::net::TcpStream>,
+    lease_ms: impl Fn(usize) -> u32,
+) -> Vec<ClaimedJob> {
     let mut v = vec![];
     while let Response::Claim(Some(j)) = c
         .call(&Request::ClaimNextJob {
             channel_id: 1,
-            lease_ms,
+            lease_ms: lease_ms(v.len()),
             wait_ms: 0,
         })
         .unwrap()
@@ -103,7 +109,8 @@ fn run(tag: &str, mode: Durability, shards: usize) {
                 "{tag}: push {id}"
             );
         }
-        let claimed = claim_all(&mut c, 400);
+        // Only the leases meant to expire are short: the others outlast the test, however slow the disk is.
+        let claimed = claim_all(&mut c, |i| if i % 5 == 4 { 400 } else { 600_000 });
         assert_eq!(
             claimed.len() as u128,
             N,
@@ -145,7 +152,14 @@ fn run(tag: &str, mode: Durability, shards: usize) {
                 _ => expiring.push(j.clone()),
             }
         }
-        std::thread::sleep(Duration::from_millis(700));
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while expiring
+            .iter()
+            .any(|j| state(&mut c, j.job_id).0 == JobState::Claimed)
+        {
+            assert!(Instant::now() < deadline, "{tag}: bail non expiré");
+            std::thread::sleep(Duration::from_millis(20));
+        }
         // Late ACK: the lease has expired, the reservation is stale, even without a restart.
         for j in &expiring {
             assert!(
@@ -205,7 +219,7 @@ fn run(tag: &str, mode: Durability, shards: usize) {
             );
         }
         // Second attempt: all retryable jobs are claimed then rejected → Dead (max_attempts = 2).
-        let again = claim_all(&mut c, 60_000);
+        let again = claim_all(&mut c, |_| 60_000);
         assert!(!again.is_empty());
         for j in &again {
             assert_eq!(j.attempts, 2, "{tag}: tentative {}", j.job_id);

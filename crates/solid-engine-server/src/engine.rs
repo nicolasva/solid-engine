@@ -409,15 +409,9 @@ pub mod spsc_hooks {
         ARMED.store(true, Ordering::SeqCst);
     }
 
-    pub fn wait_reached() {
-        let t = Instant::now();
-        while !REACHED.load(Ordering::SeqCst) {
-            assert!(
-                t.elapsed() < Duration::from_secs(10),
-                "le shard n'a pas atteint la fenêtre"
-            );
-            std::thread::sleep(Duration::from_millis(1));
-        }
+    /// The shard is suspended in the window.
+    pub fn reached() -> bool {
+        REACHED.load(Ordering::SeqCst)
     }
 
     pub fn release() {

@@ -477,6 +477,7 @@ fn t12_direct_mode_excluded_and_capacity_refused_before_admission() {
     let (b2, _) = Engine::spsc_plan_bytes(16, 16, 1024).unwrap();
     eprintln!("256 lanes x 1024 slots = {b2} octets");
     assert!(b2 <= 32 * 1024 * 1024);
+    // The direct mode exists only on Linux: elsewhere the variable has no effect.
     std::env::set_var("SOLID_ENGINE_REACTOR_DIRECT", "1");
     let r = Engine::start_experimental_spsc(
         cfg(1),
@@ -486,5 +487,9 @@ fn t12_direct_mode_excluded_and_capacity_refused_before_admission() {
         },
     );
     std::env::remove_var("SOLID_ENGINE_REACTOR_DIRECT");
-    assert!(r.is_err(), "mode direct exclu de SPSC");
+    assert_eq!(
+        r.is_err(),
+        cfg!(target_os = "linux"),
+        "mode direct exclu de SPSC"
+    );
 }

@@ -14,6 +14,7 @@ const SH: usize = 2;
 fn cfg(retention_ms: u64) -> Config {
     let mut c = Config::default();
     c.engine.shards = SH;
+    c.server.tcp_addr = Some("127.0.0.1:0".into());
     c.storage.durability = Durability::Memory;
     c.jobs.completed_retention_ms = retention_ms;
     c
