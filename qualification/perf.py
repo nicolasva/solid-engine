@@ -44,14 +44,11 @@ EXAMPLES = {
     "engine-batch": ("engine_batch", [], "us_per_job", r"µs/job total ([\d.]+)"),
     "shard-floor": ("shard_floor", ["4000000"], "us_per_job", r"([\d.]+) µs/job"),
 }
-if common.LINUX:
-    REACTORS = {
-        "direct": {"SOLID_ENGINE_REACTORS": "4", "SOLID_ENGINE_REACTOR_DIRECT": "1"},
-        "spsc": {"SOLID_ENGINE_REACTORS": "2", "SOLID_ENGINE_SPSC": "1"},
-    }
-    SCENARIOS.update({f"{r}-high-{m}": SCENARIOS[f"cycle-high-{m}"] for r in REACTORS for m in MODES[:2]})
-else:
-    REACTORS = {}
+REACTORS = {  # measured on Linux only, reported everywhere
+    "direct": {"SOLID_ENGINE_REACTORS": "4", "SOLID_ENGINE_REACTOR_DIRECT": "1"},
+    "spsc": {"SOLID_ENGINE_REACTORS": "2", "SOLID_ENGINE_SPSC": "1"},
+}
+SCENARIOS.update({f"{r}-high-{m}": SCENARIOS[f"cycle-high-{m}"] for r in REACTORS for m in MODES[:2]})
 EVERY = [*SCENARIOS, *EXAMPLES, "micro"]
 
 # metric: (label, +1 when higher is better, threshold in %)
@@ -116,7 +113,7 @@ def measure(a):
     with open(a.out, "a", buffering=1) as out:
         for block in range(a.first, a.first + a.blocks):
             order = random.Random(f"{a.seed}-{block}")
-            scenarios = [s for s in EVERY if re.search(a.only, s)]
+            scenarios = [s for s in EVERY if re.search(a.only, s) and (common.LINUX or s.split("-")[0] not in REACTORS)]
             order.shuffle(scenarios)
             for scenario in scenarios:
                 variants = ["previous", "previous-again", "new"]
