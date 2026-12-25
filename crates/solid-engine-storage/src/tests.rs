@@ -298,6 +298,25 @@ fn a_cut_record_elsewhere_than_at_the_end_of_the_history_is_refused() {
     refused(&t, segment, "trou avant l'enregistrement");
 }
 
+/// The name of the last segment tells which record comes next, even when it is still empty.
+#[test]
+fn missing_records_before_an_empty_segment_are_an_explicit_error() {
+    let t = TempDir::new("gap-empty");
+    let (_, complete) = journal_of_large_pushes(&t);
+    let next = complete.len() as u64 + 1;
+    let empty = |first| solid_wal::segment::create(&t.0, first, None).unwrap();
+    // State left by a crash just after a rotation: nothing is missing.
+    empty(next);
+    let (mut shard, wal) = recover_shard(&t.0, 0, cfg()).unwrap();
+    assert_eq!(shard.stats(Some(1), now_ms()).ready, complete.len() as u64);
+    drop((shard, wal));
+    // One record is missing.
+    fs::remove_file(t.0.join(segment_name(next))).unwrap();
+    empty(next + 1);
+    let refusal = recover_shard(&t.0, 0, cfg()).err().unwrap().to_string();
+    assert!(refusal.contains("sequence gap"), "{refusal}");
+}
+
 #[test]
 fn mid_log_corruption_is_an_explicit_error() {
     let t = TempDir::new("corrupt");

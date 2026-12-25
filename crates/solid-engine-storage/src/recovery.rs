@@ -392,6 +392,12 @@ fn recover_shard_impl(
             }
         }
         if is_last {
+            // The rotation synchronizes the previous segment first: when an empty one has a later name, records have disappeared since.
+            if records.is_empty() && *first > expected {
+                return corrupt(format!(
+                    "{name}: sequence gap (expected {expected}, empty segment){skipped}"
+                ));
+            }
             last_valid = Some((path.clone(), data.len() as u64, *first));
         }
     }
