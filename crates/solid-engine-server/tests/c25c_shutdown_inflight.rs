@@ -15,6 +15,18 @@ use std::sync::atomic::Ordering;
 use std::sync::{Arc, Barrier};
 use std::time::{Duration, Instant};
 
+fn push(job_id: u128) -> Request {
+    Request::PushJob(PushRequest {
+        job_id,
+        channel_id: 1,
+        priority: 0,
+        max_attempts: 0,
+        delay_ms: 0,
+        partition_key: vec![],
+        payload: vec![1],
+    })
+}
+
 #[test]
 fn c25c_shutdown_with_inflight_requests_loses_no_admitted_reply() {
     let mut cfg = Config::default();
@@ -37,18 +49,14 @@ fn c25c_shutdown_with_inflight_requests_loses_no_admitted_reply() {
         let (addr, start) = (addr.clone(), start.clone());
         hs.push(std::thread::spawn(move || {
             let mut s = TcpStream::connect(&addr).unwrap();
+            // First exchange: the server has accepted the connection. One still waiting to be accepted when the server stops is
+            // closed without an answer, and nothing of it was admitted.
+            write_frame(&mut s, &push(1 + c).to_frame(0)).unwrap();
+            read_frame(&mut s, 1 << 20).unwrap();
             start.wait();
             for k in 0..PER {
-                let p = PushRequest {
-                    job_id: 100_000 + c * PER + k,
-                    channel_id: 1,
-                    priority: 0,
-                    max_attempts: 0,
-                    delay_ms: 0,
-                    partition_key: vec![],
-                    payload: vec![1],
-                };
-                if write_frame(&mut s, &Request::PushJob(p).to_frame(k as u64 + 1)).is_err() {
+                let request = push(100_000 + c * PER + k);
+                if write_frame(&mut s, &request.to_frame(k as u64 + 1)).is_err() {
                     break;
                 }
             }

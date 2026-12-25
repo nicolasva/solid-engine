@@ -22,7 +22,7 @@ def start(prefix, server, work, name):
     log = f"{work}/{name}.log"
     p = subprocess.Popen([*prefix, server, "--config", f"{work}/engine.toml"], stderr=open(log, "w"), env=common.environment({}))
     for _ in range(500):
-        m = re.search(r"listening on tcp://(\S+)", open(log).read())
+        m = re.search(r"listening on tcp://(\S+)\n", open(log).read())  # the server writes this line in several times
         if m:
             return p, m[1]
         time.sleep(0.02)

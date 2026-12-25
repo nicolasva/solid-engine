@@ -26,13 +26,18 @@ attach() { # <image> <directory>
   "${root[@]}" chown "$(id -u):$(id -g)" "$2"
 }
 
+complete_lines() { # <file>: without the line that the server is still writing (it writes a line in several times)
+  local line
+  while IFS= read -r line; do echo "$line"; done < "$1"
+}
+
 start() { # <directory>: sets pid and address
   printf '[engine]\nshards = 2\n[server]\ntcp_addr = "127.0.0.1:0"\n[storage]\ndurability = "strict"\ndata_dir = "%s/data"\n' \
     "$1" > "$1.toml"
   "$server" --config "$1.toml" 2> "$1.log" &
   pid=$!
   for _ in $(seq 200); do
-    address=$(sed -n 's#.*listening on tcp://##p' "$1.log")
+    address=$(complete_lines "$1.log" | sed -n 's#.*listening on tcp://##p')
     [ -z "$address" ] || return 0
     kill -0 "$pid" 2> /dev/null || break
     sleep 0.05
