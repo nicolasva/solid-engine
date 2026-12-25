@@ -290,7 +290,7 @@ checksum = "a45c9b37f353e2af7d6d19bee9af91fb0c46dec0cdf92fa014e882ee916cb56b"
 
 [[package]]
 name = "solid-engine-core"
-version = "1.2.1"
+version = "1.3.0"
 dependencies = [
  "crc32fast",
  "serde",
@@ -311,7 +311,7 @@ dependencies = [
 
 [[package]]
 name = "solid-engine-protocol"
-version = "1.2.1"
+version = "1.3.0"
 dependencies = [
  "crc32fast",
  "solid-engine-core",
@@ -319,7 +319,7 @@ dependencies = [
 
 [[package]]
 name = "solid-snapshot"
-version = "1.2.1"
+version = "1.3.0"
 dependencies = [
  "crc32fast",
  "solid-wal",
@@ -327,7 +327,7 @@ dependencies = [
 
 [[package]]
 name = "solid-wal"
-version = "1.2.1"
+version = "1.3.0"
 dependencies = [
  "crc32fast",
  "loom",
