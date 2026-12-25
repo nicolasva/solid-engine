@@ -25,6 +25,7 @@ description of the machine (`machine.txt`).
 |---|---|---|
 | Crashes under load | `./crash.py load --previous /tmp/previous` | no answered effect lost after SIGKILL in `strict`, no job invented or executed under two valid reservations, in every configuration, also when the directory passes from one release to the other |
 | Crashes during recovery | `./crash.py recovery --previous /tmp/previous` | an interrupted recovery loses nothing and converges |
+| Stops by a signal | `./crash.py stop --previous /tmp/previous` | SIGTERM and SIGKILL under a heavy load of pushes: in `strict` every acknowledged job is found again; the output gives what `balanced` lost |
 | Power cuts (Linux, `strace`) | `./powercut.py`, `./powercut.py --controls` | every write not covered by a synchronization can disappear; the controls remove one synchronization at a time and must be detected |
 | Inherited tail (Linux) | `./inherited_tail.py` | the records of the previous life are synchronized before the first answer |
 | Power cut on ext4 (Linux, root) | `./ext4_power_cut.sh <server> <e2e>` | the same on a real file system, cut from its device |
@@ -36,6 +37,11 @@ description of the machine (`machine.txt`).
 | Miri (nightly) | `./miri.sh` | undefined behaviour, data races and leaks in the queues and in the per-shard table |
 | Sanitizers (nightly, Linux) | `./sanitizer.sh thread`, `./sanitizer.sh address` | data races, invalid accesses and leaks in the tests of the queues, of the storage and of the server |
 | Performance | `./perf.py run --previous /tmp/previous --out runs.tsv`, then `./perf.py report runs.tsv` | throughput within −5 % and p99 within +10 % of the previous release |
+
+**Starts refused after a signal.** On Linux a signal can cut the record that the server is writing; the engine then refuses to start
+(decision Q-C10, `docs/DURABILITY.md`). The crash campaigns do what the documentation asks the operator to do, and only in this exact case:
+last segment of the shard, unfinished last record, file cut on a page boundary. All the checks follow. `records_cut` counts these repairs,
+and the last line of the campaign gives their number. Any other refused start is a failure.
 
 The sanitizers and Miri use the toolchain named by `NIGHTLY` (default `nightly`).
 
@@ -51,12 +57,15 @@ To decide:
 5. `./perf.py report runs.tsv`. The last line gives the CPU used by other programs: it must be close to 0;
 6. for the results that are still not conclusive, more blocks: `--first 12 --blocks 12 --only '<scenario>'`, same file.
 
+Without such a machine, `--work /dev/shm/perf` (files in memory) removes the irregular disk from the durable modes: what is left is the
+cost of the software, for the same writes and the same synchronizations. It completes the measurement on a disk and does not replace it.
+
 The "noise" column compares the previous release with itself. No conclusion can be finer than that column.
 
 ## Limits
 
 - `strace` slows the server down: the power cut campaign has fewer operations per second than a real load.
-- A kill of the process keeps the page cache. Only the power cut campaigns judge the synchronizations.
+- A kill of the process keeps the page cache, apart from the write in progress. Only the power cut campaigns judge the synchronizations.
 - The byte comparison uses a virtual clock and one thread: concurrent interleavings are covered by the crash campaigns.
 - No campaign covers a disk that lies about synchronization. Two active copies of the same directory are outside the contract
   (`docs/DURABILITY.md`, "Copies, clones and restored backups").

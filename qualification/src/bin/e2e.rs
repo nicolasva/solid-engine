@@ -13,7 +13,7 @@
 use solid_engine_core::*;
 use solid_engine_protocol::client::Client;
 use solid_engine_protocol::{Request, Response};
-use solid_engine_qualification::{reservation, Args, Rng, Server};
+use solid_engine_qualification::{cut_unfinished_record, reservation, Args, Rng, Server};
 use std::collections::BTreeMap;
 use std::net::TcpStream;
 use std::path::{Path, PathBuf};
@@ -311,6 +311,8 @@ struct Tally {
     rolled_back: u64,
     unknown_applied: u64,
     old_refused: u64,
+    /// Starts refused because of a record cut by the signal, then repaired with the documented procedure.
+    records_cut: u64,
     replay_ms: Vec<f64>,
 }
 
@@ -574,7 +576,7 @@ fn config(dir: &Path, a: &Args, retention: u64, limit: u64) -> PathBuf {
 fn crash(a: &Args) -> i32 {
     let dir = PathBuf::from(a.required("dir"));
     let _ = std::fs::remove_dir_all(&dir);
-    let cfg = config(&dir, a, 3_600_000, 1_000_000);
+    let (cfg, data) = (config(&dir, a, 3_600_000, 1_000_000), dir.join("data"));
     let servers: Vec<&str> = a.required("servers").split(',').collect();
     let strict = a.get("mode").unwrap_or("strict") == "strict";
     let (seed, clients, phases) = (a.num("seed", 1), a.num("clients", 6), a.num("phases", 12));
@@ -584,14 +586,17 @@ fn crash(a: &Args) -> i32 {
     for ph in 0..=phases {
         let bin = servers[ph as usize % servers.len()];
         let t0 = Instant::now();
-        let s = match Server::start(bin, &cfg) {
+        let before = t.records_cut;
+        let s = match Server::start_after_signal(bin, &cfg, &data, &mut t.records_cut) {
             Ok(s) => s,
             Err(e) => {
                 println!("phase {ph}: START REFUSED by {bin}: {e}");
                 return 1;
             }
         };
-        t.replay_ms.push(t0.elapsed().as_secs_f64() * 1e3);
+        if t.records_cut == before {
+            t.replay_ms.push(t0.elapsed().as_secs_f64() * 1e3);
+        }
         let mut c = s.client();
         if ph > 0 {
             verify(&mut c, &mut ws, strict, &mut t, ph);
@@ -631,7 +636,7 @@ fn crash(a: &Args) -> i32 {
     println!(
         "mode={} seed={seed} shards={} kills={} operations={} job_checks={} violations={} \
          lost_acked_unclaimed={} rolled_back_acked={} unknown_applied={} overloaded_retries={} \
-         old_reservations_refused={} start_ms_median={:.0} max={:.0}",
+         old_reservations_refused={} records_cut={} start_ms_median={:.0} max={:.0}",
         a.get("mode").unwrap_or("strict"),
         a.num("shards", 2),
         phases + 1,
@@ -643,6 +648,7 @@ fn crash(a: &Args) -> i32 {
         t.unknown_applied,
         REFUSED.load(Ordering::Relaxed),
         t.old_refused,
+        t.records_cut,
         t.replay_ms[t.replay_ms.len() / 2],
         t.replay_ms[t.replay_ms.len() - 1]
     );
@@ -799,7 +805,7 @@ fn tree(dir: &Path) -> (u64, u64) {
 fn recover_kill(a: &Args) -> i32 {
     let dir = PathBuf::from(a.required("dir"));
     let _ = std::fs::remove_dir_all(&dir);
-    let cfg = config(&dir, a, 3_600_000, 1_000_000);
+    let (cfg, data) = (config(&dir, a, 3_600_000, 1_000_000), dir.join("data"));
     let servers: Vec<&str> = a.required("servers").split(',').collect();
     let (seed, jobs, cycles) = (a.num("seed", 1), a.num("jobs", 60_000), a.num("cycles", 40));
     let mut r = Rng(seed);
@@ -871,7 +877,8 @@ fn recover_kill(a: &Args) -> i32 {
     let s = Server::start(servers[0], &cfg).unwrap();
     let start = t0.elapsed().as_millis() as u64;
     s.kill();
-    let before = tree(&dir.join("data"));
+    let before = tree(&data);
+    let mut t = Tally::default();
     let (mut early, mut late) = (0, 0);
     for i in 0..cycles {
         let bin = servers[i as usize % servers.len()];
@@ -893,13 +900,14 @@ fn recover_kill(a: &Args) -> i32 {
         } else {
             early += 1
         }
-        if log.contains("orrupt") || log.contains("refus") {
+        if cut_unfinished_record(&data, &log) {
+            t.records_cut += 1;
+        } else if log.contains("orrupt") || log.contains("refus") {
             println!("cycle {i}: {}", log.lines().last().unwrap_or(""));
         }
     }
-    let after = tree(&dir.join("data"));
-    let mut t = Tally::default();
-    let s = Server::start(servers[0], &cfg).unwrap();
+    let after = tree(&data);
+    let s = Server::start_after_signal(servers[0], &cfg, &data, &mut t.records_cut).unwrap();
     let mut c = s.client();
     let mut ws = [w];
     verify(&mut c, &mut ws, true, &mut t, cycles);
@@ -920,7 +928,7 @@ fn recover_kill(a: &Args) -> i32 {
         "recover-kill mode={} seed={seed} shards={} jobs={jobs} snapshot_every={} \
          uninterrupted_start={start} ms cycles={cycles} killed_before_listening={early} \
          killed_after={late} files {:?} -> {:?} checks={} ready_delivered={ready} \
-         old_reservations_refused={} lost={} rolled_back={} violations={}",
+         old_reservations_refused={} records_cut={} lost={} rolled_back={} violations={}",
         a.get("mode").unwrap_or("strict"),
         a.num("shards", 2),
         a.num("snapshot-every", 300),
@@ -928,6 +936,7 @@ fn recover_kill(a: &Args) -> i32 {
         after,
         t.jobs,
         t.old_refused,
+        t.records_cut,
         t.lost_unclaimed,
         t.rolled_back,
         t.violations.len()

@@ -38,10 +38,11 @@ jobs:
           - name: arrêts brutaux sous charge
             previous: true
             run: ./crash.py load --previous /tmp/previous --seed ${RUN}000 --out /tmp/results/crash-load.tsv
-          - name: arrêts brutaux pendant la reprise
+          - name: arrêts brutaux pendant la reprise, arrêts par signal
             previous: true
             run: |
               ./crash.py recovery --previous /tmp/previous --seed ${RUN}000 --out /tmp/results/crash-recovery.tsv
+              ./crash.py stop --previous /tmp/previous --seed ${RUN}700 --out /tmp/results/stop.tsv
               target/release/e2e shared --servers ../target/release/solid-engine-server --dir /tmp/shared --mode strict
           - name: coupures de courant
             run: |
@@ -104,12 +105,24 @@ jobs:
             previous: true
             performance: '^(direct|spsc|engine|shard|micro)'
             blocks: 20
+          # Files in memory: what the software itself costs in the durable modes, without the irregular disk of the virtual machine.
+          - name: performance sans disque 1 sur 2 (cycles, admission)
+            previous: true
+            performance: '^(cycle|admission).*(balanced|strict)$'
+            blocks: 20
+            work: /dev/shm/qualification
+          - name: performance sans disque 2 sur 2 (files d'attente, snapshots, réacteurs)
+            previous: true
+            performance: '^(backlog|drain|snapshots|direct|spsc).*(balanced|strict)$'
+            blocks: 20
+            work: /dev/shm/qualification
           - name: macOS, arrêts brutaux
             os: macos-latest
             previous: true
             run: |
               ./crash.py load --previous /tmp/previous --phases 6 --seed ${RUN}500 --out /tmp/results/crash-load.tsv
               ./crash.py recovery --previous /tmp/previous --cycles 10 --seed ${RUN}500 --out /tmp/results/crash-recovery.tsv
+              ./crash.py stop --previous /tmp/previous --rounds 2 --seed ${RUN}700 --out /tmp/results/stop.tsv
           - name: macOS, stress et compatibilité
             os: macos-latest
             previous: true
@@ -176,7 +189,8 @@ jobs:
       - name: performance
         if: matrix.performance
         run: |
-          ./perf.py run --previous /tmp/previous --out /tmp/results/performance.tsv --blocks ${{ matrix.blocks }} --only '${{ matrix.performance }}'
+          ./perf.py run --previous /tmp/previous --out /tmp/results/performance.tsv --blocks ${{ matrix.blocks }} \
+            --only '${{ matrix.performance }}' --work '${{ matrix.work || '/tmp/solid-engine-qualification' }}'
           ./perf.py report /tmp/results/performance.tsv | tee /tmp/results/performance.md "$GITHUB_STEP_SUMMARY"
       - name: campagne
         if: matrix.run
@@ -191,4 +205,5 @@ jobs:
             /tmp/results
             /tmp/fuzz/*.log
             /tmp/fuzz/artifacts
+            /tmp/solid-engine-qualification/crash-*
             /tmp/solid-engine-qualification/**/*.log

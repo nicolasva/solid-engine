@@ -98,6 +98,21 @@ impl Server {
             }
         }
     }
+    /// Start after a signal received under load: applies the operator's procedure to each journal that ends with an unfinished record, and
+    /// counts them in `cut`.
+    pub fn start_after_signal(
+        bin: &str,
+        config: &Path,
+        data: &Path,
+        cut: &mut u64,
+    ) -> Result<Self, String> {
+        loop {
+            match Self::start(bin, config) {
+                Err(refusal) if cut_unfinished_record(data, &refusal) => *cut += 1,
+                result => return result,
+            }
+        }
+    }
     /// SIGKILL.
     pub fn kill(mut self) {
         let _ = self.child.kill();
@@ -126,6 +141,38 @@ impl Server {
             }
         }
     }
+}
+
+/// Procedure of `docs/DURABILITY.md` for a start refused because the last record of a journal is unfinished.
+///
+/// On Linux a fatal signal can end a `write` between two pages: the record then stays cut at the end of the journal, and the engine refuses to
+/// start (decision Q-C10). Only this case is accepted: the last segment of the shard, cut on a page boundary. Every other refusal stays a
+/// failure of the campaign. Returns true if the segment has been cut at the offset given by the message.
+pub fn cut_unfinished_record(data: &Path, refusal: &str) -> bool {
+    let place = || {
+        let (_, failure) = refusal.split_once("failed to start: shard ")?;
+        let (shard, damage) = failure.split_once(": storage corruption: ")?;
+        let (segment, damage) = damage.split_once(": incomplete record")?;
+        let (_, offset) = damage.split_once("at offset ")?;
+        let offset: u64 = offset.split_once(' ')?.0.parse().ok()?;
+        Some((data.join(format!("shard-{shard}")), segment, offset))
+    };
+    let Some((shard, segment, offset)) = place() else {
+        return false;
+    };
+    let last = std::fs::read_dir(&shard)
+        .unwrap()
+        .map(|e| e.unwrap().file_name().into_string().unwrap())
+        .filter(|name| name.starts_with("wal-"))
+        .max();
+    let path = shard.join(segment);
+    let length = std::fs::metadata(&path).unwrap().len();
+    let expected = last.as_deref() == Some(segment) && length > offset && length % 4096 == 0;
+    if expected {
+        let file = std::fs::OpenOptions::new().write(true).open(&path).unwrap();
+        file.set_len(offset).unwrap();
+    }
+    expected
 }
 
 pub fn reservation(j: &ClaimedJob) -> Reservation {

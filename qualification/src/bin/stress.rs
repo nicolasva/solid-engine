@@ -718,7 +718,8 @@ fn stop(a: &Args) {
     assert!(killed.success());
     let status = s.child.wait().unwrap();
     let acked: Vec<u64> = hs.into_iter().flat_map(|h| h.join().unwrap()).collect();
-    let s = Server::start(&bin, &cfg).unwrap();
+    let mut cut = 0;
+    let s = Server::start_after_signal(&bin, &cfg, &dir.join("data"), &mut cut).unwrap();
     let mut found = vec![false; next.load(Relaxed) as usize];
     let mut c = s.client();
     loop {
@@ -741,8 +742,8 @@ fn stop(a: &Args) {
     }
     let lost = acked.iter().filter(|i| !found[**i as usize]).count();
     println!(
-        "signal={sig} mode={mode} shards={} exit={status} acknowledged={} found={} \
-         lost_acknowledged={lost} ({:.2} %)",
+        "signal={sig} mode={mode} shards={} exit={status} records_cut={cut} acknowledged={} \
+         found={} lost_acknowledged={lost} ({:.2} %)",
         a.num("shards", 4),
         acked.len(),
         found.iter().filter(|x| **x).count(),
@@ -750,6 +751,7 @@ fn stop(a: &Args) {
     );
     s.kill();
     let _ = std::fs::remove_dir_all(&dir);
+    std::process::exit((mode == "strict" && lost > 0) as i32);
 }
 
 fn main() {
