@@ -12,7 +12,7 @@
 //!   get          --addr A --first N --count N                     number of these jobs that a running server knows
 use solid_engine_core::*;
 use solid_engine_protocol::client::Client;
-use solid_engine_protocol::{Request, Response};
+use solid_engine_protocol::{ProtocolError, Request, Response};
 use solid_engine_qualification::{cut_unfinished_record, reservation, Args, Rng, Server};
 use std::collections::BTreeMap;
 use std::net::TcpStream;
@@ -104,7 +104,7 @@ fn work(
     w.inflight_claims = 0;
     macro_rules! call {
         ($q:expr) => {
-            match c.call(&$q) {
+            match call_again(&mut c, &$q) {
                 Ok(p) => {
                     w.ops += 1;
                     p
@@ -318,19 +318,26 @@ struct Tally {
 
 /// `Overloaded` announces a refusal without effect: the request is sent again. The number of refusals is reported.
 static REFUSED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
-fn call_retry(c: &mut Client<TcpStream>, q: &Request) -> Response {
+fn call_again(
+    c: &mut Client<TcpStream>,
+    q: &Request,
+) -> std::result::Result<Response, ProtocolError> {
     let t = Instant::now();
     loop {
-        match c.call(q).unwrap() {
+        match c.call(q)? {
             Response::Error(e)
                 if e.code == ErrorCode::Overloaded && t.elapsed() < Duration::from_secs(20) =>
             {
                 REFUSED.fetch_add(1, Ordering::Relaxed);
                 std::thread::sleep(Duration::from_micros(500));
             }
-            r => return r,
+            r => return Ok(r),
         }
     }
+}
+
+fn call_retry(c: &mut Client<TcpStream>, q: &Request) -> Response {
+    call_again(c, q).unwrap()
 }
 
 /// Judges every job after a restart, then rebases the model on the observed state.
