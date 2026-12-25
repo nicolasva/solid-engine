@@ -8,7 +8,7 @@
 Every combination of version sequence, durability mode, number of shards and server options. With --previous, the directory
 also passes from one release to the other (upgrade, rollback). The client judges every job against the answers received.
 
-On Linux a signal can cut the record being written; the engine then refuses to start (decision Q-C10). The tools apply the procedure of
+A signal can cut the record being written; the engine then refuses to start (decision Q-C10). The tools apply the procedure of
 docs/DURABILITY.md, only in this exact case, and count it: `records_cut`.
 """
 import argparse

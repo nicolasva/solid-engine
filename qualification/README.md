@@ -38,10 +38,11 @@ description of the machine (`machine.txt`).
 | Sanitizers (nightly, Linux) | `./sanitizer.sh thread`, `./sanitizer.sh address` | data races, invalid accesses and leaks in the tests of the queues, of the storage and of the server |
 | Performance | `./perf.py run --previous /tmp/previous --out runs.tsv`, then `./perf.py report runs.tsv` | throughput within −5 % and p99 within +10 % of the previous release |
 
-**Starts refused after a signal.** On Linux a signal can cut the record that the server is writing; the engine then refuses to start
-(decision Q-C10, `docs/DURABILITY.md`). The crash campaigns do what the documentation asks the operator to do, and only in this exact case:
-last segment of the shard, unfinished last record, file cut on a page boundary. All the checks follow. `records_cut` counts these repairs,
-and the last line of the campaign gives their number. Any other refused start is a failure.
+**Starts refused after a signal.** A signal can cut the record that the server is writing; the engine then refuses to start (decision
+Q-C10, `docs/DURABILITY.md`). The crash campaigns do what the documentation asks the operator to do, and only when the end of the last
+segment is one of the two that a signal leaves: a file cut on a page boundary inside its last record, or, on macOS, a last page that holds
+only zeros. All the checks follow. `records_cut` counts these repairs, and the last line of the campaign gives their number. Any other
+refused start is a failure.
 
 The sanitizers and Miri use the toolchain named by `NIGHTLY` (default `nightly`).
 

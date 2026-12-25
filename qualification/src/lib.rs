@@ -10,6 +10,9 @@ use std::sync::mpsc::channel;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
+/// Smallest page of the supported systems; the pages of macOS arm64 (16,384 bytes) are multiples of it.
+const PAGE: usize = 4096;
+
 /// splitmix64: a run is entirely determined by its seed.
 pub struct Rng(pub u64);
 
@@ -145,19 +148,21 @@ impl Server {
 
 /// Procedure of `docs/DURABILITY.md` for a start refused because the last record of a journal is unfinished.
 ///
-/// On Linux a fatal signal can end a `write` between two pages: the record then stays cut at the end of the journal, and the engine refuses to
-/// start (decision Q-C10). Only this case is accepted: the last segment of the shard, cut on a page boundary. Every other refusal stays a
-/// failure of the campaign. Returns true if the segment has been cut at the offset given by the message.
+/// A fatal signal can end a `write` between two pages. The record then stays cut at the end of the journal, or, on macOS, the file has its full
+/// size and the pages that were not copied hold zeros. The engine refuses to start (decision Q-C10). Only these two cases are accepted, in the
+/// last segment of the shard. Every other refusal stays a failure of the campaign. Returns true if the segment has been cut at the offset given
+/// by the message.
 pub fn cut_unfinished_record(data: &Path, refusal: &str) -> bool {
     let place = || {
         let (_, failure) = refusal.split_once("failed to start: shard ")?;
         let (shard, damage) = failure.split_once(": storage corruption: ")?;
-        let (segment, damage) = damage.split_once(": incomplete record")?;
-        let (_, offset) = damage.split_once("at offset ")?;
-        let offset: u64 = offset.split_once(' ')?.0.parse().ok()?;
-        Some((data.join(format!("shard-{shard}")), segment, offset))
+        let (segment, damage) = damage.split_once(": ")?;
+        let (damage, offset) = damage.split_once(" at offset ")?;
+        let digits = offset.find(|c: char| !c.is_ascii_digit());
+        let offset: u64 = offset[..digits.unwrap_or(offset.len())].parse().ok()?;
+        Some((data.join(format!("shard-{shard}")), segment, damage, offset))
     };
-    let Some((shard, segment, offset)) = place() else {
+    let Some((shard, segment, damage, offset)) = place() else {
         return false;
     };
     let last = std::fs::read_dir(&shard)
@@ -166,8 +171,14 @@ pub fn cut_unfinished_record(data: &Path, refusal: &str) -> bool {
         .filter(|name| name.starts_with("wal-"))
         .max();
     let path = shard.join(segment);
-    let length = std::fs::metadata(&path).unwrap().len();
-    let expected = last.as_deref() == Some(segment) && length > offset && length % 4096 == 0;
+    if last.as_deref() != Some(segment) {
+        return false;
+    }
+    let bytes = std::fs::read(&path).unwrap();
+    let cut = damage.starts_with("incomplete record");
+    let not_copied = || bytes[bytes.len() - PAGE..].iter().all(|b| *b == 0);
+    let expected =
+        bytes.len() as u64 > offset && bytes.len().is_multiple_of(PAGE) && (cut || not_copied());
     if expected {
         let file = std::fs::OpenOptions::new().write(true).open(&path).unwrap();
         file.set_len(offset).unwrap();
