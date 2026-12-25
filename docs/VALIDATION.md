@@ -27,7 +27,7 @@ One complete run contains:
 
 | Campaign | Linux x86_64 | macOS arm64 | A failure means |
 |---|---|---|---|
-| Kills under load | 144 runs of 12 kills, also with 1.2.1 before or after | 72 runs of 6 kills | a confirmed operation lost in `strict`, a job invented, an old reservation accepted, a start refused for another reason than an unfinished last record |
+| Kills under load | 162 runs of 12 kills, also with 1.2.1 before or after | 90 runs of 6 kills | a confirmed operation lost in `strict`, a job invented, an old reservation accepted, a start refused for another reason than an unfinished last record |
 | Stops by a signal under a heavy load of pushes | 160 stops | 64 stops | the same |
 | Kills during the recovery | 18 runs of 40 kills | 18 runs of 10 kills | the recovery loses something or does not converge |
 | Power cuts, by a model of the page cache | 3 seeds, then a running ext4 | – | a confirmed operation lost in `strict` |
@@ -41,7 +41,7 @@ One complete run contains:
 | Miri, ThreadSanitizer, AddressSanitizer | all their targets | – | undefined behaviour, a data race, a leak |
 | Performance against 1.2.1 | every scenario, 15 or 20 blocks each | – | a result beyond a threshold |
 
-The options of the server (reactors, direct mode, SPSC lane, rotation, two snapshot generations, snapshot worker) go through the kills and the stress. The seeds change at each run; every line of a result names its own.
+The options of the server (reactors, direct mode, SPSC lane, rotation, two snapshot generations, one snapshot at a time, snapshot worker) go through the kills; the stress covers the first five. The seeds change at each run; every line of a result names its own.
 
 A test that does not run is not a success: `qualification/long_tests.py list` fails when an ignored test of the repository is in no table.
 

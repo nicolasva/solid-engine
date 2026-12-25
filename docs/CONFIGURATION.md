@@ -9,7 +9,7 @@ Environment variables are read once at process startup. Durability campaigns wer
 | `storage.durability` | **`memory`** | `balanced` and `strict` require `storage.data_dir` |
 | `storage.sync_interval_ms` | 10 | must be > 0; `fsync` frequency in `balanced`; **not a bound of the losses** ([DURABILITY.md](DURABILITY.md#what-balanced-can-lose)) |
 | `storage.snapshot_every_records` | 100,000 | 0 = never; `SOLID_ENGINE_SNAPSHOT_EVERY` takes precedence |
-| `storage.snapshot_single_flight` | `false` | a single snapshot in flight per shard; `SOLID_ENGINE_SNAPSHOT_SINGLE_FLIGHT=1` or `0` takes precedence |
+| `storage.snapshot_single_flight` | `false` | a single snapshot in flight per shard: less memory and shorter pauses on a slow disk, see [WAL backpressure](#wal-backpressure-balanced); `SOLID_ENGINE_SNAPSHOT_SINGLE_FLIGHT=1` or `0` takes precedence |
 | `SOLID_ENGINE_SNAPSHOT_MAX_CONCURRENT` | 0 (unlimited) | experimental: global limit on simultaneous snapshots |
 | `SOLID_MAX_PENDING_WAL_BYTES` | 64 MiB per shard | see "WAL backpressure" |
 | `SOLID_PIN_THREADS` | disabled | `1` to enable |
@@ -29,6 +29,7 @@ The shard sends batches to the writer. To bound the memory of batches sent but n
 - `SOLID_ENGINE_WAL_MAX_PENDING_RECORDS` (experimental): same mechanism in number of records; **0 (unlimited) by default**. Both caps apply together: as soon as one is crossed, the shard waits.
 - Bytes are counted when sent and released **after the write** by the writer (not after the `fsync`): the cap bounds process memory, not the durability window. A write error releases nothing; the wait is then interrupted so that the writer's error is published.
 - **This is not a strict, instantaneous memory limit.** The cap is soft: a batch is sent as soon as the backlog already queued is not above the cap, so the backlog may exceed it by **at most one batch** (maximum observed: ≈ 1.12 to 1.18 MB for a 1 MiB cap with 32 and 64 KB payloads). Other memory consumers (snapshots, jobs, allocator, network buffers) are not covered.
+- **Snapshots wait in the same queue and are not counted.** Every `snapshot_every_records` records, the shard sends a complete copy of its state to the writer, even when the previous copies are not written yet. If records arrive faster than the disk takes the snapshots, several copies wait in memory. Measured twice on a disk limited to 45 MB/s (one shard, `balanced`, 32-byte payloads, 4 s of pushes): 1.1 million jobs, 1.2 GB of memory, push p99 of 690 ms. With `snapshot_single_flight = true`, the same clients pushed 1.5 million jobs with 0.73 GB and a p99 of 8 ms. The next snapshot then waits for the end of the previous one, so a start after a crash can have a longer journal to read. Worth enabling when the disk is slow or the state is large.
 - The wait blocks the shard thread; back-pressure reaches clients through queues and TCP buffers. `strict` mode does not use this cap.
 - Observability: `solid_engine_server::engine::pending_wal_bytes(shard)`, and the `pwb=` field of the `wal_lag` line if `SOLID_ENGINE_WAL_LAG` is set.
 

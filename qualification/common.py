@@ -47,6 +47,7 @@ def server_options(shards):
     every = {
         "default": {},
         "two-generations": TWO_GENERATIONS,
+        "single-flight": {"SOLID_ENGINE_SNAPSHOT_SINGLE_FLIGHT": "1"},
         "rotation": ROTATION,
         "rotation+generations+worker": {**ROTATION, **TWO_GENERATIONS, "SOLID_ENGINE_SNAPSHOT_WORKER": "1"},
     }
