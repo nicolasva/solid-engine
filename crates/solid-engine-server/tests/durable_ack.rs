@@ -141,6 +141,32 @@ fn success_is_never_sent_before_the_fsync_of_its_own_shard() {
         server.shutdown();
     }
 
+    // C2. `duplicate: true` confirms the first push: it waits for the same fsync, and shares its failure.
+    for fails in [false, true] {
+        let (server, mut s) = start(Durability::Strict, 1, "c2");
+        let mut again = TcpStream::connect(server.tcp_addr().unwrap()).unwrap();
+        HOLD_SYNC.store(1, SeqCst);
+        send(&mut s, 1, &push(1, b""));
+        wait_blocked(0);
+        send(&mut again, 2, &push(1, b""));
+        assert!(
+            recv(&mut again, SILENCE).is_none(),
+            "doublon confirmé avant la durabilité de l'original"
+        );
+        INJECT_IO_ERROR.store(fails, SeqCst);
+        HOLD_SYNC.store(0, SeqCst);
+        for (conn, duplicate) in [(&mut s, false), (&mut again, true)] {
+            let (_, r) = recv(conn, PATIENCE).expect("réponse après le fsync");
+            match &r {
+                Response::Push(o) => assert!(!fails && o.duplicate == duplicate, "{r:?}"),
+                Response::Error(e) => assert!(fails && e.code == ErrorCode::Internal, "{r:?}"),
+                _ => panic!("{r:?}"),
+            }
+        }
+        INJECT_IO_ERROR.store(false, SeqCst);
+        server.shutdown();
+    }
+
     // D. contrast: in balanced, the response precedes the fsync (loss possible, documented).
     {
         let (server, mut s) = start(Durability::Balanced, 1, "d");

@@ -5728,6 +5728,7 @@ pub(crate) fn flush(
     let t_log = shard_phase::on().then(Instant::now);
     let records = shard.take_log();
     let credit = shard.take_credit();
+    let duplicate = shard.take_duplicate_answered();
     let obs_bytes = if wal_observer::on() && durable.as_ref().is_some_and(|d| d.writer.is_some()) {
         records.iter().map(|r| r.wire_len()).sum::<u64>()
     } else {
@@ -5750,7 +5751,9 @@ pub(crate) fn flush(
                     }
                     *failed = Some(io_failure("WAL failure", e));
                 } else if d.mode == Durability::Strict || claim_durable {
-                    if count > 0 {
+                    // `duplicate: true` confirms a push of an earlier turn: it leaves behind the records already sent to the writer, without
+                    // any system call if they are all durable.
+                    if count > 0 || duplicate {
                         #[cfg(feature = "wal-perf-stats")]
                         let wps_c0 = Instant::now();
                         if claim_durable {

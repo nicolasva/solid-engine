@@ -206,6 +206,7 @@ pub struct Shard {
     rng: u64,
     counters: Stats,
     became_ready: bool,
+    duplicate_answered: bool,
     logging: bool,
     log: Vec<Record>,
     /// C1 experimental: Push-only capacity controller (None = behavior unchanged) and Pushes admitted in the current batch.
@@ -287,6 +288,7 @@ impl Shard {
             rng: 0x9E37_79B9_7F4A_7C15 ^ ((id as u64 + 1) << 32) ^ now_ms(),
             counters: Stats::default(),
             became_ready: false,
+            duplicate_answered: false,
             logging: false,
             log: Vec::new(),
             capacity: None,
@@ -852,6 +854,12 @@ impl Shard {
         std::mem::take(&mut self.became_ready)
     }
 
+    /// True (and reset) if a push has been answered `duplicate: true` since the last call. This is the only success that writes nothing: it
+    /// confirms a push of an earlier turn, whose record may still be on its way to the disk.
+    pub fn take_duplicate_answered(&mut self) -> bool {
+        std::mem::take(&mut self.duplicate_answered)
+    }
+
     pub fn tick(&mut self, now: u64) {
         self.last_tick = now;
         while let Some(&Reverse((t, id, seq))) = self.scheduled.peek() {
@@ -974,6 +982,7 @@ impl Shard {
             if ch != channel {
                 return Err(id_conflict());
             }
+            self.duplicate_answered = true;
             return Ok(PushOutcome {
                 job_id: id,
                 duplicate: true,
