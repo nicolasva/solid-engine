@@ -33,7 +33,7 @@ One complete run contains:
 | Power cuts, by a model of the page cache | 3 seeds, then a running ext4 | – | a confirmed operation lost in `strict` |
 | Power cuts, 4 synchronizations removed one at a time | one run each | – | the removal is **not** detected |
 | Stress with an exact account of every job | 576 runs | 81 runs | a job lost, executed twice under two valid reservations, or left at the end |
-| Byte compatibility with 1.2.1, in both directions, and damaged files | 36 scenarios | 36 scenarios, one damage out of five | a different byte, state or verdict |
+| Byte compatibility with 1.2.1, in both directions, and damaged files | 36 scenarios | 24 scenarios, one damage out of five | a different byte, state or verdict |
 | Ignored tests of the repository (load, SIGKILL, endurance) | 37 runs | 36 runs | a failed test |
 | Full disk | 19 runs | – | a false confirmation, a shard that goes on after the failure |
 | Stops under load with the SPSC lane | 20 min | – | a command lost or executed after the stop |
@@ -79,6 +79,7 @@ Known limits, all present in 1.2.1 too, most serious first. Each correction chan
 | Linux: a signal under load can cut the last record of the WAL, and the engine refuses to start | [Stopping the server](DURABILITY.md#stopping-the-server), then the [procedure](DURABILITY.md#torn-or-doubtful-wal-tail-decision-q-c10-option-a) | orderly stop, and removal of the last record when its bytes prove that it was never finished |
 | SIGTERM and SIGINT end the server like a crash: `balanced` loses the operations that were not written | [Stopping the server](DURABILITY.md#stopping-the-server) | orderly stop: no new request, the admitted ones answered, every WAL written and synchronized, within a time limit |
 | After a failed WAL write, the first read of the shard can still show the refused operation; the following ones answer `Internal` | read the state after the restart only ([DURABILITY.md](DURABILITY.md#unknown-result-after-a-persistence-error)) | look at the state of the writer before answering a read |
+| A segment that has disappeared is not noticed while the last one is still empty | [copy the directory of a shard as a whole](DURABILITY.md#torn-or-doubtful-wal-tail-decision-q-c10-option-a) | refuse the start when the name of the last segment is beyond the next expected record |
 | Nothing in the engine detects a cloned or restored data directory | [procedure](DURABILITY.md#copies-clones-and-restored-backups) | an identity and a generation confirmed by an authority outside the data directory |
 | A failed shard makes `GetJob`, `CancelJob` and `GetQueueStats` unavailable for every job | restart the server | lookup limited to the shard of a given channel and partition key |
 | Reactor mode: a client that sends its waits, `GetJob` or `CancelJob` one after the other can receive `Overloaded` on a busy machine | send again; the request was not executed | give the place of a request back when it ends, not when its thread is collected |

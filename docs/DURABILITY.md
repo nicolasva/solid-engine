@@ -45,12 +45,13 @@ The `strict` contract relies on operating-system and hardware semantics; see "Li
 | Situation, 4 shards, small payloads | Acknowledged pushes | Lost |
 |---|---|---|
 | SIGTERM or SIGKILL after 0.2 to 0.5 s of load, 1 or 4 shards | 36,000 to 1.6 million | 26 to 88 % |
+| the same on Linux (x86_64, ext4), 80 stops | 23,000 to 625,000 | 0 to 74 %, median 10 % |
 | SIGTERM after 1.5 s of load, 8 producers | 123,000 to 129,000 | 0.4 to 0.6 % |
 | SIGKILL, same load, busy disk | 105,000 to 114,000 | 26 to 38 % |
 | SIGKILL after 30 s, 500,000 pushes per second requested | 4.7 to 14.9 million | 0.06 to 41 % |
 | the same situations in `strict` | 800 to 3.2 million | **0** |
 
-These are observations on one machine (macOS, shared SSD), **not limits**. `SOLID_MAX_PENDING_WAL_BYTES` limits the memory of the lag (64 MiB per shard by default); a lower value reduces what can be lost, but it has not been qualified as a loss bound.
+These are observations, on one machine (macOS, shared SSD) unless stated otherwise, **not limits**. `SOLID_MAX_PENDING_WAL_BYTES` limits the memory of the lag (64 MiB per shard by default); a lower value reduces what can be lost, but it has not been qualified as a loss bound.
 
 Use `strict` whenever an acknowledged operation must survive, in particular when a job triggers a payment or another effect that cannot be repeated or forgotten.
 
@@ -61,7 +62,7 @@ There is no orderly stop: SIGTERM and SIGINT end the process immediately, like a
 - `strict`: nothing that was acknowledged is lost.
 - `balanced`: the operations that the writer had not written yet are lost, as shown above. Stop the clients first, then leave the server running until the size of its WAL files stops changing, and stop it.
 - In every mode, the jobs being executed are delivered again after the restart, and the clients that were waiting for an answer do not know whether their request was executed.
-- **On Linux, the next start can be refused**, in `balanced` and in `strict`. A signal that ends the process (SIGTERM, SIGKILL, out-of-memory killer, end of a container) can stop a `write` between two pages of 4,096 bytes; the last record of the journal is then unfinished, and the engine refuses it ([below](#torn-or-doubtful-wal-tail-decision-q-c10-option-a)). Nothing that was confirmed is lost, but **the server stays stopped until an operator applies the procedure**. Observed on Linux with 4 shards: after 20 stops out of 180 under a heavy load of pushes (SIGTERM and SIGKILL alike, tmpfs), after 9 kills out of 582 under a mixed load (ext4). Never on macOS. To avoid it, stop the clients first and wait until the size of the WAL files stops changing. Watch for the exit code 2 and the message `repair not proven safe`: an automatic restart does not repair anything.
+- **On Linux, the next start can be refused**, in `balanced` and in `strict`. A signal that ends the process (SIGTERM, SIGKILL, out-of-memory killer, end of a container) can stop a `write` between two pages of 4,096 bytes; the last record of the journal is then unfinished, and the engine refuses it ([below](#torn-or-doubtful-wal-tail-decision-q-c10-option-a)). Nothing that was confirmed is lost, but **the server stays stopped until an operator applies the procedure**. Observed on Linux, with SIGTERM and SIGKILL alike: under a heavy load of pushes, after 20 stops out of 180 (4 shards, tmpfs) and 6 out of 160 (1 or 4 shards, ext4); under a mixed load, after 9 kills out of 582 (4 shards, ext4). Never on macOS. To avoid it, stop the clients first and wait until the size of the WAL files stops changing. Watch for the exit code 2 and the message `repair not proven safe`: an automatic restart does not repair anything.
 
 An orderly stop is a planned correction ([VALIDATION.md](VALIDATION.md#planned-corrections)).
 
@@ -98,11 +99,11 @@ failed to start: shard 0: storage corruption: wal-00000000000000000001.log: inco
 5. Never cut an older segment, never edit a snapshot, and never remove or rewrite `INCARNATION` ([INCARNATION.md](INCARNATION.md)): restore a copy.
 6. Start again. The line `shard 0 recovered … (last sequence N, replayed M)` gives the last operation kept. Several shards can be damaged at the same time: the next start then names the next one.
 
-**What cannot be detected.** If a disk that does not honour `fsync` gives back a journal cut exactly between two records, the engine sees an older but valid journal: it starts normally and nothing reports the missing operations.
+**What is not detected.** If a disk that does not honour `fsync` gives back a journal cut exactly between two records, the engine sees an older but valid journal: it starts normally and nothing reports the missing operations. The same happens when a segment has disappeared (deleted, forgotten in a copy) while the last segment is still empty, just after a rotation; with a record in the last segment, the gap is refused. Always copy the directory of a shard as a whole.
 
 The channel registry has its own rule: an incomplete body at the end of the file is a never-confirmed tail (publication follows the sync), whereas a complete record or header with an invalid CRC is refused as corruption.
 
-> The earlier fault campaign B1 (below) was run before this decision and described a tail truncation by recovery. Its figures are kept as history; with Q-C10 the same situations are refused instead of repaired. `c2_b1_partial_wal` no longer passes as written (see the reserves in [VALIDATION.md](VALIDATION.md#known-reserves)); an adapted re-run refused the partial tail with the WAL left intact in 12/12 scenarios.
+> The earlier fault campaign B1 (below) was run before this decision and described a tail truncation by recovery. Its figures are kept as history. The test `c2_b1_partial_wal` now checks the present rule on a full disk: the start is refused, the bytes stay intact, and the procedure above gives back every confirmed operation.
 
 ## Unknown result after a persistence error
 
