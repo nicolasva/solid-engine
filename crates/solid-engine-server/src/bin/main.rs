@@ -48,9 +48,45 @@ fn main() {
             }
         });
     }
-    // No orderly stop: SIGTERM ends the process like a crash (consequences by mode: docs/DURABILITY.md).
-    loop {
-        std::thread::park();
+    stop::wait_for_signal();
+    eprintln!("stopping: the admitted requests are finished and every journal is synchronized");
+    server.shutdown();
+    eprintln!("stopped");
+}
+
+/// SIGTERM and SIGINT ask for an orderly stop; a second signal ends the process at once, like a crash.
+mod stop {
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::time::Duration;
+
+    const SIGINT: i32 = 2;
+    const SIGTERM: i32 = 15;
+    const SIG_DFL: usize = 0;
+
+    static REQUESTED: AtomicBool = AtomicBool::new(false);
+
+    extern "C" {
+        fn signal(signum: i32, handler: usize) -> usize;
+    }
+
+    extern "C" fn request(_signum: i32) {
+        REQUESTED.store(true, Ordering::Relaxed);
+    }
+
+    fn set(handler: usize) {
+        for signum in [SIGINT, SIGTERM] {
+            // SAFETY: `handler` is SIG_DFL or `request`, whose signature is the one of a signal handler; it only stores into an atomic, which is
+            // allowed at any point of the program.
+            unsafe { signal(signum, handler) };
+        }
+    }
+
+    pub fn wait_for_signal() {
+        set(request as extern "C" fn(i32) as usize);
+        while !REQUESTED.load(Ordering::Relaxed) {
+            std::thread::sleep(Duration::from_millis(50));
+        }
+        set(SIG_DFL);
     }
 }
 

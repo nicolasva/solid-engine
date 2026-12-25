@@ -1,0 +1,177 @@
+//! Orderly stop: every acknowledged operation is on the disk, the next start is accepted, and the stop always ends.
+use solid_engine_core::config::{Config, Durability};
+use solid_engine_core::*;
+use solid_engine_protocol::client::Client;
+use solid_engine_protocol::{Request, Response};
+use solid_engine_server::Server;
+use std::io::{BufRead, BufReader};
+use std::net::TcpStream;
+use std::path::{Path, PathBuf};
+use std::process::{Child, Command, ExitStatus, Stdio};
+use std::sync::mpsc::channel;
+use std::time::{Duration, Instant};
+
+const WINDOW: usize = 200;
+
+fn temp_dir(tag: &str) -> PathBuf {
+    let d = std::env::temp_dir().join(format!("solid-engine-stop-{tag}-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&d);
+    std::fs::create_dir_all(&d).unwrap();
+    d
+}
+
+fn push(id: u128) -> Request {
+    Request::PushJob(PushRequest {
+        job_id: id,
+        channel_id: 1,
+        priority: 0,
+        max_attempts: 1,
+        delay_ms: 0,
+        partition_key: vec![id as u8],
+        payload: vec![7; 256],
+    })
+}
+
+/// Pushes with `WINDOW` requests in flight until the connection closes; returns the acknowledged jobs.
+fn push_until_closed(addr: &str, first: u128) -> Vec<u128> {
+    let mut c = Client::new(TcpStream::connect(addr).unwrap());
+    let (mut id, mut flying, mut acked) = (first, 0, vec![]);
+    loop {
+        while flying < WINDOW {
+            if c.send(&push(id)).is_err() {
+                return acked;
+            }
+            (id, flying) = (id + 1, flying + 1);
+        }
+        match c.recv() {
+            Ok((_, Response::Push(o))) => acked.push(o.job_id),
+            Ok(_) => {}
+            Err(_) => return acked,
+        }
+        flying -= 1;
+    }
+}
+
+fn start(dir: &Path, mode: &str) -> (Child, String) {
+    let cfg = dir.join("engine.toml");
+    let toml = format!(
+        "[engine]\nshards = 2\n[server]\ntcp_addr = \"127.0.0.1:0\"\n\
+         [storage]\ndurability = \"{mode}\"\ndata_dir = \"{}\"\n",
+        dir.join("data").display()
+    );
+    std::fs::write(&cfg, toml).unwrap();
+    let mut child = Command::new(env!("CARGO_BIN_EXE_solid-engine-server"))
+        .arg("--config")
+        .arg(&cfg)
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let mut lines = BufReader::new(child.stderr.take().unwrap()).lines();
+    let addr = lines
+        .by_ref()
+        .map_while(std::io::Result::ok)
+        .find_map(|l| {
+            Some(
+                l.strip_prefix("solid-engine listening on tcp://")?
+                    .to_string(),
+            )
+        })
+        .expect("démarrage refusé");
+    // The pipe stays read: the server prints during its stop.
+    std::thread::spawn(move || lines.for_each(drop));
+    (child, addr)
+}
+
+fn stop(mut child: Child) -> ExitStatus {
+    let pid = child.id().to_string();
+    assert!(Command::new("kill")
+        .args(["-TERM", &pid])
+        .status()
+        .unwrap()
+        .success());
+    let deadline = Instant::now() + Duration::from_secs(20);
+    loop {
+        if let Some(status) = child.try_wait().unwrap() {
+            return status;
+        }
+        if Instant::now() > deadline {
+            child.kill().unwrap();
+            panic!("arrêt non terminé après 20 s");
+        }
+        std::thread::sleep(Duration::from_millis(5));
+    }
+}
+
+#[test]
+fn sigterm_under_load_keeps_every_acknowledged_job() {
+    for mode in ["balanced", "strict"] {
+        let dir = temp_dir(mode);
+        let (server, addr) = start(&dir, mode);
+        let producers: Vec<_> = (1..=4u128)
+            .map(|t| {
+                let addr = addr.clone();
+                std::thread::spawn(move || push_until_closed(&addr, t << 64))
+            })
+            .collect();
+        std::thread::sleep(Duration::from_millis(300));
+        let status = stop(server);
+        assert!(status.success(), "{mode} : {status}");
+        let acked: Vec<u128> = producers
+            .into_iter()
+            .flat_map(|p| p.join().unwrap())
+            .collect();
+        assert!(acked.len() > 100, "{mode} : {} push confirmés", acked.len());
+
+        let (server, addr) = start(&dir, mode);
+        let mut c = Client::new(TcpStream::connect(&addr).unwrap());
+        let Response::Stats(s) = c
+            .call(&Request::GetQueueStats { channel_id: None })
+            .unwrap()
+        else {
+            panic!()
+        };
+        // Every push is distinct: fewer jobs than acknowledgements means a loss. The last ones are checked by name.
+        assert!(
+            s.ready >= acked.len() as u64,
+            "{mode} : {} jobs pour {} push confirmés",
+            s.ready,
+            acked.len()
+        );
+        for id in acked.iter().rev().take(200) {
+            let r = c.call(&Request::GetJob { job_id: *id }).unwrap();
+            assert!(
+                matches!(&r, Response::Job(v) if v.state == JobState::Ready),
+                "{mode} : {r:?}"
+            );
+        }
+        assert!(stop(server).success(), "arrêt sans charge");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+}
+
+#[test]
+fn a_stop_with_a_full_mailbox_ends() {
+    for round in 0..15 {
+        let mut cfg = Config::default();
+        cfg.engine.shards = 2;
+        cfg.engine.mailbox_capacity = 4;
+        cfg.server.tcp_addr = Some("127.0.0.1:0".into());
+        cfg.storage.durability = Durability::Memory;
+        let server = Server::start(cfg).unwrap();
+        let addr = server.tcp_addr().unwrap().to_string();
+        for t in 1..=8u128 {
+            let addr = addr.clone();
+            std::thread::spawn(move || push_until_closed(&addr, t << 64));
+        }
+        std::thread::sleep(Duration::from_millis(40));
+        let (done, ended) = channel();
+        std::thread::spawn(move || {
+            server.shutdown();
+            let _ = done.send(());
+        });
+        assert!(
+            ended.recv_timeout(Duration::from_secs(10)).is_ok(),
+            "tour {round} : arrêt non terminé après 10 s"
+        );
+    }
+}

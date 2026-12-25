@@ -757,6 +757,20 @@ impl ShardTx {
         }
     }
 
+    /// Stop order: waits for a place in a full mailbox, which the shard empties. Without it, a refused order would never be sent again
+    /// and the join of the shard would not end. A reactor reads `shutting_down` itself.
+    fn send_shutdown(&self) {
+        match self {
+            ShardTx::Channel(tx, _) => {
+                let _ = tx.send(Cmd::Shutdown);
+            }
+            #[cfg(any(test, target_os = "linux"))]
+            ShardTx::Mailbox(m) => {
+                let _ = m.push(Cmd::Shutdown);
+            }
+        }
+    }
+
     /// Sending a work command (`call`, `call_async`): goes through the SPSC lane of the current thread if it exists.
     /// Without lanes installed on the thread (default): strictly `try_send`.
     fn send_routed(&self, shard: usize, cmd: Cmd) -> SendResult {
@@ -1525,7 +1539,7 @@ impl Engine {
     pub fn shutdown(&self) {
         self.shutting_down.store(true, Ordering::SeqCst);
         for s in &self.shards {
-            let _ = s.try_send(Cmd::Shutdown);
+            s.send_shutdown();
         }
         self.notifier.notify();
         for t in self.threads.lock().unwrap().drain(..) {
