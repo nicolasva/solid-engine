@@ -24,8 +24,14 @@ struct PollFd {
     revents: i16,
 }
 
+/// `nfds_t` of the system.
+#[cfg(target_os = "linux")]
+type PollCount = std::ffi::c_ulong;
+#[cfg(not(target_os = "linux"))]
+type PollCount = std::ffi::c_uint;
+
 extern "C" {
-    fn poll(fds: *mut PollFd, nfds: u64, timeout: i32) -> i32;
+    fn poll(fds: *mut PollFd, nfds: PollCount, timeout: i32) -> i32;
 }
 
 /// Waits for an incoming connection on the listening socket (at most `ACCEPT_POLL`); otherwise sleeps after an error.
@@ -36,6 +42,7 @@ fn pause_after_accept_error(e: &std::io::Error, fd: std::os::fd::RawFd) {
             events: 1,
             revents: 0,
         };
+        // SAFETY: `p` is one live `pollfd` during the call.
         unsafe { poll(&mut p, 1, ACCEPT_POLL.as_millis() as i32) };
     } else {
         std::thread::sleep(ACCEPT_POLL);
@@ -821,17 +828,9 @@ struct InFlight {
     gate: Arc<crate::engine::CancelGate>,
 }
 
+/// Has the peer closed its sending side? Called by the reader of the connection, which owns `fd`.
 #[cfg(target_os = "linux")]
 fn peer_gone(fd: i32) -> bool {
-    #[repr(C)]
-    struct PollFd {
-        fd: i32,
-        events: i16,
-        revents: i16,
-    }
-    extern "C" {
-        fn poll(fds: *mut PollFd, n: std::ffi::c_ulong, timeout: i32) -> i32;
-    }
     const POLLRDHUP: i16 = 0x2000;
     const POLLERR_HUP: i16 = 0x8 | 0x10;
     let mut p = PollFd {
@@ -840,6 +839,7 @@ fn peer_gone(fd: i32) -> bool {
         revents: 0,
     };
     // Zero timeout: non-blocking probe; `POLLRDHUP` is signaled even if unread bytes precede the end of the stream.
+    // SAFETY: `p` is one live `pollfd` during the call.
     unsafe { poll(&mut p, 1, 0) > 0 && p.revents & (POLLRDHUP | POLLERR_HUP) != 0 }
 }
 
@@ -879,6 +879,7 @@ fn peer_gone(fd: i32) -> bool {
     const EV_ONESHOT: u16 = 0x10;
     const EV_ERROR: u16 = 0x4000;
     const EV_EOF: u16 = 0x8000;
+    // SAFETY: `ch`, `out` and `to` live during the call, which writes at most one event; `kq` is used and closed only here.
     unsafe {
         let kq = kqueue();
         if kq < 0 {
@@ -1141,10 +1142,9 @@ fn serve_connection<R: Read, W: Write + Send + 'static>(
     let affinity = crate::engine::claim_affinity();
     let (mut last_push_shard, mut claims) = (None::<usize>, 0u32);
     let mut authed = auth.is_none();
-    let mut sub: Option<Arc<Subscription>> = None;
     let mut bound = false;
     let _cancel_waits = crate::engine::CancelOnDrop(gate.clone());
-    let _stop_sub = StopOnDrop(&mut sub as *mut _);
+    let mut sub = StopOnDrop(None);
     loop {
         if !out.wait_room() {
             return;
@@ -1316,7 +1316,7 @@ fn serve_connection<R: Read, W: Write + Send + 'static>(
             }) => start_subscription(
                 &engine,
                 &out,
-                &mut sub,
+                &mut sub.0,
                 SubscribeArgs {
                     target: Target::Legacy(channel_id),
                     lease_ms,
@@ -1334,7 +1334,7 @@ fn serve_connection<R: Read, W: Write + Send + 'static>(
                 Ok(()) => start_subscription(
                     &engine,
                     &out,
-                    &mut sub,
+                    &mut sub.0,
                     SubscribeArgs {
                         target: Target::Exact(channel),
                         lease_ms,
@@ -1347,7 +1347,7 @@ fn serve_connection<R: Read, W: Write + Send + 'static>(
                     let _ = out.send(Response::Error(e).to_frame(ty, id));
                 }
             },
-            Ok(Request::Credit { credits }) => match &sub {
+            Ok(Request::Credit { credits }) => match &sub.0 {
                 Some(s) => s.add(credits),
                 None => {
                     let e = EngineError::new(ErrorCode::BadRequest, "not subscribed");
@@ -1482,13 +1482,12 @@ impl Subscription {
     }
 }
 
-/// Stops the dispatcher when the connection closes.
-struct StopOnDrop(*mut Option<Arc<Subscription>>);
+/// Subscription of a connection: its dispatcher stops when the connection closes.
+struct StopOnDrop(Option<Arc<Subscription>>);
 
 impl Drop for StopOnDrop {
     fn drop(&mut self) {
-        // SAFETY: points to serve_connection's local variable, alive during this drop.
-        if let Some(s) = unsafe { &*self.0 } {
+        if let Some(s) = &self.0 {
             s.stop();
         }
     }
