@@ -5713,6 +5713,17 @@ fn io_failure(what: &str, e: impl std::fmt::Display) -> EngineError {
     EngineError::new(ErrorCode::Internal, format!("{what}: {e}"))
 }
 
+/// Puts the shard in failure as soon as its writer has failed. To be called before the commands of a turn: the writer records its error before
+/// it answers, so a client that knows the failure never receives an answer from the memory afterwards.
+pub(crate) fn note_writer_failure(durable: &Option<Durable>, failed: &mut Option<EngineError>) {
+    if failed.is_none() {
+        let writer = durable.as_ref().and_then(|d| d.writer.as_ref());
+        *failed = writer
+            .and_then(WalWriter::take_error)
+            .map(|e| io_failure("WAL failure", e));
+    }
+}
+
 /// Shard wakeup period while waiting for a fresh record of an R_2 plan.
 const PRESSURE_WAIT_POLL: Duration = Duration::from_millis(20);
 
@@ -6624,6 +6635,7 @@ fn shard_loop(
 
         if first.is_some() || lane_turn {
             busy.store(mono_ms(), Ordering::Relaxed);
+            note_writer_failure(durable, &mut failed);
         }
         let t_apply = shard_phase::on().then(Instant::now);
         if let (Some(w), Some(a)) = (t_wait, t_apply) {

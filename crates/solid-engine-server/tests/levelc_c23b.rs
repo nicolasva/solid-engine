@@ -199,22 +199,18 @@ fn credit_case(mode: Durability, f: F) -> bool {
             F::None => {
                 d_frozen == 0 && d_resolved == 4 * MARGIN && c1.frozen + c1.resolved == 10 * MARGIN
             }
-            // The shard already refused the followers (failure published before their admission): only the victim is admitted.
-            F::SendError => {
+            // The writer has recorded its failure when the followers arrive: the shard refuses them, only the victim is admitted.
+            F::SendError
+            | F::AppendBefore
+            | F::AppendPartial
+            | F::AppendFull
+            | F::SyncAfterFull => {
                 d_resolved == 0 && d_frozen == MARGIN && c1.frozen + c1.resolved == 7 * MARGIN
             }
-            F::AppendBefore | F::AppendPartial | F::AppendFull | F::SyncAfterFull
-                if matches!(mode, Durability::Strict | Durability::Balanced) =>
-            {
-                d_resolved == 0 && d_frozen == 4 * MARGIN && c1.frozen + c1.resolved == 10 * MARGIN
-            }
-            // Append proof obtained for the victim alone: refunded; the followers are frozen.
+            // Append proof obtained for the victim: refunded.
             F::AfterSyncOk => {
-                d_resolved == MARGIN
-                    && d_frozen == 3 * MARGIN
-                    && c1.frozen + c1.resolved == 10 * MARGIN
+                d_resolved == MARGIN && d_frozen == 0 && c1.frozen + c1.resolved == 7 * MARGIN
             }
-            _ => false,
         };
     // `SendError`: recovered by the shard (one pass), never by the late fallback.
     let path_ok = match f {

@@ -600,6 +600,10 @@ impl Reactor {
             }
             self.prof.publish();
             let mut woken = false;
+            if let Some(direct) = &self.direct {
+                let d = &mut *direct.borrow_mut();
+                crate::engine::note_writer_failure(&d.durable, &mut d.failed);
+            }
             for ev in &events[..n as usize] {
                 let (flags, id) = (ev.events, ev.data);
                 if id == WAKE_ID {

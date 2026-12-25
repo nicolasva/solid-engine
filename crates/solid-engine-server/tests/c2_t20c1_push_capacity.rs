@@ -209,18 +209,12 @@ fn c1_5_write_error_freezes_without_refund_and_failstop_reserves_nothing() {
         (8, ok.refunded_margin),
         "marge gelée, jamais restituée"
     );
-    // The writer reports the failure at the next flush: that Push is still executed then lost (same scenario B:
-    // reservation kept, margin frozen). Then the shard is in fail-stop and refuses without reserving anything.
-    let err = e.push(req(3, 32)).unwrap_err();
-    assert_eq!(err.code, ErrorCode::Internal, "{err}");
-    let d3 = diag(&e);
-    assert_eq!(
-        (d3.used, d3.refunded_margin),
-        (d.used + 103, d.refunded_margin)
-    );
-    let err = e.push(req(4, 32)).unwrap_err();
-    assert_eq!(err.code, ErrorCode::Internal, "{err}");
-    assert_eq!(diag(&e), d3, "fail-stop : aucune nouvelle réservation");
+    // The writer records its failure before it answers: the shard refuses the following pushes without executing them.
+    for id in 3..=4 {
+        let err = e.push(req(id, 32)).unwrap_err();
+        assert_eq!(err.code, ErrorCode::Internal, "{err}");
+        assert_eq!(diag(&e), d, "fail-stop : aucune nouvelle réservation");
+    }
     e.shutdown();
     let _ = std::fs::remove_dir_all(&root);
 }

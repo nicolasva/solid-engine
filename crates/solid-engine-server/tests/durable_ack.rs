@@ -110,6 +110,13 @@ fn success_is_never_sent_before_the_fsync_of_its_own_shard() {
             );
         }
         INJECT_IO_ERROR.store(false, SeqCst);
+        // The refusal is known: the memory, which still holds the job, no longer answers for it.
+        send(&mut s, 98, &Request::GetJob { job_id: 1 });
+        let (_, r) = recv(&mut s, PATIENCE).unwrap();
+        assert!(
+            matches!(&r, Response::Error(e) if e.code == ErrorCode::Internal),
+            "lecture servie par la mémoire après l'échec : {r:?}"
+        );
         send(&mut s, 99, &push(99, b""));
         let (_, r) = recv(&mut s, PATIENCE).unwrap();
         assert!(
