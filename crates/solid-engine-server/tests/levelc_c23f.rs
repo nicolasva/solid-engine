@@ -492,7 +492,7 @@ fn w6_normal_shutdown_with_pending_responsibilities() {
         .iter()
         .all(|x| matches!(x, K::Ok | K::Unknown | K::NotExec | K::Refused(_))));
     assert!(
-        !k.iter().any(|x| *x == K::Unknown),
+        !k.contains(&K::Unknown),
         "arrêt normal : aucune responsabilité perdue ni rendue incertaine : {k:?}"
     );
     clean(b, "w6");

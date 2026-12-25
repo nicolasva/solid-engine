@@ -162,12 +162,12 @@ fn d1384_non_eligible_commands_stay_mpsc() {
         }
         r
     };
-    let (_, ..) = c.call(1, &Request::PushJob(pr(6001, 1, b"")));
+    c.call(1, &Request::PushJob(pr(6001, 1, b"")));
     assert!(matches!(
         run(&mut c, Request::GetJob { job_id: 6001 }, K_GET, 6001, true),
         Response::Job(_)
     ));
-    let (_, ..) = c.call(2, &Request::PushJob(pr(6002, 1, b"")));
+    c.call(2, &Request::PushJob(pr(6002, 1, b"")));
     assert_eq!(
         run(
             &mut c,

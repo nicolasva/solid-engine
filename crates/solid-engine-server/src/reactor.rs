@@ -762,17 +762,22 @@ impl Reactor {
             self.serve_waiters(shard, pending, failed, waiters, now);
         }
         if !self.subs.get_mut().is_empty() {
-            let (shared, engine, multi) = (&self.shared, &self.engine, self.multi);
+            let round = DispatchRound {
+                shared: &self.shared,
+                engine: &self.engine,
+                multi: self.multi,
+                index,
+                hungry: &self.hungry,
+                failed,
+                now,
+            };
             dispatch_subs(
+                round,
                 &mut self.conns,
                 self.subs.get_mut(),
                 &mut self.sub_rr,
-                &self.hungry,
-                (shared, engine, multi, index),
                 shard,
                 pending,
-                failed,
-                now,
             );
         }
         IN_REACTOR_FLUSH.with(|f| f.set(Arc::as_ptr(&self.shared) as usize));
@@ -1463,7 +1468,7 @@ impl Reactor {
                     .direct
                     .as_ref()
                     .is_some_and(|d| d.borrow().failed.is_none())
-                    && c.claims % 8 != 0
+                    && !c.claims.is_multiple_of(8)
                     && self.run_local(c, id, ty, rid, |sh, now| {
                         match sh.claim(channel_id, lease_ms, now) {
                             Ok(None) => None,
@@ -1479,7 +1484,7 @@ impl Reactor {
                 let gate = c.gate.clone();
                 let hint = c
                     .last_push_shard
-                    .filter(|_| self.affinity && c.claims % 8 != 0);
+                    .filter(|_| self.affinity && !c.claims.is_multiple_of(8));
                 let done = move |result: Result<Option<_>>| match result {
                     Ok(None) if wait_ms > 0 => {
                         e.spawn_claim_wait(channel_id, lease_ms, wait_ms, gate, move |r| {
@@ -1627,7 +1632,7 @@ impl Reactor {
         let join = Arc::new(Mutex::new((results, parts)));
         let finish = {
             let (join, shared) = (join.clone(), shared.clone());
-            move |apply: Box<dyn FnOnce(&mut Vec<Option<EngineError>>)>| {
+            move |apply: ApplyResults| {
                 let mut j = join.lock().unwrap();
                 apply(&mut j.0);
                 j.1 -= 1;
@@ -1875,19 +1880,41 @@ fn queue_frame(
     cost
 }
 
+/// Settles its part of the results of a batch acknowledgement.
+type ApplyResults = Box<dyn FnOnce(&mut Vec<Option<EngineError>>)>;
+
+/// What a dispatch round reads from its reactor.
+struct DispatchRound<'a> {
+    shared: &'a Arc<Shared>,
+    engine: &'a Arc<Engine>,
+    /// Other shards exist.
+    multi: bool,
+    /// Local shard.
+    index: usize,
+    hungry: &'a Arc<AtomicBool>,
+    failed: &'a Option<EngineError>,
+    now: u64,
+}
+
 /// Merge: at each round, each subscriber receives jobs from the local shard (a single pass per batch); if the
 /// local shard is dry and other shards exist, a grouped asynchronous reservation solicits them.
 fn dispatch_subs(
+    round: DispatchRound,
     conns: &mut HashMap<u64, Conn>,
     subs: &mut [u64],
     rr: &mut usize,
-    hungry: &Arc<AtomicBool>,
-    (shared, engine, multi, index): (&Arc<Shared>, &Arc<Engine>, bool, usize),
     shard: &mut solid_engine_core::shard::Shard,
     pending: &mut crate::engine::Pending,
-    failed: &Option<EngineError>,
-    now: u64,
 ) {
+    let DispatchRound {
+        shared,
+        engine,
+        multi,
+        index,
+        hungry,
+        failed,
+        now,
+    } = round;
     let len = subs.len();
     *rr = (*rr + 1) % len.max(1);
     for k in 0..len {
@@ -2227,16 +2254,22 @@ mod tests {
 
         fn dispatch(&mut self) {
             let mut pending: crate::engine::Pending = Vec::new();
+            let round = DispatchRound {
+                shared: &self.shared,
+                engine: &self.e,
+                multi: true,
+                index: 0,
+                hungry: &self.hungry,
+                failed: &None,
+                now: now_ms(),
+            };
             dispatch_subs(
+                round,
                 &mut self.conns,
                 &mut self.subs,
                 &mut self.rr,
-                &self.hungry,
-                (&self.shared, &self.e, true, 0),
                 &mut self.s0,
                 &mut pending,
-                &None,
-                now_ms(),
             );
             for p in pending {
                 p(None);
