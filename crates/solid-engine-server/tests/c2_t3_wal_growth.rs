@@ -94,6 +94,9 @@ fn client_loop(
     c: Arc<Counters>,
 ) -> Vec<u128> {
     let mut cl = Client::connect_tcp(addr).unwrap();
+    // A claim caught by the imposed freeze is only answered at its end: the lease must be longer, or it is already over then
+    // and the ack is rightly refused (StaleReservation).
+    let lease_ms = (envn("C2T3_DELAY_S", 60) + 60) as u32 * 1000;
     let mut acked = Vec::new();
     let mut n: u128 = 0;
     let period = Duration::from_nanos(1_000_000_000 / per_s.max(1));
@@ -121,7 +124,7 @@ fn client_loop(
         }
         match cl.call(&Request::ClaimNextJob {
             channel_id: 1,
-            lease_ms: 60_000,
+            lease_ms,
             wait_ms: 0,
         }) {
             Ok(Response::Claim(Some(j))) => {
