@@ -1,0 +1,6 @@
+# Leak sanitizer: unit tests that never stop their engine, or that keep a channel open on purpose. An engine that is stopped must
+# not leak: the integration tests run without any exception.
+leak:c8_routing_tests
+leak:mailbox_close_tests
+leak:p4c_notify_witness
+leak:reactor::tests::SubRig

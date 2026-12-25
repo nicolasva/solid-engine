@@ -1,0 +1,182 @@
+name: Qualification
+
+# Long campaigns, described in qualification/README.md: every push on a qualification branch, every Monday, or by hand.
+on:
+  push:
+    branches: ['qualification/**']
+  schedule:
+    - cron: '17 2 * * 1'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: qualification-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  CARGO_TERM_COLOR: always
+  RUST_BACKTRACE: 1
+  RUST_TOOLCHAIN: "1.97.1"
+  # Pinned: a new nightly must not change the verdict of a campaign without a commit.
+  NIGHTLY: nightly-2026-12-24
+  # Earlier release of the mixed sequences and of the byte comparison.
+  PREVIOUS_TAG: v1.2.1
+
+jobs:
+  campaign:
+    name: ${{ matrix.name }}
+    runs-on: ${{ matrix.os || 'ubuntu-latest' }}
+    timeout-minutes: 120
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - name: arrêts brutaux sous charge
+            previous: true
+            run: ./crash.py load --previous /tmp/previous --out /tmp/results/crash-load.tsv
+          - name: arrêts brutaux pendant la reprise
+            previous: true
+            run: |
+              ./crash.py recovery --previous /tmp/previous --out /tmp/results/crash-recovery.tsv
+              target/release/e2e shared --servers ../target/release/solid-engine-server --dir /tmp/shared --mode strict
+          - name: coupures de courant
+            run: |
+              for seed in 100 200 300; do ./powercut.py --seed $seed --out /tmp/results/power-cut-$seed.tsv; done
+              ./inherited_tail.py
+              ./ext4_power_cut.sh ../target/release/solid-engine-server target/release/e2e
+          - name: coupures de courant, contrôles négatifs
+            run: ./powercut.py --controls
+          - name: stress (threads, réacteurs)
+            run: ./stress.py --only ' (threads|reactors)$' --out /tmp/results/stress-1.tsv
+          - name: stress (réacteurs directs, SPSC)
+            run: ./stress.py --only ' (direct|spsc)$' --out /tmp/results/stress-2.tsv
+          - name: compatibilité avec la version précédente
+            previous: true
+            run: ./compat.py --previous /tmp/previous --seeds 1,2,3,4,5,6
+          - name: tests longs
+            run: |
+              ./long_tests.py list
+              ./long_tests.py long --out /tmp/results/long-tests.tsv
+          - name: disque plein
+            run: ./long_tests.py full-disk --out /tmp/results/full-disk.tsv
+          - name: arrêts sous charge SPSC, 20 min
+            run: >
+              cargo test --release --locked -p solid-engine-server
+              --features spsc-test-hooks,wal-fault-injection --test g3c_t4_shutdown_trace -- --nocapture
+          - name: Miri
+            nightly: true
+            run: ./miri.sh
+          - name: ThreadSanitizer
+            nightly: true
+            run: ./sanitizer.sh thread
+          - name: AddressSanitizer
+            nightly: true
+            run: ./sanitizer.sh address
+          - name: fuzzing 31 min (wal_segment)
+            nightly: true
+            fuzz: wal_segment
+          - name: fuzzing 31 min (snapshot_file)
+            nightly: true
+            fuzz: snapshot_file
+          - name: fuzzing 31 min (protocol_frame)
+            nightly: true
+            fuzz: protocol_frame
+          - name: fuzzing 31 min (snapshot_crc)
+            nightly: true
+            fuzz: snapshot_crc
+          - name: fuzzing 31 min (wal_replay)
+            nightly: true
+            fuzz: wal_replay
+          # A shared virtual machine: "not conclusive" results stay open (see README.md). Fails only beyond a threshold.
+          - name: performance 1 sur 3 (cycles, admission)
+            previous: true
+            performance: '^(cycle|admission)'
+            blocks: 20
+          - name: performance 2 sur 3 (files d'attente, snapshots, reprise)
+            previous: true
+            performance: '^(backlog|drain|snapshots|recover)'
+            blocks: 15
+          - name: performance 3 sur 3 (réacteurs, sans réseau)
+            previous: true
+            performance: '^(direct|spsc|engine|shard|micro)'
+            blocks: 20
+          - name: macOS, arrêts brutaux
+            os: macos-latest
+            previous: true
+            run: |
+              ./crash.py load --previous /tmp/previous --phases 6 --out /tmp/results/crash-load.tsv
+              ./crash.py recovery --previous /tmp/previous --cycles 10 --out /tmp/results/crash-recovery.tsv
+          - name: macOS, stress et compatibilité
+            os: macos-latest
+            previous: true
+            run: |
+              ./stress.py --seeds 1 --out /tmp/results/stress.tsv
+              ./compat.py --previous /tmp/previous --stride 5
+          - name: macOS, tests longs
+            os: macos-latest
+            run: ./long_tests.py long --out /tmp/results/long-tests.tsv
+    env:
+      G3C_T4_BUDGET_SECS: 1200
+    defaults:
+      run:
+        shell: bash
+        working-directory: qualification
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: ${{ matrix.previous && '0' || '1' }}
+      - uses: dtolnay/rust-toolchain@master
+        if: matrix.nightly
+        with:
+          toolchain: ${{ env.NIGHTLY }}
+          components: miri, rust-src
+      - uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: ${{ env.RUST_TOOLCHAIN }}
+      # Attach strace to a running server; address space layout accepted by ThreadSanitizer.
+      - name: réglages du système
+        if: runner.os == 'Linux'
+        run: |
+          sudo sysctl -w kernel.yama.ptrace_scope=0 vm.mmap_rnd_bits=28
+          command -v strace || { sudo apt-get update -q && sudo apt-get install -y -q strace; }
+      - name: serveur et outils des campagnes
+        run: |
+          mkdir -p /tmp/results
+          (cd .. && cargo build --release --locked --workspace --bins --examples)
+          cargo build --release --locked
+      - name: version précédente
+        if: matrix.previous
+        run: ./build_previous.sh "$PREVIOUS_TAG" /tmp/previous
+      # The corpus grows from one campaign to the next.
+      - uses: actions/cache@v4
+        if: matrix.fuzz
+        with:
+          path: /tmp/fuzz/corpus
+          key: fuzz-${{ matrix.fuzz }}-${{ github.run_id }}
+          restore-keys: fuzz-${{ matrix.fuzz }}-
+      - name: fuzzing
+        if: matrix.fuzz
+        run: |
+          cargo install cargo-fuzz --version 0.13.2 --locked
+          ./fuzz.sh ${{ matrix.fuzz }} 1860 /tmp/fuzz
+      - name: performance
+        if: matrix.performance
+        run: |
+          ./perf.py run --previous /tmp/previous --out /tmp/results/performance.tsv --blocks ${{ matrix.blocks }} --only '${{ matrix.performance }}'
+          ./perf.py report /tmp/results/performance.tsv | tee /tmp/results/performance.md "$GITHUB_STEP_SUMMARY"
+      - name: campagne
+        if: matrix.run
+        run: ${{ matrix.run }}
+      - name: résultats
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: ${{ matrix.name }}
+          if-no-files-found: ignore
+          path: |
+            /tmp/results
+            /tmp/fuzz/*.log
+            /tmp/fuzz/artifacts
+            /tmp/solid-engine-qualification/**/*.log

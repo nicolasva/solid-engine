@@ -1,0 +1,61 @@
+# Qualification campaigns
+
+Long tests that a normal `cargo test` does not run: crashes, power cuts, concurrent stress, compatibility with the previous
+release, fuzzing, sanitizers, performance. They drive **released executables** from the outside, on temporary directories, and
+judge every answer against the documented contracts.
+
+`.github/workflows/qualification.yml` runs all of them, except the performance decision, on native Linux and on macOS: at every push
+on a `qualification/**` branch, every Monday, and by hand.
+
+## Run a campaign
+
+```sh
+cargo build --release --locked --workspace --bins --examples
+cd qualification
+cargo build --release --locked
+./build_previous.sh v1.2.1 /tmp/previous      # the release to compare with
+```
+
+Every driver prints its failures and a last line with the number of runs. It exits with an error if a run failed, or if none
+ran. `--out FILE` keeps one line per run, `-j N` limits the runs at the same time, `--work DIR` moves the temporary directory.
+A run is determined by its seed, which is printed.
+
+| Campaign | Command | What it shows |
+|---|---|---|
+| Crashes under load | `./crash.py load --previous /tmp/previous` | no answered effect lost after SIGKILL in `strict`, no job invented or executed under two valid reservations, in every configuration, also when the directory passes from one release to the other |
+| Crashes during recovery | `./crash.py recovery --previous /tmp/previous` | an interrupted recovery loses nothing and converges |
+| Power cuts (Linux, `strace`) | `./powercut.py`, `./powercut.py --controls` | every write not covered by a synchronization can disappear; the controls remove one synchronization at a time and must be detected |
+| Inherited tail (Linux) | `./inherited_tail.py` | the records of the previous life are synchronized before the first answer |
+| Power cut on ext4 (Linux, root) | `./ext4_power_cut.sh <server> <e2e>` | the same on a real file system, cut from its device |
+| Stress | `./stress.py` | exact account of every job, saturated queues, slow readers, expirations, rotations; no leak of descriptors or threads |
+| Copies of a directory | `target/release/e2e shared --servers <server> --dir <directory>` | exclusive use of the data directory; demonstrates the collisions after a clone or a restore, and that the documented restore procedure prevents them |
+| Compatibility | `./compat.py --previous /tmp/previous` | same bytes for the same operations; each release reads the directories of the other; same verdict on damaged files |
+| Long tests | `./long_tests.py list`, `long`, `full-disk` | the ignored tests of the repository, and the engine on a full disk; `list` fails if an ignored test is not in the tables |
+| Fuzzing (nightly, `cargo-fuzz`) | `./fuzz.sh <target>` | more than 30 minutes per target of `fuzz/`, from valid files |
+| Miri (nightly) | `./miri.sh` | undefined behaviour, data races and leaks in the queues and in the per-shard table |
+| Sanitizers (nightly, Linux) | `./sanitizer.sh thread`, `./sanitizer.sh address` | data races, invalid accesses and leaks in the tests of the queues, of the storage and of the server |
+| Performance | `./perf.py run --previous /tmp/previous --out runs.tsv`, then `./perf.py report runs.tsv` | throughput within −5 % and p99 within +10 % of the previous release |
+
+The sanitizers and Miri use the toolchain named by `NIGHTLY` (default `nightly`).
+
+## Performance needs an isolated machine
+
+A shared computer cannot settle a difference of a few percent. `perf.py report` then answers *not conclusive*, **which is not a pass**.
+To decide:
+
+1. a physical machine or a dedicated host, Linux, at least 8 cores, with its own SSD; no other program, no other user;
+2. fixed frequency: `cpupower frequency-set -g performance`, turbo disabled, on mains power;
+3. `--work` on the SSD to measure, with at least 20 GB free (a full SSD has irregular `fsync` times);
+4. `./perf.py run --previous /tmp/previous --out runs.tsv --blocks 12` (the command can be interrupted and repeated);
+5. `./perf.py report runs.tsv`. The last line gives the CPU used by other programs: it must be close to 0;
+6. for the results that are still not conclusive, more blocks: `--first 12 --blocks 12 --only '<scenario>'`, same file.
+
+The "noise" column compares the previous release with itself. No conclusion can be finer than that column.
+
+## Limits
+
+- `strace` slows the server down: the power cut campaign has fewer operations per second than a real load.
+- A kill of the process keeps the page cache. Only the power cut campaigns judge the synchronizations.
+- The byte comparison uses a virtual clock and one thread: concurrent interleavings are covered by the crash campaigns.
+- No campaign covers a disk that lies about synchronization. Two active copies of the same directory are outside the contract
+  (`docs/DURABILITY.md`, "Copies, clones and restored backups").

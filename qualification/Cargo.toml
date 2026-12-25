@@ -1,0 +1,19 @@
+[package]
+name = "solid-engine-qualification"
+version = "0.0.0"
+edition = "2021"
+publish = false
+description = "Qualification campaigns of SolidEngine: crashes, power cuts, stress, format compatibility, performance"
+
+# Standalone workspace, like fuzz/: the same sources are also built against an earlier release (see build_previous.sh).
+[workspace]
+
+[dependencies]
+crc32fast = "1.5"
+# test-support: Shard::set_incarnation only (virtual clock of compat). Default features, as in the server.
+solid-engine-core = { path = "../crates/solid-engine-core", features = ["test-support"] }
+solid-engine-protocol = { path = "../crates/solid-engine-protocol" }
+solid-engine-storage = { path = "../crates/solid-engine-storage" }
+
+[profile.release]
+debug = 1

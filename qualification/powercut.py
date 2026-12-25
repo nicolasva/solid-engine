@@ -1,0 +1,302 @@
+#!/usr/bin/env python3
+"""Power cut model (Linux, strace): what survives if only synchronized data is on the disk.
+
+A SIGKILL leaves the written pages to the kernel: a server that answers before its fsync passes every crash test. Here one
+sequential client runs against the released server under strace, over several lives ended by SIGKILL. The trace is replayed on a
+model of the file system which keeps, for each file, the content covered by its last successful fsync and, for each directory, the
+names covered by its last fsync. At every instant (each effect on the disk, the start of each answer) three survivors are built:
+
+  A  only synchronized content under synchronized names (the strictest reading of POSIX)
+  B  every name change survives at once, but only synchronized content (a rename ahead of the data)
+  U  like A, but removals survive at once (a segment removed before the snapshot that replaces it is durable)
+
+The engine is started on each distinct survivor and every job is compared with the history of the answers. A completed fsync is
+assumed to be honoured by the disk.
+
+  powercut.py               every configuration of the engine, strict and balanced
+  powercut.py --controls    removes one barrier at a time from a copy of the sources: each removal must be detected
+"""
+import argparse
+import collections
+import hashlib
+import os
+import re
+import shutil
+import subprocess
+import sys
+import tempfile
+
+import common
+
+SMALL_SEGMENTS = {"SOLID_ENGINE_WAL_ROTATE_BYTES": "16384", "SOLID_ENGINE_WAL_SEGMENT_HARD_BYTES": "32768"}
+TINY_SEGMENTS = {"SOLID_ENGINE_WAL_ROTATE_BYTES": "4096", "SOLID_ENGINE_WAL_SEGMENT_HARD_BYTES": "4096"}
+CONFIGURATIONS = {  # name: (shards, server options)
+    "default": (1, {}),
+    "generations+segments": (2, {**common.TWO_GENERATIONS, **SMALL_SEGMENTS}),
+    "tiny-segments": (1, TINY_SEGMENTS),
+    "direct+worker": (2, {"SOLID_ENGINE_REACTORS": "2", "SOLID_ENGINE_REACTOR_DIRECT": "1", "SOLID_ENGINE_SNAPSHOT_WORKER": "1"}),
+    "spsc+segments": (2, {"SOLID_ENGINE_REACTORS": "2", "SOLID_ENGINE_SPSC": "1", **SMALL_SEGMENTS}),
+}
+# One durability barrier removed from the sources: file, line, replacement, configuration that shows it.
+BARRIERS = {
+    "sync of the WAL": ("crates/solid-wal/src/sync.rs", "self.file.sync_data()?;", "", "default"),
+    "directory sync of a new segment": (
+        "crates/solid-wal/src/segment.rs", "Some(c) => sync_dir_stamped(dir, c)?,", "Some(_) => {}", "default"),
+    "sync of the snapshot file": ("crates/solid-engine-storage/src/coordinator.rs", "tmp.sync()?;", "", "default"),
+    "directory sync of a snapshot": (
+        "crates/solid-engine-storage/src/coordinator.rs", "sync_dir_stamped(self.writer.dir(), self.writer.clock())?;", "",
+        "tiny-segments"),
+}
+
+
+class File:
+    def __init__(self):
+        self.content, self.durable, self.digest = b"", None, None
+
+    def sync(self, content):
+        self.durable, self.digest = content, hashlib.sha1(content).hexdigest()
+
+
+class Directory:
+    def __init__(self):
+        self.entries, self.durable = {}, {}
+
+
+class Disk:
+    """Replays the traces of the successive lives and collects every distinct survivor."""
+
+    def __init__(self, work):
+        self.work, self.path = work, work + "/data"
+        self.parent, self.root = Directory(), Directory()  # `parent` holds the name of the data directory itself
+        self.parent.entries["data"] = self.root
+        self.removed, self.survivors, self.count = set(), {}, collections.Counter()
+
+    def locate(self, path):
+        """(directory, name) of a path of the data directory, else (None, None)."""
+        if path == self.path:
+            return self.parent, "data"
+        if not path.startswith(self.path + "/"):
+            return None, None
+        d, parts = self.root, path[len(self.path) + 1:].split("/")
+        for p in parts[:-1]:
+            d = d.entries[p]
+        return d, parts[-1]
+
+    def walk(self, d, variant, prefix=""):
+        names = d.entries if variant == "B" else d.durable
+        for name, x in sorted(names.items()):
+            if variant == "U" and name not in d.entries and (d, name) in self.removed:
+                continue
+            if isinstance(x, Directory):
+                yield prefix + name + "/", None, None
+                yield from self.walk(x, variant, prefix + name + "/")
+            else:
+                yield prefix + name, x.digest, x.durable
+
+    def instant(self, life, answers):
+        for variant in "ABU":
+            files = list(self.walk(self.root, variant))
+            key = tuple((path, digest) for path, digest, _ in files)
+            state = self.survivors.setdefault(key, [life, answers, set(), files])
+            state[2].add(variant)
+            state[0], state[1] = max((state[0], state[1]), (life, answers))
+
+    def replay(self, life, trace):
+        descriptors, answers = {}, 0  # number -> [kind, object, position, append]
+        begun = {}  # thread -> (arguments, content covered by the synchronization under way)
+        for line in open(trace):
+            m = re.match(r"(\d+)\s+(\d+\.\d+) (.*)", line)
+            if not m:
+                continue
+            thread, rest = m[1], m[3]
+            if rest.startswith("<... "):
+                if thread not in begun:
+                    continue
+                name = rest.split()[1]
+                arguments, covered = begun.pop(thread)
+                text, resumed = arguments + rest.split("resumed>", 1)[1], True
+            elif "(" in rest and not rest.startswith(("+++", "---")):
+                name, arguments = rest.split("(", 1)
+                text, resumed, covered = arguments, False, None
+            else:
+                continue
+            number = re.match(r"\d+", text)
+            entry = descriptors.get(int(number[0])) if number else None
+            kind = entry[0] if entry else None
+            if not resumed:
+                # An answer counts as sent as soon as its write begins; a sync covers what was written before it began.
+                if kind == "socket" and name in ("write", "writev", "sendto", "sendmsg"):
+                    answers += 1
+                    self.instant(life, answers)
+                if name in ("fsync", "fdatasync"):
+                    covered = entry[1].content if kind == "file" else dict(entry[1].entries) if kind == "directory" else None
+                if rest.endswith("<unfinished ...>"):
+                    begun[thread] = (arguments.replace(" <unfinished ...>", ""), covered)
+                    continue
+            result = re.search(r"\)\s+= (-?\d+)", text)
+            if result and int(result[1]) >= 0:
+                self.effect(name, text, int(result[1]), number and int(number[0]), entry, covered, descriptors, (life, answers))
+        self.count["answers"] += answers
+
+    def effect(self, name, text, result, number, entry, covered, descriptors, now):
+        kind = entry[0] if entry else None
+        if name in ("accept4", "accept"):
+            descriptors[result] = ["socket"]
+        elif name == "close":
+            descriptors.pop(number, None)
+        elif name == "dup" or name == "fcntl" and "F_DUPFD" in text:
+            descriptors[result] = entry
+        elif name == "mkdirat":
+            d, new = self.locate(strings(text)[0].decode())
+            if d is not None:
+                d.entries[new] = self.root if d is self.parent else Directory()
+                self.instant(*now)
+        elif name == "openat":
+            descriptors[result] = self.opened(strings(text)[0].decode(), text, now)
+        elif name in ("write", "pwrite64") and kind == "file":
+            data, f = strings(text)[0][:result], entry[1]
+            if name == "pwrite64":
+                at = int(re.search(r", (\d+)\)\s+= ", text)[1])
+            else:
+                at = len(f.content) if entry[3] else entry[2]
+                entry[2] = at + len(data)
+            f.content = f.content[:at].ljust(at, b"\0") + data + f.content[at + len(data):]
+            self.count["file writes"] += 1
+        elif name == "lseek" and kind == "file":
+            entry[2] = result
+        elif name in ("writev", "ftruncate", "fallocate", "sync_file_range") and kind == "file":
+            sys.exit(f"{name} on a file: not modelled")
+        elif name in ("fsync", "fdatasync") and kind == "file":
+            entry[1].sync(covered)
+            self.count["file syncs"] += 1
+            self.instant(*now)
+        elif name in ("fsync", "fdatasync") and kind == "directory":
+            entry[1].durable = covered
+            self.count["directory syncs"] += 1
+            self.instant(*now)
+        elif name in ("renameat", "renameat2", "linkat"):
+            (d1, old), (d2, new) = (self.locate(x.decode()) for x in strings(text)[:2])
+            if d1 is not None:
+                d2.entries[new] = d1.entries[old]
+                self.removed.discard((d2, new))
+                if name != "linkat":
+                    del d1.entries[old]
+                self.count["names published"] += 1
+                self.instant(*now)
+        elif name == "unlinkat":
+            d, old = self.locate(strings(text)[0].decode())
+            if d is not None:
+                del d.entries[old]
+                self.removed.add((d, old))
+                self.count["removals"] += 1
+                self.instant(*now)
+
+    def opened(self, path, text, now):
+        if path == self.work:
+            return ["directory", self.parent]
+        d, name = self.locate(path)
+        if d is None:
+            return ["other"]
+        x = d.entries.get(name)
+        if x is None:
+            x = d.entries[name] = File()
+            self.removed.discard((d, name))
+            self.instant(*now)
+        if isinstance(x, Directory):
+            return ["directory", x]
+        if "O_TRUNC" in text:
+            x.content = b""
+        return ["file", x, 0, "O_APPEND" in text]
+
+    def write(self, directory):
+        """Creates every survivor; returns the list read by `e2e check-states`."""
+        listing = []
+        for i, (life, answers, variants, files) in enumerate(self.survivors.values()):
+            data = f"{directory}/{i}/data"
+            os.makedirs(data)
+            for path, _, content in files:
+                if path.endswith("/"):
+                    os.makedirs(f"{data}/{path}", exist_ok=True)
+                else:
+                    with open(f"{data}/{path}", "wb") as f:
+                        f.write(content or b"")
+            listing.append(f"{directory}/{i}\t{life}\t{answers}\t{''.join(sorted(variants))}\n")
+        return listing
+
+
+def strings(text):
+    return [bytes.fromhex(m.replace("\\x", "")) for m in re.findall(r'"((?:\\x[0-9a-f]{2})*)"', text)]
+
+
+def simulate(server, checker, work, mode, configuration, seed, operations, lives, parallel):
+    """One run: (exit code, report). The survivors are judged with `checker`, a sound server."""
+    shards, extra = CONFIGURATIONS[configuration]
+    client, environment = common.tool("e2e"), common.environment({**extra, "SERVER": server})
+    shared = ["--mode", mode, "--shards", str(shards), "--snapshot-every", "60"]
+    p = subprocess.run([client, "trace-run", "--servers", f"{common.HERE}/straced.sh", "--dir", work, *shared, "--seed", str(seed),
+                        "--ops", str(operations), "--lives", str(lives)], env=environment, capture_output=True, text=True)
+    if p.returncode:
+        return 2, f"trace-run failed: {p.stdout} {p.stderr[-1500:]}"
+    disk = Disk(work)
+    for life in range(lives):
+        disk.replay(life, f"{work}/trace.{life}")
+    with open(f"{work}/list.txt", "w") as f:
+        f.writelines(disk.write(f"{work}/states"))
+    report = p.stdout.strip()
+    p = subprocess.run([client, "check-states", "--servers", checker, "--list", f"{work}/list.txt", "--history",
+                        f"{work}/history.txt", *shared, "--jobs", str(parallel)], env=environment, capture_output=True, text=True)
+    if p.returncode == 0:
+        shutil.rmtree(work)
+    return p.returncode, f"{report}; {dict(disk.count)} | {p.stdout.strip()} {p.stderr[-800:]}".replace("\n", " | ")
+
+
+def refused_after_an_answer(report):
+    return re.search(r"REFUSED x\d+: life (?:\d+, one answer|[1-9])", report)
+
+
+def main():
+    parser = common.options(argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawTextHelpFormatter), previous=False)
+    parser.add_argument("--controls", action="store_true")
+    parser.add_argument("--seed", type=int, default=100)
+    parser.add_argument("--operations", type=int, default=160)
+    parser.add_argument("--lives", type=int, default=3)
+    a = parser.parse_args()
+    parallel = max(1, (os.cpu_count() or 4) // a.jobs) + 1
+
+    if not a.controls:
+        def one(numbered):
+            i, (mode, configuration) = numbered
+            label = f"{mode} {configuration} seed={a.seed + i}"
+            code, report = simulate(a.new, a.new, f"{a.work}/powercut-{i}", mode, configuration, a.seed + i, a.operations,
+                                    a.lives, parallel)
+            # Before the first answer of the first life, INCARNATION.md accepts a refusal that needs an operator; never after.
+            return label, code or (3 if refused_after_an_answer(report) else 0), report, 0
+
+        cases = [(mode, configuration) for configuration in CONFIGURATIONS for mode in ("strict", "balanced")]
+        return common.campaign("power cut", list(enumerate(cases)), one, a)
+
+    failed = 0
+    with tempfile.TemporaryDirectory() as copy:
+        shutil.copytree(common.REPOSITORY, copy, dirs_exist_ok=True, ignore=shutil.ignore_patterns(".git", "target"))
+        for i, (barrier, (file, line, replacement, configuration)) in enumerate([("none", ("", "", "", "default")), *BARRIERS.items()]):
+            pristine = open(f"{copy}/{file}").read() if file else ""
+            if file:
+                if pristine.count(line) != 1:
+                    sys.exit(f"{file}: `{line}` found {pristine.count(line)} times")
+                open(f"{copy}/{file}", "w").write(pristine.replace(line, replacement, 1))
+            subprocess.run(["cargo", "build", "--release", "--locked", "-p", "solid-engine-server", "--target-dir", f"{a.work}/mutant"],
+                           cwd=copy, check=True, capture_output=True)
+            code, report = simulate(f"{a.work}/mutant/release/solid-engine-server", a.new, f"{a.work}/control-{i}", "strict",
+                                    configuration, a.seed + 200, 120, 2, os.cpu_count() or 4)
+            detected = code == 1 or bool(refused_after_an_answer(report))
+            expected = bool(file)
+            failed += detected != expected or code == 2
+            print(f"{'ok' if detected == expected and code != 2 else 'FAILED'}\tbarrier removed: {barrier}: "
+                  f"{'detected' if detected else 'nothing detected'} | {report[:700]}", flush=True)
+            if file:
+                open(f"{copy}/{file}", "w").write(pristine)
+    return 1 if failed else 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())
