@@ -692,6 +692,7 @@ pub(crate) fn apply_mailbox(
     mailbox: &Mailbox,
     shard: &mut Shard,
     pending: &mut Pending,
+    durable: &Option<Durable>,
     failed: &Option<EngineError>,
     now: u64,
 ) -> bool {
@@ -701,7 +702,7 @@ pub(crate) fn apply_mailbox(
     let stop = {
         let mut stop = false;
         for cmd in cmds {
-            stop |= apply_cmd(shard, pending, failed, cmd, now);
+            stop |= apply_cmd(shard, pending, durable, failed, cmd, now);
         }
         stop
     };
@@ -720,7 +721,7 @@ pub(crate) fn apply_mailbox(
                 shard.id()
             );
         }
-        apply_cmd(shard, pending, failed, cmd, now) || stop
+        apply_cmd(shard, pending, durable, failed, cmd, now) || stop
     });
     stop
 }
@@ -3819,9 +3820,10 @@ fn defer<T: Send + 'static>(pending: &mut Pending, tx: Reply<T>, result: Result<
     }));
 }
 
-fn reply_read<T>(tx: Reply<T>, failed: &Option<EngineError>, result: impl FnOnce() -> Result<T>) {
-    let _ = tx.send(match failed {
-        Some(e) => Err(e.clone()),
+/// Answers a read at once, from the memory. The writer is looked at again: it may have failed since the start of the turn.
+fn reply_read<T>(tx: Reply<T>, durable: &Option<Durable>, result: impl FnOnce() -> Result<T>) {
+    let _ = tx.send(match writer_failure(durable) {
+        Some(e) => Err(e),
         None => result(),
     });
 }
@@ -5746,14 +5748,19 @@ fn io_failure(what: &str, e: impl std::fmt::Display) -> EngineError {
     EngineError::new(ErrorCode::Internal, format!("{what}: {e}"))
 }
 
-/// Puts the shard in failure as soon as its writer has failed. To be called before the commands of a turn: the writer records its error before
-/// it answers, so a client that knows the failure never receives an answer from the memory afterwards.
+/// Failure of the writer of the shard. The writer records its error before it answers: a request sent by a client that knows the failure finds
+/// it here.
+fn writer_failure(durable: &Option<Durable>) -> Option<EngineError> {
+    let writer = durable.as_ref().and_then(|d| d.writer.as_ref());
+    writer
+        .and_then(WalWriter::take_error)
+        .map(|e| io_failure("WAL failure", e))
+}
+
+/// Puts the shard in failure as soon as its writer has failed. To be called before the commands of a turn, so that nothing more is executed.
 pub(crate) fn note_writer_failure(durable: &Option<Durable>, failed: &mut Option<EngineError>) {
     if failed.is_none() {
-        let writer = durable.as_ref().and_then(|d| d.writer.as_ref());
-        *failed = writer
-            .and_then(WalWriter::take_error)
-            .map(|e| io_failure("WAL failure", e));
+        *failed = writer_failure(durable);
     }
 }
 
@@ -6165,6 +6172,7 @@ fn claim_many_in(
 fn apply_cmd(
     shard: &mut Shard,
     pending: &mut Pending,
+    durable: &Option<Durable>,
     failed: &Option<EngineError>,
     cmd: Cmd,
     now: u64,
@@ -6304,13 +6312,13 @@ fn apply_cmd(
         Cmd::Nack(r, k, tx) => defer(pending, tx, shard.nack(r, k, now)),
         Cmd::Extend(r, ms, tx) => defer(pending, tx, shard.extend_lease(r, ms, now)),
         Cmd::Cancel(id, tx) => defer(pending, tx, shard.cancel(id, now)),
-        Cmd::Get(id, tx) => reply_read(tx, failed, || shard.get(id, now)),
-        Cmd::Observe(id, tx) => reply_read(tx, failed, || shard.observe(id, now)),
-        Cmd::ObserveRef(ch, id, tx) => reply_read(tx, failed, || shard.observe_ref(ch, id, now)),
+        Cmd::Get(id, tx) => reply_read(tx, durable, || shard.get(id, now)),
+        Cmd::Observe(id, tx) => reply_read(tx, durable, || shard.observe(id, now)),
+        Cmd::ObserveRef(ch, id, tx) => reply_read(tx, durable, || shard.observe_ref(ch, id, now)),
         Cmd::CancelIfRef(obs, tx) => defer(pending, tx, shard.cancel_if_ref(&obs, now)),
-        Cmd::StatsRef(ch, tx) => reply_read(tx, failed, || Ok(shard.stats_ref(Some(ch), now))),
+        Cmd::StatsRef(ch, tx) => reply_read(tx, durable, || Ok(shard.stats_ref(Some(ch), now))),
         Cmd::CancelIf(obs, tx) => defer(pending, tx, shard.cancel_if(&obs, now)),
-        Cmd::Stats(ch, tx) => reply_read(tx, failed, || Ok(shard.stats(ch, now))),
+        Cmd::Stats(ch, tx) => reply_read(tx, durable, || Ok(shard.stats(ch, now))),
         Cmd::PressureWake(epoch) => {
             if let Some((c, p)) = shard.pressure() {
                 c.on_wake_applied(p, epoch);
@@ -6691,12 +6699,12 @@ fn shard_loop(
                 ) => l.barrier(lane, epoch, frontier, |c| {
                     #[cfg(feature = "spsc-test-hooks")]
                     spsc_hooks::applied(spsc_hooks::SRC_LANE, &c);
-                    apply_cmd(shard, pending, &failed, c, now_ms())
+                    apply_cmd(shard, pending, durable, &failed, c, now_ms())
                 }),
                 (cmd, _) => {
                     #[cfg(feature = "spsc-test-hooks")]
                     spsc_hooks::applied(spsc_hooks::SRC_MAILBOX, &cmd);
-                    apply_cmd(shard, pending, &failed, cmd, now_ms())
+                    apply_cmd(shard, pending, durable, &failed, cmd, now_ms())
                 }
             };
             if s {
@@ -6729,7 +6737,7 @@ fn shard_loop(
                 && l.apply_buffered(|c| {
                     #[cfg(feature = "spsc-test-hooks")]
                     spsc_hooks::applied(spsc_hooks::SRC_LANE, &c);
-                    apply_cmd(shard, pending, &failed, c, now_ms())
+                    apply_cmd(shard, pending, durable, &failed, c, now_ms())
                 })
             {
                 stop = true;
@@ -7202,7 +7210,7 @@ mod c8_routing_tests {
         fn serve(&mut self, i: usize, failed: Option<EngineError>) -> usize {
             let (shard, mb) = self.served[i].as_mut().unwrap();
             let mut pending: Pending = Vec::new();
-            apply_mailbox(mb, shard, &mut pending, &failed, 1);
+            apply_mailbox(mb, shard, &mut pending, &None, &failed, 1);
             let n = pending.len();
             for p in pending {
                 p(failed.as_ref());

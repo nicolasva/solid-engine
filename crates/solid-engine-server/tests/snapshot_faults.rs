@@ -6,9 +6,10 @@ use solid_engine_core::*;
 use solid_engine_protocol::client::Client;
 use solid_engine_protocol::{Request, Response};
 use solid_engine_server::Server;
-use solid_engine_storage::{INJECT_IO_ERROR, SNAPSHOT_DELAY_MS};
+use solid_engine_storage::{HOLD_SYNC, INJECT_IO_ERROR, SNAPSHOT_DELAY_MS, SYNC_BLOCKED};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::Ordering;
+use std::time::Duration;
 
 fn config(dir: &Path) -> Config {
     let mut cfg = Config::default();
@@ -20,8 +21,8 @@ fn config(dir: &Path) -> Config {
     cfg
 }
 
-fn push(c: &mut Client<std::net::TcpStream>, id: u128) -> bool {
-    let p = PushRequest {
+fn job(id: u128) -> Request {
+    Request::PushJob(PushRequest {
         job_id: id,
         channel_id: 1,
         priority: 0,
@@ -29,8 +30,11 @@ fn push(c: &mut Client<std::net::TcpStream>, id: u128) -> bool {
         delay_ms: 0,
         partition_key: vec![],
         payload: vec![9; 32],
-    };
-    matches!(c.call(&Request::PushJob(p)), Ok(Response::Push(_)))
+    })
+}
+
+fn push(c: &mut Client<std::net::TcpStream>, id: u128) -> bool {
+    matches!(c.call(&job(id)), Ok(Response::Push(_)))
 }
 
 fn walk(dir: &Path, out: &mut Vec<PathBuf>) {
@@ -152,5 +156,49 @@ fn snapshot_faults_keep_acked_jobs() {
     }
     assert!(cut > 0);
     assert_all_present(&dir, &acked, "snapshot interrompu (.tmp tronqué)");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// The writer fails in the middle of a turn of the shard (SE-READ-01). A client that has received the failure asks for its job, and the same
+/// turn takes this read: the memory still holds the job, but must not answer.
+#[test]
+fn a_read_taken_in_the_turn_of_the_failure_is_refused() {
+    let dir = std::env::temp_dir().join(format!(
+        "solid-engine-turn-{}-{}",
+        std::process::id(),
+        now_ms()
+    ));
+    let mut cfg = config(&dir);
+    cfg.engine.shards = 1;
+    let server = Server::start(cfg).unwrap();
+    let [mut a, mut b] = [(); 2].map(|_| Client::connect_tcp(server.tcp_addr().unwrap()).unwrap());
+    let refused = |c: &mut Client<std::net::TcpStream>| {
+        let (_, r) = c.recv().unwrap();
+        assert!(
+            matches!(&r, Response::Error(e) if e.code == ErrorCode::Internal),
+            "réponse venue de la mémoire après l'échec : {r:?}"
+        );
+    };
+    HOLD_SYNC.store(1, Ordering::SeqCst);
+    a.send(&job(1)).unwrap();
+    while SYNC_BLOCKED.load(Ordering::SeqCst) == 0 {
+        std::thread::sleep(Duration::from_millis(1));
+    }
+    // The shard starts a turn, and stays in it.
+    let turn = server.engine().stall_shard(0);
+    turn.wait_started();
+    INJECT_IO_ERROR.store(true, Ordering::SeqCst);
+    HOLD_SYNC.store(0, Ordering::SeqCst);
+    refused(&mut a);
+    INJECT_IO_ERROR.store(false, Ordering::SeqCst);
+    a.send(&Request::GetJob { job_id: 1 }).unwrap();
+    b.send(&Request::GetQueueStats { channel_id: None })
+        .unwrap();
+    // Both reads must be in the mailbox when the turn goes on.
+    std::thread::sleep(Duration::from_millis(200));
+    turn.release();
+    refused(&mut a);
+    refused(&mut b);
+    server.shutdown();
     let _ = std::fs::remove_dir_all(&dir);
 }

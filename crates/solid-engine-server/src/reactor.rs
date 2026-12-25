@@ -739,7 +739,7 @@ impl Reactor {
             ..
         } = &mut *d;
         let now = now_ms();
-        crate::engine::apply_mailbox(mailbox, shard, pending, failed, now);
+        crate::engine::apply_mailbox(mailbox, shard, pending, durable, failed, now);
         #[cfg(feature = "snapshot-fault-injection")]
         if !pending.is_empty()
             && crate::engine::fault::REACTOR_PANIC_AFTER_APPLY
@@ -2298,7 +2298,14 @@ mod tests {
         /// Makes S1 serve: the received remote commands are executed and their responses released.
         fn serve_s1(&mut self) {
             let mut pending: crate::engine::Pending = Vec::new();
-            crate::engine::apply_mailbox(&self.mb1, &mut self.s1, &mut pending, &None, now_ms());
+            crate::engine::apply_mailbox(
+                &self.mb1,
+                &mut self.s1,
+                &mut pending,
+                &None,
+                &None,
+                now_ms(),
+            );
             for p in pending {
                 p(None);
             }
@@ -2308,7 +2315,14 @@ mod tests {
         /// returned to the caller is `Internal` with indeterminate effect.
         fn serve_s1_unknown(&mut self) {
             let mut pending: crate::engine::Pending = Vec::new();
-            crate::engine::apply_mailbox(&self.mb1, &mut self.s1, &mut pending, &None, now_ms());
+            crate::engine::apply_mailbox(
+                &self.mb1,
+                &mut self.s1,
+                &mut pending,
+                &None,
+                &None,
+                now_ms(),
+            );
             let unknown = EngineError::new(ErrorCode::Internal, "flush failed; outcome unknown");
             for p in pending {
                 p(Some(&unknown));
