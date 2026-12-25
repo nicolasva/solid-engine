@@ -22,7 +22,7 @@ These defects also exist in 1.2.1.
 
 ### Changed
 
-- **SIGTERM and SIGINT stop the server in order**: the admitted requests are finished, every journal is written and synchronized, and the exit code is 0. Before, they ended the server like a crash, and `balanced` lost what was not written yet. There is no time limit: check the delay that your supervisor leaves. A second signal ends the process at once ([DURABILITY.md](docs/DURABILITY.md#stopping-the-server)).
+- **SIGTERM and SIGINT stop the server in order**: the admitted requests are finished, every journal is written and synchronized, and the exit code is 0. If a journal has failed (full disk, I/O error), the server says which one and the exit code is 1; a program that embeds the engine reads it in `Engine::failed_journals`. Before, they ended the server like a crash, and `balanced` lost what was not written yet. There is no time limit: check the delay that your supervisor leaves. A second signal ends the process without waiting ([DURABILITY.md](docs/DURABILITY.md#stopping-the-server)).
 - New crates, used by the engine and usable alone: `solid-wal`, `solid-snapshot`, `solid-spsc`, `solid-mpsc`. Everything that was public in the crates of 1.2.1 keeps its path.
 - `solid-spsc` replaces `solid-engine-spsc`, which gets no new version.
 - Rust 1.95 is the minimum version. It is now declared, and tested.

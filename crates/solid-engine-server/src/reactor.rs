@@ -564,7 +564,8 @@ fn run_guarded(mut r: Reactor, index: usize, ready: std::sync::mpsc::Sender<()>)
     // Joining the writer last: the responsibilities entrusted to the writer (`Orphans`) are finalized outside the unwind, without
     // delaying the refusal of queued commands or the withdrawal of the donor.
     if panicked {
-        crate::engine::finish_failed_reactor_writer(writer);
+        let failure = crate::engine::finish_failed_reactor_writer(writer);
+        engine.note_failed_journal(index, failure);
     }
 }
 
@@ -680,9 +681,9 @@ impl Reactor {
             }
             self.direct_flush();
             if let Some(d) = self.direct.take() {
-                if let Some(dur) = d.into_inner().durable {
-                    crate::engine::close_durable(dur);
-                }
+                let d = d.into_inner();
+                let failure = d.durable.and_then(crate::engine::close_durable);
+                self.engine.note_failed_journal(d.index, failure);
             }
         }
     }

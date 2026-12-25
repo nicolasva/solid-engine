@@ -53,6 +53,11 @@ fn push_until_closed(addr: &str, first: u128) -> Vec<u128> {
 }
 
 fn start(dir: &Path, mode: &str) -> (Child, String) {
+    let server = Command::new(env!("CARGO_BIN_EXE_solid-engine-server"));
+    start_with(server, dir, mode)
+}
+
+fn start_with(mut command: Command, dir: &Path, mode: &str) -> (Child, String) {
     let cfg = dir.join("engine.toml");
     let toml = format!(
         "[engine]\nshards = 2\n[server]\ntcp_addr = \"127.0.0.1:0\"\n\
@@ -60,7 +65,7 @@ fn start(dir: &Path, mode: &str) -> (Child, String) {
         dir.join("data").display()
     );
     std::fs::write(&cfg, toml).unwrap();
-    let mut child = Command::new(env!("CARGO_BIN_EXE_solid-engine-server"))
+    let mut child = command
         .arg("--config")
         .arg(&cfg)
         .stderr(Stdio::piped())
@@ -173,5 +178,28 @@ fn a_stop_with_a_full_mailbox_ends() {
             ended.recv_timeout(Duration::from_secs(10)).is_ok(),
             "tour {round} : arrêt non terminé après 10 s"
         );
+    }
+}
+
+/// The disk refuses to write before the stop. The limit on the size of a file gives an error to every later write, like a full disk; without
+/// `trap`, the signal that comes with it would end the process.
+#[test]
+fn a_stop_with_a_failed_journal_is_not_reported_as_orderly() {
+    for mode in ["balanced", "strict"] {
+        let dir = temp_dir(&format!("failed-{mode}"));
+        let mut limited = Command::new("sh");
+        limited.args(["-c", "trap '' XFSZ; ulimit -f 128; exec \"$0\" \"$@\""]);
+        limited.arg(env!("CARGO_BIN_EXE_solid-engine-server"));
+        let (server, addr) = start_with(limited, &dir, mode);
+        let mut c = Client::new(TcpStream::connect(&addr).unwrap());
+        let refused = (1..=10_000u128)
+            .map(|id| c.call(&push(id)).unwrap())
+            .find(|r| !matches!(r, Response::Push(_)));
+        assert!(
+            matches!(&refused, Some(Response::Error(e)) if e.code == ErrorCode::Internal),
+            "{mode} : {refused:?}"
+        );
+        assert_eq!(stop(server).code(), Some(1), "{mode}");
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

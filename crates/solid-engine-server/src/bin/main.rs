@@ -50,7 +50,13 @@ fn main() {
     }
     stop::wait_for_signal();
     eprintln!("stopping: the admitted requests are finished and every journal is synchronized");
+    let engine = server.engine().clone();
     server.shutdown();
+    let failed = engine.failed_journals();
+    if !failed.is_empty() {
+        eprintln!("stopped, but a journal failed: {}", failed.join("; "));
+        std::process::exit(1);
+    }
     eprintln!("stopped");
 }
 

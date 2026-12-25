@@ -841,6 +841,8 @@ pub struct Engine {
     /// Instance token (128 random bits, drawn when this engine is opened): binds Exact connections (R12-1). 0 = unavailable.
     instance: u128,
     shutting_down: AtomicBool,
+    /// Journals that failed (`failed_journals`).
+    failed_journals: Arc<Mutex<Vec<String>>>,
     lock: Mutex<Option<DataDirLock>>,
     /// Zero-Dispatch prototype: shard 0 (and its WAL) entrusted to the reactor.
     #[cfg(any(test, target_os = "linux"))]
@@ -1324,6 +1326,7 @@ impl Engine {
             }
         };
         let notifier = Arc::new(Notifier::default());
+        let failed_journals = Arc::default();
         let (mut senders, mut threads) = (Vec::new(), Vec::new());
         let (ready_tx, ready_rx) = std::sync::mpsc::channel();
         #[cfg(any(test, target_os = "linux"))]
@@ -1383,6 +1386,7 @@ impl Engine {
                 validator: validator.clone(),
                 busy: busy.clone(),
                 authority: authority.clone(),
+                failed_journals: Arc::clone(&failed_journals),
             };
             #[cfg(feature = "spawn-fault-injection")]
             let injected = spawn_fault_hit(id);
@@ -1450,6 +1454,7 @@ impl Engine {
             id_counter: AtomicU64::new(1),
             instance: crate::net::fresh_instance_token(),
             shutting_down: AtomicBool::new(false),
+            failed_journals,
             lock: Mutex::new(lock),
             registry,
             #[cfg(any(test, target_os = "linux"))]
@@ -1550,6 +1555,17 @@ impl Engine {
 
     pub fn is_shutting_down(&self) -> bool {
         self.shutting_down.load(Ordering::SeqCst)
+    }
+
+    /// Journals that failed, one message per shard: to be read once `shutdown` has returned. Empty: every acknowledged operation is on the
+    /// disk (`memory` excepted). Otherwise, operations acknowledged in `balanced` can be missing at the next start.
+    pub fn failed_journals(&self) -> Vec<String> {
+        self.failed_journals.lock().unwrap().clone()
+    }
+
+    #[cfg(target_os = "linux")]
+    pub(crate) fn note_failed_journal(&self, shard: usize, failure: Option<String>) {
+        note_failed_journal(&self.failed_journals, shard, failure);
     }
 
     /// Call of a synchronous reservation sweep: a shard whose thread has been in the same batch since `CLAIM_STALL_SKIP_MS`
@@ -5476,8 +5492,8 @@ impl WalWriter {
         self.error.lock().unwrap().clone()
     }
 
-    /// Clean shutdown: closes the queue, the thread syncs then terminates.
-    fn finish(mut self) {
+    /// Clean shutdown: closes the queue, the thread syncs then terminates. Returns the failure of the writer, if any.
+    fn finish(mut self) -> Option<String> {
         self.tx = None;
         self.done_slot.lock().unwrap().take();
         if let Some(h) = self.handle.take() {
@@ -5497,6 +5513,7 @@ impl WalWriter {
                 }
             }
         }
+        self.take_error()
     }
 }
 
@@ -5672,13 +5689,16 @@ fn ledger_step(ledger: &mut Option<solid_engine_core::capacity::Ledger>, wal: &m
     }
 }
 
-pub(crate) fn close_durable(d: Durable) {
-    if let Some(mut wal) = d.wal {
-        let _ = wal.sync();
-    }
-    if let Some(w) = d.writer {
-        w.finish();
-    }
+pub(crate) fn close_durable(d: Durable) -> Option<String> {
+    let synced = d.wal.map_or(Ok(()), |mut wal| wal.sync());
+    let written = d.writer.and_then(WalWriter::finish);
+    written.or_else(|| synced.err().map(|e| format!("WAL sync failed: {e}")))
+}
+
+/// Keeps the failure of a journal for the end of the shutdown (`Engine::failed_journals`).
+fn note_failed_journal(failed: &Mutex<Vec<String>>, shard: usize, failure: Option<String>) {
+    let failure = failure.map(|e| format!("shard {shard}: {e}"));
+    failed.lock().unwrap().extend(failure);
 }
 
 /// Recovery of a shard owned by a reactor dead by panic, called by the reactor boundary AFTER the unwind, outside Drop
@@ -5704,12 +5724,11 @@ pub(crate) fn recover_failed_reactor_shard(
 /// Second step: writer shutdown and join, AFTER `abandon_mailbox` (the join may last as long as a snapshot worker;
 /// it must delay neither the refusal of queued commands nor the removal of the dead donor). Drains `Orphans`.
 #[cfg(target_os = "linux")]
-pub(crate) fn finish_failed_reactor_writer(writer: Option<WalWriter>) {
-    if let Some(w) = writer {
-        w.finish();
-    }
+pub(crate) fn finish_failed_reactor_writer(writer: Option<WalWriter>) -> Option<String> {
+    let failure = writer.and_then(WalWriter::finish);
     SHARD_PANICS.fetch_add(1, Ordering::SeqCst);
     SHARD_RECOVERED.fetch_add(1, Ordering::SeqCst);
+    failure
 }
 
 /// Arms / disarms the recovery bin of the calling thread (reactor). Disarming empties the bin first.
@@ -6384,6 +6403,7 @@ struct ShardParams {
     validator: Option<solid_engine_storage::ExactValidator>,
     busy: Arc<AtomicU64>,
     authority: Option<Arc<solid_engine_core::incarnation::DirAuthority>>,
+    failed_journals: Arc<Mutex<Vec<String>>>,
 }
 
 fn shard_thread(params: ShardParams) {
@@ -6398,6 +6418,7 @@ fn shard_thread(params: ShardParams) {
         validator,
         busy,
         authority,
+        failed_journals,
     } = params;
     pin_shard_thread(id);
     // `authority` stays held until the thread ends: the storage lock outlives the shards.
@@ -6477,13 +6498,12 @@ fn shard_thread(params: ShardParams) {
     }
     // Outside unwind, lock and Drop: the writer is stopped and joined, then `Orphans` is drained (`WalWriter::finish`).
     if let Some(d) = durable.take() {
-        if panicked {
-            if let Some(w) = d.writer {
-                w.finish();
-            }
+        let failure = if panicked {
+            d.writer.and_then(WalWriter::finish)
         } else {
-            close_durable(d);
-        }
+            close_durable(d)
+        };
+        note_failed_journal(&failed_journals, id, failure);
     }
     if panicked {
         SHARD_RECOVERED.fetch_add(1, Ordering::SeqCst);

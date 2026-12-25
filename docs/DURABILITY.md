@@ -57,17 +57,18 @@ Use `strict` whenever an acknowledged operation must survive, in particular when
 
 ### Stopping the server
 
-**SIGTERM and SIGINT stop the server in order.** New connections are refused. On the open ones, the requests already admitted are finished and the later ones receive `ShuttingDown`. Every WAL is then written and synchronized, and the process ends with exit code 0. **Nothing that was acknowledged is lost, in `balanced` either** (`memory` keeps nothing, as always).
+**SIGTERM and SIGINT stop the server in order.** New connections are refused. On the open ones, the requests already admitted are finished and the later ones receive `ShuttingDown`. Every WAL is then written and synchronized, and the process ends with exit code 0: **nothing that was acknowledged is lost, in `balanced` either** (`memory` keeps nothing, as always).
 
 - The server prints `stopping: …`, then `stopped`.
+- **If a WAL has failed** (full disk, I/O error, before the stop or during it), the last message is `stopped, but a journal failed: shard …` and the exit code is 1. The contract is then the one of a [persistence error](#unknown-result-after-a-persistence-error): `strict` loses nothing that was acknowledged, `balanced` loses the operations that were still waiting for the disk.
 - **There is no time limit**: the stop lasts as long as the disk needs for the WAL and the snapshots that are waiting. `SOLID_MAX_PENDING_WAL_BYTES` limits the first ones (64 MiB per shard by default). Give the supervisor a longer delay than that (`TimeoutStopSec` of systemd, `terminationGracePeriodSeconds` of Kubernetes), or it will end the process abruptly.
-- **A second signal ends the process at once**, for example when the disk does not answer any more.
+- **A second signal ends the process without waiting for the WALs**, when the stop lasts too long. The kernel sets two limits: the first process of a container ignores this second signal (send SIGKILL), and on Linux a process that waits for the disk ends only when the disk answers, whatever the signal.
 - A connection can close before its last answers arrive: their result is unknown, as after any lost connection ([PROTOCOL.md](PROTOCOL.md)).
 - The jobs being executed are delivered again after the restart, as after a crash. Stop the workers first to avoid it.
 
 **An abrupt end** (SIGKILL, second signal, out-of-memory killer, crash) keeps the contract of each mode: `strict` loses nothing that was acknowledged; `balanced` loses the operations that the writer had not written yet, as shown above. It can also cut the record that was being written; the next start removes this record by itself ([below](#torn-or-doubtful-wal-tail-decision-q-c10)). **On macOS, one end stays refused, and needs an operator**: very rarely, the file goes on after the cut with pages of zeros (3 stops out of 1,232 under a heavy load of pushes, both signals together, when SIGTERM was still abrupt). Watch for the exit code 2 and the message `failed to start: shard … storage corruption`: an automatic restart does not repair anything.
 
-**An engine embedded in another program** stops in the same way with `Server::shutdown`: when the call returns, every acknowledged operation is written and synchronized.
+**An engine embedded in another program** stops in the same way with `Server::shutdown`: when the call returns, every acknowledged operation is written and synchronized, unless `Engine::failed_journals` names a shard.
 
 ## Persistence architecture
 
