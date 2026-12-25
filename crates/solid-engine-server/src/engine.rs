@@ -2760,6 +2760,7 @@ impl Engine {
         match spawned {
             // Thread created: the capacities and the handle go together to the collector, which only releases them after `join`.
             Ok(handle) => {
+                let slot = EngagedSlot(Some(slot));
                 let msg = ReaperMsg::Submit(TermCarrier { handle, slot });
                 #[cfg(any(test, feature = "snapshot-fault-injection"))]
                 let sent = if FAIL_TRANSFER.with(|f| f.get()) {
@@ -2769,12 +2770,10 @@ impl Engine {
                 };
                 #[cfg(not(any(test, feature = "snapshot-fault-injection")))]
                 let sent = reaper.send(msg);
-                if let Err(std::sync::mpsc::SendError(ReaperMsg::Submit(p))) = sent {
-                    // Collector gone: termination debt. The `TempSlot` (global and local capacities, and the `Arc<CancelGate>` it
-                    // holds) is forgotten: never released nor reassigned, at most one per global capacity (≤ cap); the `JoinHandle`
-                    // is detached (the thread is no longer observed). This is not a resolution of responsibility: the debt is counted.
-                    forget_debt(p);
-                }
+                // Collector gone: termination debt (`EngagedSlot`). The `TempSlot` (global and local capacities, and the `Arc<CancelGate>` it
+                // holds) is forgotten: never released nor reassigned, at most one per global capacity (≤ cap); the `JoinHandle` is
+                // detached (the thread is no longer observed). This is not a resolution of responsibility: the debt is counted.
+                drop(sent);
             }
             // No thread exists: immediate and single release, no business mutation.
             Err(_) => {
@@ -3382,7 +3381,26 @@ impl Drop for TailGuard {
 /// Capacities of a temporary thread and its `JoinHandle`: single release, after `join` (P4-c2 / D1009). Not cloneable.
 struct TermCarrier {
     handle: JoinHandle<()>,
-    slot: TempSlot,
+    slot: EngagedSlot,
+}
+
+/// Capacities that only `release` gives back. Dropped in any other way (impossible transfer; dead collector, with its list and its queue),
+/// they stay engaged, because the thread may be alive: termination debt.
+struct EngagedSlot(Option<TempSlot>);
+
+impl EngagedSlot {
+    fn release(mut self) {
+        self.0 = None;
+    }
+}
+
+impl Drop for EngagedSlot {
+    fn drop(&mut self) {
+        if let Some(slot) = self.0.take() {
+            TEMP_DEBT.fetch_add(1, Ordering::SeqCst);
+            std::mem::forget(slot);
+        }
+    }
 }
 
 enum ReaperMsg {
@@ -3427,22 +3445,13 @@ pub fn temp_termination_debt() -> usize {
     TEMP_DEBT.load(Ordering::SeqCst)
 }
 
-fn forget_debt(c: TermCarrier) {
-    TEMP_DEBT.fetch_add(1, Ordering::SeqCst);
-    std::mem::forget(c.slot);
-    // `c.handle` is detached at `Drop`.
-}
-
-/// Carriers held by the collector. If the collector stops (panic included), they are NOT released: their threads
-/// may be alive. Fail closed: debt counted, new admissions refused.
+/// Carriers held by the collector. If the collector stops (panic included), they are NOT released, nor are those still in its queue:
+/// their threads may be alive. Fail closed: debt counted (`EngagedSlot`), new admissions refused.
 struct LiveSet(Vec<TermCarrier>);
 
 impl Drop for LiveSet {
     fn drop(&mut self) {
         REAPER_DEAD.store(true, Ordering::SeqCst);
-        for c in self.0.drain(..) {
-            forget_debt(c);
-        }
     }
 }
 
@@ -3489,7 +3498,7 @@ fn reaper_loop(rx: std::sync::mpsc::Receiver<ReaperMsg>) {
                 let _ = handle.join();
                 #[cfg(feature = "snapshot-fault-injection")]
                 fault::TEMP_JOINED.fetch_add(1, Ordering::SeqCst);
-                drop(slot);
+                slot.release();
                 reaped += 1;
             } else {
                 i += 1;
@@ -9217,6 +9226,32 @@ mod c25c_lost_response_tests {
         );
         TLS_ONE.store(0, Ordering::SeqCst);
         e.shutdown();
+    }
+
+    /// A carrier still in the queue when the collector dies: its thread may be alive, so its capacities stay engaged (SE-REAPER-01).
+    #[cfg(feature = "snapshot-fault-injection")]
+    #[test]
+    fn carrier_dropped_with_the_queue_keeps_its_capacities() {
+        // Static: the debt keeps a reference on the connection for ever, by design.
+        static CONN: std::sync::OnceLock<Arc<CancelGate>> = std::sync::OnceLock::new();
+        let _g = C3_SERIAL.lock().unwrap_or_else(|p| p.into_inner());
+        wait_until("aucun thread temporaire", 5, || wait_threads_in_use() == 0);
+        let conn = CONN.get_or_init(CancelGate::new);
+        let debt = temp_termination_debt();
+        let slot = EngagedSlot(Some(TempSlot::acquire(conn).unwrap()));
+        let handle = std::thread::spawn(|| {});
+        let (tx, rx) = std::sync::mpsc::channel();
+        let sent = tx.send(ReaperMsg::Submit(TermCarrier { handle, slot }));
+        assert!(sent.is_ok());
+        drop(rx);
+        let new_debt = temp_termination_debt() - debt;
+        assert_eq!(
+            (conn.temp_threads(), wait_threads_in_use(), new_debt),
+            (1, 1, 1)
+        );
+        // The other tests of the process start from a count of zero.
+        WAIT_THREADS.fetch_sub(1, Ordering::SeqCst);
+        TEMP_DEBT.fetch_sub(1, Ordering::SeqCst);
     }
 
     /// D1029 (R-TJ-2): to be run ALONE (the collector stays dead for the process). (1) transfer impossible (injection) then

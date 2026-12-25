@@ -17,6 +17,7 @@ These defects also exist in 1.2.1.
 - After a failed write, the first read of the shard could still show the refused operation. It now answers `Internal`, like the following ones.
 - A journal with records missing just before its last segment, still empty, was opened without a word. The start is now refused.
 - With the experimental rotation by size, a power cut just after a crash could make the directory impossible to open.
+- If the internal thread that collects the finished waits died, the place of a wait still in its queue was given back too early. Nothing makes this thread die outside the tests.
 - A pointer kept by a network connection broke the aliasing rules of Rust (found by Miri), and `poll` was declared with the wrong integer size outside Linux. No effect was ever observed.
 - Without default features, the memory freed by a large purge was not returned to the system.
 
