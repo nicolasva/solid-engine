@@ -293,7 +293,8 @@ fn scenario(mode: Durability, death: Death, pipelined: u64) -> Vec<String> {
     let mut cn = c::Conn::new(&server);
     for j in &known {
         let view =
-            |cn: &mut c::Conn, rid| match cn.call(rid, &Request::GetJob { job_id: j.job_id }).0 {
+            |cn: &mut c::Conn, rid| match cn.admitted(rid, &Request::GetJob { job_id: j.job_id }).0
+            {
                 Response::Job(v) => (v.state, v.attempts),
                 other => panic!("{other:?}"),
             };
@@ -331,7 +332,7 @@ fn scenario(mode: Durability, death: Death, pipelined: u64) -> Vec<String> {
     // Restitution: no job remains locked by an unknown reservation; every non-Known job is claimable again.
     let mut reclaimable = 0;
     for _ in 0..total {
-        if let Response::Claim(Some(j2)) = cn.call(1100 + reclaimable, &claim()).0 {
+        if let Response::Claim(Some(j2)) = cn.admitted(1100 + reclaimable, &claim()).0 {
             reclaimable += 1;
             if known
                 .iter()

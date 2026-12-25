@@ -605,7 +605,7 @@ fn d1463_real_lane_saturation_via_tcp() {
                     // Refusal before publication: no publication (lane or mailbox: no fallback), no application, no job.
                     bad += (published != 0 || n(id, c::STAGE_APPLY) != 0) as u32;
                     let (g, ..) =
-                        other.call(7000 + refused as u64, &Request::GetJob { job_id: id });
+                        other.admitted(7000 + refused as u64, &Request::GetJob { job_id: id });
                     bad += !matches!(g, Response::Error(ref e) if e.code == ErrorCode::NotFound)
                         as u32;
                 }
@@ -729,10 +729,11 @@ fn shutdown_case(hold_consumer: bool) {
     ) = (0, 0, 0, 0, 0, 0);
     for i in 0..n {
         let id = 40_000 + i;
-        let present = matches!(
-            v.call(1, &Request::GetJob { job_id: id }).0,
-            Response::Job(_)
-        );
+        let present = match v.admitted(1, &Request::GetJob { job_id: id }).0 {
+            Response::Job(_) => true,
+            Response::Error(e) if e.code == ErrorCode::NotFound => false,
+            other => panic!("lecture du job {id} : {other:?}"),
+        };
         match resp.get(&id) {
             Some(Response::Push(_)) => {
                 if present {

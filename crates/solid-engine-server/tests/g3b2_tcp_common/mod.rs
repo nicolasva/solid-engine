@@ -100,4 +100,17 @@ impl Conn {
         assert_eq!(r, rid, "identité de requête");
         (resp, t0, t1)
     }
+    /// `call`, repeated as long as the answer is `Overloaded`, which means "not executed". On a busy machine the reactor gives the
+    /// place of a finished wait back late, and a sequential client meets its limit of 32: neither an absence nor a failure.
+    pub fn admitted(&mut self, rid: u64, req: &Request) -> (Response, u64, u64) {
+        for _ in 0..20_000 {
+            match self.call(rid, req) {
+                (Response::Error(e), ..) if e.code == ErrorCode::Overloaded => {
+                    std::thread::sleep(Duration::from_millis(1))
+                }
+                answer => return answer,
+            }
+        }
+        panic!("toujours refusée : {req:?}");
+    }
 }

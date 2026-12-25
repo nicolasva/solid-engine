@@ -102,10 +102,11 @@ fn iteration(var: Variant, it: u64) -> (Vec<String>, BTreeMap<String, usize>, Ve
         (0usize, 0usize, 0usize, 0usize, 0usize);
     let mut table: BTreeMap<String, usize> = BTreeMap::new();
     for (&id, &ts) in &sent {
-        let present = matches!(
-            v.call(1, &Request::GetJob { job_id: id }).0,
-            Response::Job(_)
-        );
+        let present = match v.admitted(1, &Request::GetJob { job_id: id }).0 {
+            Response::Job(_) => true,
+            Response::Error(e) if e.code == ErrorCode::NotFound => false,
+            other => panic!("lecture du job {id} : {other:?}"),
+        };
         let st = |s: u8| {
             evs.iter()
                 .any(|e| e.kind == c::K_PUSH && e.id == id && e.seq > t0 && e.stage == s)

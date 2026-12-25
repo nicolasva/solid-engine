@@ -110,7 +110,7 @@ fn d1383_five_eligible_commands_take_the_expected_path() {
     println!("D1383 {}", assert_path("AckJob", K_ACK, id, t0, t1, on));
 
     // Final business result and old reservation refused.
-    let (r, ..) = c.call(7, &Request::GetJob { job_id: id });
+    let (r, ..) = c.admitted(7, &Request::GetJob { job_id: id });
     let Response::Job(v) = r else { panic!("{r:?}") };
     assert_eq!((v.state, v.attempts), (JobState::Completed, 2));
     let (r, ..) = c.call(8, &Request::AckJob(rsv(&job)));
@@ -440,7 +440,7 @@ fn d1385_word_pipelined_dependencies() {
         v_rev += (!matches!(r, Response::Error(ref e) if e.code == ErrorCode::NotFound)) as u32;
         let (r, ..) = c.call(11, &Request::PushJob(pr(id4, ch, b"")));
         v_rev += (!matches!(r, Response::Push(_))) as u32;
-        let (r, ..) = c.call(12, &Request::GetJob { job_id: id4 });
+        let (r, ..) = c.admitted(12, &Request::GetJob { job_id: id4 });
         v_rev += (!matches!(r, Response::Job(ref v) if v.state == JobState::Ready)) as u32;
     }
     println!("D1385 mode={} n={n} push->get={v_get} push->cancel={v_cancel} push->claimbatch={v_batch} mpsc->spsc(après réponse)={v_rev} ordre_application={v_order} pipeline_cancel_puis_push_inversés(base, non garanti)={inv_pipelined} incohérences={incoherent} stats={:?}", if on { "ON" } else { "OFF" }, spsc_stats::snapshot());

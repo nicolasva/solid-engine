@@ -98,7 +98,7 @@ fn run(mode: Durability) -> Vec<String> {
                 let mut rid = 10_000u64;
                 while acked.load(SeqCst) < target && Instant::now() < end {
                     rid += 1;
-                    let (resp, _, t_cl) = cn.call(
+                    let (resp, _, t_cl) = cn.admitted(
                         rid,
                         &Request::ClaimBatch {
                             channel_id: CH,
