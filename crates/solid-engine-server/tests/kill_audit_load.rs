@@ -83,6 +83,9 @@ impl Daemon {
         let reader = std::thread::spawn(move || {
             for line in BufReader::new(err).lines().map_while(|l| l.ok()) {
                 let Some(rest) = line.strip_prefix("wal_lag ") else {
+                    if line.starts_with("failed to start") {
+                        eprintln!("{line}");
+                    }
                     continue;
                 };
                 let bp = rest
@@ -123,6 +126,10 @@ impl Daemon {
         });
         let deadline = Instant::now() + Duration::from_secs(300);
         while Client::connect_unix(&sock).is_err() {
+            if let Some(status) = child.try_wait().unwrap() {
+                let _ = reader.join(); // the message of the server comes first
+                panic!("the server refused to start, {status}");
+            }
             assert!(Instant::now() < deadline, "server did not start");
             std::thread::sleep(Duration::from_millis(50));
         }

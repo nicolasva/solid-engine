@@ -39,7 +39,7 @@ An error answer (type `0xFF`) carries a code and a message. **Every code except 
 | 5 | `Overloaded` | a limit is reached (below) | sends the same request again later, with a growing delay |
 | 6 | `PayloadTooLarge` | payload above `limits.max_payload_bytes`, or job that does not fit in the answer to a claim | – |
 | 7 | `Internal` | **unknown result** (below) | settles the result before going on |
-| 8 | `ShuttingDown` | the engine is stopping (engine embedded in another program) | sends the request to the restarted engine |
+| 8 | `ShuttingDown` | the server is stopping; the request was not executed | sends the request to the restarted engine |
 | 9 | `Unauthorized` | `AUTH` missing or wrong; the connection is closed | authenticates first |
 
 ### `Overloaded`: not executed, can be sent again
@@ -50,7 +50,7 @@ An error answer (type `0xFF`) carries a code and a message. **Every code except 
 | `shard busy: not admitted` | claim: the shard has been working on the same batch for more than 100 ms (a pause of the disk, for example) | until the end of the pause |
 | `shard job limit reached` | push: `limits.max_jobs_per_shard` is reached; **finished jobs count until their purge** | until jobs are finished and purged: raise the limit, shorten the retention or slow the producers down |
 | `wal_capacity_exhausted` | push: limit of `SOLID_ENGINE_WAL_CAPACITY_BYTES` (experimental) | until a snapshot frees the journal |
-| `too many blocked waits …`, `cannot spawn wait thread`, `cannot start thread collector` | requests with `wait_ms`: 32 at the same time per connection, 1,024 in total. **The place of a finished wait is given back a little later**: when the machine pauses for a few milliseconds, even a client that sends its claims one after the other can meet the limit. In reactor mode, `GetJob`, `CancelJob`, `GetQueueStats` and the other rare requests use the same places | milliseconds |
+| `too many blocked waits …`, `cannot spawn wait thread`, `cannot start thread collector` | requests with `wait_ms`: 32 at the same time per connection, 1,024 in total. **The place of a finished wait is given back a little later**: when the machine pauses for a few milliseconds, even a client that sends its claims one after the other can meet the limit. In reactor mode, every request other than `PushJob`, `AckJob`, `NackJob` and `ExtendLease` can use the same places, **`PushBatch` and `AckBatch` included**: the whole batch is then refused, and nothing of it was executed | milliseconds |
 | `sweep_incomplete: a shard did not answer` | `GetJob`, `CancelJob`: no answer from one shard within 5 s; nothing was cancelled | until the shard answers |
 | channel quota or identifier space exhausted | `CREATE_CHANNEL` | permanent |
 
@@ -60,7 +60,7 @@ A claim answers `Overloaded` only if it obtained no job at all; it never means "
 
 The request may have been executed: a write or an `fsync` failed, or the answer was lost inside the server. **A connection that closes before the answer has the same meaning** for every request in flight. To settle the result:
 
-- `PushJob`: send it again with the same `job_id`, channel and partition key. The job exists once, whatever the answer. `duplicate: true` means that the engine knows the first one, **not yet that it is on the disk**, in `strict` too: see [DURABILITY.md](DURABILITY.md#answers-that-write-nothing-do-not-wait-for-the-disk).
+- `PushJob`: send it again with the same `job_id`, channel and partition key. The job exists once, whatever the answer. `duplicate: true` means that the engine has the first one and, in `strict`, that it is on the disk: see [DURABILITY.md](DURABILITY.md#answers-that-write-nothing-do-not-wait-for-the-disk).
 - `AckJob`, `NackJob`: send it again. `StaleReservation` then does not tell whether the first one was executed; `GetJob` does (`Completed`, `Dead`, or not), with the same reserve.
 - claim: a job that was reserved without reaching the client comes back when its lease ends.
 
@@ -85,7 +85,7 @@ The batch is not atomic across shards. After a failure or a disconnection, repla
 - every job is replayed with the **same `job_id`**, the **same channel** and the **same partition key**, so that it routes to the same shard (`solid_engine_core::shard_for(channel_id, partition_key, shard_count)`); and
 - the original is still inside the deduplication window: deduplication is by `job_id` inside the owning shard, and for jobs already completed the window is `jobs.completed_retention_ms` (default 60 000 ms).
 
-A duplicate answers `duplicate: true`. It does not wait for the durability of the original, in `strict` either ([DURABILITY.md](DURABILITY.md#answers-that-write-nothing-do-not-wait-for-the-disk)); a batch that also contains new jobs of the same shard waits for them, and so covers its duplicates. Once the persistence of a shard has failed, a duplicate is an **unknown result** (`Internal`), not a success; the first one after the failure can still be answered from the memory.
+A duplicate answers `duplicate: true`. In `strict`, this answer waits until the original is durable ([DURABILITY.md](DURABILITY.md#answers-that-write-nothing-do-not-wait-for-the-disk)). Once the persistence of a shard has failed, a duplicate is an **unknown result** (`Internal`), not a success.
 
 Jobs pushed without an explicit `job_id` get a generated id and are **not** deduplicated on replay.
 

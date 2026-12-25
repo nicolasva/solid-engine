@@ -227,6 +227,11 @@ fn settle(c: &mut Client<TcpStream>, sh: &Sh, mut acks: Vec<Reservation>, nacks:
                 .zip(v)
                 .filter_map(|(r, e)| sh.acked(r.job_id, e).then_some(r))
                 .collect(),
+            // The whole batch is refused: nothing was executed (docs/PROTOCOL.md).
+            Response::Error(e) if e.code == ErrorCode::Overloaded => {
+                sh.refused.fetch_add(1, Relaxed);
+                acks
+            }
             x => panic!("{x:?}"),
         };
         if !acks.is_empty() {
@@ -771,7 +776,10 @@ fn stop(a: &Args) {
     );
     s.kill();
     let _ = std::fs::remove_dir_all(&dir);
-    std::process::exit((mode == "strict" && lost > 0) as i32);
+    // Exit code 0: the server says that it stopped in order. Nothing is lost then, in any mode, and the journal is whole.
+    let orderly = status.success();
+    let broken = lost > 0 && (orderly || mode == "strict") || orderly && cut > 0;
+    std::process::exit(broken as i32);
 }
 
 fn main() {

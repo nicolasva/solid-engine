@@ -79,14 +79,18 @@ fn r1a_wake_accepted_then_drained_aborts_the_cycle_without_timeout() {
 /// P2 in integration: reactor dead while the snapshot worker publishes; the token stays held until the disk work finishes.
 #[test]
 fn r1a_p2_reactor_death_while_worker_publishes_keeps_the_ticket() {
+    use solid_engine_storage::{SNAPSHOT_HELD, SNAPSHOT_HOLD_AT};
     let (e, root, _cap, big) = rig_w("r1p2");
-    solid_engine_storage::SNAPSHOT_DELAY_MS.store(1500, SeqCst);
+    // The worker stops in the middle of its publication. The wake applied is not enough: if the reactor dies before the writer
+    // has given the job to the worker, nothing will be written and the token is rightly returned at once.
+    SNAPSHOT_HELD.store(false, SeqCst);
+    SNAPSHOT_HOLD_AT.store(2, SeqCst);
     let c0 = mailbox_close_counters();
     assert!(e.push(req(1000, 0, big)).is_err());
-    wait("cycle de B InFlight", 10, || {
-        let d = diag(&e);
-        d.pressure_token != 0 && d.pressure_wake_applied == 1
+    wait("worker de B figé pendant sa publication", 10, || {
+        SNAPSHOT_HELD.load(SeqCst)
     });
+    assert_eq!(diag(&e).pressure_wake_applied, 1);
     arm(true);
     assert!(e.push(req(2000, B, 8)).is_err(), "B mort : refus");
     wait_panics(c0[0]);
@@ -96,10 +100,10 @@ fn r1a_p2_reactor_death_while_worker_publishes_keeps_the_ticket() {
         d.pressure_token != 0 && d.pressure_token_released == 0,
         "jeton conservé pendant l'écriture du worker"
     );
+    SNAPSHOT_HOLD_AT.store(0, SeqCst);
     wait("jeton libéré après le worker", 15, || {
         diag(&e).pressure_token == 0
     });
-    solid_engine_storage::SNAPSHOT_DELAY_MS.store(0, SeqCst);
     let d = diag(&e);
     assert_eq!(
         (

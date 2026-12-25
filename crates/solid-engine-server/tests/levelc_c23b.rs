@@ -185,7 +185,13 @@ fn credit_case(mode: Durability, f: F) -> bool {
     let unknown = |r: &Option<std::result::Result<(), String>>| matches!(r, Some(Err(m)) if m.contains("outcome unknown"));
     let (d_frozen, d_resolved) = (c1.frozen - c0.frozen, c1.resolved - c0.resolved);
     let victim_ok = match (mode, f) {
-        (_, F::None) | (_, F::AfterSyncOk) | (Durability::Balanced, _) => victim == Some(Ok(())),
+        (_, F::None) | (_, F::AfterSyncOk) => victim == Some(Ok(())),
+        // The shard does not wait for the writer. If the writer has already failed when the shard answers, the answer tells it.
+        (Durability::Balanced, _) => match &victim {
+            Some(Ok(())) => true,
+            Some(Err(m)) => m.starts_with("WAL failure: "),
+            None => false,
+        },
         (_, F::SendError) => {
             matches!(&victim, Some(Err(m)) if m.contains("stopped before receipt") && m.contains("outcome unknown"))
         }

@@ -8,7 +8,7 @@ Each shard owns its WAL. In `balanced` and `strict`, one dedicated thread per sh
 |---|---|---|
 | `memory` | after the in-memory mutation | everything |
 | `balanced` | **Claim, ClaimBatch, ClaimDispatch (Hyperlane)**: after the `fsync` that covers the reservation record (AD-4). **All other operations** (push, ack, ...): after the mutation, **before** the `fsync` (periodic `fsync` every `sync_interval_ms`) | confirmed non-claim operations that were not on the disk yet, **without any guaranteed bound** (see [What `balanced` can lose](#what-balanced-can-lose)) |
-| `strict` | every mutation: after the `fsync` of the batch containing it (group commit). An answer that writes nothing does not wait ([below](#answers-that-write-nothing-do-not-wait-for-the-disk)) | no confirmed operation |
+| `strict` | every mutation: after the `fsync` of the batch containing it (group commit). An answer that writes nothing does not wait, except `duplicate: true` ([below](#answers-that-write-nothing-do-not-wait-for-the-disk)) | no confirmed operation |
 
 ### AD-4: reservations are durable before they are answered
 
@@ -21,18 +21,18 @@ In `balanced` and `strict`, a reservation is usable only after the synchronisati
 
 ### Answers that write nothing do not wait for the disk
 
-An answer waits for the `fsync` only if its request changed something. In `strict` too, `duplicate: true`, an empty claim, a refusal (`StaleReservation`, `InvalidState`, `NotFound`) and every read come from the memory at once. The memory may hold operations that are not on the disk yet: if the server stops at that moment, what the answer showed can disappear.
+An answer waits for the `fsync` only if its request changed something. In `strict` too, an empty claim, a refusal (`StaleReservation`, `InvalidState`, `NotFound`) and every read come from the memory at once. The memory may hold operations that are not on the disk yet: if the server stops at that moment, what the answer showed can disappear.
 
-One case matters. After a lost connection, a producer sends its push again while the first one is still waiting for the disk: **`duplicate: true` does not prove that the job is durable.** Measured while another `fsync` was in progress: the answer came after about 80 µs, and the job was missing after a crash in 79 rounds out of 80. The window is the `fsync` in progress: a few milliseconds in general, as long as the pause when the disk stalls.
+**One exception in `strict`: `duplicate: true`.** After a lost connection, a producer sends its push again while the first one can still be waiting for the disk. The answer therefore waits for the `fsync` that covers the first push, and fails with it: the job is durable. When everything is already on the disk, it waits for nothing. In `balanced`, `duplicate: true` proves no more than the answer to a first push.
 
-To be certain after `duplicate: true`, push any other job with the same channel and the same partition key: its answer comes after the `fsync` that covers everything the shard wrote before it. The correction is planned ([VALIDATION.md](VALIDATION.md#planned-corrections)).
+Up to version 1.2.1, this answer did not wait, in `strict` either.
 
 ### Detailed contract
 
 | | `strict` | `balanced` |
 |---|---|---|
 | Response timing | after the batch `fsync` | claims: after the `fsync`; other operations: after the write to the writer queue, **before** the `fsync` |
-| Lost acknowledgement after a process crash (SIGKILL) | none in the campaigns, except the answer `duplicate: true` ([above](#answers-that-write-nothing-do-not-wait-for-the-disk)) | **possible for non-claim operations**: any confirmed operation not yet on disk. Up to 88 % of the acknowledged pushes in the measurements below, all of them absent from the disk |
+| Lost acknowledgement after a process crash (SIGKILL) | none in the campaigns | **possible for non-claim operations**: any confirmed operation not yet on disk. Up to 88 % of the acknowledged pushes in the measurements below, all of them absent from the disk |
 | Loss window | no confirmed operation loss is expected after a successful `fsync`, subject to what the file system and hardware actually guarantee | the lag of the WAL writer, which depends on the load and on the disk; `sync_interval_ms` is **not** a loss bound |
 | Corruption | CRC32 per frame; no corruption or sequence break detected in the campaigns | same |
 
@@ -44,29 +44,30 @@ The `strict` contract relies on operating-system and hardware semantics; see "Li
 
 | Situation, 4 shards, small payloads | Acknowledged pushes | Lost |
 |---|---|---|
-| SIGTERM or SIGKILL after 0.2 to 0.5 s of load, 1 or 4 shards | 36,000 to 1.6 million | 26 to 88 % |
+| process ended by a signal after 0.2 to 0.5 s of load, 1 or 4 shards | 36,000 to 1.6 million | 26 to 88 % |
 | the same on Linux (x86_64, ext4), 240 stops | 16,000 to 776,000 | 0 to 79 %, median 9 % |
-| SIGTERM after 1.5 s of load, 8 producers | 123,000 to 129,000 | 0.4 to 0.6 % |
+| the same after 1.5 s of load, 8 producers | 123,000 to 129,000 | 0.4 to 0.6 % |
 | SIGKILL, same load, busy disk | 105,000 to 114,000 | 26 to 38 % |
 | SIGKILL after 30 s, 500,000 pushes per second requested | 4.7 to 14.9 million | 0.06 to 41 % |
 | the same situations in `strict` | 800 to 3.2 million | **0** |
 
-These are observations, on one machine (macOS, shared SSD) unless stated otherwise, **not limits**. `SOLID_MAX_PENDING_WAL_BYTES` limits the memory of the lag (64 MiB per shard by default); a lower value reduces what can be lost, but it has not been qualified as a loss bound.
+These are observations, on one machine (macOS, shared SSD) unless stated otherwise, **not limits**. A part of them was made with SIGTERM, which ended the process at once up to version 1.2.1; it now stops the server in order and loses nothing. `SOLID_MAX_PENDING_WAL_BYTES` limits the memory of the lag (64 MiB per shard by default); a lower value reduces what can be lost, but it has not been qualified as a loss bound.
 
 Use `strict` whenever an acknowledged operation must survive, in particular when a job triggers a payment or another effect that cannot be repeated or forgotten.
 
 ### Stopping the server
 
-There is no orderly stop: SIGTERM and SIGINT end the process immediately, like a crash.
+**SIGTERM and SIGINT stop the server in order.** New connections are refused. On the open ones, the requests already admitted are finished and the later ones receive `ShuttingDown`. Every WAL is then written and synchronized, and the process ends with exit code 0. **Nothing that was acknowledged is lost, in `balanced` either** (`memory` keeps nothing, as always).
 
-- `strict`: nothing that was acknowledged is lost, except a job confirmed only by `duplicate: true` ([above](#answers-that-write-nothing-do-not-wait-for-the-disk)).
-- `balanced`: the operations that the writer had not written yet are lost, as shown above. Stop the clients first, then leave the server running until the size of its WAL files stops changing, and stop it.
-- In every mode, the jobs being executed are delivered again after the restart, and the clients that were waiting for an answer do not know whether their request was executed.
-- **The next start can be refused**, in `balanced` and in `strict`. A signal that ends the process (SIGTERM, SIGKILL, out-of-memory killer, end of a container) can stop a `write` between two memory pages; the last record of the journal is then unfinished, and the engine refuses it ([below](#torn-or-doubtful-wal-tail-decision-q-c10-option-a)). In `strict`, nothing that was confirmed is lost, but **the server stays stopped until an operator applies the procedure**. SIGTERM and SIGKILL do it alike. On Linux: under a heavy load of pushes, after 20 stops out of 180 (4 shards, tmpfs) and 10 out of 480 (1 or 4 shards, ext4); under a mixed load on ext4, after 1 kill out of 2,652 with one shard, 18 out of 2,619 with two and 22 out of 2,610 with four, because each shard has its own journal. On macOS it is rare: 3 stops out of 1,232 under a heavy load of pushes. To avoid it, stop the clients first and wait until the size of the WAL files stops changing. Watch for the exit code 2 and the message `failed to start: shard … storage corruption`: an automatic restart does not repair anything.
+- The server prints `stopping: …`, then `stopped`.
+- **There is no time limit**: the stop lasts as long as the disk needs for the WAL and the snapshots that are waiting. `SOLID_MAX_PENDING_WAL_BYTES` limits the first ones (64 MiB per shard by default). Give the supervisor a longer delay than that (`TimeoutStopSec` of systemd, `terminationGracePeriodSeconds` of Kubernetes), or it will end the process abruptly.
+- **A second signal ends the process at once**, for example when the disk does not answer any more.
+- A connection can close before its last answers arrive: their result is unknown, as after any lost connection ([PROTOCOL.md](PROTOCOL.md)).
+- The jobs being executed are delivered again after the restart, as after a crash. Stop the workers first to avoid it.
 
-**An engine embedded in another program** stops in order with `Server::shutdown`, which the server executable never calls: new connections are refused, the open ones answer `ShuttingDown`, and when the call returns, every acknowledged operation is written and synchronized, in `balanced` too. **But the call can wait forever**: the order to stop is sent once, and it is lost when the mailbox of a shard (`engine.mailbox_capacity`) is full at that moment. Under a load that fills the mailboxes: 10 stops out of 15 with 4 places, 9 out of 34 with 64; with the default 4,096 places and 12,800 requests in flight, 5 out of 8 in `balanced`, 5 out of 55 in `strict`, none out of 55 in `memory`. Make the clients stop sending and receive their answers first, then call it: 280 stops out of 280 ended.
+**An abrupt end** (SIGKILL, second signal, out-of-memory killer, crash) keeps the contract of each mode: `strict` loses nothing that was acknowledged; `balanced` loses the operations that the writer had not written yet, as shown above. It can also cut the record that was being written; the next start removes this record by itself ([below](#torn-or-doubtful-wal-tail-decision-q-c10)). **On macOS, one end stays refused, and needs an operator**: very rarely, the file goes on after the cut with pages of zeros (3 stops out of 1,232 under a heavy load of pushes, both signals together, when SIGTERM was still abrupt). Watch for the exit code 2 and the message `failed to start: shard … storage corruption`: an automatic restart does not repair anything.
 
-Both corrections are planned ([VALIDATION.md](VALIDATION.md#planned-corrections)).
+**An engine embedded in another program** stops in the same way with `Server::shutdown`: when the call returns, every acknowledged operation is written and synchronized.
 
 ## Persistence architecture
 
@@ -77,31 +78,46 @@ Both corrections are planned ([VALIDATION.md](VALIDATION.md#planned-corrections)
   1. loads the most recent valid snapshot (a corrupted snapshot is tolerated only if the remaining WAL covers the required history);
   2. replays the WAL after the snapshot sequence;
   3. **refuses to start** on any doubtful tail or anomaly (see below); nothing has been written or removed at this point;
-  4. durably records the new incarnation, then removes the `.tmp` files (interrupted snapshots, never visible);
-  5. durably invalidates the reservations (leases) of the previous incarnation before any answer: a job reserved before the crash becomes available again (at-least-once delivery). This synchronisation also covers the records that the previous process had written without synchronising them, **except with the experimental rotation by size** ([planned correction](VALIDATION.md#planned-corrections)).
+  4. durably records the new incarnation, then removes the `.tmp` files (interrupted snapshots, never visible) and the record that a signal cut, if there is one ([below](#torn-or-doubtful-wal-tail-decision-q-c10));
+  5. durably invalidates the reservations (leases) of the previous incarnation before any answer: a job reserved before the crash becomes available again (at-least-once delivery). This synchronisation also covers the records that the previous process had written without synchronising them.
 
 Create the data directory **before** the first start, on the final file system: the engine synchronises everything it creates inside, but not the entry of the data directory in its parent.
 
-### Torn or doubtful WAL tail (decision Q-C10, option A)
+### Torn or doubtful WAL tail (decision Q-C10)
 
 SolidEngine does **not** repair a doubtful WAL tail automatically. An incomplete record, a short record header, a wrong CRC (including on the last record) or a truncated segment header makes recovery fail with an explicit `Corrupt` error: startup is refused and the WAL is left byte for byte intact so that the operator can inspect it. The reason is that a torn tail and a corrupted tail that hides a confirmed record cannot be told apart safely. Other anomalies (sequence gap, corrupted older segment, invalid snapshot with no alternative) are also `Corrupt`.
 
-Test: `doubtful_tail_is_refused_and_bytes_are_preserved` in `crates/solid-engine-storage/src/tests.rs`.
+**One end is not doubtful: the record that the process was writing when a signal ended it.** The system stops such a `write` between two memory pages. The record was never synchronized, so never confirmed in `strict`, and its content is lost in every mode. The start removes it, only when all of this is true:
 
-**What the operator does when a start is refused.** Such a tail happens in normal use: after a power cut, after a full disk, and when a signal ends the process while it writes ([Stopping the server](#stopping-the-server)). The message names the shard, the segment and the offset:
+- the segment is the last one of the shard, and its size is a multiple of 4,096 bytes;
+- every record before the cut is valid, and the history has no gap;
+- the bytes present are the beginning of the header of the next record, as far as they go;
+- it is not a complete record of which only the length is damaged.
+
+The bytes removed are kept beside the segment, in `cut-<segment>-<offset>`, and the server prints one line:
+
+```text
+wal shard 0: record 1754 was being written when the process ended: 76 bytes removed after offset 290740 of <data_dir>/shard-0/wal-00000000000000000001.log, kept in <data_dir>/shard-0/cut-wal-00000000000000000001.log-290740
+```
+
+The engine never reads this file again; delete it when you want. The format does not change: an earlier release opens the directory.
+
+Tests: `doubtful_tail_is_refused_and_bytes_are_preserved` in `crates/solid-engine-storage/src/tests.rs`, `a_record_cut_between_two_pages_is_unfinished` and `a_doubtful_end_is_never_an_unfinished_record` in `crates/solid-wal/src/reader.rs`.
+
+**What the operator does when a start is refused.** Such a tail happens in normal use: after a power cut, after a full disk and, on macOS, very rarely when a signal ends the process while it writes ([Stopping the server](#stopping-the-server)). The message names the shard, the segment and the offset:
 
 ```text
 failed to start: shard 0: storage corruption: wal-00000000000000000001.log: incomplete record at offset 287508 (need 164, have 90), repair not proven safe
 ```
 
 1. Stop whatever restarts the server in a loop, and **copy the whole data directory** before touching it.
-2. Find the cause: process ended by a signal (a size of the segment that is a multiple of 4,096 bytes is the usual sign), power cut, full disk, or errors of the disk in the kernel log. If the disk reported errors, replace it and restore a copy instead of repairing.
-3. Cut the segment only if it is the **last** one of the shard and the damage reaches the end of the file: `truncate -s 287508 <data_dir>/shard-0/wal-00000000000000000001.log` (the offset of the message). In `strict`, a record cut by a signal or by a power cut had not been confirmed. In `balanced`, the operations after the offset are lost, as after any crash.
+2. Find the cause: power cut, full disk, errors of the disk in the kernel log, or, on macOS, process ended by a signal. If the disk reported errors, replace it and restore a copy instead of repairing.
+3. Cut the segment only if it is the **last** one of the shard and the damage reaches the end of the file: `truncate -s 287508 <data_dir>/shard-0/wal-00000000000000000001.log` (the offset of the message). In `strict`, a record cut by a power cut or by a full disk had not been confirmed. In `balanced`, the operations after the offset are lost, as after any crash.
 4. A wrong checksum or an implausible length at the end of the last segment can come from a power cut (the file system kept the size but not the content), from a signal on macOS (the size of the file is a multiple of 16,384 bytes and its last page holds only zeros), **or** hide a confirmed record. Nothing in the file separates these cases with certainty: compare with what the clients know before cutting.
 5. Never cut an older segment, never edit a snapshot, and never remove or rewrite `INCARNATION` ([INCARNATION.md](INCARNATION.md)): restore a copy.
 6. Start again. The line `shard 0 recovered … (last sequence N, replayed M)` gives the last operation kept. Several shards can be damaged at the same time: the next start then names the next one.
 
-**What is not detected.** If a disk that does not honour `fsync` gives back a journal cut exactly between two records, the engine sees an older but valid journal: it starts normally and nothing reports the missing operations. The same happens when a segment has disappeared (deleted, forgotten in a copy) while the last segment is still empty, just after a rotation; with a record in the last segment, the gap is refused. Always copy the directory of a shard as a whole.
+**What is not detected.** If a disk that does not honour `fsync` gives back a journal cut exactly between two records, the engine sees an older but valid journal: it starts normally and nothing reports the missing operations, when this cut is in the last segment. A segment that has disappeared (deleted, forgotten in a copy) is refused as a `sequence gap`, unless it was the last one. Always copy the directory of a shard as a whole.
 
 The channel registry has its own rule: an incomplete body at the end of the file is a never-confirmed tail (publication follows the sync), whereas a complete record or header with an invalid CRC is refused as corruption.
 
@@ -115,13 +131,13 @@ When a WAL write or `fsync` fails, the shard enters **fail-stop**: every command
 - have been partially written without forming a valid record;
 - have been fully journaled and reappear after restart although the client received an error.
 
-To settle an unknown result, the client replays the operation idempotently (same `job_id`, same channel and partition key, see [PROTOCOL.md](PROTOCOL.md)) or checks the state (`GetJob`) **after the restart of the server**: everything the restarted server shows is on the disk, because its start synchronises what it has read. Before the restart, `GetJob` proves nothing: reads are answered from memory, so the first one after the failure can still show the refused operation as done (`Ready` for a refused push), and the following ones answer `Internal`. A failed shard does not publish a snapshot containing unjournaled mutations (tests B1/B2). Other possible causes of `Internal` do not carry this guarantee.
+To settle an unknown result, the client replays the operation idempotently (same `job_id`, same channel and partition key, see [PROTOCOL.md](PROTOCOL.md)) or checks the state (`GetJob`) **after the restart of the server**: everything the restarted server shows is on the disk, because its start synchronises what it has read. Before the restart, `GetJob` proves nothing: as soon as the failure is known, every read of this shard answers `Internal`; a read made just before can have shown an operation that did not reach the disk. A failed shard does not publish a snapshot containing unjournaled mutations (tests B1/B2). Other possible causes of `Internal` do not carry this guarantee.
 
 **When one shard has failed and the others work.** Push, claim, ack, nack and lease extension continue on the healthy shards. `GetJob`, `CancelJob` and `GetQueueStats` ask every shard, because the engine cannot know where a job is: they answer `Internal` for **every** job until the restart, and change nothing. This is deliberate: an incomplete search must not answer "not found". After the restart, every confirmed job is back (test `c1c_w3f_shard_unavailable`).
 
 **After a failed `fsync`, restart the machine, not only the engine** (or unmount and mount the file system again). The kernel can keep in its page cache records that never reached the disk: a server restarted on the same machine would read them, confirm them, and lose them at the next power cut. Check the disk first.
 
-In `balanced`, non-claim ACKs precede the write: acknowledged operations can be lost if the writer fails late, and pushes can still be accepted between the writer failure and its detection (late-detection window). Experimental measurements (B2 tests, delayed writer with 60 KB payloads): 18 to 60 acknowledged jobs lost, 1 to 19 pushes accepted after injection. These are not upper bounds.
+In `balanced`, non-claim ACKs precede the write: acknowledged operations can be lost if the writer fails late, and pushes can still be accepted between the writer failure and its detection (late-detection window). Experimental measurements (B2 tests, delayed writer with 60 KB payloads): 18 to 60 acknowledged jobs lost, 1 to 19 pushes accepted after injection. These are not upper bounds. They were made before the shard looked at the state of its writer at the start of each turn; it now accepts nothing more once the writer has recorded its failure.
 
 ### Fault campaigns C2-F case B (engine unchanged, tests ignored by default: `c2_b1_partial_wal`, `c2_b2_snapshot_failstop`)
 

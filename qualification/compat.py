@@ -8,12 +8,14 @@ given by --previous (see build_previous.sh). Virtual clock and seeded operations
   cross    each version recovers the directories written by the other; the state is compared with the live state of the writer
   chain    directories handed over between the versions four times give the same files as without any change of version
   damage   every truncation, flipped byte, forged checksum, lost, renamed or exchanged file: same verdict in both versions, no file
-           changed by a refusal, and an accepted state is the complete history or a prefix that the format cannot tell apart
+           changed by a refusal, and an accepted state is the complete history or a prefix that the format cannot tell apart.
+           One difference is expected: 1.2.1 refuses a last record cut between two pages, the new version removes it and keeps its bytes
 """
 import argparse
 import collections
 import concurrent.futures as futures
 import hashlib
+import itertools
 import os
 import re
 import shutil
@@ -190,14 +192,15 @@ class Harness:
 
         results = self.parallel(damaged, [(s, v) for s in (*picks, "crafted") for v in "pn"])
         for scenario in (*picks, "crafted"):
-            before, after = results[(scenario, "p")], results[(scenario, "n")]
-            if before != after:
-                x, y = next(z for z in zip(before.splitlines(), after.splitlines()) if z[0] != z[1])
+            before, after = (results[(scenario, v)].splitlines() for v in "pn")
+            differences = [(x, y) for x, y in itertools.zip_longest(before, after, fillvalue="") if x != y]
+            removed = {y.split("\t")[0] for x, y in differences if unfinished_record(x, y)}
+            for x, y in [d for d in differences if not unfinished_record(*d)][:1]:
                 self.problem(f"damage {scenario}: the versions differ\n    previous {x}\n    new      {y}")
-            print(f"damage {scenario}: {self.verdicts(scenario, after)}")
+            print(f"damage {scenario}: {self.verdicts(scenario, after, removed)}")
 
-    def verdicts(self, scenario, text):
-        lines = [l.split("\t") for l in text.splitlines()]
+    def verdicts(self, scenario, lines, removed):
+        lines = [l.split("\t") for l in lines]
         prefixes = {l[4].removeprefix("sem="): int(l[2].removeprefix("upto=")) for l in lines if l[0] == "expected"}
         last, count = max(prefixes.values(), default=0), collections.Counter()
         for case, *result in (l for l in lines if l[0] not in ("expected", "cases")):
@@ -208,6 +211,8 @@ class Harness:
                 count["refused"] += 1
                 if effect != "intact":
                     self.problem(f"damage {scenario}: {case}: refused, but {effect}")
+            elif case in removed and re.search(r"sem=(\w+)", detail)[1] in prefixes:
+                count["unfinished record removed, the history before it complete"] += 1
             elif "REWRITTEN" in effect:
                 self.problem(f"damage {scenario}: {case}: accepted, {effect}")
             elif scenario == "crafted":
@@ -224,6 +229,17 @@ class Harness:
                 else:
                     self.problem(f"damage {scenario}: {case}: unexpected state {detail}")
         return ", ".join(f"{n} {k}" for k, n in sorted(count.items()))
+
+
+def unfinished_record(before, after):
+    """The expected difference: the last segment ends inside a record, on a page (docs/DURABILITY.md, "Torn or doubtful WAL tail")."""
+    case, *old = before.split("\t")
+    same, *new = after.split("\t")
+    cut = re.fullmatch(r"(wal-\d+\.log) trunc@(\d+)", case)
+    if case != same or not cut or int(cut[2]) % 4096 or (old[0], old[2], new[0]) != ("refused", "intact", "accepted"):
+        return False
+    at = re.search(rf"{cut[1]}: incomplete record(?: header)? at offset (\d+) ", old[1])
+    return bool(at and re.fullmatch(rf"REWRITTEN:{cut[1]}:{cut[2]}->\d+,created:cut-{cut[1]}-{at[1]}", new[2]))
 
 
 def name(version):

@@ -184,7 +184,8 @@ fn e1_e2_ceilings_recovery_and_no_useless_sync() {
                 d.pending_sync_bytes, d.refused_recoverable_by_sync
             );
             if mode == Durability::Strict && off.2 == 0 && off.1.pending_sync_bytes > 0 {
-                assert!(on.0 > off.0, "E1 : blocage par pending non levé");
+                // The barrier works in parallel: on a slow disk it ends after the last refusal of the burst.
+                assert!(on.0 + on.2 > off.0, "E1 : blocage par pending non levé");
             }
         }
     }

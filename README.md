@@ -61,7 +61,7 @@ docs/                     documentation
 | `balanced` | Most operations: before `fsync`. **Claim, ClaimBatch and ClaimDispatch: only after the claim is durable (AD-4)** | WAL with group commit |
 | `strict` | After the `fsync` of the batch (group commit) | WAL, every acknowledged operation is durable |
 
-An operation is never acknowledged before the level promised by its mode. One answer goes too fast: `duplicate: true`, for a push received twice, does not wait for the disk. A WAL tail that cannot be proven safe is refused, never silently truncated (decision Q-C10): stopping the server under load can require a [manual repair](docs/DURABILITY.md#stopping-the-server), mostly on Linux. Details, the unknown-outcome rule and recovery: [docs/DURABILITY.md](docs/DURABILITY.md).
+An operation is never acknowledged before the level promised by its mode. SIGTERM and SIGINT stop the server in order: in `balanced` and `strict`, nothing that was acknowledged is lost. A WAL tail that cannot be proven safe is refused, never silently truncated (decision Q-C10); only the record that the process was writing when it was killed is removed, and its bytes are kept. Details, the unknown-outcome rule and recovery: [docs/DURABILITY.md](docs/DURABILITY.md).
 
 ## Quick start
 

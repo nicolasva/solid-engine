@@ -25,24 +25,23 @@ description of the machine (`machine.txt`).
 |---|---|---|
 | Crashes under load | `./crash.py load --previous /tmp/previous` | no answered effect lost after SIGKILL in `strict`, no job invented or executed under two valid reservations, in every configuration, also when the directory passes from one release to the other |
 | Crashes during recovery | `./crash.py recovery --previous /tmp/previous` | an interrupted recovery loses nothing and converges |
-| Stops by a signal | `./crash.py stop --previous /tmp/previous` | SIGTERM and SIGKILL under a heavy load of pushes: in `strict` every acknowledged job is found again; the output gives what `balanced` lost |
+| Stops by a signal | `./crash.py stop --previous /tmp/previous` | SIGTERM and SIGKILL under a heavy load of pushes: every acknowledged job is found again in `strict` and, after an orderly stop, in `balanced`; the output gives what `balanced` lost after SIGKILL |
 | Power cuts (Linux, `strace`) | `./powercut.py`, `./powercut.py --controls` | every write not covered by a synchronization can disappear; the controls remove one synchronization at a time and must be detected |
 | Inherited tail (Linux) | `./inherited_tail.py` | the records of the previous life are synchronized before the first answer |
 | Power cut on ext4 (Linux, root) | `./ext4_power_cut.sh <server> <e2e>` | the same on a real file system, cut from its device |
 | Stress | `./stress.py` | exact account of every job, saturated queues, slow readers, expirations, rotations; no leak of descriptors or threads |
 | Copies of a directory | `target/release/e2e shared --servers <server> --dir <directory>` | exclusive use of the data directory; demonstrates the collisions after a clone or a restore, and that the documented restore procedure prevents them |
-| Compatibility | `./compat.py --previous /tmp/previous` | same bytes for the same operations; each release reads the directories of the other; same verdict on damaged files |
+| Compatibility | `./compat.py --previous /tmp/previous` | same bytes for the same operations; each release reads the directories of the other; same verdict on damaged files, except a last record cut between two pages, which 1.2.1 refuses |
 | Long tests | `./long_tests.py list`, `long`, `full-disk` | the ignored tests of the repository, and the engine on a full disk; `list` fails if an ignored test is not in the tables |
 | Fuzzing (nightly, `cargo-fuzz`) | `./fuzz.sh <target>` | more than 30 minutes per target of `fuzz/`, from valid files |
 | Miri (nightly) | `./miri.sh` | undefined behaviour, data races and leaks in the queues and in the per-shard table |
 | Sanitizers (nightly, Linux) | `./sanitizer.sh thread`, `./sanitizer.sh address` | data races, invalid accesses and leaks in the tests of the queues, of the storage and of the server |
 | Performance | `./perf.py run --previous /tmp/previous --out runs.tsv`, then `./perf.py report runs.tsv` | throughput within −5 % and p99 within +10 % of the previous release |
 
-**Starts refused after a signal.** A signal can cut the record that the server is writing; the engine then refuses to start (decision
-Q-C10, `docs/DURABILITY.md`). The crash campaigns do what the documentation asks the operator to do, and only when the end of the last
-segment is one of the two that a signal leaves: a file cut on a page boundary inside its last record, or, on macOS, a last page that holds
-only zeros. All the checks follow. `records_cut` counts these repairs, and the last line of the campaign gives their number. Any other
-refused start is a failure.
+**Starts refused after a signal.** A signal can cut the record that the server is writing. The server removes it at its next start; 1.2.1 refuses
+to start, and so does every version when macOS leaves a last page that holds only zeros (`docs/DURABILITY.md`, decision Q-C10). For these two
+cases only, the crash campaigns do what the documentation asks the operator to do. All the checks follow. `records_cut` counts these repairs,
+and the last line of the campaign gives their number. Any other refused start is a failure.
 
 The sanitizers and Miri use the toolchain named by `NIGHTLY` (default `nightly`).
 

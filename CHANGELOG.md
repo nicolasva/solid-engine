@@ -8,14 +8,21 @@ Corrections, and the storage split into independent crates. **Nothing changes on
 
 These defects also exist in 1.2.1.
 
+- **In `strict`, `duplicate: true` could come before the job was on the disk**, and a crash could then lose a job that its producer believed safe. This answer now waits, like the one of the first push.
+- **A server killed while it was writing could refuse to start again until an operator repaired the end of its journal**, mostly on Linux. The start now removes the record that was being written, when its bytes prove that it was never finished, and keeps them in `cut-<segment>-<offset>`. Every other doubtful end stays refused, one rare end of macOS included ([DURABILITY.md](docs/DURABILITY.md#torn-or-doubtful-wal-tail-decision-q-c10)).
 - **A shard could stop removing its finished jobs, and finally refuse every push** (`Overloaded`). Conditions: an identifier used again after the removal of its first job, then a restart. Applications with random identifiers are not concerned. Nothing to repair: the next start removes what has piled up.
 - **A power cut just after the very first start could leave an empty `META`**, and every later start was refused although the journal was intact. `META` is now synchronized before it becomes visible.
 - **Disk space was never given back** when the server had been killed at the exact moment of a segment creation: a second name kept the removed segment alive.
+- `Server::shutdown`, for an engine embedded in another program, waited forever when the mailbox of a shard was full.
+- After a failed write, the first read of the shard could still show the refused operation. It now answers `Internal`, like the following ones.
+- A journal with records missing just before its last segment, still empty, was opened without a word. The start is now refused.
+- With the experimental rotation by size, a power cut just after a crash could make the directory impossible to open.
 - A pointer kept by a network connection broke the aliasing rules of Rust (found by Miri), and `poll` was declared with the wrong integer size outside Linux. No effect was ever observed.
 - Without default features, the memory freed by a large purge was not returned to the system.
 
 ### Changed
 
+- **SIGTERM and SIGINT stop the server in order**: the admitted requests are finished, every journal is written and synchronized, and the exit code is 0. Before, they ended the server like a crash, and `balanced` lost what was not written yet. There is no time limit: check the delay that your supervisor leaves. A second signal ends the process at once ([DURABILITY.md](docs/DURABILITY.md#stopping-the-server)).
 - New crates, used by the engine and usable alone: `solid-wal`, `solid-snapshot`, `solid-spsc`, `solid-mpsc`. Everything that was public in the crates of 1.2.1 keeps its path.
 - `solid-spsc` replaces `solid-engine-spsc`, which gets no new version.
 - Rust 1.95 is the minimum version. It is now declared, and tested.
@@ -24,9 +31,7 @@ These defects also exist in 1.2.1.
 
 ### Documented
 
-- What `balanced` can lose, and what stopping the server does ([DURABILITY.md](docs/DURABILITY.md)). **A server stopped under load can refuse to start again until an operator repairs the end of its journal**, mostly on Linux. This was already the case in 1.2.1.
-- An engine embedded in another program: `Server::shutdown` can wait forever under load. The clients must stop first ([DURABILITY.md](docs/DURABILITY.md#stopping-the-server)). This was already the case in 1.2.1.
-- In `strict`, the answer `duplicate: true` does not wait for the disk. The documentation of 1.2.1 said the opposite ([DURABILITY.md](docs/DURABILITY.md#answers-that-write-nothing-do-not-wait-for-the-disk)).
+- What `balanced` can lose, and what stopping the server does ([DURABILITY.md](docs/DURABILITY.md)).
 - Copies, restored backups and replaced directories: the engine cannot detect them and gives the same fencing tokens again. A procedure is mandatory ([DURABILITY.md](docs/DURABILITY.md#copies-clones-and-restored-backups)).
 - For every error code, whether the request was executed ([PROTOCOL.md](docs/PROTOCOL.md)).
 - What is tested, the planned corrections and the known reserves ([VALIDATION.md](docs/VALIDATION.md)).

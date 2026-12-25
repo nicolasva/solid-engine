@@ -17,7 +17,7 @@ GitHub Actions runs them on every push to `main` and to the qualification branch
 | features | `scripts/check_each_feature.sh`: every package without features, with its default ones, and with each feature alone; no warning |
 | clippy | formatting, compiler and clippy warnings as errors, no `#[allow]`, a `SAFETY` comment on every `unsafe` block, documentation without warning, fuzz targets and campaign tools included |
 
-**A red job whose log says `repair not proven safe` (on macOS, also `checksum mismatch`) is not an unstable test.** Several tests kill a server that is writing and start it again; rarely, the signal cuts the last record and the start is refused. This is the second line of the [planned corrections](#planned-corrections). The tests are left as they are, so that they show it. In the same way, the power cut campaign can meet the fourth line (`sequence gap`, configurations with small segments).
+**On macOS, a red job whose log says `checksum mismatch` is not an unstable test.** Several tests kill a server that is writing and start it again; very rarely, macOS then lets the journal go on with pages of zeros, and the start is refused on purpose ([DURABILITY.md](DURABILITY.md#stopping-the-server)). The tests are left as they are, so that they show it.
 
 Code-quality policy: warnings are fixed at their cause, never silenced with `#[allow(...)]` (see `.github/copilot-instructions.md`).
 
@@ -29,8 +29,8 @@ One complete run contains:
 
 | Campaign | Linux x86_64 | macOS arm64 | A failure means |
 |---|---|---|---|
-| Kills under load | 162 runs of 12 kills, also with 1.2.1 before or after | 90 runs of 6 kills | a confirmed operation lost in `strict`, a job invented, an old reservation accepted, a start refused for another reason than an unfinished last record |
-| Stops by a signal under a heavy load of pushes | 160 stops | 64 stops | the same |
+| Kills under load | 162 runs of 12 kills, also with 1.2.1 before or after | 90 runs of 6 kills | a confirmed operation lost in `strict`, a job invented, an old reservation accepted, a start refused. Two repairs are allowed: an unfinished last record opened by 1.2.1, which does not remove it, and the pages of zeros of macOS |
+| Stops by a signal under a heavy load of pushes | 160 stops | 64 stops | the same; after an orderly stop, any acknowledged job lost, in `balanced` too |
 | Kills during the recovery | 18 runs of 40 kills | 18 runs of 10 kills | the recovery loses something or does not converge |
 | Power cuts, by a model of the page cache | 3 seeds, then a running ext4 | – | a confirmed operation lost in `strict` |
 | Power cuts, 4 synchronizations removed one at a time | one run each | – | the removal is **not** detected |
@@ -56,7 +56,7 @@ A test that does not run is not a success: `qualification/long_tests.py list` fa
 - **Durable answers** (`crates/solid-engine-server/tests/durable_ack.rs`): in `strict`, no success while the `fsync` of the shard is held; a failed `fsync` confirms nothing and leaves the shard failed; one shard's `fsync` never releases another shard's responses; in `balanced` the response precedes the `fsync` **except for claims** (AD-4). There is no explicit `durable_seq` counter: the guarantee is structural (responses travel in the `Commit`).
 - **Multiplexing** (`crates/solid-engine-server/tests/pipelining.rs`, 3 modes): out-of-order responses over 256 in-flight requests, and 24 brutal disconnections with a limit of 4 connections.
 
-One stop that never ends is known, for an engine embedded in another program ([planned corrections](#planned-corrections)). No other deadlock has been observed, which is not a proof that there is none.
+No deadlock has been observed, which is not a proof that there is none.
 
 ## Persistent formats and parsers
 
@@ -77,16 +77,10 @@ Known limits, all present in 1.2.1 too, most serious first. Each correction chan
 
 | Today | Meanwhile | Correction |
 |---|---|---|
-| `strict`: the answer `duplicate: true` to a push received twice does not wait until the first one is on the disk | [push another job on the same shard](DURABILITY.md#answers-that-write-nothing-do-not-wait-for-the-disk) before relying on it | make this answer wait for the WAL writer, like the one of the first push |
-| A signal under load can cut the last record of the WAL, mostly on Linux, and the engine refuses to start | [Stopping the server](DURABILITY.md#stopping-the-server), then the [procedure](DURABILITY.md#torn-or-doubtful-wal-tail-decision-q-c10-option-a) | orderly stop, and removal of the last record when its bytes prove that it was never finished |
-| SIGTERM and SIGINT end the server like a crash: `balanced` loses the operations that were not written | [Stopping the server](DURABILITY.md#stopping-the-server) | orderly stop: no new request, the admitted ones answered, every WAL written and synchronized, within a time limit |
-| Rotation by size (`SOLID_ENGINE_WAL_ROTATE_BYTES`, experimental, off by default): after a crash, the recovery can open a new segment before the end of the previous one is synchronized. A power cut in the next seconds leaves a hole in the journal, and the start is refused | leave this option off | count the records found at the opening as not synchronized |
-| After a failed WAL write, the first read of the shard can still show the refused operation; the following ones answer `Internal` | read the state after the restart only ([DURABILITY.md](DURABILITY.md#unknown-result-after-a-persistence-error)) | look at the state of the writer before answering a read |
-| Engine embedded in another program: `Server::shutdown` never ends if the mailbox of a shard is full at that moment | [stop the clients first](DURABILITY.md#stopping-the-server) | wait for a place in the mailbox to give the order |
-| A segment that has disappeared is not noticed while the last one is still empty | [copy the directory of a shard as a whole](DURABILITY.md#torn-or-doubtful-wal-tail-decision-q-c10-option-a) | refuse the start when the name of the last segment is beyond the next expected record |
 | Nothing in the engine detects a cloned or restored data directory | [procedure](DURABILITY.md#copies-clones-and-restored-backups) | an identity and a generation confirmed by an authority outside the data directory |
+| macOS: a process ended abruptly under load can, very rarely, leave pages of zeros after its last record, and the start is refused | [procedure](DURABILITY.md#torn-or-doubtful-wal-tail-decision-q-c10) | none planned: pages lost by a disk look the same |
 | A failed shard makes `GetJob`, `CancelJob` and `GetQueueStats` unavailable for every job | restart the server | lookup limited to the shard of a given channel and partition key |
-| A client that sends its claims with `wait_ms` one after the other can receive `Overloaded` when the machine pauses for a few milliseconds; in reactor mode, so can `GetJob` and `CancelJob` | send again; the request was not executed ([PROTOCOL.md](PROTOCOL.md#overloaded-not-executed-can-be-sent-again)) | give the place of a request back when it ends, not when its thread is collected |
+| A client that sends its claims with `wait_ms` one after the other can receive `Overloaded` when the machine pauses for a few milliseconds; in reactor mode, so can most requests, `PushBatch` and `AckBatch` included | send again; the request was not executed ([PROTOCOL.md](PROTOCOL.md#overloaded-not-executed-can-be-sent-again)) | give the place of a request back when it ends, not when its thread is collected |
 | Reactor mode without fusion: subscriptions are refused | `ClaimBatch`, or the default threads | serve them, or refuse this configuration at start |
 | Reactor mode: a failure to register the wake-up descriptor at start is ignored | – | refuse to start |
 | Reactor mode, engine embedded in another program: each stop leaves two descriptors open per reactor | do not start and stop engines in a loop in one process | close them with the last thread that can use them |

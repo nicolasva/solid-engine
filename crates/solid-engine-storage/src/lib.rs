@@ -10,8 +10,8 @@
 //!
 //! Modules:
 //! - `coordinator`: the shard's `Wal` (batches of records, snapshot boundaries, rotation, removal of covered history);
-//! - `recovery`: recovery rules (Q-C10, option A: no doubtful tail is repaired automatically; any anomaly is an
-//!   explicit `Corrupt` error and the WAL stays intact byte for byte);
+//! - `recovery`: recovery rules (Q-C10: any doubtful tail or anomaly is an explicit `Corrupt` error and the WAL stays intact byte for byte;
+//!   only the record that the process was writing when it was killed is removed, once its bytes prove it);
 //! - `capacity`: bridge with the disk-capacity registry (segment events, `sync_dir` proofs, reclaim bounds);
 //! - `channels`, `engine_gen`, `incarnation`, `meta`: registries of the data directory.
 

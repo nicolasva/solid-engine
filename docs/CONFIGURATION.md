@@ -94,7 +94,7 @@ Stability: **stable** = documented behaviour; **experimental** = disabled or tun
 | `SOLID_ENGINE_SNAPSHOT_WORKER` | off | Async snapshot worker | experimental |
 | `SOLID_ENGINE_SNAPSHOT_MAX_CONCURRENT` | 0 (unlimited) | Global limit of simultaneous snapshots | experimental |
 | `SOLID_ENGINE_SNAPSHOT_RETAIN_GENERATIONS` | 1 | Snapshot generations kept (`1` or `2`; other value is an error) | experimental |
-| `SOLID_ENGINE_WAL_ROTATE_BYTES` | 0 (off) | WAL segment rotation threshold in bytes. **Leave it off in production**: a power cut just after the restart that follows a crash can make the directory impossible to open ([planned correction](VALIDATION.md#planned-corrections)) | experimental |
+| `SOLID_ENGINE_WAL_ROTATE_BYTES` | 0 (off) | WAL segment rotation threshold in bytes | experimental |
 | `SOLID_ENGINE_WAL_SEGMENT_HARD_BYTES` | 2 × rotate threshold (never below it) | Hard segment cap, used with the above | experimental |
 | `SOLID_ENGINE_WAL_CAPACITY_BYTES` | unset | WAL capacity limit passed to `Engine::start`; no effect in `memory` mode | experimental |
 | `SOLID_ENGINE_WAL_CAPACITY_RELEASE` | off | `1` enables capacity release (needs `SOLID_ENGINE_WAL_CAPACITY_BYTES`) | experimental |

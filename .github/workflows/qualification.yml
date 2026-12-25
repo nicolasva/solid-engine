@@ -46,9 +46,11 @@ jobs:
               target/release/e2e shared --servers ../target/release/solid-engine-server --dir /tmp/shared --mode strict
           - name: coupures de courant
             run: |
-              for seed in ${RUN}100 ${RUN}200 ${RUN}300; do ./powercut.py --seed $seed --out /tmp/results/power-cut-$seed.tsv; done
-              ./inherited_tail.py
-              ./ext4_power_cut.sh ../target/release/solid-engine-server target/release/e2e
+              status=0
+              for seed in ${RUN}100 ${RUN}200 ${RUN}300; do ./powercut.py --seed $seed --out /tmp/results/power-cut-$seed.tsv || status=1; done
+              ./inherited_tail.py || status=1
+              ./ext4_power_cut.sh ../target/release/solid-engine-server target/release/e2e || status=1
+              exit $status
           - name: coupures de courant, contrôles négatifs
             run: ./powercut.py --controls
           - name: stress (threads, réacteurs)

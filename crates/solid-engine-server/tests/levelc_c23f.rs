@@ -13,7 +13,7 @@ use solid_engine_server::engine::{
 };
 use solid_engine_server::Engine;
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicUsize, Ordering::SeqCst};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering::SeqCst};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -304,16 +304,23 @@ fn w3_concurrent_producers_during_close() {
     let c0 = mailbox_close_counters()[0];
     let mut hs = vec![];
     let all: Vec<u128> = ids_for(0, 6000, 10_000);
+    // The reactor panics on a command that arrives after the arming: the last ones of each producer wait for it, even if this thread is late.
+    let armed = Arc::new(AtomicBool::new(false));
     for chunk in all.chunks(1500) {
         let (e2, l2, ids) = (e.clone(), log.clone(), chunk.to_vec());
+        let armed = armed.clone();
         hs.push(std::thread::spawn(move || {
-            for id in ids {
+            for (i, id) in ids.into_iter().enumerate() {
+                while i >= 1400 && !armed.load(SeqCst) {
+                    std::thread::yield_now();
+                }
                 submit(&e2, &l2, id);
             }
         }));
     }
     std::thread::sleep(Duration::from_millis(2));
     arm_reactor(0, true);
+    armed.store(true, SeqCst);
     for h in hs {
         h.join().unwrap();
     }
