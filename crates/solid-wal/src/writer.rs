@@ -65,7 +65,8 @@ pub struct Writer {
 impl Writer {
     /// Writer of the segments of `dir`, appending to `file`: the active segment, whose first record is
     /// `segment_first_seq` and which holds `segment_bytes` bytes (header included). The next record gets `next_seq`.
-    /// Rotation is disabled until `set_rotation`. Each writer receives a new incarnation.
+    /// The records already in this segment count as not synchronized: a killed process may have left them in the cache of
+    /// the kernel. Rotation is disabled until `set_rotation`. Each writer receives a new incarnation.
     pub fn new(
         dir: &Path,
         shard_id: u16,
@@ -80,7 +81,7 @@ impl Writer {
             file,
             segment_first_seq,
             next_seq,
-            unsynced: false,
+            unsynced: segment_bytes > segment::MAGIC.len() as u64,
             segment_bytes,
             rotate_bytes: 0,
             hard_bytes: 0,

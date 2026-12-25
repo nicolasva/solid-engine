@@ -44,5 +44,9 @@ name = "recovery_sync"
 required-features = ["wal-fault-injection"]
 
 [[test]]
+name = "recovery_rotation_sync"
+required-features = ["levelc-fault"]
+
+[[test]]
 name = "g3b1_wi5"
 required-features = ["snapshot-fault-injection"]

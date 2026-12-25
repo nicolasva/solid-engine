@@ -8,7 +8,7 @@
 //!   shared       --servers A --dir D       exclusivity of the data directory, copies and restored backups
 //!   purge        --servers A --dir D --reuse 0|1 --restart 0|1    retention of terminal traces after an identifier reuse
 //!   drain        --servers A --dir D       restarts on a directory left by `crash` and delivers what is ready
-//!   push         --addr A --first N --count N                     pushes on a running server, every answer checked
+//!   push         --addr A --first N --count N [--hold N]          pushes on a running server, every answer checked; claims N jobs
 //!   get          --addr A --first N --count N                     number of these jobs that a running server knows
 use solid_engine_core::*;
 use solid_engine_protocol::client::Client;
@@ -1661,6 +1661,15 @@ fn push_all(a: &Args) -> i32 {
         if r.iter().any(|x| x.is_err()) {
             return 1;
         }
+    }
+    if a.num("hold", 0) > 0 {
+        let claim = Request::ClaimBatch {
+            channel_id: 1,
+            lease_ms: 3_600_000,
+            max: a.num("hold", 0) as u32,
+            wait_ms: 0,
+        };
+        return !matches!(c.call(&claim).unwrap(), Response::ClaimBatch(v) if !v.is_empty()) as i32;
     }
     0
 }
