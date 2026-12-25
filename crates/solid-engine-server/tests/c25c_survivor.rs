@@ -68,6 +68,7 @@ fn c25c_connection_survivor_after_shutdown_admits_nothing() {
         Err(e) => format!("refusée: {e}"),
     };
     // Oracle: the restarted engine must serve its shards itself (without a reactor), hence outside direct mode.
+    // SAFETY: only the standard library reads the environment here, under its own lock.
     unsafe {
         std::env::remove_var("SOLID_ENGINE_REACTOR_DIRECT");
         std::env::remove_var("SOLID_ENGINE_REACTORS");

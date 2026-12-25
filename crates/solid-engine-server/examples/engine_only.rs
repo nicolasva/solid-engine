@@ -16,11 +16,13 @@ const THREAD_CPU: i32 = 16;
 const THREAD_CPU: i32 = 3;
 fn thread_cpu_ns() -> u64 {
     let mut t = [0i64; 2];
+    // SAFETY: a `timespec` of a 64-bit system is two 64-bit fields.
     unsafe { clock_gettime(THREAD_CPU, &mut t) };
     t[0] as u64 * 1_000_000_000 + t[1] as u64
 }
 fn rusage() -> [i64; 18] {
     let mut r = [0i64; 18];
+    // SAFETY: a `rusage` of a 64-bit system is 144 bytes.
     unsafe { getrusage(0, &mut r) };
     r
 }

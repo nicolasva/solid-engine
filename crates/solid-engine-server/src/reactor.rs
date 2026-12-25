@@ -72,6 +72,7 @@ struct Shared {
 impl Shared {
     fn wake(&self) {
         let one = 1u64.to_ne_bytes();
+        // SAFETY: `one` is a live 8-byte buffer during the call.
         unsafe { write(self.efd, one.as_ptr().cast(), 8) };
     }
 
@@ -344,7 +345,11 @@ pub fn start(
     let mut handles = Vec::new();
     let mut threads = Vec::new();
     for index in 0..n {
+        // SAFETY: no pointer.
         let ep = unsafe { epoll_create1(0x80000) };
+        // Never closed, on purpose: a late wake-up (mailbox, notifier, response) must not reach another file that got the same
+        // descriptor number.
+        // SAFETY: no pointer.
         let efd = unsafe { eventfd(0, 0x800 | 0x80000) };
         assert!(ep >= 0 && efd >= 0, "epoll/eventfd indisponibles");
         let shared = Arc::new(Shared {
@@ -357,6 +362,7 @@ pub fn start(
             events: EPOLLIN,
             data: WAKE_ID,
         };
+        // SAFETY: `ev` lives during the call; the kernel copies it.
         unsafe { epoll_ctl(ep, CTL_ADD, efd, &mut ev) };
         let hungry = Arc::new(AtomicBool::new(false));
         if crate::engine::direct_enabled() && engine.shard_count() > 1 {
@@ -581,6 +587,7 @@ impl Reactor {
             }
             let t = self.prof.now();
             let timeout = self.direct_timeout_ms();
+            // SAFETY: the kernel writes at most `events.len()` entries into `events`, whose layout is that of `epoll_event`.
             let n =
                 unsafe { epoll_wait(self.ep, events.as_mut_ptr(), events.len() as i32, timeout) };
             self.prof.add(0, t);
@@ -600,6 +607,7 @@ impl Reactor {
                     if self.direct.is_some() {
                         // Read before draining the mailbox: a later send rewrites the eventfd.
                         let mut buf = [0u8; 8];
+                        // SAFETY: `buf` can receive the 8 bytes.
                         unsafe { read(self.shared.efd, buf.as_mut_ptr().cast(), 8) };
                     }
                     continue;
@@ -624,6 +632,7 @@ impl Reactor {
                 let t = self.prof.now();
                 if self.direct.is_none() {
                     let mut buf = [0u8; 8];
+                    // SAFETY: `buf` can receive the 8 bytes.
                     unsafe { read(self.shared.efd, buf.as_mut_ptr().cast(), 8) };
                 }
                 if self.drain_us > 0 {
@@ -887,6 +896,7 @@ impl Reactor {
                 events: EPOLLIN | EPOLLRDHUP,
                 data: id,
             };
+            // SAFETY: `ev` lives during the call; the kernel copies it.
             if unsafe { epoll_ctl(self.ep, CTL_ADD, stream.as_raw_fd(), &mut ev) } != 0 {
                 self.live.fetch_sub(1, Ordering::SeqCst);
                 continue;
@@ -928,6 +938,7 @@ impl Reactor {
                 };
                 crate::net::out_abandon(kind, 1);
             }
+            // SAFETY: a removal does not read the event, which can be null.
             unsafe { epoll_ctl(self.ep, CTL_DEL, c.stream.as_raw_fd(), std::ptr::null_mut()) };
             self.live.fetch_sub(1, Ordering::SeqCst);
             if let Some(d) = &self.direct {
@@ -1768,6 +1779,7 @@ impl Reactor {
                 data: id,
             };
             let t = self.prof.now();
+            // SAFETY: `ev` lives during the call; the kernel copies it.
             unsafe { epoll_ctl(self.ep, CTL_MOD, c.stream.as_raw_fd(), &mut ev) };
             self.prof.add(6, t);
             self.prof.cnt(9, 1);
@@ -2078,6 +2090,7 @@ fn pin_to_core(index: usize) {
     let cpu = index % cpus;
     let mut mask = [0u64; 16];
     mask[cpu / 64] = 1 << (cpu % 64);
+    // SAFETY: `mask` is valid for the size given.
     unsafe { sched_setaffinity(0, std::mem::size_of_val(&mask), mask.as_ptr()) };
 }
 
@@ -2199,6 +2212,7 @@ mod tests {
             mb0.open();
             mb1.open();
             let shared = Arc::new(Shared {
+                // SAFETY: no pointer.
                 efd: unsafe { eventfd(0, 0) },
                 responses: Mutex::new(Vec::new()),
                 new_conns: Mutex::new(Vec::new()),

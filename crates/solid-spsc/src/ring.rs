@@ -19,6 +19,7 @@ pub(crate) struct Lane<T> {
 
 // SAFETY: slot access is arbitrated by head/tail (Release/Acquire); each slot has a single owner at any instant.
 unsafe impl<T: Send> Send for Lane<T> {}
+// SAFETY: same. A shared lane only moves values from one endpoint to the other: `T: Sync` is not needed.
 unsafe impl<T: Send> Sync for Lane<T> {}
 
 #[derive(Debug, PartialEq, Eq)]

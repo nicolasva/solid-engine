@@ -54,7 +54,8 @@ impl<T> Receiver<T> {
         self.queue.lock_ignoring_poison().items.is_empty()
     }
 
-    /// Descriptor signaled by `push` on each empty to non-empty transition (negative: none).
+    /// Descriptor signaled by `push` on each empty to non-empty transition (negative: none). It must stay open as long as a
+    /// sender exists: a signal writes 8 bytes to whatever file has this number.
     pub fn set_wake_fd(&self, fd: i32) {
         self.queue.wakeup.set_fd(fd);
     }

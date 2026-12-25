@@ -426,6 +426,7 @@ impl<T: Default + Send + Sync + 'static> PerShard<T> {
             Err(existing) => {
                 // SAFETY: `fresh` was not published, we are its sole owner.
                 drop(unsafe { Box::from_raw(fresh) });
+                // SAFETY: published by another thread and read with `Acquire`; never freed nor replaced either.
                 unsafe { &*existing }
             }
         }
@@ -438,7 +439,7 @@ impl<T: Default + Send + Sync + 'static> PerShard<T> {
             .slots
             .get(shard)?
             .load(std::sync::atomic::Ordering::Acquire);
-        // SAFETY: voir `get`.
+        // SAFETY: see `get`.
         (!p.is_null()).then(|| unsafe { &*p })
     }
 }

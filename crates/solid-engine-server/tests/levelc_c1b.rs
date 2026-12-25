@@ -651,8 +651,10 @@ fn short(r: &Option<Response>) -> String {
 // ---------- CP-3 saturation witnesses (Push capacity controller, WAL bytes counted; no physical correspondence) ----------
 fn cap_admitted(cap: u64, pushes: u128) -> (u128, Vec<String>) {
     let d = dir("cap");
+    // SAFETY: only the standard library reads the environment here, under its own lock.
     unsafe { std::env::set_var("SOLID_ENGINE_WAL_CAPACITY_BYTES", cap.to_string()) };
     let r = start(Durability::Strict, 1, &d);
+    // SAFETY: only the standard library reads the environment here, under its own lock.
     unsafe { std::env::remove_var("SOLID_ENGINE_WAL_CAPACITY_BYTES") };
     let (server, mut s) = match r {
         Ok(x) => x,
@@ -700,8 +702,10 @@ fn w_c_cap() {
     let mut hist = [0u32; 3];
     for round in 0..15u128 {
         let d = dir("cap2");
+        // SAFETY: only the standard library reads the environment here, under its own lock.
         unsafe { std::env::set_var("SOLID_ENGINE_WAL_CAPACITY_BYTES", cmin.to_string()) };
         let (server, _s) = start(Durability::Strict, 1, &d).unwrap();
+        // SAFETY: only the standard library reads the environment here, under its own lock.
         unsafe { std::env::remove_var("SOLID_ENGINE_WAL_CAPACITY_BYTES") };
         let addr = server.tcp_addr().unwrap();
         let bar = std::sync::Arc::new(std::sync::Barrier::new(2));

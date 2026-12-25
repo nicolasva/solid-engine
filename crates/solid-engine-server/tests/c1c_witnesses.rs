@@ -185,6 +185,8 @@ fn slow_conn(addr: SocketAddr, rcvbuf: i32) -> (TcpStream, i32) {
     let SocketAddr::V4(a) = addr else {
         panic!("ipv4 attendu")
     };
+    // SAFETY: every address and size given to the system describes a live local variable; `sockaddr_in` accepts zeroes; the
+    // descriptor has no other owner than the returned stream.
     unsafe {
         let fd = libc::socket(libc::AF_INET, libc::SOCK_STREAM, 0);
         assert!(fd >= 0);
@@ -751,6 +753,7 @@ fn max_file_size(p: &std::path::Path) -> u64 {
 }
 
 fn set_fsize(cur: u64) {
+    // SAFETY: `rl` is a live local variable, and `rlimit` accepts zeroes.
     unsafe {
         let mut rl: libc::rlimit = std::mem::zeroed();
         libc::getrlimit(libc::RLIMIT_FSIZE, &mut rl);
@@ -763,6 +766,7 @@ fn set_fsize(cur: u64) {
 fn c1c_w3f_shard_unavailable() {
     let w = "W3F";
     out(w, "env", env_tag());
+    // SAFETY: the signal is ignored, no handler is installed.
     unsafe {
         libc::signal(libc::SIGXFSZ, libc::SIG_IGN);
     }

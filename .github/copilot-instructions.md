@@ -7,6 +7,7 @@ L'objectif est un code propre, pas seulement une compilation sans warnings.
 - Aucun `#[allow(dead_code)]` ni `#[allow(unused...)]` pour masquer du code inutile : supprimer le code mort, les imports et les abstractions superflues.
 - Aucun `#[allow(clippy::...)]` sans analyse technique : corriger à la source (structure de paramètres, restructuration, etc.).
 - Aucun code conservé par anticipation d'un développement futur.
+- Tout bloc `unsafe` porte un commentaire `// SAFETY:` qui énonce ses préconditions (`clippy::undocumented_unsafe_blocks`, vérifié en CI) ; préférer une version sans `unsafe` quand elle existe.
 - Aucune désactivation globale des warnings (`#![allow(...)]`, `RUSTFLAGS=-A...`).
 - Code utilisé seulement sous une feature ou un OS : l'isoler avec `#[cfg(...)]` aligné sur ses appelants.
 - Helper partagé par un seul test : le déplacer dans ce test.

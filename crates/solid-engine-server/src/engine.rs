@@ -663,6 +663,7 @@ impl Notifier {
                     fn write(fd: i32, buf: *const std::ffi::c_void, n: usize) -> isize;
                 }
                 let one = 1u64.to_ne_bytes();
+                // SAFETY: `one` is a live 8-byte buffer during the call; the eventfd is never closed (`reactor::start`).
                 unsafe { write(*fd, one.as_ptr().cast(), 8) };
             }
         }
