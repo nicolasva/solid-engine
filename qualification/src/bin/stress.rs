@@ -15,7 +15,7 @@ use std::net::{Shutdown, TcpStream};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicU8, Ordering::*};
 use std::sync::{Arc, Mutex};
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime};
 
 const ACCEPTED: u8 = 1;
 struct Sh {
@@ -420,6 +420,24 @@ fn slow_reader(mut c: Client<TcpStream>, sh: &Sh, n: u64, seed: u64) {
     }
 }
 
+/// Longest delay before a job whose reservation expired is available again. The default setting, one second doubled at each attempt, leaves
+/// a job waiting for 32 s after its sixth reservation: longer than the silence that this tool reports as a stop.
+const LONGEST_RETRY_MS: u64 = 1000;
+/// Every job is due within `LONGEST_RETRY_MS`: a longer silence means that a job which is due is not delivered.
+const LONGEST_SILENCE: Duration = Duration::from_secs(30);
+
+/// The first jobs that are not acknowledged, as the server sees them.
+fn left(s: &Server, sh: &Sh, jobs: std::ops::Range<u64>) -> String {
+    let mut c = s.client();
+    let now = SystemTime::now().duration_since(SystemTime::UNIX_EPOCH);
+    let first = jobs
+        .filter(|i| sh.done[*i as usize].load(Acquire) == 0)
+        .take(3)
+        .map(|i| format!("; {:?}", c.call(&Request::GetJob { job_id: sh.id(i) })))
+        .collect::<String>();
+    format!("; at {} ms{first}", now.unwrap().as_millis())
+}
+
 fn config(a: &Args, dir: &Path, mode: &str) -> PathBuf {
     let cfg = dir.join("engine.toml");
     let data = if mode == "memory" {
@@ -435,6 +453,9 @@ fn config(a: &Args, dir: &Path, mode: &str) -> PathBuf {
              mailbox_capacity = {}\n\
              [jobs]\n\
              completed_retention_ms = {}\n\
+             [jobs.retry]\n\
+             base_delay_ms = 20\n\
+             max_delay_ms = {LONGEST_RETRY_MS}\n\
              [server]\n\
              tcp_addr = \"127.0.0.1:0\"\n\
              [storage]\n\
@@ -538,13 +559,12 @@ fn stress(a: &Args) {
             let c = sh.completed.load(Acquire);
             if c != last {
                 (last, since) = (c, Instant::now());
-            } else if since.elapsed() > Duration::from_secs(30)
-                || !sh.bad.lock().unwrap().is_empty()
-            {
+            } else if since.elapsed() > LONGEST_SILENCE || !sh.bad.lock().unwrap().is_empty() {
                 sh.violation(format!(
-                    "round {r}: stopped at {c} completed jobs of {}; {:?}",
+                    "round {r}: stopped at {c} completed jobs of {}; {:?}{}",
                     (r + 1) * jobs,
-                    s.stats()
+                    s.stats(),
+                    left(&s, &sh, r * jobs..(r + 1) * jobs)
                 ));
                 break 'rounds;
             }
