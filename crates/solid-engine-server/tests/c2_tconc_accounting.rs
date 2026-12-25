@@ -604,9 +604,15 @@ fn tc7_ecriture_partielle_et_failstop_sans_liberation_prematuree() {
             let (mut n, mut bad) = (0u64, 0u64);
             while !stop.load(SeqCst) {
                 n += 1;
-                // read W before the "pending" (see the oracle's reasoning: pending decremented before confirm)
+                // W >= pending at every instant: a failing shard raises W first, and lowers it last.
+                // `pending` rises while the shards fail and falls once they have all stopped, so
+                // between two reads it is never below the smaller one: that one is comparable with
+                // the W read in the middle. A single read before or after W is not: a shard which
+                // fails, or is confirmed, between the two reads would look like an anomaly.
+                let before = pending.load(SeqCst);
                 let w = b.w.load(SeqCst);
-                let pend = pending.load(SeqCst);
+                let pend = before.min(pending.load(SeqCst));
+                // `persisted` only grows, so the older value is comparable with the total read after it
                 let per = persisted.load(SeqCst);
                 let t = b.total.load(SeqCst);
                 if w < pend || t < per {

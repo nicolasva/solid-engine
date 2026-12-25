@@ -25,9 +25,23 @@ fn cfg(root: &Path, shards: usize, dur: Durability) -> Config {
     c
 }
 
+/// Threads that can still run engine code. `join` returns as soon as the kernel clears the thread identifier, a little
+/// before the thread leaves `/proc/self/task`. A thread that is only finishing its exit there carries PF_EXITING, set before
+/// that clearing: it is not counted, so the count is exact immediately after a `join`.
 #[cfg(target_os = "linux")]
 fn threads() -> usize {
-    std::fs::read_dir("/proc/self/task").unwrap().count()
+    const PF_EXITING: u64 = 0x4;
+    let running = |stat: String| {
+        // Fields are counted after the thread name, which ends with the last ')': state is the third one, flags the ninth.
+        let flags = stat[stat.rfind(')').unwrap() + 2..].split(' ').nth(6);
+        flags.unwrap().parse::<u64>().unwrap() & PF_EXITING == 0
+    };
+    std::fs::read_dir("/proc/self/task")
+        .unwrap()
+        .filter(|t| {
+            std::fs::read_to_string(t.as_ref().unwrap().path().join("stat")).is_ok_and(running)
+        })
+        .count()
 }
 #[cfg(target_os = "macos")]
 fn threads() -> usize {
