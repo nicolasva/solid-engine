@@ -17,6 +17,8 @@ GitHub Actions runs them on every push to `main` and to the qualification branch
 | features | `scripts/check_each_feature.sh`: every package without features, with its default ones, and with each feature alone; no warning |
 | clippy | formatting, compiler and clippy warnings as errors, no `#[allow]`, a `SAFETY` comment on every `unsafe` block, documentation without warning, fuzz targets and campaign tools included |
 
+**A red job on Linux whose log says `repair not proven safe` is not an unstable test.** Several tests kill a server that is writing and start it again; rarely, the signal cuts the last record and the start is refused. This is the second line of the [planned corrections](#planned-corrections). The tests are left as they are, so that they show it. In the same way, the power cut campaign can meet the fourth line (`sequence gap`, configurations with small segments).
+
 Code-quality policy: warnings are fixed at their cause, never silenced with `#[allow(...)]` (see `.github/copilot-instructions.md`).
 
 ## Long campaigns (`qualification.yml`)

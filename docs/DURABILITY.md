@@ -59,7 +59,7 @@ Use `strict` whenever an acknowledged operation must survive, in particular when
 
 There is no orderly stop: SIGTERM and SIGINT end the process immediately, like a crash.
 
-- `strict`: nothing that was acknowledged is lost.
+- `strict`: nothing that was acknowledged is lost, except a job confirmed only by `duplicate: true` ([above](#answers-that-write-nothing-do-not-wait-for-the-disk)).
 - `balanced`: the operations that the writer had not written yet are lost, as shown above. Stop the clients first, then leave the server running until the size of its WAL files stops changing, and stop it.
 - In every mode, the jobs being executed are delivered again after the restart, and the clients that were waiting for an answer do not know whether their request was executed.
 - **On Linux, the next start can be refused**, in `balanced` and in `strict`. A signal that ends the process (SIGTERM, SIGKILL, out-of-memory killer, end of a container) can stop a `write` between two pages of 4,096 bytes; the last record of the journal is then unfinished, and the engine refuses it ([below](#torn-or-doubtful-wal-tail-decision-q-c10-option-a)). Nothing that was confirmed is lost, but **the server stays stopped until an operator applies the procedure**. Observed on Linux, with SIGTERM and SIGKILL alike: under a heavy load of pushes, after 20 stops out of 180 (4 shards, tmpfs) and 6 out of 160 (1 or 4 shards, ext4); under a mixed load, after 9 kills out of 582 (4 shards, ext4). Never on macOS. To avoid it, stop the clients first and wait until the size of the WAL files stops changing. Watch for the exit code 2 and the message `repair not proven safe`: an automatic restart does not repair anything.
@@ -76,7 +76,7 @@ An orderly stop is a planned correction ([VALIDATION.md](VALIDATION.md#planned-c
   2. replays the WAL after the snapshot sequence;
   3. **refuses to start** on any doubtful tail or anomaly (see below); nothing has been written or removed at this point;
   4. durably records the new incarnation, then removes the `.tmp` files (interrupted snapshots, never visible);
-  5. durably invalidates the reservations (leases) of the previous incarnation before any answer: a job reserved before the crash becomes available again (at-least-once delivery). This synchronisation also covers the records that the previous process had written without synchronising them.
+  5. durably invalidates the reservations (leases) of the previous incarnation before any answer: a job reserved before the crash becomes available again (at-least-once delivery). This synchronisation also covers the records that the previous process had written without synchronising them, **except with the experimental rotation by size** ([planned correction](VALIDATION.md#planned-corrections)).
 
 Create the data directory **before** the first start, on the final file system: the engine synchronises everything it creates inside, but not the entry of the data directory in its parent.
 
