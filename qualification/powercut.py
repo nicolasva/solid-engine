@@ -138,6 +138,9 @@ class Disk:
                     self.instant(life, answers)
                 if name in ("fsync", "fdatasync"):
                     covered = entry[1].content if kind == "file" else dict(entry[1].entries) if kind == "directory" else None
+                if name == "close" and number:
+                    # The number is free as soon as the call begins: another thread can receive it before the call ends.
+                    descriptors.pop(int(number[0]), None)
                 if rest.endswith("<unfinished ...>"):
                     begun[thread] = (arguments.replace(" <unfinished ...>", ""), covered)
                     continue
@@ -153,8 +156,6 @@ class Disk:
             sys.exit(f"{name}({text[:200]}: not modelled")
         if name in ("accept4", "accept"):
             descriptors[result] = ["socket"]
-        elif name == "close":
-            descriptors.pop(number, None)
         elif name == "dup" or name == "fcntl" and "F_DUPFD" in text:
             descriptors[result] = entry
         elif name == "mkdirat":
@@ -217,6 +218,19 @@ class Disk:
             x.content = b""
         return ["file", x, 0, "O_APPEND" in text]
 
+    def differences(self):
+        """Files of the model that are not the files of the disk after the last life. The model is then wrong: nothing is concluded."""
+        def compare(d, path):
+            for name in sorted(d.entries.keys() | set(os.listdir(path))):
+                x, real = d.entries.get(name), f"{path}/{name}"
+                if isinstance(x, Directory) and os.path.isdir(real):
+                    yield from compare(x, real)
+                elif not isinstance(x, File) or not os.path.isfile(real):
+                    yield f"{real}: {'only on the disk' if x is None else 'only in the model'}"
+                elif x.content != open(real, "rb").read():
+                    yield f"{real}: {len(x.content)} bytes in the model, {os.path.getsize(real)} on the disk"
+        return list(compare(self.root, self.path))
+
     def write(self, directory):
         """Creates every survivor; returns the list read by `e2e check-states`."""
         listing = []
@@ -249,6 +263,9 @@ def simulate(server, checker, work, mode, configuration, seed, operations, lives
     disk = Disk(work)
     for life in range(lives):
         disk.replay(life, f"{work}/trace.{life}")
+    wrong = disk.differences()
+    if wrong:
+        return 2, f"the model is not the disk: {'; '.join(wrong)}"
     with open(f"{work}/list.txt", "w") as f:
         f.writelines(disk.write(f"{work}/states"))
     report = p.stdout.strip()
