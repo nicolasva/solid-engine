@@ -24,7 +24,49 @@ Request types defined in `crates/solid-engine-protocol/src/lib.rs`:
 | 14 | `SUBSCRIBE` | 29 | `SUBSCRIBE_EXACT` |
 | 15 | `CREDIT` | | |
 
-This document covers `AUTH` (11), the batch requests (12, 13, 17) and Hyperlane (14, 15, 16). See `crates/solid-engine-protocol/src` for the rest.
+This document covers the errors, `AUTH` (11), the batch requests (12, 13, 17) and Hyperlane (14, 15, 16). See `crates/solid-engine-protocol/src` for the rest.
+
+## Errors: was the request executed?
+
+An error answer (type `0xFF`) carries a code and a message. **Every code except `Internal` means that this request changed nothing.** In `PushBatch` and `AckBatch` the rule applies to each job, which has its own result.
+
+| Code | Name | When | What the client does |
+|---|---|---|---|
+| 1 | `BadRequest` | unreadable or unknown request, batch too large; `job_id` already used by another channel (`id_conflict:`), present in several shards (`ambiguous:`) or replaced meanwhile (`identity_changed:`) | corrects the request |
+| 2 | `NotFound` | unknown job or channel, or finished job purged after its retention | – |
+| 3 | `StaleReservation` | the lease is over, the job was claimed again or is finished, or the server restarted | abandons this execution: the job may belong to another worker |
+| 4 | `InvalidState` | the state of the job forbids the operation, for example the cancellation of a claimed job | reads the state |
+| 5 | `Overloaded` | a limit is reached (below) | sends the same request again later, with a growing delay |
+| 6 | `PayloadTooLarge` | payload above `limits.max_payload_bytes`, or job that does not fit in the answer to a claim | – |
+| 7 | `Internal` | **unknown result** (below) | settles the result before going on |
+| 8 | `ShuttingDown` | the engine is stopping (engine embedded in another program) | sends the request to the restarted engine |
+| 9 | `Unauthorized` | `AUTH` missing or wrong; the connection is closed | authenticates first |
+
+### `Overloaded`: not executed, can be sent again
+
+| Message | Cause | How long |
+|---|---|---|
+| `shard mailbox is full` | more than `engine.mailbox_capacity` requests wait in the shard | milliseconds |
+| `shard busy: not admitted` | claim: the shard has been working on the same batch for more than 100 ms (a pause of the disk, for example) | until the end of the pause |
+| `shard job limit reached` | push: `limits.max_jobs_per_shard` is reached; **finished jobs count until their purge** | until jobs are finished and purged: raise the limit, shorten the retention or slow the producers down |
+| `wal_capacity_exhausted` | push: limit of `SOLID_ENGINE_WAL_CAPACITY_BYTES` (experimental) | until a snapshot frees the journal |
+| `too many blocked waits …`, `cannot spawn wait thread`, `cannot start thread collector` | requests with `wait_ms`: 32 at the same time per connection, 1,024 in total. In reactor mode, `GetJob`, `CancelJob`, `GetQueueStats` and the other rare requests use the same places, and the place of a finished request is given back a little later: even a client that sends them one after the other can meet the limit on a busy machine | milliseconds |
+| `sweep_incomplete: a shard did not answer` | `GetJob`, `CancelJob`: no answer from one shard within 5 s; nothing was cancelled | until the shard answers |
+| channel quota or identifier space exhausted | `CREATE_CHANNEL` | permanent |
+
+A claim answers `Overloaded` only if it obtained no job at all; it never means "no job is ready".
+
+### `Internal`: unknown result
+
+The request may have been executed: a write or an `fsync` failed, or the answer was lost inside the server. **A connection that closes before the answer has the same meaning** for every request in flight. To settle the result:
+
+- `PushJob`: send it again with the same `job_id`, channel and partition key. The job exists once, whatever the answer. `duplicate: true` means that the engine knows the first one, **not yet that it is on the disk**, in `strict` too: see [DURABILITY.md](DURABILITY.md#answers-that-write-nothing-do-not-wait-for-the-disk).
+- `AckJob`, `NackJob`: send it again. `StaleReservation` then does not tell whether the first one was executed; `GetJob` does (`Completed`, `Dead`, or not), with the same reserve.
+- claim: a job that was reserved without reaching the client comes back when its lease ends.
+
+When a persistence error stopped a shard, **every** request to that shard answers `Internal` until the server is restarted, and so do `GetJob`, `CancelJob` and `GetQueueStats` for all the jobs of the server. See [DURABILITY.md](DURABILITY.md#unknown-result-after-a-persistence-error).
+
+Delivery is at least once in every mode. The engine never guarantees that an effect outside it (a payment, an e-mail) happens exactly once.
 
 ## Batch requests
 
@@ -43,7 +85,7 @@ The batch is not atomic across shards. After a failure or a disconnection, repla
 - every job is replayed with the **same `job_id`**, the **same channel** and the **same partition key**, so that it routes to the same shard (`solid_engine_core::shard_for(channel_id, partition_key, shard_count)`); and
 - the original is still inside the deduplication window: deduplication is by `job_id` inside the owning shard, and for jobs already completed the window is `jobs.completed_retention_ms` (default 60 000 ms).
 
-A duplicate answers `duplicate`. In strict mode, a duplicate waits for the durability of the original; a duplicate of an original whose persistence failed is reported as an **unknown result**, not as success.
+A duplicate answers `duplicate: true`. It does not wait for the durability of the original, in `strict` either ([DURABILITY.md](DURABILITY.md#answers-that-write-nothing-do-not-wait-for-the-disk)); a batch that also contains new jobs of the same shard waits for them, and so covers its duplicates. Once the persistence of a shard has failed, a duplicate is an **unknown result** (`Internal`), not a success; the first one after the failure can still be answered from the memory.
 
 Jobs pushed without an explicit `job_id` get a generated id and are **not** deduplicated on replay.
 
@@ -64,6 +106,7 @@ The threaded path encodes `Dispatch` frames directly from the shard (`Shard::cla
 
 ## Experimental flags
 
+- **Reactors without fusion** (`SOLID_ENGINE_REACTORS=N` alone): `Subscribe` is refused; use `ClaimBatch`.
 - **Fusion** (experimental, Linux, disabled by default): `SOLID_ENGINE_REACTORS=4 SOLID_ENGINE_REACTOR_DIRECT=1`. The reactor owns its shard and serves subscriptions locally; the other shards are queried through asynchronous reservation. No demonstrated gain over the threaded path, which remains the default.
 - `SOLID_ENGINE_REACTOR_PIN=1` pins the reactors to cores (not measured).
 - `SOLID_ENGINE_HYPER_FANOUT` reserves on all shards in parallel (no demonstrated gain; any value enables it).

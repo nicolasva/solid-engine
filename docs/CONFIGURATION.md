@@ -7,7 +7,7 @@ Environment variables are read once at process startup. Durability campaigns wer
 | Setting | Default | Note |
 |---|---|---|
 | `storage.durability` | **`memory`** | `balanced` and `strict` require `storage.data_dir` |
-| `storage.sync_interval_ms` | 10 | must be > 0; `fsync` frequency in `balanced` |
+| `storage.sync_interval_ms` | 10 | must be > 0; `fsync` frequency in `balanced`; **not a bound of the losses** ([DURABILITY.md](DURABILITY.md#what-balanced-can-lose)) |
 | `storage.snapshot_every_records` | 100,000 | 0 = never; `SOLID_ENGINE_SNAPSHOT_EVERY` takes precedence |
 | `storage.snapshot_single_flight` | `false` | a single snapshot in flight per shard; `SOLID_ENGINE_SNAPSHOT_SINGLE_FLIGHT=1` or `0` takes precedence |
 | `SOLID_ENGINE_SNAPSHOT_MAX_CONCURRENT` | 0 (unlimited) | experimental: global limit on simultaneous snapshots |
@@ -69,7 +69,7 @@ The three `_US` variables are capped at 100 µs (`MAX_SPIN_US`; a larger value i
 
 ## Reactor and fusion (experimental, Linux)
 
-- `SOLID_ENGINE_REACTORS=N`: number of reactors (default 0 = threaded path, the default).
+- `SOLID_ENGINE_REACTORS=N`: number of reactors (default 0 = threaded path, the default). Subscriptions (`Subscribe`) then need the fusion mode; without it they are refused.
 - `SOLID_ENGINE_REACTOR_DIRECT`: fusion mode (the reactor owns its shard); honoured only on Linux (and in tests); enabled when the variable is set.
 - `SOLID_ENGINE_REACTOR_PIN`: pins reactors to cores (enabled when set; not measured).
 - `SOLID_ENGINE_REACTOR_DRAIN_US`: reactor drain parameter (default 0).
@@ -100,7 +100,7 @@ Stability: **stable** = documented behaviour; **experimental** = disabled or tun
 | `SOLID_ENGINE_WAL_CAPACITY_EXPLICIT_SYNC` | off | `1` enables explicit sync requests in the capacity registry | experimental |
 | `SOLID_ENGINE_WAL_CAPACITY_PRESSURE_SNAPSHOT` | off | `1` enables snapshot under capacity pressure | experimental |
 | `SOLID_ENGINE_WAL_CAPACITY_PRESSURE_MULTISHARD` | off | `1` allows that pressure snapshot with more than one shard | experimental |
-| `SOLID_ENGINE_INCARNATION_MIGRATE` | unset | Attests that a shard directory was never run by a binary aware of INCARNATION; otherwise a non-empty state without the file is refused (see `docs/INCARNATION.md`, `docs/MIGRATION.md`) | stable |
+| `SOLID_ENGINE_INCARNATION_MIGRATE` | unset | `1` lets an interrupted first start finish publishing `ENGINE_GEN` when at least one valid `INCARNATION` exists. It does **not** allow a non-empty state without `INCARNATION`, which stays refused (see [INCARNATION.md](INCARNATION.md)) | stable |
 | `SOLID_ENGINE_SPIN_SHARD_US`, `SOLID_ENGINE_SPIN_WRITER_US`, `SOLID_ENGINE_WRITER_LINGER_US`, `SOLID_ENGINE_SPIN_BACKOFF`, `SOLID_ENGINE_CLAIM_AFFINITY`, `SOLID_ENGINE_WRITER_YIELD`, `SOLID_ENGINE_WRITER_ENCODE` | see table above | Spin / writer tuning | experimental |
 | `SOLID_ENGINE_REACTORS`, `SOLID_ENGINE_REACTOR_DIRECT`, `SOLID_ENGINE_REACTOR_PIN`, `SOLID_ENGINE_REACTOR_DRAIN_US`, `SOLID_ENGINE_SPSC`, `SOLID_ENGINE_SPSC_SLOTS` | off / 0 | Reactor, fusion, SPSC | experimental |
 | `SOLID_ENGINE_CLAIM_FANOUT`, `SOLID_ENGINE_HYPER_FANOUT` | off | Reserve on all shards in parallel; enabled when set (any value); no demonstrated gain | experimental |

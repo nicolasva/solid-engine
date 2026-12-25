@@ -39,5 +39,7 @@ puis `push`/`cancel` doivent passer par `recover_shard_durable` (autorité de r�
 Inclus : crashs, paniques, erreurs d'écriture et de synchronisation, concurrence, anciennes réservations après redémarrage, mauvais usage des
 API publiques sur stockage intact, métadonnées absentes ou corrompues (refus conservateur).
 Exclus : remplacement externe d'`INCARNATION` par une ancienne valeur valide, restauration d'un ancien répertoire sans procédure qualifiée, modification malveillante des fichiers.
-Réserve R-G3B2-INC-ROLLBACK-1 : un tel remplacement externe combiné à un `Shard` artificiellement minoré peut produire une incarnation persistante
-insuffisante ; aucune collision de jetons ni acceptation d'ancienne réservation n'a été démontrée. Réserve non corrigée.
+Réserve R-G3B2-INC-ROLLBACK-1 : un répertoire cloné, ou une copie ancienne remise en service, repart de la même incarnation que l'original.
+La collision est désormais **démontrée** : le même jeton est remis à deux workers, et une ancienne réservation redevient valide quand le job est
+réservé de nouveau (`e2e shared`, dans `qualification/`). Le moteur ne peut pas la détecter. Réserve non corrigée ; acceptée sous condition d'une
+isolation stricte : la procédure obligatoire est dans [DURABILITY.md](DURABILITY.md#copies-clones-and-restored-backups).

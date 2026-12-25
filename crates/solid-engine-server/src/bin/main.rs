@@ -48,7 +48,7 @@ fn main() {
             }
         });
     }
-    // No signal handling in v1 (memory only): the process runs until SIGTERM.
+    // No orderly stop: SIGTERM ends the process like a crash (consequences by mode: docs/DURABILITY.md).
     loop {
         std::thread::park();
     }

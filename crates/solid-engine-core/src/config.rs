@@ -13,8 +13,9 @@ pub struct Config {
 
 /// The three modes are never equivalent:
 /// - `strict`: fsync before every acknowledgement (group commit per shard);
-/// - `balanced`: immediate write, fsync every `sync_interval_ms` — writes from the last
-///   `sync_interval_ms` may be lost on a machine crash;
+/// - `balanced`: claims are durable before the answer; the other operations are acknowledged before they are written, then
+///   synchronized every `sync_interval_ms`. A crash of the process alone loses what the WAL writer had not written yet:
+///   the loss has no guaranteed bound, and `sync_interval_ms` is not one;
 /// - `memory`: no persistence.
 #[derive(Clone, Copy, Debug, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "lowercase")]

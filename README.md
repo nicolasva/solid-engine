@@ -49,6 +49,7 @@ crates/
 tests/                    cross-crate tests of the persistent formats
 benches/                  micro-benchmarks (cargo bench -p solid-engine-benches)
 fuzz/                     fuzz targets (cargo-fuzz)
+qualification/            long campaigns: crashes, power cuts, stress, compatibility, performance
 docs/                     documentation
 ```
 
@@ -60,7 +61,7 @@ docs/                     documentation
 | `balanced` | Most operations: before `fsync`. **Claim, ClaimBatch and ClaimDispatch: only after the claim is durable (AD-4)** | WAL with group commit |
 | `strict` | After the `fsync` of the batch (group commit) | WAL, every acknowledged operation is durable |
 
-An acknowledgement is never reported as durable before the level promised by its mode. A WAL tail that cannot be proven safe is refused, never silently truncated (decision Q-C10). Details, the unknown-outcome rule and recovery: [docs/DURABILITY.md](docs/DURABILITY.md).
+An operation is never acknowledged before the level promised by its mode. One answer goes too fast: `duplicate: true`, for a push received twice, does not wait for the disk. A WAL tail that cannot be proven safe is refused, never silently truncated (decision Q-C10): on Linux, stopping the server under load can require a [manual repair](docs/DURABILITY.md#stopping-the-server). Details, the unknown-outcome rule and recovery: [docs/DURABILITY.md](docs/DURABILITY.md).
 
 ## Quick start
 
@@ -88,7 +89,7 @@ Hardware, commands, limits and history: [docs/BENCHMARKS.md](docs/BENCHMARKS.md)
 
 ## Project status
 
-SolidEngine is under active development. Qualification is "with reservations": native Linux validation and production qualification remain outstanding, and a `SIGKILL` test is not a power-loss test. Experimental results and campaigns are documented transparently in [docs/VALIDATION.md](docs/VALIDATION.md).
+SolidEngine is under active development. Every push is tested on Linux (x86_64) and macOS (arm64); crash, simulated power cut, stress, fuzzing and sanitizer campaigns run on the release candidates. Production hardware, a physical power cut and performance on an isolated machine remain outstanding. What is checked and what is not established: [docs/VALIDATION.md](docs/VALIDATION.md).
 
 ## Documentation
 
@@ -101,7 +102,8 @@ SolidEngine is under active development. Qualification is "with reservations": n
 | [docs/MEMORY.md](docs/MEMORY.md) | Tables, retention, RSS |
 | [docs/BENCHMARKS.md](docs/BENCHMARKS.md) | Current performance |
 | [docs/BENCHMARK_HISTORY.md](docs/BENCHMARK_HISTORY.md) | Earlier campaigns |
-| [docs/VALIDATION.md](docs/VALIDATION.md) | CI, qualification, reservations |
+| [docs/VALIDATION.md](docs/VALIDATION.md) | CI, qualification, planned corrections, reservations |
+| [docs/VALIDATION_HISTORY.md](docs/VALIDATION_HISTORY.md) | Earlier qualification campaigns |
 | [docs/MIGRATION.md](docs/MIGRATION.md) | SolidJobs integration |
 | [docs/INCARNATION.md](docs/INCARNATION.md) | Incarnation identifiers |
 | [SECURITY.md](SECURITY.md) | AUTH, TLS, isolation |

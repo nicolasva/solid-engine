@@ -6,7 +6,7 @@ This page lists only the **current** results: those of the full relaunch of 8 De
 
 - **The results below come from different campaigns. Never present them as the simultaneous performance of one configuration.** Each table answers one question with its own protocol (window, number of jobs, number of shards, repetitions).
 - **The Redis workloads are subsets.** Unless stated otherwise Redis runs **without persistence**. `redis` is the simplified scheme (`LPUSH` / `RPOPLPUSH` / `LREM`: no lease, no fencing, no dedup, no delays, no `max_attempts`). `redis-lua` reproduces **lease + fencing only** (three atomic Lua scripts: push deduplicated by id, claim with lease + fencing token + reservation number, conditional ack); no delays, retries or lease expiry. Durabilities are not equivalent, and there is no crash test on the Redis side.
-- **Platform: a macOS laptop (arm64), not native Linux, not production hardware.** Native Linux is not qualified. Run-to-run variability is ±10 % or more; gaps under 15 % are not reliable.
+- **Platform: a macOS laptop (arm64), not native Linux, not production hardware.** No figure of this page is a native Linux figure. Run-to-run variability is ±10 % or more; gaps under 15 % are not reliable.
 - Workload: `noop` (each worker loops `push → claim → ack` on one queue), 256 B payload.
 
 ## Methodology
@@ -86,7 +86,7 @@ Since commit `ddd32b7` (guarantee **AD-4**), a reservation (`Claim`) is acknowle
 - With window 1 only one Claim per sync is possible. This is why Hyperlane balanced is ≈ 6.6 k jobs/s at 1 worker (6 617) and ≈ 11.5 k at 8 workers, ≈ 0.014× Redis.
 - Throughput grows with concurrency or batching, which amortise the sync (see (c): 1 007 → 22 442 jobs/s from window 1 to 32).
 - The `due = None` WAL-writer fix cancels the now pointless periodic-sync deadline after a successful Commit sync. Qualification measurement (1 worker, window 1): 243 → 358 jobs/s (+46–47 %). Another, experimental observation on instrumented binaries, Hyperlane balanced window 1000: 4 947 → 6 529 jobs/s (+32 %). No full A/B comparison on ordinary binaries; gain not shown at windows 32 and 100. It is merged into `main` (reserves: official v9 FAIL=1 because of a history pin; AD-5/TCP and W8/T4 tests are Linux-only; ClaimBatch/ClaimDispatch without a dedicated witness on macOS).
-- Under virtualised Linux, 8 workers, window 100, Balanced reached 120 872 jobs/s (another campaign, not comparable). Native Linux not qualified.
+- Under virtualised Linux, 8 workers, window 100, Balanced reached 120 872 jobs/s (another campaign, not comparable).
 - **Do not compare current balanced numbers with figures published before AD-4** (see history, marked OBSOLETE).
 
 ## (e) Honest reading, limitations, not measured
@@ -98,7 +98,7 @@ Since commit `ddd32b7` (guarantee **AD-4**), a reservation (`Claim`) is acknowle
 - Known engine limit: the multi-shard claim scan is not atomic: under heavy contention a claim can return "empty" while a job has just been pushed (the bench retries).
 - Variability ±10 % between runs; P4 results (Hyperlane balanced check) have one run per round.
 - Intermittent stall of ≈ 3.6 s observed on Linux/Docker after a long read pause (cause unknown); see history.
-- Tests that back the claims: `crates/solid-engine-server/tests/pipelining.rs` (out-of-order responses over 256 in-flight requests, 24 abrupt disconnections with a 4-connection limit), `crates/solid-engine-server/tests/durable_ack.rs` (in `strict` no success while the relevant shard's fsync is held; a failing fsync confirms nothing; one shard's fsync never releases another's responses; in `balanced` the response precedes the fsync). The guarantee is structural (responses travel in the shard `Commit` and are released by its writer after the fsync). Concurrency checking: Loom model tests exist for the SPSC lane and the directory sync (`crates/solid-spsc/tests/loom_spsc.rs`, `crates/solid-wal/tests/loom_dirsync.rs`); no ThreadSanitizer run.
+- Tests that back the claims: `crates/solid-engine-server/tests/pipelining.rs` (out-of-order responses over 256 in-flight requests, 24 abrupt disconnections with a 4-connection limit), `crates/solid-engine-server/tests/durable_ack.rs` (in `strict` no success while the relevant shard's fsync is held; a failing fsync confirms nothing; one shard's fsync never releases another's responses; in `balanced` the response precedes the fsync). The guarantee is structural (responses travel in the shard `Commit` and are released by its writer after the fsync). Concurrency checking (Loom models, Miri, sanitizers): see [VALIDATION.md](VALIDATION.md#concurrency-verification).
 
 ## (f) How to reproduce
 

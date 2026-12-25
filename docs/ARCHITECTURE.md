@@ -37,7 +37,7 @@ Shared-nothing means: no lock on the shard's internal state, no cross-shard tran
 
 Dependencies: `solid-engine-protocol` and `solid-engine-storage` use `solid-engine-core`; `solid-engine-storage` also uses `solid-wal` and `solid-snapshot` (which itself uses `solid-wal`); `solid-engine-server` uses `solid-engine-core`, `solid-engine-protocol`, `solid-engine-storage`, `solid-spsc` and `solid-mpsc`. `solid-wal`, `solid-snapshot`, `solid-spsc` and `solid-mpsc` know nothing of jobs: the record and state encodings and the recovery policy stay in `solid-engine-core` and `solid-engine-storage`.
 
-Outside `crates/`: `tests/` (cross-crate tests of the persistent formats), `benches/` (micro-benchmarks of the WAL and of the queues, `cargo bench -p solid-engine-benches`), `fuzz/` (fuzz targets of the WAL, snapshot and protocol parsers) and `docs/`.
+Outside `crates/`: `tests/` (cross-crate tests of the persistent formats), `benches/` (micro-benchmarks of the WAL and of the queues, `cargo bench -p solid-engine-benches`), `fuzz/` (fuzz targets of the WAL, snapshot and protocol parsers), `qualification/` (long campaigns that drive released servers from the outside: crashes, power cuts, stress, compatibility, performance) and `docs/`.
 
 ## Request path
 
@@ -49,7 +49,7 @@ Outside `crates/`: `tests/` (cross-crate tests of the persistent formats), `benc
 
 ## Job lifecycle guarantees
 
-- **At-least-once delivery.** A claimed job has a lease; if it expires or the connection drops, the job becomes available again.
+- **At-least-once delivery.** A claimed job has a lease; the job becomes available again when its lease expires or when the server restarts. Closing a connection releases nothing: its jobs wait for the end of their leases.
 - **Fencing.** Each reservation carries a fencing token; an `Ack` is validated on `job_id`, `reservation_id` and token, so a stale worker cannot acknowledge a job re-claimed by another.
 - **Deduplication by `job_id`** inside the owning shard (see [PROTOCOL.md](PROTOCOL.md) for the exact replay conditions).
 - **Restart.** Leases of the previous incarnation are durably invalidated before any new reservation is granted.
