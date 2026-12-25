@@ -1069,31 +1069,71 @@ fn shared(a: &Args) -> i32 {
     );
     z.kill();
     // Procedure of docs/DURABILITY.md: starts without any client until the incarnation exceeds that of the lost instance.
-    restore();
     let incarnation = |r: &Reservation| r.fencing_token >> 32;
-    let mut starts = 0;
-    let (z, taken) = loop {
-        starts += 1;
-        let z = Server::start(bin, &cfg).unwrap();
-        let first = take(&mut z.client());
-        if incarnation(&first) > incarnation(&r2) {
-            let second = take(&mut z.client());
-            break (z, [first, second]);
+    let start_above = |lost: &Reservation, jobs: &[u128]| {
+        let mut starts = 0;
+        loop {
+            starts += 1;
+            let z = Server::start(bin, &cfg).unwrap();
+            jobs.iter().for_each(|&i| {
+                assert!(matches!(
+                    z.client().call(&push(i)).unwrap(),
+                    Response::Push(_)
+                ))
+            });
+            let first = take(&mut z.client());
+            if incarnation(&first) > incarnation(lost) {
+                let second = take(&mut z.client());
+                break (z, starts, [first, second]);
+            }
+            z.kill();
         }
-        z.kill();
     };
-    let late = z.client().call(&Request::AckJob(r2)).unwrap();
-    let refused = matches!(&late, Response::Error(e) if e.code == ErrorCode::StaleReservation);
+    let judge = |z: Server, step: &str, starts: u32, lost: Reservation, taken: [Reservation; 2]| {
+        let late = z.client().call(&Request::AckJob(lost)).unwrap();
+        let refused = matches!(&late, Response::Error(e) if e.code == ErrorCode::StaleReservation);
+        println!(
+            "{step} started {starts} times, incarnation {} after {}: the job of the old reservation is claimed again: {}; \
+             old reservation: {late:?}",
+            incarnation(&taken[0]),
+            incarnation(&lost),
+            taken.iter().any(|r| r.job_id == lost.job_id)
+        );
+        z.kill();
+        refused
+    };
+    restore();
+    let (z, starts, taken) = start_above(&r2, &[]);
+    let restored = judge(z, "5. restored older copy", starts, r2, taken);
+    // An empty directory in place of the lost one, and the producers send the same jobs again.
+    let empty = || std::fs::remove_dir_all(dir.join("data")).unwrap();
+    empty();
+    let first_life = |jobs: &[u128]| {
+        let z = Server::start(bin, &cfg).unwrap();
+        jobs.iter().for_each(|&i| {
+            assert!(matches!(
+                z.client().call(&push(i)).unwrap(),
+                Response::Push(_)
+            ))
+        });
+        let r = take(&mut z.client());
+        (z, r)
+    };
+    let (z, lost) = first_life(&[1, 2]);
+    z.kill();
+    empty();
+    let (z, again) = first_life(&[1, 2]);
     println!(
-        "5. restored older copy started {starts} times, incarnation {} after {}: the job of the old reservation is claimed again: \
-         {}; old reservation: {late:?}",
-        incarnation(&taken[0]),
-        incarnation(&r2),
-        taken.iter().any(|r| r.job_id == r2.job_id)
+        "6. empty directory in place of the lost one, same jobs sent again: {lost:?} / {again:?}; identical: {}; old reservation: {:?}",
+        lost == again,
+        z.client().call(&Request::AckJob(lost)).unwrap()
     );
     z.kill();
+    empty();
+    let (z, starts, taken) = start_above(&lost, &[1, 2]);
+    let replaced = judge(z, "7. empty directory", starts, lost, taken);
     let _ = std::fs::remove_dir_all(&dir);
-    !refused as i32
+    !(restored && replaced) as i32
 }
 
 // ---- Power cut model, driven by tools/powercut.py ----

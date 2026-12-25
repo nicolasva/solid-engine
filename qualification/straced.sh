@@ -3,6 +3,10 @@
 set -euo pipefail
 dir=$(dirname "$2")
 life=$(find "$dir" -maxdepth 1 -name 'trace.*' | wc -l | tr -d ' ')
-calls=openat,mkdirat,write,writev,pwrite64,sendto,sendmsg,lseek,ftruncate,fallocate,fsync,fdatasync,sync_file_range
-calls=$calls,renameat,renameat2,linkat,unlinkat,close,dup,fcntl,accept4,accept
+# `?`: the call may not exist on this architecture (x86_64 has mkdir, rename and unlink; aarch64 only their forms in "at").
+calls='openat,?open,?creat,?openat2,mkdirat,?mkdir,?renameat,renameat2,?rename,linkat,?link,unlinkat,?unlink,close,dup,fcntl'
+calls+=',write,pwrite64,lseek,fsync,fdatasync,writev,sendto,sendmsg,accept,accept4'
+# Not modelled: powercut.py stops if the server uses one of them on its data directory.
+calls+=',?rmdir,symlinkat,?symlink,truncate,ftruncate,fallocate,sync_file_range,pwritev,?pwritev2,copy_file_range,sendfile,splice'
+calls+=',?dup2,dup3,sync,syncfs,?io_uring_setup'
 exec strace -f -ttt -xx -s 8388608 -o "$dir/trace.$life" -e "trace=$calls" "$SERVER" "$@"

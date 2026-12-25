@@ -18,7 +18,8 @@ cargo build --release --locked
 
 Every driver prints its failures and a last line with the number of runs. It exits with an error if a run failed, or if none
 ran. `--out FILE` keeps one line per run, `-j N` limits the runs at the same time, `--work DIR` moves the temporary directory.
-A run is determined by its seed, which is printed.
+A run is determined by its seed, which is printed. The workflow takes other seeds at each run, and keeps with its results a
+description of the machine (`machine.txt`).
 
 | Campaign | Command | What it shows |
 |---|---|---|

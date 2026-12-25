@@ -49,6 +49,12 @@ BARRIERS = {
 }
 
 
+# x86_64 has both families of calls, aarch64 only the calls in "at".
+SAME_AS = {"open": "openat", "mkdir": "mkdirat", "rename": "renameat", "renameat2": "renameat", "link": "linkat", "unlink": "unlinkat"}
+NOT_MODELLED = {"creat", "openat2", "rmdir", "symlink", "symlinkat", "truncate", "ftruncate", "fallocate", "sync_file_range", "writev",
+                "pwritev", "pwritev2", "copy_file_range", "sendfile", "splice", "dup2", "dup3", "sync", "syncfs", "io_uring_setup"}
+
+
 class File:
     def __init__(self):
         self.content, self.durable, self.digest = b"", None, None
@@ -73,6 +79,8 @@ class Disk:
 
     def locate(self, path):
         """(directory, name) of a path of the data directory, else (None, None)."""
+        if not path.startswith("/"):
+            sys.exit(f"relative path {path}: not modelled")
         if path == self.path:
             return self.parent, "data"
         if not path.startswith(self.path + "/"):
@@ -139,7 +147,10 @@ class Disk:
         self.count["answers"] += answers
 
     def effect(self, name, text, result, number, entry, covered, descriptors, now):
-        kind = entry[0] if entry else None
+        kind, name = entry[0] if entry else None, SAME_AS.get(name, name)
+        paths = [p.decode() for p in strings(text)[:2]] if name.endswith("at") else []
+        if name in NOT_MODELLED and (name != "writev" or kind == "file"):
+            sys.exit(f"{name}({text[:200]}: not modelled")
         if name in ("accept4", "accept"):
             descriptors[result] = ["socket"]
         elif name == "close":
@@ -147,12 +158,12 @@ class Disk:
         elif name == "dup" or name == "fcntl" and "F_DUPFD" in text:
             descriptors[result] = entry
         elif name == "mkdirat":
-            d, new = self.locate(strings(text)[0].decode())
+            d, new = self.locate(paths[0])
             if d is not None:
                 d.entries[new] = self.root if d is self.parent else Directory()
                 self.instant(*now)
         elif name == "openat":
-            descriptors[result] = self.opened(strings(text)[0].decode(), text, now)
+            descriptors[result] = self.opened(paths[0], text, now)
         elif name in ("write", "pwrite64") and kind == "file":
             data, f = strings(text)[0][:result], entry[1]
             if name == "pwrite64":
@@ -164,8 +175,6 @@ class Disk:
             self.count["file writes"] += 1
         elif name == "lseek" and kind == "file":
             entry[2] = result
-        elif name in ("writev", "ftruncate", "fallocate", "sync_file_range") and kind == "file":
-            sys.exit(f"{name} on a file: not modelled")
         elif name in ("fsync", "fdatasync") and kind == "file":
             entry[1].sync(covered)
             self.count["file syncs"] += 1
@@ -174,8 +183,8 @@ class Disk:
             entry[1].durable = covered
             self.count["directory syncs"] += 1
             self.instant(*now)
-        elif name in ("renameat", "renameat2", "linkat"):
-            (d1, old), (d2, new) = (self.locate(x.decode()) for x in strings(text)[:2])
+        elif name in ("renameat", "linkat"):
+            (d1, old), (d2, new) = map(self.locate, paths)
             if d1 is not None:
                 d2.entries[new] = d1.entries[old]
                 self.removed.discard((d2, new))
@@ -184,7 +193,7 @@ class Disk:
                 self.count["names published"] += 1
                 self.instant(*now)
         elif name == "unlinkat":
-            d, old = self.locate(strings(text)[0].decode())
+            d, old = self.locate(paths[0])
             if d is not None:
                 del d.entries[old]
                 self.removed.add((d, old))
