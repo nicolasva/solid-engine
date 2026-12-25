@@ -148,10 +148,10 @@ impl Server {
 
 /// Procedure of `docs/DURABILITY.md` for a start refused because the last record of a journal is unfinished.
 ///
-/// A fatal signal can end a `write` between two pages. The record then stays cut at the end of the journal, or, on macOS, the file has its full
-/// size and the pages that were not copied hold zeros. The engine refuses to start (decision Q-C10). Only these two cases are accepted, in the
-/// last segment of the shard. Every other refusal stays a failure of the campaign. Returns true if the segment has been cut at the offset given
-/// by the message.
+/// A fatal signal can end a `write` between two pages. The record then stays cut at the end of the journal, or, on macOS, the file goes on
+/// after the last byte that was copied, with pages of zeros. The engine refuses to start (decision Q-C10). Only these two cases are accepted, in
+/// the last segment of the shard. Every other refusal stays a failure of the campaign. Returns true if the segment has been cut at the offset
+/// given by the message.
 pub fn cut_unfinished_record(data: &Path, refusal: &str) -> bool {
     let place = || {
         let (_, failure) = refusal.split_once("failed to start: shard ")?;
