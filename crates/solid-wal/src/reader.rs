@@ -1,7 +1,7 @@
-//! Segment reading. Q-C10 (option A): no doubtful tail is repaired automatically; a truncated segment header, an
-//! incomplete record header or record, an implausible length or a wrong checksum ends the reading with an explicit
-//! error, and the segment stays intact byte for byte. S4-B3: structural classification of the segments made
-//! unnecessary by a snapshot.
+//! Segment reading. Q-C10: a truncated segment header, an incomplete record header or record, an implausible length or
+//! a wrong checksum ends the reading with an explicit error, and the segment stays intact byte for byte. The only end that is not
+//! doubtful is the record that the process was writing when it ended ([`unfinished_record`]). S4-B3: structural classification of
+//! the segments made unnecessary by a snapshot.
 
 use crate::checksum::{self, CRC_LEN};
 use crate::record::{self, Frame, HEADER_LEN};
@@ -137,6 +137,56 @@ fn frame_at(
         return Err(SegmentError::ChecksumMismatch { offset });
     }
     Ok((Frame::decode(rest, len), total))
+}
+
+/// Smallest page of the supported systems. They end the `write` of a process that receives a fatal signal between two pages, never inside
+/// one. macOS can also let the file go on after the last byte that was copied, with pages of zeros: this end stays doubtful, because pages lost
+/// by a disk look the same.
+const PAGE: usize = 4096;
+
+/// Record that the process was writing when it ended, at the end of the last segment.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct UnfinishedRecord {
+    /// End of the complete records.
+    pub offset: usize,
+    pub seq: u64,
+}
+
+/// Recognizes the record that an interrupted `write` leaves at the end of the last segment, whose first record is `first_seq`. This
+/// record was never synchronized, so never confirmed in `strict`, and its content is lost in every mode. `None` as soon as the bytes can be
+/// anything else: the file does not end between two pages, a record before it is damaged, the bytes present are not the beginning of the
+/// header of the next record, or this record is complete and only its length is damaged.
+pub fn unfinished_record(
+    data: &[u8],
+    first_seq: u64,
+    version: u8,
+    shard_id: u16,
+    max_payload: usize,
+) -> Option<UnfinishedRecord> {
+    if !data.len().is_multiple_of(PAGE) {
+        return None;
+    }
+    let mut seq = first_seq;
+    let mut records = frames(data, max_payload).ok()?;
+    let offset = loop {
+        match records.next()? {
+            Ok(frame) => seq = frame.seq.checked_add(1)?,
+            Err(
+                SegmentError::IncompleteRecordHeader { offset, .. }
+                | SegmentError::IncompleteRecord { offset, .. },
+            ) => break offset,
+            Err(_) => return None,
+        }
+    };
+    let rest = &data[offset..];
+    let begins = |bytes: &[u8], seq| record::begins_header(bytes, version, shard_id, seq);
+    // With its real length, a complete record is followed by the end of the file or by the next header.
+    let shortest = HEADER_LEN + CRC_LEN;
+    let complete = (shortest..=rest.len()).any(|end| {
+        begins(&rest[end..], seq.wrapping_add(1))
+            && checksum::verify_with_length(&rest[..end], end - shortest)
+    });
+    (begins(rest, seq) && !complete).then_some(UnfinishedRecord { offset, seq })
 }
 
 /// Class of a WAL segment for the selected snapshot generation (S4-B3).
@@ -282,6 +332,72 @@ mod tests {
         );
         assert_eq!(walk_segment_bounds(&data, 3, 64), Some((1, 2)));
         assert_eq!(walk_segment_bounds(&data, 4, 64), None, "other shard");
+    }
+
+    /// Segment of shard 3 with one record per payload length, and the offset of each record.
+    fn segment_of(tag: &str, payloads: &[usize]) -> (Vec<u8>, Vec<usize>) {
+        let t = TempDir::new(tag);
+        let file = segment::create(&t.0, 1, None).unwrap();
+        let mut w = Writer::new(&t.0, 3, file, 1, MAGIC.len() as u64, 1);
+        let mut batch = w.batch().unwrap();
+        let mut offsets = vec![MAGIC.len()];
+        for (i, len) in payloads.iter().enumerate() {
+            batch.push(1, 7, i as u128, &vec![i as u8 + 1; *len]);
+            offsets.push(offsets[i] + HEADER_LEN + len + CRC_LEN);
+        }
+        batch.commit().unwrap();
+        (std::fs::read(t.0.join(segment::name(1))).unwrap(), offsets)
+    }
+
+    fn unfinished(data: &[u8]) -> Option<(usize, u64)> {
+        unfinished_record(data, 1, 1, 3, 1 << 20).map(|r| (r.offset, r.seq))
+    }
+
+    #[test]
+    fn a_record_cut_between_two_pages_is_unfinished() {
+        let (data, at) = segment_of("cut", &[3000, 3000, 9000]);
+        let found: Vec<_> = (0..=data.len())
+            .filter_map(|len| Some((len, unfinished(&data[..len])?)))
+            .collect();
+        assert_eq!(
+            found,
+            [(4096, (at[1], 2)), (8192, (at[2], 3)), (12288, (at[2], 3))]
+        );
+        // Cut inside its header: only the bytes present are compared.
+        for left in 1..HEADER_LEN {
+            let (data, at) = segment_of("header", &[4096 - left - 44, 100]);
+            assert_eq!(at[1], 4096 - left);
+            assert_eq!(unfinished(&data[..4096]), Some((at[1], 2)), "{left} bytes");
+        }
+    }
+
+    #[test]
+    fn a_doubtful_end_is_never_an_unfinished_record() {
+        let (data, at) = segment_of("doubt", &[3000, 9000]);
+        let cut = &data[..8192];
+        assert_eq!(unfinished(cut), Some((at[1], 2)));
+        let damaged = |at: usize| {
+            let mut other = cut.to_vec();
+            other[at] ^= 1;
+            unfinished(&other)
+        };
+        assert_eq!(damaged(at[0] + HEADER_LEN), None, "record before it");
+        for field in [4, 6, 7, 8, 15] {
+            assert_eq!(damaged(at[1] + field), None, "header byte {field}");
+        }
+
+        // Complete records whose length alone is damaged, in a file that ends between two pages: the last one, then one before it.
+        for payloads in [&[3000, 5112][..], &[3000, 2000, 3076]] {
+            let (mut data, at) = segment_of("length", payloads);
+            assert_eq!(data.len(), 8192);
+            assert_eq!(unfinished(&data), None, "nothing is missing");
+            data[at[1] + 1] ^= 0x40;
+            let refusal = frames(&data, 1 << 20).unwrap().find_map(Result::err);
+            assert!(
+                matches!(refusal, Some(SegmentError::IncompleteRecord { offset, .. }) if offset == at[1])
+            );
+            assert_eq!(unfinished(&data), None, "complete record");
+        }
     }
 
     #[test]

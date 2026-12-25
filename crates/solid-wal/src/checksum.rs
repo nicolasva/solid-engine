@@ -14,3 +14,12 @@ pub(crate) fn verify(frame: &[u8]) -> bool {
     let (body, crc) = frame.split_at(frame.len() - CRC_LEN);
     crc32fast::hash(body) == u32::from_le_bytes(crc.try_into().unwrap())
 }
+
+/// Same as [`verify`] for a record whose length field would be `len`.
+pub(crate) fn verify_with_length(frame: &[u8], len: usize) -> bool {
+    let (body, crc) = frame.split_at(frame.len() - CRC_LEN);
+    let mut hash = crc32fast::Hasher::new();
+    hash.update(&(len as u32).to_le_bytes());
+    hash.update(&body[4..]);
+    hash.finalize() == u32::from_le_bytes(crc.try_into().unwrap())
+}

@@ -189,6 +189,115 @@ fn doubtful_tail_is_refused_and_bytes_are_preserved() {
     }
 }
 
+/// Journal of 12 pushes of 1,500 bytes, and its length once each of them is complete.
+fn journal_of_large_pushes(t: &TempDir) -> (Vec<u8>, Vec<u64>) {
+    let (mut shard, mut wal) = recover_shard(&t.0, 0, cfg()).unwrap();
+    let complete = (1..=12)
+        .map(|id| {
+            let payload = vec![id as u8; 1500];
+            shard
+                .push(
+                    PushRequest {
+                        payload,
+                        ..push(id)
+                    },
+                    now_ms(),
+                )
+                .unwrap();
+            persist(&mut shard, &mut wal);
+            fs::metadata(segment_path(&t.0)).unwrap().len()
+        })
+        .collect();
+    (fs::read(segment_path(&t.0)).unwrap(), complete)
+}
+
+/// Bytes removed from a journal and kept beside it, in a file whose name does not begin like the one of a segment.
+fn kept_bytes(t: &TempDir) -> Vec<Vec<u8>> {
+    let entries = fs::read_dir(&t.0).unwrap().map(|e| e.unwrap());
+    let kept = entries.filter(|e| e.file_name().to_string_lossy().starts_with("cut-wal-"));
+    kept.map(|e| fs::read(e.path()).unwrap()).collect()
+}
+
+/// A signal ends a `write` between two pages: the unfinished record is removed, its bytes are kept, and everything that was complete
+/// is there at each following start.
+#[test]
+fn a_record_cut_by_a_signal_is_removed_and_kept() {
+    let t = TempDir::new("cut");
+    let (data, complete) = journal_of_large_pushes(&t);
+    let mut cuts = 0;
+    for end in (4096..data.len()).step_by(4096) {
+        fs::write(segment_path(&t.0), &data[..end]).unwrap();
+        let jobs = complete.iter().filter(|len| **len <= end as u64).count();
+        let (mut shard, mut wal) = recover_shard(&t.0, 0, cfg()).unwrap();
+        assert_eq!(shard.stats(Some(1), now_ms()).ready, jobs as u64);
+        let left = &data[complete[jobs - 1] as usize..end];
+        assert!(kept_bytes(&t).iter().any(|kept| kept == left), "{end}");
+        shard.push(push(100), now_ms()).unwrap();
+        persist(&mut shard, &mut wal);
+        drop((shard, wal));
+
+        let files = kept_bytes(&t).len();
+        let (mut shard, _wal) = recover_shard(&t.0, 0, cfg()).unwrap();
+        assert_eq!(shard.stats(Some(1), now_ms()).ready, jobs as u64 + 1);
+        assert_eq!(kept_bytes(&t).len(), files, "{end}: nothing left to remove");
+        cuts += 1;
+    }
+    assert_eq!(cuts, 4);
+}
+
+/// The same bytes stay refused, and untouched, wherever they cannot be the last record of the whole history.
+#[test]
+fn a_cut_record_elsewhere_than_at_the_end_of_the_history_is_refused() {
+    let journal = TempDir::new("cut-journal");
+    let (data, complete) = journal_of_large_pushes(&journal);
+    let next = complete.iter().filter(|len| **len <= 8192).count() as u64 + 1;
+    let refused = |t: &TempDir, segment: PathBuf, what: &str| {
+        let before = fs::read(&segment).unwrap();
+        assert!(
+            matches!(recover_shard(&t.0, 0, cfg()), Err(StorageError::Corrupt(_))),
+            "{what}"
+        );
+        assert_eq!(fs::read(&segment).unwrap(), before, "{what}");
+        assert!(kept_bytes(t).is_empty(), "{what}");
+    };
+
+    // Followed by another segment.
+    let t = TempDir::new("cut-middle");
+    let first = t.0.join(segment_name(1));
+    fs::write(&first, &data[..8192]).unwrap();
+    solid_wal::segment::create(&t.0, next, None).unwrap();
+    refused(&t, first, "segment suivi d'un autre");
+
+    // Already covered by the snapshot.
+    let t = TempDir::new("cut-covered");
+    let (mut shard, mut wal) = recover_shard(&t.0, 0, cfg()).unwrap();
+    for id in 1..=12 {
+        shard.push(push(id), now_ms()).unwrap();
+    }
+    persist(&mut shard, &mut wal);
+    wal.snapshot(&shard.encode_snapshot()).unwrap();
+    drop((shard, wal));
+    for (_, path) in list(&t.0, "wal-", ".log").unwrap() {
+        fs::remove_file(path).unwrap();
+    }
+    let segment = t.0.join(segment_name(1));
+    fs::write(&segment, &data[..8192]).unwrap();
+    refused(&t, segment, "enregistrement couvert par le snapshot");
+
+    // After a gap: records 4 to 9 are missing.
+    let t = TempDir::new("cut-gap");
+    fs::write(t.0.join(segment_name(1)), &data[..complete[2] as usize]).unwrap();
+    let file = solid_wal::segment::create(&t.0, 10, None).unwrap();
+    let mut writer = solid_wal::Writer::new(&t.0, 0, file, 10, SEGMENT_MAGIC.len() as u64, 10);
+    let mut batch = writer.batch().unwrap();
+    batch.push(solid_engine_core::record::RECORD_VERSION, 1, 10, &[0; 9000]);
+    batch.commit().unwrap();
+    let segment = t.0.join(segment_name(10));
+    let bytes = fs::read(&segment).unwrap();
+    fs::write(&segment, &bytes[..4096]).unwrap();
+    refused(&t, segment, "trou avant l'enregistrement");
+}
+
 #[test]
 fn mid_log_corruption_is_an_explicit_error() {
     let t = TempDir::new("corrupt");

@@ -1,7 +1,8 @@
 //! Shared by the full-disk tests: restart with the operator procedure.
 //!
-//! A full disk can leave an incomplete record at the end of the journal. The engine never repairs it by itself: it refuses to
-//! start and changes nothing. The operator removes the incomplete record, then starts again (docs/DURABILITY.md).
+//! A full disk can leave an incomplete record at the end of the journal. The engine removes it when the file ends between two pages, which
+//! proves that its write never ended. Otherwise it refuses to start and changes nothing: the operator removes the incomplete record, then
+//! starts again (docs/DURABILITY.md).
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 
@@ -41,9 +42,9 @@ fn remove_incomplete_record(shard: &Path) -> usize {
     bytes.len() - valid
 }
 
-/// Starts the engine on a directory left by a full disk. For each shard whose journal ends with an incomplete record, the start
-/// must be refused without changing a byte of that shard; the operator procedure is then applied. It is needed once per shard at
-/// most, and any other refusal is a failure.
+/// Starts the engine on a directory left by a full disk. A start that is refused must be so for an incomplete record at the end of a
+/// journal, and must not change a byte of that shard; the operator procedure is then applied. It is needed once per shard at most, and
+/// any other refusal is a failure.
 pub fn start_after_full_disk<T>(
     data: &Path,
     shards: usize,

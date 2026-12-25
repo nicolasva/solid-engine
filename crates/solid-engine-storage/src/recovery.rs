@@ -1,10 +1,11 @@
 //! Crash recovery of a shard: last valid snapshot, then strict replay of the WAL records, and reopening of the WAL
 //! for new writes.
 //!
-//! Q-C10 (option A): no doubtful tail is repaired automatically. An incomplete record, a short header, a wrong CRC or
+//! Q-C10: no doubtful tail is repaired automatically. An incomplete record, a short header, a wrong CRC or
 //! a segment whose header is truncated is an explicit `Corrupt` error; startup is refused and the WAL stays intact
 //! byte for byte. Any other anomaly (sequence gap, corrupted old segment, invalid snapshot without alternative) is
-//! also an explicit `Corrupt` error.
+//! also an explicit `Corrupt` error. One end is not doubtful: the record that the process was writing when a signal ended it
+//! (`solid_wal::reader::unfinished_record`). It is removed from the last segment, and its bytes are kept in a file beside it.
 
 use crate::coordinator::{exact_refused, ExactValidator, Wal};
 use crate::{corrupt, incarnation, StorageError};
@@ -13,11 +14,11 @@ use solid_engine_core::record::{Record, RECORD_VERSION};
 use solid_engine_core::shard::Shard;
 use solid_snapshot::publication::diag_mode;
 use solid_snapshot::reader::{self as snapshot_reader, ReadError};
-use solid_wal::reader::{classify_segment, frames, SegClass};
+use solid_wal::reader::{classify_segment, frames, unfinished_record, SegClass};
 use solid_wal::sync::{sync_dir, sync_dir_stamped};
 use solid_wal::{segment, Writer};
-use std::fs::{self, OpenOptions};
-use std::io;
+use std::fs::{self, File, OpenOptions};
+use std::io::{self, Write};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Instant;
@@ -320,6 +321,8 @@ fn recover_shard_impl(
     let mut expected = snapshot_seq + 1;
     // Last segment (always parsed, never skipped): path, length, first sequence. The WAL reopens it in append mode.
     let mut last_valid: Option<(PathBuf, u64, u64)> = None;
+    // Bytes of the last segment after this length: the record that the process was writing when it ended.
+    let mut unfinished: Option<Vec<u8>> = None;
     // Recovery counters (off the ACK path): classes, bytes walked, classification time.
     let (mut n_skip, mut n_req, mut n_unk, mut walk_bytes, mut classify_ns) =
         (0u32, 0u32, 0u32, 0u64, 0u128);
@@ -327,7 +330,7 @@ fn recover_shard_impl(
     for (i, (first, path)) in segments.iter().enumerate() {
         let is_last = i + 1 == segments.len();
         let name = path.file_name().unwrap().to_string_lossy().into_owned();
-        let data = fs::read(path)?;
+        let mut data = fs::read(path)?;
         if skip_unneeded {
             let t = Instant::now();
             let class = classify_segment(&segments, i, &data, snapshot_seq, shard_id, max_payload);
@@ -345,7 +348,18 @@ fn recover_shard_impl(
                 }
             }
         }
-        let records = parse_segment(&data, shard_id, max_payload, &name)?;
+        let (records, cut) = match parse_segment(&data, shard_id, max_payload, &name) {
+            Ok(records) => (records, None),
+            Err(refusal) => {
+                let cut = unfinished_record(&data, *first, RECORD_VERSION, shard_id, max_payload);
+                let Some(cut) = cut.filter(|_| is_last) else {
+                    return Err(refusal);
+                };
+                unfinished = Some(data.split_off(cut.offset));
+                let records = parse_segment(&data, shard_id, max_payload, &name)?;
+                (records, Some((cut.seq, refusal)))
+            }
+        };
         for (seq, rec) in &records {
             if *seq < expected {
                 continue; // already included in the snapshot
@@ -370,6 +384,12 @@ fn recover_shard_impl(
                 ));
             }
             expected += 1;
+        }
+        // The unfinished record is the next one of the whole history: neither covered by the snapshot nor after a gap.
+        if let Some((seq, refusal)) = cut {
+            if seq != expected {
+                return Err(refusal);
+            }
         }
         if is_last {
             last_valid = Some((path.clone(), data.len() as u64, *first));
@@ -434,7 +454,19 @@ fn recover_shard_impl(
     }
 
     let (file, segment_first_seq, segment_bytes) = match last_valid {
-        Some((path, len, first)) => (OpenOptions::new().append(true).open(path)?, first, len),
+        Some((path, len, first)) => {
+            let file = OpenOptions::new().append(true).open(&path)?;
+            if let Some(bytes) = unfinished {
+                remove_unfinished(&file, &path, len, &bytes)?;
+                eprintln!(
+                    "wal shard {shard_id}: record {expected} was being written when the process ended: {} bytes removed after offset {len} of {}, kept in {}",
+                    bytes.len(),
+                    path.display(),
+                    kept_name(&path, len).display()
+                );
+            }
+            (file, first, len)
+        }
         None => (
             segment::create(dir, expected, None)?,
             expected,
@@ -473,6 +505,24 @@ fn recover_shard_impl(
         }
     }
     Ok((shard, wal))
+}
+
+/// File that keeps the bytes removed after `offset` of `segment`. Its name does not begin like the one of a segment: nothing that
+/// reads the directory, inside or outside the engine, can take it for a part of the journal.
+fn kept_name(segment: &Path, offset: u64) -> PathBuf {
+    let name = segment.file_name().unwrap().to_string_lossy();
+    segment.with_file_name(format!("cut-{name}-{offset}"))
+}
+
+/// Ends `segment` (opened as `file`) at `len`. The bytes removed are durable in their own file first: a crash in between repeats the same
+/// operation at the next start.
+fn remove_unfinished(file: &File, segment: &Path, len: u64, bytes: &[u8]) -> io::Result<()> {
+    let mut kept = File::create(kept_name(segment, len))?;
+    kept.write_all(bytes)?;
+    kept.sync_all()?;
+    sync_dir(segment.parent().unwrap())?;
+    file.set_len(len)?;
+    file.sync_all()
 }
 
 impl Wal {

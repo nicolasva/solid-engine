@@ -45,6 +45,16 @@ impl<'a> Frame<'a> {
     }
 }
 
+/// True if `bytes`, as far as they go, can be the header of record `seq`. The length, the type and the job are not known in advance.
+pub(crate) fn begins_header(bytes: &[u8], version: u8, shard_id: u16, seq: u64) -> bool {
+    let mut known = [0; 16];
+    known[4] = version;
+    known[6..8].copy_from_slice(&shard_id.to_le_bytes());
+    known[8..16].copy_from_slice(&seq.to_le_bytes());
+    (bytes.iter().zip(known).enumerate())
+        .all(|(i, (byte, known))| matches!(i, 0..=3 | 5) || *byte == known)
+}
+
 /// Payload length announced by a header (not verified).
 pub(crate) fn payload_len(hdr: &[u8]) -> usize {
     u32::from_le_bytes(hdr[0..4].try_into().unwrap()) as usize
