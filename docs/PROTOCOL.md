@@ -50,7 +50,7 @@ An error answer (type `0xFF`) carries a code and a message. **Every code except 
 | `shard busy: not admitted` | claim: the shard has been working on the same batch for more than 100 ms (a pause of the disk, for example) | until the end of the pause |
 | `shard job limit reached` | push: `limits.max_jobs_per_shard` is reached; **finished jobs count until their purge** | until jobs are finished and purged: raise the limit, shorten the retention or slow the producers down |
 | `wal_capacity_exhausted` | push: limit of `SOLID_ENGINE_WAL_CAPACITY_BYTES` (experimental) | until a snapshot frees the journal |
-| `too many blocked waits …`, `cannot spawn wait thread`, `cannot start thread collector` | requests with `wait_ms`: 32 at the same time per connection, 1,024 in total. In reactor mode, `GetJob`, `CancelJob`, `GetQueueStats` and the other rare requests use the same places, and the place of a finished request is given back a little later: even a client that sends them one after the other can meet the limit on a busy machine | milliseconds |
+| `too many blocked waits …`, `cannot spawn wait thread`, `cannot start thread collector` | requests with `wait_ms`: 32 at the same time per connection, 1,024 in total. **The place of a finished wait is given back a little later**: when the machine pauses for a few milliseconds, even a client that sends its claims one after the other can meet the limit. In reactor mode, `GetJob`, `CancelJob`, `GetQueueStats` and the other rare requests use the same places | milliseconds |
 | `sweep_incomplete: a shard did not answer` | `GetJob`, `CancelJob`: no answer from one shard within 5 s; nothing was cancelled | until the shard answers |
 | channel quota or identifier space exhausted | `CREATE_CHANNEL` | permanent |
 

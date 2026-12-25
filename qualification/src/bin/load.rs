@@ -20,6 +20,7 @@ struct Shared {
     pushed: AtomicU64,
     acked: AtomicU64,
     refused: AtomicU64,
+    refused_claims: AtomicU64,
     ids: AtomicU64,
 }
 
@@ -108,17 +109,24 @@ fn consumer(mut c: Client<TcpStream>, sh: &Shared, batch: u32) -> (Vec<u32>, Vec
     let (mut lc, mut la) = (vec![], vec![]);
     while !sh.stop.load(Relaxed) {
         let t = Instant::now();
-        let v = match c
-            .call(&Request::ClaimBatch {
-                channel_id: 1,
-                lease_ms: 60_000,
-                max: batch,
-                wait_ms: 20,
-            })
-            .unwrap()
-        {
-            Response::ClaimBatch(v) => v,
-            x => panic!("{x:?}"),
+        let v = loop {
+            match c
+                .call(&Request::ClaimBatch {
+                    channel_id: 1,
+                    lease_ms: 60_000,
+                    max: batch,
+                    wait_ms: 20,
+                })
+                .unwrap()
+            {
+                Response::ClaimBatch(v) => break v,
+                // Not executed: the place of a finished wait is given back a little later (docs/PROTOCOL.md). The latency includes it.
+                Response::Error(e) if e.code == ErrorCode::Overloaded => {
+                    sh.refused_claims.fetch_add(1, Relaxed);
+                    std::thread::sleep(Duration::from_micros(300));
+                }
+                x => panic!("{x:?}"),
+            }
         };
         if v.is_empty() {
             continue;
@@ -218,6 +226,7 @@ fn main() {
         pushed: 0.into(),
         acked: 0.into(),
         refused: 0.into(),
+        refused_claims: 0.into(),
         ids: 1.into(),
     });
     let mut s = Server::start(&bin, &cfg).unwrap();
@@ -345,12 +354,13 @@ fn main() {
     let jobs = if sc == "admission" { pushed } else { acked }.max(1) as f64;
     out += &format!(
         " producers={prod} consumers={cons} window={window} secs={dt:.2} jobs_per_s={:.0} \
-         pushed_per_s={:.0} refused={} cpu_us_per_job={:.3} sys_us_per_job={:.3} \
+         pushed_per_s={:.0} refused={} refused_claims={} cpu_us_per_job={:.3} sys_us_per_job={:.3} \
          instr_per_job={:.0} cycles_per_job={:.0} cpu_cores={:.2} footprint_mb={:.1} \
          rss_mb={:.1} max_footprint_mb={:.1} written_b_per_job={:.1} {} {} {}",
         jobs / dt,
         pushed as f64 / dt,
         sh.refused.load(Relaxed),
+        sh.refused_claims.load(Relaxed),
         (u1.cpu_ns - u0.cpu_ns) as f64 / 1e3 / jobs,
         (u1.system_ns - u0.system_ns) as f64 / 1e3 / jobs,
         (u1.instructions - u0.instructions) as f64 / jobs,

@@ -33,9 +33,9 @@ def options(parser, previous=True):
 
 
 def environment(extra):
-    """Environment of a run: nothing inherited that could configure the engine."""
+    """Environment of a run: nothing inherited that could configure the engine. No backtrace: it would hide the message of a failure."""
     kept = {k: v for k, v in os.environ.items() if not k.startswith(("SOLID_ENGINE_", "COMPAT_"))}
-    return {**kept, **extra}
+    return {**kept, "RUST_BACKTRACE": "0", **extra}
 
 
 ROTATION = {"SOLID_ENGINE_WAL_ROTATE_BYTES": "16384", "SOLID_ENGINE_WAL_SEGMENT_HARD_BYTES": "65536"}

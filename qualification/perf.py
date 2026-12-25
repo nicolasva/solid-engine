@@ -149,13 +149,15 @@ def interval(ratios):
 
 
 def report(paths):
-    values, others = collections.defaultdict(dict), []
+    values, others, refused = collections.defaultdict(dict), [], collections.Counter()
     for line in (line for p in paths for line in open(p)):
         scenario, variant, block, _, foreign, result = line.rstrip("\n").split("\t")
         others.append(float(foreign))
         for name, value in (x.split("=", 1) for x in result.split() if "=" in x):
             if re.fullmatch(r"[\d.]+", value):
                 values[scenario, name][variant, int(block)] = float(value)
+            if name == "refused_claims":
+                refused[variant] += int(value)
 
     def compare(series, variant):
         blocks = sorted(b for v, b in series if v == variant and series.get(("previous", b)))
@@ -189,6 +191,9 @@ def report(paths):
                   f"| {show(ratios, bounds)} | {limit} | {result} |")
     print(f"\n{count['within']} within the threshold, {count['not conclusive']} not conclusive (not a pass), "
           f"{count['**beyond**']} beyond the threshold.")
+    print("Claims refused as `Overloaded`, then sent again: "
+          + ", ".join(f"{refused[v]} {label}" for v, label in (("previous", "earlier release"), ("previous-again", "earlier release again"),
+                                                             ("new", "version under test"))) + ".")
     if others:
         print(f"CPU used by other programs during the runs: median {statistics.median(others):.2f} core, maximum {max(others):.2f}.")
     return count["**beyond**"] or not others
