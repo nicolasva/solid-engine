@@ -56,7 +56,7 @@ A test that does not run is not a success: `qualification/long_tests.py list` fa
 - **Durable answers** (`crates/solid-engine-server/tests/durable_ack.rs`): in `strict`, no success while the `fsync` of the shard is held; a failed `fsync` confirms nothing and leaves the shard failed; one shard's `fsync` never releases another shard's responses; in `balanced` the response precedes the `fsync` **except for claims** (AD-4). There is no explicit `durable_seq` counter: the guarantee is structural (responses travel in the `Commit`).
 - **Multiplexing** (`crates/solid-engine-server/tests/pipelining.rs`, 3 modes): out-of-order responses over 256 in-flight requests, and 24 brutal disconnections with a limit of 4 connections.
 
-No deadlock has been observed, which is not a proof of absence of deadlocks.
+One stop that never ends is known, for an engine embedded in another program ([planned corrections](#planned-corrections)). No other deadlock has been observed, which is not a proof that there is none.
 
 ## Persistent formats and parsers
 
@@ -69,7 +69,7 @@ No deadlock has been observed, which is not a proof of absence of deadlocks.
 
 `qualification/perf.py` alternates the two servers in random order and compares them block by block. Limits: median throughput not more than 5 % lower, median p99 not more than 10 % higher. A result is *within*, *beyond* or *not conclusive*; **not conclusive is not a pass**, and a shared machine leaves many of them. The procedure for an isolated machine is in [`qualification/README.md`](../qualification/README.md#performance-needs-an-isolated-machine).
 
-Recovery from the WAL alone uses about 4 % more CPU since the split into crates (`solid_wal::reader::Frames::next` is no longer inlined across the crate boundary). `codegen-units = 1` and link-time optimization have not been evaluated.
+Recovery from the WAL alone uses 1 to 4 % more CPU than in 1.2.1, depending on the machine, since the split into crates (`solid_wal::reader::Frames::next` is no longer inlined across the crate boundary). `codegen-units = 1` and link-time optimization have not been evaluated.
 
 ## Planned corrections
 
@@ -82,6 +82,7 @@ Known limits, all present in 1.2.1 too, most serious first. Each correction chan
 | SIGTERM and SIGINT end the server like a crash: `balanced` loses the operations that were not written | [Stopping the server](DURABILITY.md#stopping-the-server) | orderly stop: no new request, the admitted ones answered, every WAL written and synchronized, within a time limit |
 | Rotation by size (`SOLID_ENGINE_WAL_ROTATE_BYTES`, experimental, off by default): after a crash, the recovery can open a new segment before the end of the previous one is synchronized. A power cut in the next seconds leaves a hole in the journal, and the start is refused | leave this option off | count the records found at the opening as not synchronized |
 | After a failed WAL write, the first read of the shard can still show the refused operation; the following ones answer `Internal` | read the state after the restart only ([DURABILITY.md](DURABILITY.md#unknown-result-after-a-persistence-error)) | look at the state of the writer before answering a read |
+| Engine embedded in another program: `Server::shutdown` never ends if the mailbox of a shard is full at that moment | [stop the clients first](DURABILITY.md#stopping-the-server) | wait for a place in the mailbox to give the order |
 | A segment that has disappeared is not noticed while the last one is still empty | [copy the directory of a shard as a whole](DURABILITY.md#torn-or-doubtful-wal-tail-decision-q-c10-option-a) | refuse the start when the name of the last segment is beyond the next expected record |
 | Nothing in the engine detects a cloned or restored data directory | [procedure](DURABILITY.md#copies-clones-and-restored-backups) | an identity and a generation confirmed by an authority outside the data directory |
 | A failed shard makes `GetJob`, `CancelJob` and `GetQueueStats` unavailable for every job | restart the server | lookup limited to the shard of a given channel and partition key |

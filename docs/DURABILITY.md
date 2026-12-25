@@ -45,7 +45,7 @@ The `strict` contract relies on operating-system and hardware semantics; see "Li
 | Situation, 4 shards, small payloads | Acknowledged pushes | Lost |
 |---|---|---|
 | SIGTERM or SIGKILL after 0.2 to 0.5 s of load, 1 or 4 shards | 36,000 to 1.6 million | 26 to 88 % |
-| the same on Linux (x86_64, ext4), 80 stops | 23,000 to 625,000 | 0 to 74 %, median 10 % |
+| the same on Linux (x86_64, ext4), 240 stops | 16,000 to 776,000 | 0 to 79 %, median 9 % |
 | SIGTERM after 1.5 s of load, 8 producers | 123,000 to 129,000 | 0.4 to 0.6 % |
 | SIGKILL, same load, busy disk | 105,000 to 114,000 | 26 to 38 % |
 | SIGKILL after 30 s, 500,000 pushes per second requested | 4.7 to 14.9 million | 0.06 to 41 % |
@@ -62,9 +62,11 @@ There is no orderly stop: SIGTERM and SIGINT end the process immediately, like a
 - `strict`: nothing that was acknowledged is lost, except a job confirmed only by `duplicate: true` ([above](#answers-that-write-nothing-do-not-wait-for-the-disk)).
 - `balanced`: the operations that the writer had not written yet are lost, as shown above. Stop the clients first, then leave the server running until the size of its WAL files stops changing, and stop it.
 - In every mode, the jobs being executed are delivered again after the restart, and the clients that were waiting for an answer do not know whether their request was executed.
-- **The next start can be refused**, in `balanced` and in `strict`. A signal that ends the process (SIGTERM, SIGKILL, out-of-memory killer, end of a container) can stop a `write` between two memory pages; the last record of the journal is then unfinished, and the engine refuses it ([below](#torn-or-doubtful-wal-tail-decision-q-c10-option-a)). In `strict`, nothing that was confirmed is lost, but **the server stays stopped until an operator applies the procedure**. SIGTERM and SIGKILL do it alike. On Linux: under a heavy load of pushes, after 20 stops out of 180 (4 shards, tmpfs) and 6 out of 160 (1 or 4 shards, ext4); under a mixed load, after 9 kills out of 582 (4 shards, ext4). On macOS it is rare: 3 stops out of 1,168 under a heavy load of pushes. To avoid it, stop the clients first and wait until the size of the WAL files stops changing. Watch for the exit code 2 and the message `failed to start: shard … storage corruption`: an automatic restart does not repair anything.
+- **The next start can be refused**, in `balanced` and in `strict`. A signal that ends the process (SIGTERM, SIGKILL, out-of-memory killer, end of a container) can stop a `write` between two memory pages; the last record of the journal is then unfinished, and the engine refuses it ([below](#torn-or-doubtful-wal-tail-decision-q-c10-option-a)). In `strict`, nothing that was confirmed is lost, but **the server stays stopped until an operator applies the procedure**. SIGTERM and SIGKILL do it alike. On Linux: under a heavy load of pushes, after 20 stops out of 180 (4 shards, tmpfs) and 10 out of 480 (1 or 4 shards, ext4); under a mixed load on ext4, after 1 kill out of 2,652 with one shard, 18 out of 2,619 with two and 22 out of 2,610 with four, because each shard has its own journal. On macOS it is rare: 3 stops out of 1,232 under a heavy load of pushes. To avoid it, stop the clients first and wait until the size of the WAL files stops changing. Watch for the exit code 2 and the message `failed to start: shard … storage corruption`: an automatic restart does not repair anything.
 
-An orderly stop is a planned correction ([VALIDATION.md](VALIDATION.md#planned-corrections)).
+**An engine embedded in another program** stops in order with `Server::shutdown`, which the server executable never calls: new connections are refused, the open ones answer `ShuttingDown`, and when the call returns, every acknowledged operation is written and synchronized, in `balanced` too. **But the call can wait forever**: the order to stop is sent once, and it is lost when the mailbox of a shard (`engine.mailbox_capacity`) is full at that moment. Under a load that fills the mailboxes: 10 stops out of 15 with 4 places, 9 out of 34 with 64; with the default 4,096 places and 12,800 requests in flight, 5 out of 8 in `balanced`, 5 out of 55 in `strict`, none out of 55 in `memory`. Make the clients stop sending and receive their answers first, then call it: 280 stops out of 280 ended.
+
+Both corrections are planned ([VALIDATION.md](VALIDATION.md#planned-corrections)).
 
 ## Persistence architecture
 

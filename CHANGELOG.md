@@ -25,6 +25,7 @@ These defects also exist in 1.2.1.
 ### Documented
 
 - What `balanced` can lose, and what stopping the server does ([DURABILITY.md](docs/DURABILITY.md)). **A server stopped under load can refuse to start again until an operator repairs the end of its journal**, mostly on Linux. This was already the case in 1.2.1.
+- An engine embedded in another program: `Server::shutdown` can wait forever under load. The clients must stop first ([DURABILITY.md](docs/DURABILITY.md#stopping-the-server)). This was already the case in 1.2.1.
 - In `strict`, the answer `duplicate: true` does not wait for the disk. The documentation of 1.2.1 said the opposite ([DURABILITY.md](docs/DURABILITY.md#answers-that-write-nothing-do-not-wait-for-the-disk)).
 - Copies, restored backups and replaced directories: the engine cannot detect them and gives the same fencing tokens again. A procedure is mandatory ([DURABILITY.md](docs/DURABILITY.md#copies-clones-and-restored-backups)).
 - For every error code, whether the request was executed ([PROTOCOL.md](docs/PROTOCOL.md)).
