@@ -1,7 +1,8 @@
 use crate::channel_ref::ChannelRef;
 use crate::config::{BackoffStrategy, Config};
 use crate::done_table::DoneTable;
-use crate::record::{Rd, Record, Wr};
+use crate::partition::{Partition, Partitions};
+use crate::record::{LogBatch, Rd, Record, Wr};
 use crate::*;
 use std::cmp::Reverse;
 use std::collections::{BTreeMap, BinaryHeap, HashMap, VecDeque};
@@ -9,6 +10,8 @@ use std::sync::Arc;
 
 /// Marker of the V3 (Exact) snapshot format: most significant byte 0xFF, never produced by the historical format (next_reservation <= 2^48).
 pub const SNAPSHOT_V3_SENTINEL: u64 = 0xFF00_0000_0000_0003;
+/// Marker of the V4 snapshot format, the one of an activated directory: V3, with the partition of each job.
+pub const SNAPSHOT_V4_SENTINEL: u64 = 0xFF00_0000_0000_0004;
 
 const STATES: usize = 6;
 const RETENTION_SLOT_SHIFT: u32 = 7;
@@ -25,6 +28,8 @@ pub enum AutoPush {
 struct Job {
     id: u128,
     channel: ChannelRef,
+    /// Activated directory only; `None` if the job was created before the activation.
+    partition: Option<Partition>,
     state: JobState,
     priority: u8,
     attempts: u32,
@@ -55,6 +60,7 @@ pub(crate) struct Done {
     pub(crate) max_attempts: u32,
     pub(crate) payload_len: u32,
     pub(crate) channel: ChannelRef,
+    pub(crate) partition: Option<Partition>,
     pub(crate) state: JobState,
     pub(crate) priority: u8,
 }
@@ -84,6 +90,7 @@ impl Done {
         max_attempts: 0,
         payload_len: 0,
         channel: ChannelRef::legacy(0),
+        partition: None,
         state: JobState::Ready,
         priority: 0,
     };
@@ -124,6 +131,7 @@ impl Done {
             max_attempts: j.max_attempts,
             payload_len: j.payload_len,
             channel: j.channel,
+            partition: j.partition,
             state: j.state,
             priority: j.priority,
         };
@@ -152,6 +160,16 @@ pub struct MemReport {
     pub done_shrink_max_us: u64,
 }
 
+/// What a shard still holds from before the activation of its directory. No partition is known for these jobs: as long as one remains,
+/// no partition can leave the shard.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Unpartitioned {
+    pub jobs: usize,
+    pub traces: usize,
+    /// Earliest date (ms UTC) at which nothing remains, if each job is executed as soon as it is due; 0 when nothing remains.
+    pub until: u64,
+}
+
 #[derive(Default)]
 struct Queue {
     ready: BTreeMap<u8, VecDeque<(u128, u64)>>,
@@ -166,6 +184,8 @@ type Deadline = Reverse<(u64, u128, u64)>;
 pub struct Shard {
     id: u16,
     cfg: Arc<Config>,
+    /// Division of an activated directory; `None` in every other one.
+    partitions: Option<Partitions>,
     jobs: HashMap<u128, Job>,
     done: DoneTable,
     last_tick: u64,
@@ -208,7 +228,7 @@ pub struct Shard {
     became_ready: bool,
     duplicate_answered: bool,
     logging: bool,
-    log: Vec<Record>,
+    log: LogBatch,
     /// C1 experimental: Push-only capacity controller (None = behavior unchanged) and Pushes admitted in the current batch.
     capacity: Option<Arc<crate::capacity::CapacityController>>,
     pressure: Option<Arc<crate::capacity::ShardPressure>>,
@@ -245,6 +265,7 @@ static NEXT_SHARD_INSTANCE: std::sync::atomic::AtomicU64 = std::sync::atomic::At
 struct PushedJob {
     job_id: u128,
     channel: ChannelRef,
+    partition: Option<Partition>,
     priority: u8,
     max_attempts: u32,
     created_at: u64,
@@ -258,10 +279,16 @@ impl Shard {
     }
 
     pub fn new(id: u16, cfg: Arc<Config>) -> Self {
+        Self::new_in(None, id, cfg)
+    }
+
+    /// Shard of an activated directory when `partitions` is given.
+    pub fn new_in(partitions: Option<Partitions>, id: u16, cfg: Arc<Config>) -> Self {
         let durable_unestablished = cfg.storage.durability != crate::config::Durability::Memory;
         Self {
             id,
             cfg,
+            partitions,
             jobs: HashMap::new(),
             done: DoneTable::default(),
             last_tick: 0,
@@ -290,7 +317,7 @@ impl Shard {
             became_ready: false,
             duplicate_answered: false,
             logging: false,
-            log: Vec::new(),
+            log: LogBatch::default(),
             capacity: None,
             pressure: None,
             tickets: Tickets {
@@ -433,6 +460,41 @@ impl Shard {
         active.max(done)
     }
 
+    /// Division of an activated directory.
+    pub fn partitions(&self) -> Option<Partitions> {
+        self.partitions
+    }
+
+    fn owns(&self, partition: Partition) -> bool {
+        self.partitions
+            .is_some_and(|all| all.initial_owner(partition) == self.id as usize)
+    }
+
+    /// Partition of a job or of its trace, when it is known.
+    pub fn partition_of(&self, job_id: u128) -> Option<Partition> {
+        match self.jobs.get(&job_id) {
+            Some(j) => j.partition,
+            None => self.done.get(&Id::new(job_id))?.partition,
+        }
+    }
+
+    /// Jobs and traces created before the activation. Reads the whole shard: not for the normal path.
+    pub fn unpartitioned(&self, now: u64) -> Unpartitioned {
+        let jobs = &self.cfg.jobs;
+        let retention = jobs.completed_retention_ms.min(jobs.dead_retention_ms);
+        let mut found = Unpartitioned::default();
+        for j in self.jobs.values().filter(|j| j.partition.is_none()) {
+            found.jobs += 1;
+            let end = j.scheduled_at.max(now).saturating_add(retention);
+            found.until = found.until.max(end);
+        }
+        for (_, d) in self.done.iter().filter(|(_, d)| d.partition.is_none()) {
+            found.traces += 1;
+            found.until = found.until.max(d.purge_at);
+        }
+        found
+    }
+
     /// True if the shard contains no job (recovered or not).
     pub fn is_empty(&self) -> bool {
         self.jobs.is_empty() && self.done.len() == 0
@@ -443,8 +505,13 @@ impl Shard {
         self.logging = on;
     }
 
-    /// Records produced since the last call, in application order.
+    /// Records produced since the last call, in application order. The partitions of an activated directory are lost: see `take_batch`.
     pub fn take_log(&mut self) -> Vec<Record> {
+        self.take_batch().into_records()
+    }
+
+    /// Like `take_log`, in the form that the WAL of any directory accepts.
+    pub fn take_batch(&mut self) -> LogBatch {
         std::mem::take(&mut self.log)
     }
 
@@ -471,7 +538,7 @@ impl Shard {
         self.capacity.as_ref().zip(self.pressure.as_ref())
     }
 
-    /// Credit of the Pushes admitted in the batch returned by `take_log`: to be called right after, with no mutation in between.
+    /// Credit of the Pushes admitted in the batch returned by `take_batch`: to be called right after, with no mutation in between.
     pub fn take_credit(&mut self) -> Option<crate::capacity::Credit> {
         let n = std::mem::take(&mut self.tickets.n);
         let bytes = std::mem::take(&mut self.tickets.bytes);
@@ -482,6 +549,10 @@ impl Shard {
 
     /// Applies a mutation and journals it: a single path for live and replay.
     fn commit(&mut self, rec: Record) {
+        self.commit_in(None, rec)
+    }
+
+    fn commit_in(&mut self, partition: Option<Partition>, rec: Record) {
         if !self.logging {
             // Nothing to journal: the payload moves into the job without a copy.
             if let Record::Push {
@@ -497,6 +568,7 @@ impl Shard {
                 self.insert_pushed(PushedJob {
                     job_id,
                     channel: ChannelRef::legacy(channel_id),
+                    partition,
                     priority,
                     max_attempts,
                     created_at,
@@ -516,6 +588,7 @@ impl Shard {
                 self.insert_pushed(PushedJob {
                     job_id,
                     channel,
+                    partition,
                     priority,
                     max_attempts,
                     created_at,
@@ -523,18 +596,19 @@ impl Shard {
                     payload,
                 });
             } else {
-                self.apply_unchecked(&rec);
+                self.apply_unchecked(partition, &rec);
             }
             return;
         }
-        self.apply_unchecked(&rec);
-        self.log.push(rec);
+        self.apply_unchecked(partition, &rec);
+        self.log.push(rec, partition);
     }
 
     fn insert_pushed(&mut self, pushed: PushedJob) {
         let PushedJob {
             job_id,
             channel,
+            partition,
             priority,
             max_attempts,
             created_at,
@@ -547,6 +621,7 @@ impl Shard {
         let job = Job {
             id: job_id,
             channel,
+            partition,
             state: JobState::Ready,
             priority,
             attempts: 0,
@@ -609,6 +684,18 @@ impl Shard {
     /// any mutation (never a silent overwrite); a legitimate reuse after the terminal trace is purged
     /// and the identical repetition of a Push remain accepted.
     pub fn apply(&mut self, rec: &Record) -> std::result::Result<(), String> {
+        self.apply_in(None, rec)
+    }
+
+    /// Like `apply`, for a push read with its partition. In an activated directory, a push without one was written before the activation.
+    pub fn apply_in(
+        &mut self,
+        partition: Option<Partition>,
+        rec: &Record,
+    ) -> std::result::Result<(), String> {
+        if let Some(p) = partition.filter(|p| !self.owns(*p)) {
+            return Err(format!("{p:?} does not belong to shard {}", self.id));
+        }
         let push = match rec {
             Record::Push {
                 job_id,
@@ -633,7 +720,10 @@ impl Shard {
         };
         if let Some((job_id, channel, created_at, payload)) = push {
             if let Some(j) = self.jobs.get(&job_id) {
-                if j.channel_id() == channel && j.created_at == created_at && j.payload == *payload
+                if j.channel_id() == channel
+                    && j.partition == partition
+                    && j.created_at == created_at
+                    && j.payload == *payload
                 {
                     return Ok(());
                 }
@@ -656,11 +746,11 @@ impl Shard {
                 return Err("birth_counter_exhausted".into());
             }
         }
-        self.apply_unchecked(rec);
+        self.apply_unchecked(partition, rec);
         Ok(())
     }
 
-    fn apply_unchecked(&mut self, rec: &Record) {
+    fn apply_unchecked(&mut self, partition: Option<Partition>, rec: &Record) {
         match rec {
             Record::Push {
                 job_id,
@@ -674,6 +764,7 @@ impl Shard {
                 self.insert_pushed(PushedJob {
                     job_id: *job_id,
                     channel: ChannelRef::legacy(*channel_id),
+                    partition,
                     priority: *priority,
                     max_attempts: *max_attempts,
                     created_at: *created_at,
@@ -693,6 +784,7 @@ impl Shard {
                 self.insert_pushed(PushedJob {
                     job_id: *job_id,
                     channel: *channel,
+                    partition,
                     priority: *priority,
                     max_attempts: *max_attempts,
                     created_at: *created_at,
@@ -961,6 +1053,16 @@ impl Shard {
         req: PushRequest,
         now: u64,
     ) -> Result<PushOutcome> {
+        self.push_ref_in(None, channel, req, now)
+    }
+
+    fn push_ref_in(
+        &mut self,
+        partition: Option<Partition>,
+        channel: ChannelRef,
+        req: PushRequest,
+        now: u64,
+    ) -> Result<PushOutcome> {
         self.tick(now);
         if req.payload.len() > self.cfg.limits.max_payload_bytes {
             return Err(EngineError::new(
@@ -988,7 +1090,7 @@ impl Shard {
                 duplicate: true,
             });
         }
-        self.admit_push(channel, req, id, now)
+        self.admit_push(partition, channel, req, id, now)
     }
 
     /// Marked push: for an automatic identifier (`auto`), an already known identifier is never a duplicate: no
@@ -1008,7 +1110,7 @@ impl Shard {
         if id == 0 || self.jobs.contains_key(&id) || self.done.contains_key(&Id::new(id)) {
             return Ok(AutoPush::Collision(req));
         }
-        self.admit_push(ChannelRef::legacy(req.channel_id), req, id, now)
+        self.admit_push(None, ChannelRef::legacy(req.channel_id), req, id, now)
             .map(AutoPush::Done)
     }
 
@@ -1021,8 +1123,22 @@ impl Shard {
         auto: bool,
         now: u64,
     ) -> Result<AutoPush> {
+        self.push_in(None, channel, req, auto, now)
+    }
+
+    /// Like `push_ref_marked`, for any directory: `partition` is the one of the key, given if and only if the directory is activated.
+    pub fn push_in(
+        &mut self,
+        partition: Option<Partition>,
+        channel: ChannelRef,
+        req: PushRequest,
+        auto: bool,
+        now: u64,
+    ) -> Result<AutoPush> {
         if !auto {
-            return self.push_ref(channel, req, now).map(AutoPush::Done);
+            return self
+                .push_ref_in(partition, channel, req, now)
+                .map(AutoPush::Done);
         }
         self.tick(now);
         if req.payload.len() > self.cfg.limits.max_payload_bytes {
@@ -1035,7 +1151,8 @@ impl Shard {
         if id == 0 || self.jobs.contains_key(&id) || self.done.contains_key(&Id::new(id)) {
             return Ok(AutoPush::Collision(req));
         }
-        self.admit_push(channel, req, id, now).map(AutoPush::Done)
+        self.admit_push(partition, channel, req, id, now)
+            .map(AutoPush::Done)
     }
 
     /// Push of a job without an identifier: `next` supplies candidate identifiers (None = exhausted). An already known candidate
@@ -1063,21 +1180,32 @@ impl Shard {
             if id == 0 || self.jobs.contains_key(&id) || self.done.contains_key(&Id::new(id)) {
                 continue;
             }
-            return self.admit_push(ChannelRef::legacy(req.channel_id), req, id, now);
+            return self.admit_push(None, ChannelRef::legacy(req.channel_id), req, id, now);
         }
         Err(EngineError::new(ErrorCode::Internal, "auto_id_collisions"))
     }
 
     fn admit_push(
         &mut self,
+        partition: Option<Partition>,
         channel: ChannelRef,
         req: PushRequest,
         id: u128,
         now: u64,
     ) -> Result<PushOutcome> {
         self.require_established()?;
-        // The Exact record (type 8) is 2 bytes longer: the capacity reservation stays exact.
-        let extra = if channel.is_exact() { 2 } else { 0 };
+        let routed = match partition {
+            Some(p) => self.owns(p),
+            None => self.partitions.is_none(),
+        };
+        if !routed {
+            return Err(EngineError::not_executed(
+                ErrorCode::Internal,
+                "partition_not_owned",
+            ));
+        }
+        // The Exact record (type 8) is 2 bytes longer and a partition takes 4 bytes: the capacity reservation stays exact.
+        let extra = 2 * channel.is_exact() as usize + 4 * partition.is_some() as usize;
         if !self.can_alloc_birth() {
             return Err(EngineError::new(
                 ErrorCode::Internal,
@@ -1122,7 +1250,7 @@ impl Shard {
             due.max(created_at.saturating_add(1))
         };
         let priority = req.priority;
-        self.commit(match channel.legacy_id() {
+        let push = match channel.legacy_id() {
             Some(channel_id) => Record::Push {
                 job_id: id,
                 channel_id,
@@ -1141,7 +1269,8 @@ impl Shard {
                 scheduled_at,
                 payload: req.payload,
             },
-        });
+        };
+        self.commit_in(partition, push);
         Ok(PushOutcome {
             job_id: id,
             duplicate: false,
@@ -1533,20 +1662,34 @@ impl Shard {
     /// C2.4-c2 / D88: a shard without any Exact job produces exactly the historical format (byte for byte). As soon as an Exact job exists
     /// (active or terminal trace), the blob is a distinct V3 format: it starts with `SNAPSHOT_V3_SENTINEL` (most significant byte 0xFF, impossible
     /// for a `next_reservation` <= 2^48) and each channel reference is written there in 4 bytes (`ChannelRef::to_wire`).
+    ///
+    /// An activated directory always uses V4: `SNAPSHOT_V4_SENTINEL`, the number of partitions (u32) and the number of partitions that have
+    /// moved (u32, always 0: no migration exists yet), then V3 with the partition of each job after its channel (u32, `u32::MAX` when it is
+    /// not known).
     pub fn encode_snapshot(&self) -> Vec<u8> {
-        let v3 = self.has_exact();
-        // Exact size: 24 header bytes (+8 in V3), then 92 fixed bytes per job (+2 in V3) and the payloads.
+        let v4 = self.partitions.is_some();
+        let v3 = !v4 && self.has_exact();
+        // Exact size: 24 header bytes (+8 in V3, +16 in V4), then 92 fixed bytes per job (+2 in V3, +6 in V4) and the payloads.
         let payloads: usize = self.jobs.values().map(|j| j.payload.len()).sum();
         let expected = 24
             + 8 * v3 as usize
-            + (92 + 2 * v3 as usize) * (self.jobs.len() + self.done.len())
+            + 16 * v4 as usize
+            + (92 + 2 * v3 as usize + 6 * v4 as usize) * (self.jobs.len() + self.done.len())
             + payloads;
         let mut w = Wr(Vec::with_capacity(expected));
         if v3 {
             w.u64(SNAPSHOT_V3_SENTINEL);
         }
-        let channel = |w: &mut Wr, c: ChannelRef| {
-            if v3 {
+        if let Some(partitions) = self.partitions {
+            w.u64(SNAPSHOT_V4_SENTINEL);
+            w.u32(partitions.count());
+            w.u32(0);
+        }
+        let channel = |w: &mut Wr, c: ChannelRef, partition: Option<Partition>| {
+            if v4 {
+                w.u32(c.to_wire());
+                w.u32(Partitions::encode(partition));
+            } else if v3 {
                 w.u32(c.to_wire())
             } else {
                 w.u16(c.legacy_id().expect("non-V3 : aucune référence Exact"))
@@ -1558,7 +1701,7 @@ impl Shard {
         for (id, d) in self.done.iter() {
             let (created_at, scheduled_at) = self.done_times(id, d);
             w.u128(id.get());
-            channel(&mut w, d.channel_id());
+            channel(&mut w, d.channel_id(), d.partition);
             w.u8(d.state as u8);
             w.u8(d.priority);
             w.u32(d.attempts);
@@ -1575,7 +1718,7 @@ impl Shard {
         }
         for j in self.jobs.values() {
             w.u128(j.id);
-            channel(&mut w, j.channel_id());
+            channel(&mut w, j.channel_id(), j.partition);
             w.u8(j.state as u8);
             w.u8(j.priority);
             w.u32(j.attempts);
@@ -1596,7 +1739,11 @@ impl Shard {
 
     /// True if the blob is in V3 format (4-byte channel references, Exact possible).
     pub fn snapshot_blob_is_v3(data: &[u8]) -> bool {
-        data.len() >= 8 && u64::from_le_bytes(data[..8].try_into().unwrap()) == SNAPSHOT_V3_SENTINEL
+        Self::snapshot_starts_with(data, SNAPSHOT_V3_SENTINEL)
+    }
+
+    fn snapshot_starts_with(data: &[u8], sentinel: u64) -> bool {
+        data.starts_with(&sentinel.to_le_bytes())
     }
 
     /// Largest payload held by an active job (Ready, Scheduled, Claimed): `(job_id, bytes)`.
@@ -1632,11 +1779,37 @@ impl Shard {
         cfg: Arc<Config>,
         data: &[u8],
     ) -> std::result::Result<Self, String> {
-        let mut shard = Self::new(id, cfg);
+        Self::from_snapshot_in(None, id, cfg, data)
+    }
+
+    /// Like `from_snapshot`, for a shard of an activated directory when `partitions` is given. It reads V4, and the formats of the snapshots
+    /// made before the activation: their jobs have no known partition.
+    pub fn from_snapshot_in(
+        partitions: Option<Partitions>,
+        id: u16,
+        cfg: Arc<Config>,
+        data: &[u8],
+    ) -> std::result::Result<Self, String> {
+        let mut shard = Self::new_in(partitions, id, cfg);
         let mut r = Rd(data);
         let v3 = Self::snapshot_blob_is_v3(data);
-        if v3 {
+        let v4 = Self::snapshot_starts_with(data, SNAPSHOT_V4_SENTINEL);
+        if v3 || v4 {
             r.u64()?;
+        }
+        // Division of the jobs that follow: none before the activation.
+        let mut division = None;
+        if v4 {
+            let expected =
+                partitions.ok_or("snapshot v4: this directory has no partitions".to_string())?;
+            let (count, moved) = (r.u32()?, r.u32()?);
+            if (count, moved) != (expected.count(), 0) {
+                return Err(format!(
+                    "snapshot v4: {count} partitions, {moved} of them moved; expected {} and none",
+                    expected.count()
+                ));
+            }
+            division = Some(expected);
         }
         shard.next_reservation = r.u64()?;
         shard.next_seq = r.u64()?;
@@ -1645,10 +1818,14 @@ impl Shard {
         for _ in 0..n {
             let j = Job {
                 id: r.u128()?,
-                channel: if v3 {
+                channel: if v3 || v4 {
                     ChannelRef::from_wire(r.u32()?).map_err(|e| format!("snapshot v3: {e}"))?
                 } else {
                     ChannelRef::legacy(r.u16()?)
+                },
+                partition: match division {
+                    Some(partitions) => partitions.decode(r.u32()?)?,
+                    None => None,
                 },
                 state: crate::record::state_from(r.u8()?)?,
                 priority: r.u8()?,
@@ -1664,6 +1841,9 @@ impl Shard {
                 payload_len: 0,
                 payload: Vec::new(),
             };
+            if let Some(p) = j.partition.filter(|p| !shard.owns(*p)) {
+                return Err(format!("snapshot v4: {p:?} does not belong to shard {id}"));
+            }
             let purge_at = r.u64()?;
             let payload_len = r.u32()?;
             let payload = r.bytes()?;

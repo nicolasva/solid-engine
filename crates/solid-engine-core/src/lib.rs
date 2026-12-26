@@ -9,6 +9,7 @@ pub mod channel_ref;
 pub mod config;
 mod done_table;
 pub mod incarnation;
+pub mod partition;
 pub mod record;
 pub mod shard;
 
@@ -351,12 +352,13 @@ pub fn now_ms() -> u64 {
 
 /// Stable FNV-1a hash, used for shard routing.
 pub fn stable_hash(channel_id: u16, key: &[u8]) -> u64 {
-    let mut h: u64 = 0xcbf29ce484222325;
-    for b in channel_id.to_le_bytes().iter().chain(key) {
-        h ^= *b as u64;
-        h = h.wrapping_mul(0x100000001b3);
-    }
-    h
+    fnv1a(channel_id.to_le_bytes().iter().chain(key))
+}
+
+fn fnv1a<'a>(bytes: impl Iterator<Item = &'a u8>) -> u64 {
+    bytes.fold(0xcbf29ce484222325, |h, b| {
+        (h ^ *b as u64).wrapping_mul(0x100000001b3)
+    })
 }
 
 /// `shard_id = hash(channel_id, partition_key) % shard_count`
@@ -372,20 +374,19 @@ pub fn shard_for_ref(
     partition_key: &[u8],
     shard_count: usize,
 ) -> usize {
+    (routing_hash(channel, partition_key) % shard_count as u64) as usize
+}
+
+/// Hash that places a key, on a shard (`shard_for_ref`) and in a partition (`partition::Partitions::of`).
+pub(crate) fn routing_hash(channel: channel_ref::ChannelRef, partition_key: &[u8]) -> u64 {
     match channel.kind() {
-        channel_ref::ChannelKind::Legacy(id) => shard_for(id, partition_key, shard_count),
-        channel_ref::ChannelKind::Exact(id) => {
-            let mut h: u64 = 0xcbf29ce484222325;
-            for b in [0xE1u8]
+        channel_ref::ChannelKind::Legacy(id) => stable_hash(id, partition_key),
+        channel_ref::ChannelKind::Exact(id) => fnv1a(
+            [0xE1u8]
                 .iter()
-                .chain(id.to_le_bytes().iter())
-                .chain(partition_key)
-            {
-                h ^= *b as u64;
-                h = h.wrapping_mul(0x100000001b3);
-            }
-            (h % shard_count as u64) as usize
-        }
+                .chain(&id.to_le_bytes())
+                .chain(partition_key),
+        ),
     }
 }
 

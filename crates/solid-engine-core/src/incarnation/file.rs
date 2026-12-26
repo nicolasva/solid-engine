@@ -178,6 +178,38 @@ pub fn bind_recovery(
     shard.bind_recovery_context(auth.id(), canon)
 }
 
+/// Highest incarnation of the shards of an activated directory, read under its lock before any of them starts. A shard that starts above it
+/// gets the same incarnation as the others, even after starts that ended half-way: a token stays the highest one when its job changes shard.
+/// Only `read` builds it.
+#[derive(Clone, Copy, Debug)]
+pub struct Floor {
+    authority: u64,
+    incarnation: u32,
+}
+
+impl Floor {
+    /// Every shard of an activated directory has already started: a missing file is refused, like an unreadable one.
+    pub fn read(auth: &DirAuthority, shards: usize) -> Result<Self, EstablishError> {
+        let mut incarnation = 0;
+        for shard in 0..shards {
+            let path = auth.root().join(format!("shard-{shard}")).join(FILE);
+            let read = fs::read(&path).map_err(|e| e.to_string());
+            match read.and_then(|data| decode(shard as u16, &data)) {
+                Ok(found) => incarnation = incarnation.max(found),
+                Err(e) => return fail(format!("{}: {e}", path.display())),
+            }
+        }
+        Ok(Self {
+            authority: auth.id(),
+            incarnation,
+        })
+    }
+
+    pub fn incarnation(&self) -> u32 {
+        self.incarnation
+    }
+}
+
 /// Reads, validates, computes and durably publishes the shard's next incarnation. Returns the `IncarnationGrant` authority and the origin.
 /// The authority is only constructed here, after `sync_dir`: its constructor is private to the `incarnation` module (no public API
 /// allows fabricating a durable proof).
@@ -190,8 +222,23 @@ pub fn establish(
     dir: &Path,
     shard_state: &Shard,
 ) -> Result<(IncarnationGrant, Origin), EstablishError> {
+    establish_above(auth, None, dir, shard_state)
+}
+
+/// Like `establish`, above the incarnations of all the shards when `floor` is given (activated directory).
+pub fn establish_above(
+    auth: &DirAuthority,
+    floor: Option<&Floor>,
+    dir: &Path,
+    shard_state: &Shard,
+) -> Result<(IncarnationGrant, Origin), EstablishError> {
     let shard = shard_state.id();
     let canon = checked_dir(auth, dir, shard)?;
+    if floor.is_some_and(|f| f.authority != auth.id()) {
+        return fail(format!(
+            "shard {shard}: incarnation floor read under another lock"
+        ));
+    }
     match shard_state.recovery_context() {
         Some((a, p)) if a == auth.id() && p == canon.as_path() => {}
         _ => return fail(format!("shard {shard}: non lié à la récupération de {} sous cette autorité (bind_recovery requis avant le rejeu)", canon.display())),
@@ -239,7 +286,8 @@ pub fn establish(
     if ev.max_fence_inc > prev && origin == Origin::Reopen {
         eprintln!("shard {shard}: tokens d'incarnation {} supérieurs au fichier ({prev}) : restauration ou anomalie, max retenu", ev.max_fence_inc);
     }
-    let base = prev.max(ev.max_fence_inc);
+    let floor = floor.map_or(0, Floor::incarnation);
+    let base = prev.max(ev.max_fence_inc).max(floor);
     let Some(next) = base.checked_add(1) else {
         return fail(format!("shard {shard}: incarnation maximale atteinte ({base}) : renouvellement refusé, shard fermé"));
     };

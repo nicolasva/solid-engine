@@ -2,6 +2,7 @@
 //! produces exactly the same mutation as the live operation that emitted it.
 
 use crate::channel_ref::ChannelRef;
+use crate::partition::{Partition, Partitions};
 use crate::JobState;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -57,6 +58,11 @@ pub enum Record {
 
 pub const RECORD_VERSION: u8 = 1;
 
+/// Types of the pushes of an activated directory: the partition (u32), then the payload of a `Push` (type 1) or of a `PushExact` (type 8).
+/// They have no variant in `Record`: an older engine refuses them, and `Record` stays the one of the published crates.
+const PUSH_IN_PARTITION: u8 = 9;
+const PUSH_EXACT_IN_PARTITION: u8 = 10;
+
 impl Record {
     pub fn job_id(&self) -> u128 {
         match self {
@@ -96,8 +102,17 @@ impl Record {
         (36 + payload) as u64
     }
 
+    pub fn is_push(&self) -> bool {
+        matches!(self, Self::Push { .. } | Self::PushExact { .. })
+    }
+
     pub fn encode_payload(&self) -> Vec<u8> {
         let mut w = Wr::default();
+        self.write_payload(&mut w);
+        w.0
+    }
+
+    fn write_payload(&self, w: &mut Wr) {
         match self {
             Self::Push {
                 channel_id,
@@ -150,7 +165,30 @@ impl Record {
                 w.u64(*scheduled_at);
             }
         }
-        w.0
+    }
+
+    /// Reads a record of an activated directory: those of every directory, and the pushes with their partition. A push without one
+    /// was written before the activation.
+    pub fn decode_in(
+        partitions: Partitions,
+        record_type: u8,
+        job_id: u128,
+        payload: &[u8],
+    ) -> Result<(Self, Option<Partition>), String> {
+        let plain = match record_type {
+            PUSH_IN_PARTITION => 1,
+            PUSH_EXACT_IN_PARTITION => 8,
+            _ => return Ok((Self::decode(record_type, job_id, payload)?, None)),
+        };
+        let mut r = Rd(payload);
+        let number = r.u32()?;
+        let partition = partitions.get(number).ok_or_else(|| {
+            format!(
+                "record type {record_type}: partition {number} outside 0..{}",
+                partitions.count()
+            )
+        })?;
+        Ok((Self::decode(plain, job_id, r.0)?, Some(partition)))
     }
 
     pub fn decode(record_type: u8, job_id: u128, payload: &[u8]) -> Result<Self, String> {
@@ -212,6 +250,79 @@ impl Record {
         };
         r.finish()?;
         Ok(rec)
+    }
+}
+
+/// Records produced by a shard since its last batch, in order. In an activated directory, each push goes with its partition.
+#[derive(Debug, Default)]
+pub struct LogBatch {
+    records: Vec<Record>,
+    /// Partitions of the pushes of `records`, in the same order; empty in the other directories.
+    partitions: Vec<Partition>,
+}
+
+impl LogBatch {
+    pub(crate) fn push(&mut self, rec: Record, partition: Option<Partition>) {
+        debug_assert!(partition.is_none() || rec.is_push());
+        self.records.push(rec);
+        self.partitions.extend(partition);
+    }
+
+    pub fn records(&self) -> &[Record] {
+        &self.records
+    }
+
+    pub fn into_records(self) -> Vec<Record> {
+        self.records
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.records.is_empty()
+    }
+
+    pub fn len(&self) -> usize {
+        self.records.len()
+    }
+
+    /// Exact size on disk (see `Record::wire_len`).
+    pub fn wire_len(&self) -> u64 {
+        let records: u64 = self.records.iter().map(Record::wire_len).sum();
+        records + 4 * self.partitions.len() as u64
+    }
+
+    /// True if a directory accepts this batch: when it is activated, every push has its partition; otherwise, none has one.
+    pub fn is_for(&self, activated: bool) -> bool {
+        let pushes = self.records.iter().filter(|r| r.is_push());
+        self.partitions.len() == if activated { pushes.count() } else { 0 }
+    }
+
+    /// Type, job and payload of each record, as written in the WAL.
+    pub fn encoded(&self) -> impl Iterator<Item = (u8, u128, Vec<u8>)> + '_ {
+        let mut partitions = self.partitions.iter();
+        self.records.iter().map(move |rec| {
+            let partition = rec.is_push().then(|| partitions.next()).flatten();
+            let Some(partition) = partition else {
+                return (rec.record_type(), rec.job_id(), rec.encode_payload());
+            };
+            let mut w = Wr::default();
+            w.u32(partition.number());
+            rec.write_payload(&mut w);
+            let record_type = match rec {
+                Record::PushExact { .. } => PUSH_EXACT_IN_PARTITION,
+                _ => PUSH_IN_PARTITION,
+            };
+            (record_type, rec.job_id(), w.0)
+        })
+    }
+}
+
+/// Batch of a directory without partitions.
+impl From<Vec<Record>> for LogBatch {
+    fn from(records: Vec<Record>) -> Self {
+        Self {
+            records,
+            partitions: Vec::new(),
+        }
     }
 }
 
