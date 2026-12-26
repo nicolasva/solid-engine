@@ -295,6 +295,53 @@ fn the_capacity_reserved_for_a_push_is_the_size_of_its_record() {
     }
 }
 
+/// The queue between a shard and its journal reserves 65,536 batches when the engine starts: a directory that is not activated must not pay for
+/// the partitions of the others.
+#[test]
+fn a_batch_without_partitions_is_as_small_as_the_list_of_its_records() {
+    assert_eq!(
+        std::mem::size_of::<LogBatch>(),
+        std::mem::size_of::<Vec<Record>>()
+    );
+}
+
+#[test]
+fn a_batch_keeps_its_order_when_the_first_partition_comes_late() {
+    let cfg = config(1_000);
+    let mut s = live(Some(partitions()), &cfg);
+    let mut copy = Shard::new_in(Some(partitions()), SHARD, cfg.clone());
+    let push = |s: &mut Shard, partition, channel, id| {
+        let req = request(id, 0, b"abc");
+        done(s.push_in(Some(partition), channel, req, false, 10));
+    };
+    let claim = |s: &mut Shard| s.claim_ref(legacy(), 50, 10).unwrap().unwrap();
+    push(&mut s, own(0), legacy(), 1);
+    push(&mut s, own(0), legacy(), 2);
+    replay(&mut copy, &s.take_batch());
+
+    let first = claim(&mut s);
+    let r = Reservation {
+        job_id: first.job_id,
+        reservation_id: first.reservation_id,
+        fencing_token: first.fencing_token,
+    };
+    s.ack(r, 10).unwrap();
+    push(&mut s, own(1), legacy(), 3);
+    let second = claim(&mut s);
+    push(&mut s, own(2), exact(), 4);
+    let batch = s.take_batch();
+    let (a, b) = (first.job_id, second.job_id);
+    let expected = [(2, a), (4, a), (9, 3), (2, b), (10, 4)];
+    let written: Vec<_> = batch.encoded().map(|(kind, id, _)| (kind, id)).collect();
+    assert_eq!(written, expected);
+    assert!(batch.is_for(true) && !batch.is_for(false) && batch.len() == 5);
+    replay(&mut copy, &batch);
+    assert_eq!(read(&copy.encode_snapshot()), read(&s.encode_snapshot()));
+    let records = batch.into_records();
+    let kept: Vec<_> = records.iter().map(Record::job_id).collect();
+    assert_eq!(kept, expected.map(|(_, id)| id));
+}
+
 #[test]
 fn the_formats_of_an_activated_directory_are_fixed() {
     let cfg = config(1_000);

@@ -254,52 +254,81 @@ impl Record {
 }
 
 /// Records produced by a shard since its last batch, in order. In an activated directory, each push goes with its partition.
-#[derive(Debug, Default)]
-pub struct LogBatch {
-    records: Vec<Record>,
-    /// Partitions of the pushes of `records`, in the same order; empty in the other directories.
-    partitions: Vec<Partition>,
+///
+/// The queue between a shard and its journal reserves the place of 65,536 batches when the engine starts: without partitions, a batch is no
+/// larger than the list of its records.
+#[derive(Debug)]
+pub struct LogBatch(Batch);
+
+#[derive(Debug)]
+enum Batch {
+    Records(Vec<Record>),
+    /// With the partitions of the pushes, in the same order.
+    InPartitions(Box<(Vec<Record>, Vec<Partition>)>),
 }
 
 impl LogBatch {
     pub(crate) fn push(&mut self, rec: Record, partition: Option<Partition>) {
         debug_assert!(partition.is_none() || rec.is_push());
-        self.records.push(rec);
-        self.partitions.extend(partition);
+        match (&mut self.0, partition) {
+            (Batch::Records(records), None) => records.push(rec),
+            (Batch::Records(records), Some(partition)) => {
+                let mut records = std::mem::take(records);
+                records.push(rec);
+                self.0 = Batch::InPartitions(Box::new((records, vec![partition])));
+            }
+            (Batch::InPartitions(batch), partition) => {
+                batch.0.push(rec);
+                batch.1.extend(partition);
+            }
+        }
     }
 
     pub fn records(&self) -> &[Record] {
-        &self.records
+        match &self.0 {
+            Batch::Records(records) => records,
+            Batch::InPartitions(batch) => &batch.0,
+        }
+    }
+
+    fn partitions(&self) -> &[Partition] {
+        match &self.0 {
+            Batch::Records(_) => &[],
+            Batch::InPartitions(batch) => &batch.1,
+        }
     }
 
     pub fn into_records(self) -> Vec<Record> {
-        self.records
+        match self.0 {
+            Batch::Records(records) => records,
+            Batch::InPartitions(batch) => batch.0,
+        }
     }
 
     pub fn is_empty(&self) -> bool {
-        self.records.is_empty()
+        self.records().is_empty()
     }
 
     pub fn len(&self) -> usize {
-        self.records.len()
+        self.records().len()
     }
 
     /// Exact size on disk (see `Record::wire_len`).
     pub fn wire_len(&self) -> u64 {
-        let records: u64 = self.records.iter().map(Record::wire_len).sum();
-        records + 4 * self.partitions.len() as u64
+        let records: u64 = self.records().iter().map(Record::wire_len).sum();
+        records + 4 * self.partitions().len() as u64
     }
 
     /// True if a directory accepts this batch: when it is activated, every push has its partition; otherwise, none has one.
     pub fn is_for(&self, activated: bool) -> bool {
-        let pushes = self.records.iter().filter(|r| r.is_push());
-        self.partitions.len() == if activated { pushes.count() } else { 0 }
+        let pushes = self.records().iter().filter(|r| r.is_push());
+        self.partitions().len() == if activated { pushes.count() } else { 0 }
     }
 
     /// Type, job and payload of each record, as written in the WAL.
     pub fn encoded(&self) -> impl Iterator<Item = (u8, u128, Vec<u8>)> + '_ {
-        let mut partitions = self.partitions.iter();
-        self.records.iter().map(move |rec| {
+        let mut partitions = self.partitions().iter();
+        self.records().iter().map(move |rec| {
             let partition = rec.is_push().then(|| partitions.next()).flatten();
             let Some(partition) = partition else {
                 return (rec.record_type(), rec.job_id(), rec.encode_payload());
@@ -319,10 +348,13 @@ impl LogBatch {
 /// Batch of a directory without partitions.
 impl From<Vec<Record>> for LogBatch {
     fn from(records: Vec<Record>) -> Self {
-        Self {
-            records,
-            partitions: Vec::new(),
-        }
+        Self(Batch::Records(records))
+    }
+}
+
+impl Default for LogBatch {
+    fn default() -> Self {
+        Vec::new().into()
     }
 }
 

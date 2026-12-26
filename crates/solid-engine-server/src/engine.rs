@@ -8199,6 +8199,12 @@ mod cmd_size_tests {
         assert_eq!(std::mem::size_of::<Cmd>(), 112);
         assert_eq!(std::mem::align_of::<Cmd>(), 16);
     }
+
+    /// The queue of the journal reserves its 65,536 places when the engine starts: one more byte per message costs 64 KB per shard, always.
+    #[test]
+    fn a_message_to_the_journal_is_as_small_as_in_1_3_0() {
+        assert_eq!(std::mem::size_of::<WalMsg>(), 88);
+    }
 }
 
 /// C2.5-c1b (D416): public projection of a reply lost after admission.
