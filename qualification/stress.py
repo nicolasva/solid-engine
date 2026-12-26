@@ -24,6 +24,7 @@ TOPOLOGIES = {
     "snapshots-rotations": ("--snapshot-every 500 --payload 2048", {"SOLID_ENGINE_WAL_ROTATE_BYTES": "65536"}),
     "two-generations": ("--snapshot-every 700", {**common.TWO_GENERATIONS, "SOLID_ENGINE_WAL_ROTATE_BYTES": "131072"}),
     "many-keys": ("--keys 1024 --push-batch 64 --nack 5", {}),
+    "heartbeats": ("--extend 10 --lease 400 --nack 5", {}),
 }
 FAULTS = {  # defect played by the client: what the checks must say
     "lost": "stopped at",
@@ -32,6 +33,7 @@ FAULTS = {  # defect played by the client: what the checks must say
     "owner": "before the end of a valid reservation",
     "token": "not greater than the previous one",
     "payload": "altered",
+    "extend": "before the end of its reservation",
 }
 ENGINES = {"threads": {}}
 if common.LINUX:
@@ -45,7 +47,7 @@ if common.LINUX:
 def controls(a):
     def one(fault):
         command = [common.tool("stress"), "stress", "--server", a.new, "--dir", f"{a.work}/control-{fault or 'none'}", "--mode", "strict",
-                   "--keys", "64", "--jobs", "1280", "--rounds", "2", "--nack", "20"]
+                   "--keys", "64", "--jobs", "1280", "--rounds", "2", "--nack", "20", "--extend", "20", "--lease", "400"]
         command += ["--fault", fault] if fault else []
         command += ["--activated", "1"] if a.activated else []
         code, text, seconds = common.run(command, {}, timeout=300)

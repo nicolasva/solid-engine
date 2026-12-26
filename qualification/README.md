@@ -29,8 +29,8 @@ description of the machine (`machine.txt`).
 | Power cuts (Linux, `strace`) | `./powercut.py`, `./powercut.py --controls` | every write not covered by a synchronization can disappear; the controls remove one synchronization at a time and must be detected |
 | Inherited tail (Linux) | `./inherited_tail.py` | the records of the previous life are synchronized before the first answer |
 | Power cut on ext4 (Linux, root) | `./ext4_power_cut.sh <server> <e2e>` | the same on a real file system, cut from its device |
-| Stress | `./stress.py` | exact account of every job, saturated queues, slow readers, expirations, rotations; with 1,024 keys, the first reservations of a key follow its pushes; no leak of descriptors or threads |
-| Stress, controls | `./stress.py --controls` | the client plays one defect of an engine at a time (job lost, delivered again after its acknowledgement, reserved out of order or by two workers, repeated token, altered payload): each one must be seen |
+| Stress | `./stress.py` | exact account of every job, saturated queues, slow readers, expirations, heartbeats, rotations; with 1,024 keys, the first reservations of a key follow its pushes; no leak of descriptors or threads |
+| Stress, controls | `./stress.py --controls` | the client plays one defect of an engine at a time (job lost, delivered again after its acknowledgement, reserved out of order or by two workers, repeated token, altered payload, heartbeat without effect): each one must be seen |
 | Copies of a directory | `target/release/e2e shared --servers <server> --dir <directory>` | exclusive use of the data directory; demonstrates the collisions after a clone or a restore, and that the documented restore procedure prevents them |
 | Compatibility | `./compat.py --previous /tmp/previous` | same bytes for the same operations; each release reads the directories of the other; same verdict on damaged files, except a last record cut between two pages, which 1.2.1 refuses |
 | Long tests | `./long_tests.py list`, `long`, `full-disk` | the ignored tests of the repository, and the engine on a full disk; `list` fails if an ignored test is not in the tables |

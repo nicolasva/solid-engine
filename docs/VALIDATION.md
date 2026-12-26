@@ -34,11 +34,11 @@ One complete run contains:
 | Kills during the recovery | 18 runs of 40 kills | 18 runs of 10 kills | the recovery loses something or does not converge |
 | Power cuts, by a model of the page cache | 3 seeds, then a running ext4 | – | a confirmed operation lost in `strict` |
 | Power cuts, 4 synchronizations removed one at a time | one run each | – | the removal is **not** detected |
-| Stress with an exact account of every job | 648 runs | 90 runs | a job lost, executed twice under two valid reservations, or left at the end; with 1,024 partition keys, the first reservations of a key in another order than its pushes |
+| Stress with an exact account of every job | 720 runs | 99 runs | a job lost, executed twice under two valid reservations, or left at the end; a valid reservation refused, heartbeats included; with 1,024 partition keys, the first reservations of a key in another order than its pushes |
 | Byte compatibility with 1.3.0, in both directions, and damaged files | 36 scenarios; 18 more with 1.2.1 | 24 scenarios, one damage out of five | a different byte, state or verdict |
 | Directories divided into partitions: kills of the command, then under load, during the recovery and by a signal | 24 runs of 40 kills, 72 of 12, 12 of 40, 80 stops | 24 runs of 20 kills, 60 of 6 | the same as above; a directory that neither release can open; shards with different incarnations; a job without its partition |
 | The same: power cuts, and 3 barriers of the division removed one at a time | 16 runs, then one run each | – | the same as above |
-| The same: stress with an exact account of every job | 144 runs | 40 runs | the same as above |
+| The same: stress with an exact account of every job | 160 runs | 44 runs | the same as above |
 | Ignored tests of the repository (load, SIGKILL, endurance) | 37 runs | 36 runs | a failed test |
 | Full disk | 19 runs | – | a false confirmation, a shard that goes on after the failure |
 | Stops under load with the SPSC lane | 20 min | – | a command lost or executed after the stop |

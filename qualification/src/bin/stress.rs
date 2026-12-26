@@ -3,14 +3,15 @@
 //!   stress --server BIN --dir D --mode memory|balanced|strict [--shards 4] [--rounds 3] [--jobs 20000 per round] [--seed 1]
 //!          [--producers 8] [--window 16] [--push-batch 8] [--consumers 8] [--claim-batch 16] [--subscribers 0] [--slow 0]
 //!          [--mailbox 4096] [--max-jobs 1000000] [--snapshot-every 100000] [--payload 512] [--lease 2000] [--nack 3] [--hold 0]
-//!          [--keys 0] [--fault lost|again|order|owner|token|payload]
+//!          [--extend 0] [--keys 0] [--fault lost|again|order|owner|token|payload|extend]
 //!   stop   --server BIN --dir D --mode balanced|strict [--signal TERM|KILL] [--ms 1500] ...      acknowledged pushes lost by one stop under load
 //!
 //! `--activated 1`: the data directory is first divided into partitions.
 //!
 //! Checked for every job: accepted once (a refused push leaves no trace), payload intact, never two valid reservations at the same time
-//! (server clock), a new fencing token at each reservation, acknowledged exactly once, nothing left at the end.
+//! (server clock), a new fencing token at each reservation, no valid reservation refused, acknowledged exactly once, nothing left at the end.
 //!
+//! `--extend P`: P % of the claims are extended by a heartbeat for each job, and kept beyond their first deadline before the acknowledgement.
 //! `--keys N`: every job has one of N partition keys. A producer waits for the answer before the next job of the same key; the first
 //! reservations of a key must then follow the order of its pushes.
 //! `--fault NAME`: the client plays one defect of an engine. The checks must see it: these are their negative controls.
@@ -25,14 +26,37 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant, SystemTime};
 
 const ACCEPTED: u8 = 1;
-const FAULTS: [&str; 6] = ["lost", "again", "order", "owner", "token", "payload"];
-#[derive(Clone, Copy)]
-struct First {
+const FAULTS: [&str; 7] = [
+    "lost", "again", "order", "owner", "token", "payload", "extend",
+];
+/// A reservation and its deadline, on the server clock.
+type Lease = (Reservation, u64);
+/// A reservation received by a client.
+#[derive(Clone, Copy, Default)]
+struct Reserved {
+    /// Shard in the 16 high bits, then the rank of the reservation in this shard. 0: none.
+    id: u64,
     token: u64,
-    /// Shard in the 16 high bits, then the rank of the reservation in this shard.
-    reservation: u64,
-    /// Server clock, in milliseconds.
+    /// Start and end on the server clock, in milliseconds.
     at: u64,
+    deadline: u64,
+    /// The client gave it back: acknowledged or refused.
+    released: bool,
+}
+impl Reserved {
+    fn before(&self, other: &Self) -> bool {
+        if self.id >> 48 == other.id >> 48 {
+            self.id < other.id
+        } else {
+            self.at < other.at
+        }
+    }
+}
+/// First and last reservations of a job.
+#[derive(Default)]
+struct Known {
+    first: Reserved,
+    last: Reserved,
 }
 struct Sh {
     seed: u64,
@@ -42,18 +66,16 @@ struct Sh {
     lease: u32,
     nack: u64,
     hold: u64,
+    extend: u64,
     pushed: Vec<AtomicU8>,
     done: Vec<AtomicU8>,
-    /// Server deadline of the reservation that a client still considers valid; 0 once released.
-    owner: Vec<AtomicU64>,
-    fence: Vec<AtomicU64>,
-    /// First reservation of each job, that is, the one with the smallest token.
-    first: Vec<Mutex<First>>,
+    known: Vec<Mutex<Known>>,
     completed: AtomicU64,
     refused: AtomicU64,
     claims: AtomicU64,
     nacks: AtomicU64,
     held: AtomicU64,
+    extended: AtomicU64,
     stale: AtomicU64,
     slow_answers: AtomicU64,
     stop: AtomicBool,
@@ -112,8 +134,51 @@ impl Sh {
             payload: self.body(i),
         }
     }
-    /// Checks a delivery; `true` when the client must acknowledge it.
-    fn received(&self, j: &ClaimedJob, r: &mut Rng) -> Action {
+    /// Compares a reservation with the last one known for the job. Two clients can read their answers in the other order: when the disk is
+    /// slow, a lease can be over before its answer leaves the server.
+    fn reserved(&self, job: usize, j: &ClaimedJob) {
+        let new = Reserved {
+            id: j.reservation_id,
+            token: j.fencing_token,
+            at: j.lease_deadline - self.lease as u64,
+            deadline: j.lease_deadline,
+            released: false,
+        };
+        let mut known = self.known[job].lock().unwrap();
+        let last = known.last;
+        let late = new.before(&last);
+        if !late && self.done[job].load(Acquire) != 0 {
+            self.violation(format!("job {job} delivered after its acknowledgement"));
+        }
+        let (one, next) = if late { (new, last) } else { (last, new) };
+        if !one.released && next.at < one.deadline {
+            self.violation(format!(
+                "job {job} reserved {} ms before the end of a valid reservation",
+                one.deadline - next.at
+            ));
+        }
+        if one.id != 0 && next.token <= one.token {
+            self.violation(format!(
+                "job {job}: fencing token {} not greater than the previous one",
+                next.token
+            ));
+        }
+        if known.first.id == 0 || new.before(&known.first) {
+            known.first = new;
+        }
+        if !late {
+            known.last = new;
+            known.last.token += (self.plays("token") as u64) << 40;
+        }
+    }
+    fn release(&self, job: usize, reservation: u64) {
+        let mut known = self.known[job].lock().unwrap();
+        if known.last.id == reservation && !self.plays("owner") {
+            known.last.released = true;
+        }
+    }
+    /// Checks a delivery and says what the client does with it. `beat`: an acknowledgement comes after a heartbeat.
+    fn received(&self, j: &ClaimedJob, r: &mut Rng, beat: bool) -> Action {
         let i = (j.job_id as u64).wrapping_sub(1);
         self.claims.fetch_add(1, Relaxed);
         if i as usize >= self.done.len() || j.job_id != self.id(i) {
@@ -124,42 +189,17 @@ impl Sh {
         if j.payload != self.body(i) {
             self.violation(format!("payload of job {i} altered"));
         }
-        if self.done[k].load(Acquire) != 0 {
-            self.violation(format!("job {i} delivered after its acknowledgement"));
-        }
-        // Instant of the reservation on the server clock: deadline - lease.
-        let prev = self.owner[k].swap(j.lease_deadline, AcqRel);
-        if prev != 0 && j.lease_deadline - (self.lease as u64) < prev {
-            self.violation(format!(
-                "job {i} reserved {} ms before the end of a valid reservation",
-                prev - (j.lease_deadline - self.lease as u64)
-            ));
-        }
-        let mut first = self.first[k].lock().unwrap();
-        if j.fencing_token < first.token {
-            *first = First {
-                token: j.fencing_token,
-                reservation: j.reservation_id,
-                at: j.lease_deadline - self.lease as u64,
-            };
-        }
-        drop(first);
-        let token = j.fencing_token + ((self.plays("token") as u64) << 40);
-        if self.fence[k].fetch_max(token, AcqRel) >= j.fencing_token {
-            self.violation(format!(
-                "job {i}: fencing token {} not greater than the previous one",
-                j.fencing_token
-            ));
-        }
+        self.reserved(k, j);
         let x = r.draw() % 100;
         if x < self.hold {
             self.held.fetch_add(1, Relaxed);
             return Action::Hold;
         }
-        // Released before sending: the server may apply the request before its answer is read.
-        if !self.plays("owner") {
-            self.owner[k].store(0, Release);
+        if beat && x >= self.hold + self.nack {
+            return Action::Extend;
         }
+        // Released before sending: the server may apply the request before its answer is read.
+        self.release(k, j.reservation_id);
         if x < self.hold + self.nack {
             Action::Nack
         } else {
@@ -195,14 +235,9 @@ impl Sh {
             return 0;
         }
         let keys = self.keys as usize;
-        for i in keys..self.first.len() {
-            let before = *self.first[i - keys].lock().unwrap();
-            let after = *self.first[i].lock().unwrap();
-            let ordered = if before.reservation >> 48 == after.reservation >> 48 {
-                before.reservation < after.reservation
-            } else {
-                before.at <= after.at
-            };
+        for i in keys..self.known.len() {
+            let one = self.known[i - keys].lock().unwrap().first;
+            let ordered = one.before(&self.known[i].lock().unwrap().first);
             if !ordered {
                 self.violation(format!(
                     "job {i} reserved before job {}, pushed earlier with the same key",
@@ -210,11 +245,22 @@ impl Sh {
                 ));
             }
         }
-        self.first.len() - keys
+        self.known.len() - keys
+    }
+    /// A reservation was refused: its lease must have expired.
+    fn refused_lease(&self, what: &str, (r, deadline): Lease) {
+        self.stale.fetch_add(1, Relaxed);
+        let left = deadline.saturating_sub(now_ms());
+        if left > 0 {
+            self.violation(format!(
+                "{what} of job {} refused {left} ms before the end of its reservation",
+                r.job_id as u64 - 1
+            ));
+        }
     }
     /// Returns `true` when the acknowledgement was refused by back-pressure and must be sent again.
-    fn acked(&self, id: u128, e: Option<EngineError>) -> bool {
-        let i = id as u64 as usize - 1;
+    fn acked(&self, lease: Lease, e: Option<EngineError>) -> bool {
+        let i = lease.0.job_id as u64 as usize - 1;
         match e {
             Some(e) if e.code == ErrorCode::Overloaded => {
                 self.refused.fetch_add(1, Relaxed);
@@ -226,13 +272,12 @@ impl Sh {
                 }
                 self.completed.fetch_add(1, AcqRel);
             }
-            // Only possible if the reservation expired before the acknowledgement was processed.
             Some(e)
                 if e.code == ErrorCode::StaleReservation
                     || e.code == ErrorCode::InvalidState
                     || e.code == ErrorCode::NotFound =>
             {
-                self.stale.fetch_add(1, Relaxed);
+                self.refused_lease("ACK", lease);
             }
             Some(e) => self.violation(format!("ACK of job {i}: {e:?}")),
         }
@@ -243,6 +288,7 @@ enum Action {
     Ack,
     Nack,
     Hold,
+    Extend,
 }
 
 /// Pushes the jobs of one producer key by key: the next job of a key leaves after the answer to the previous one. Each request has at most
@@ -363,13 +409,67 @@ fn producer(
     sh.lat.lock().unwrap().extend(l);
 }
 
-fn settle(c: &mut Client<TcpStream>, sh: &Sh, mut acks: Vec<Reservation>, nacks: Vec<Reservation>) {
+/// Heartbeat of each job: a longer lease, kept beyond its first deadline. No other client may receive the job meanwhile.
+fn extend(c: &mut Client<TcpStream>, sh: &Sh, jobs: &[&ClaimedJob]) -> Vec<Lease> {
+    let lease_ms = 5 * sh.lease;
+    let mut kept = vec![];
+    for j in jobs {
+        let reservation = reservation(j);
+        let job = j.job_id as u64 as usize - 1;
+        loop {
+            let answer = if sh.plays("extend") {
+                let lease_deadline = j.lease_deadline + lease_ms as u64;
+                Response::ExtendLease { lease_deadline }
+            } else {
+                let request = Request::ExtendLease {
+                    reservation,
+                    lease_ms,
+                };
+                c.call(&request).unwrap()
+            };
+            match answer {
+                Response::ExtendLease { lease_deadline } => {
+                    sh.extended.fetch_add(1, Relaxed);
+                    let mut known = sh.known[job].lock().unwrap();
+                    if known.last.id == j.reservation_id {
+                        known.last.deadline = lease_deadline;
+                    } else {
+                        sh.violation(format!("job {job}: old reservation extended"));
+                    }
+                    kept.push((reservation, lease_deadline));
+                }
+                Response::Error(e) if e.code == ErrorCode::Overloaded => {
+                    sh.refused.fetch_add(1, Relaxed);
+                    std::thread::sleep(Duration::from_micros(300));
+                    continue;
+                }
+                Response::Error(e)
+                    if e.code == ErrorCode::StaleReservation
+                        || e.code == ErrorCode::InvalidState =>
+                {
+                    sh.refused_lease("heartbeat", (reservation, j.lease_deadline));
+                }
+                x => sh.violation(format!("heartbeat: {x:?}")),
+            }
+            break;
+        }
+    }
+    let last = jobs.iter().map(|j| j.lease_deadline).max().unwrap_or(0);
+    std::thread::sleep(Duration::from_millis((last + 100).saturating_sub(now_ms())));
+    for (r, _) in &kept {
+        sh.release(r.job_id as u64 as usize - 1, r.reservation_id);
+    }
+    kept
+}
+
+fn settle(c: &mut Client<TcpStream>, sh: &Sh, mut acks: Vec<Lease>, nacks: Vec<Lease>) {
     while !acks.is_empty() {
-        acks = match c.call(&Request::AckBatch(acks.clone())).unwrap() {
+        let sent = acks.iter().map(|l| l.0).collect();
+        acks = match c.call(&Request::AckBatch(sent)).unwrap() {
             Response::AckBatch(v) => acks
                 .into_iter()
                 .zip(v)
-                .filter_map(|(r, e)| sh.acked(r.job_id, e).then_some(r))
+                .filter_map(|(l, e)| sh.acked(l, e).then_some(l))
                 .collect(),
             // The whole batch is refused: nothing was executed (docs/PROTOCOL.md).
             Response::Error(e) if e.code == ErrorCode::Overloaded => {
@@ -383,10 +483,10 @@ fn settle(c: &mut Client<TcpStream>, sh: &Sh, mut acks: Vec<Reservation>, nacks:
         }
     }
     let mut nacks = std::collections::VecDeque::from(nacks);
-    while let Some(r) = nacks.pop_front() {
+    while let Some(l) = nacks.pop_front() {
         match c
             .call(&Request::NackJob {
-                reservation: r,
+                reservation: l.0,
                 kind: NackKind::Retry { delay_ms: Some(0) },
             })
             .unwrap()
@@ -396,13 +496,13 @@ fn settle(c: &mut Client<TcpStream>, sh: &Sh, mut acks: Vec<Reservation>, nacks:
             }
             Response::Error(e) if e.code == ErrorCode::Overloaded => {
                 sh.refused.fetch_add(1, Relaxed);
-                nacks.push_back(r);
+                nacks.push_back(l);
                 std::thread::sleep(Duration::from_micros(300));
             }
             Response::Error(e)
                 if e.code == ErrorCode::StaleReservation || e.code == ErrorCode::InvalidState =>
             {
-                sh.stale.fetch_add(1, Relaxed);
+                sh.refused_lease("NACK", l);
             }
             x => sh.violation(format!("NACK: {x:?}")),
         }
@@ -429,15 +529,21 @@ fn consumer(mut c: Client<TcpStream>, sh: &Sh, batch: u32, seed: u64, pause_us: 
             }
             x => panic!("{x:?}"),
         };
-        let (mut acks, mut nacks) = (vec![], vec![]);
+        let (mut acks, mut nacks, mut beating) = (vec![], vec![], vec![]);
+        let beat = sh.extend > 0 && r.draw() % 100 < sh.extend;
         for j in &v {
-            match sh.received(j, &mut r) {
-                Action::Ack => acks.push(reservation(j)),
-                Action::Nack => nacks.push(reservation(j)),
+            match sh.received(j, &mut r, beat) {
+                Action::Ack => acks.push((reservation(j), j.lease_deadline)),
+                Action::Nack => nacks.push((reservation(j), j.lease_deadline)),
                 Action::Hold => {}
+                Action::Extend => beating.push(j),
             }
         }
         settle(&mut c, sh, acks, nacks);
+        if !beating.is_empty() {
+            let kept = extend(&mut c, sh, &beating);
+            settle(&mut c, sh, kept, vec![]);
+        }
         if pause_us > 0 {
             std::thread::sleep(Duration::from_micros(pause_us));
         }
@@ -454,8 +560,11 @@ fn subscriber(s: TcpStream, sh: &Sh, credits: u32, seed: u64) {
         credits,
     })
     .unwrap();
-    let mut fly: Vec<(u64, Vec<Reservation>)> = vec![];
+    let mut fly: Vec<(u64, Vec<Lease>)> = vec![];
     let mut nacking: Vec<(u64, Reservation)> = vec![];
+    let send_acks = |c: &mut Client<TcpStream>, acks: &[Lease]| {
+        c.send(&Request::AckBatch(acks.iter().map(|l| l.0).collect()))
+    };
     // The main thread closes the socket at the end of the round.
     while let Ok((id, m)) = c.recv() {
         match m {
@@ -464,8 +573,8 @@ fn subscriber(s: TcpStream, sh: &Sh, credits: u32, seed: u64) {
             Response::Dispatch(v) => {
                 let mut acks = vec![];
                 for j in &v {
-                    match sh.received(j, &mut r) {
-                        Action::Ack => acks.push(reservation(j)),
+                    match sh.received(j, &mut r, false) {
+                        Action::Ack => acks.push((reservation(j), j.lease_deadline)),
                         Action::Nack => {
                             sh.nacks.fetch_add(1, Relaxed);
                             let Ok(id) = c.send(&Request::NackJob {
@@ -476,11 +585,11 @@ fn subscriber(s: TcpStream, sh: &Sh, credits: u32, seed: u64) {
                             };
                             nacking.push((id, reservation(j)));
                         }
-                        Action::Hold => {}
+                        Action::Hold | Action::Extend => {}
                     }
                 }
                 if !acks.is_empty() {
-                    let Ok(id) = c.send(&Request::AckBatch(acks.clone())) else {
+                    let Ok(id) = send_acks(&mut c, &acks) else {
                         return;
                     };
                     fly.push((id, acks));
@@ -503,11 +612,11 @@ fn subscriber(s: TcpStream, sh: &Sh, credits: u32, seed: u64) {
                     .1
                     .into_iter()
                     .zip(v)
-                    .filter_map(|(r, e)| sh.acked(r.job_id, e).then_some(r))
+                    .filter_map(|(l, e)| sh.acked(l, e).then_some(l))
                     .collect();
                 if !again.is_empty() {
                     std::thread::sleep(Duration::from_micros(300));
-                    let Ok(id) = c.send(&Request::AckBatch(again.clone())) else {
+                    let Ok(id) = send_acks(&mut c, &again) else {
                         return;
                     };
                     fly.push((id, again));
@@ -575,16 +684,21 @@ const LONGEST_RETRY_MS: u64 = 1000;
 /// Every job is due within `LONGEST_RETRY_MS`: a longer silence means that a job which is due is not delivered.
 const LONGEST_SILENCE: Duration = Duration::from_secs(30);
 
+fn now_ms() -> u64 {
+    let now = SystemTime::now().duration_since(SystemTime::UNIX_EPOCH);
+    now.unwrap().as_millis() as u64
+}
+
 /// The first jobs that are not acknowledged, as the server sees them.
 fn left(s: &Server, sh: &Sh, jobs: std::ops::Range<u64>) -> String {
     let mut c = s.client();
-    let now = SystemTime::now().duration_since(SystemTime::UNIX_EPOCH);
+    let now = now_ms();
     let first = jobs
         .filter(|i| sh.done[*i as usize].load(Acquire) == 0)
         .take(3)
         .map(|i| format!("; {:?}", c.call(&Request::GetJob { job_id: sh.id(i) })))
         .collect::<String>();
-    format!("; at {} ms{first}", now.unwrap().as_millis())
+    format!("; at {now} ms{first}")
 }
 
 fn config(a: &Args, dir: &Path, mode: &str) -> PathBuf {
@@ -648,24 +762,16 @@ fn stress(a: &Args) {
         lease: a.num("lease", 2000) as u32,
         nack: a.num("nack", 3),
         hold: a.num("hold", 0),
+        extend: a.num("extend", 0),
         pushed: (0..n).map(|_| 0.into()).collect(),
         done: (0..n).map(|_| 0.into()).collect(),
-        owner: (0..n).map(|_| 0.into()).collect(),
-        fence: (0..n).map(|_| 0.into()).collect(),
-        first: (0..n)
-            .map(|_| {
-                Mutex::new(First {
-                    token: u64::MAX,
-                    reservation: 0,
-                    at: 0,
-                })
-            })
-            .collect(),
+        known: (0..n).map(|_| Mutex::default()).collect(),
         completed: 0.into(),
         refused: 0.into(),
         claims: 0.into(),
         nacks: 0.into(),
         held: 0.into(),
+        extended: 0.into(),
         stale: 0.into(),
         slow_answers: 0.into(),
         stop: false.into(),
@@ -820,7 +926,7 @@ fn stress(a: &Args) {
     let bad = sh.bad.lock().unwrap();
     println!(
         "mode={mode} shards={} seed={seed} jobs={n} secs={secs:.1} violations={} ordered_pairs={ordered} claims={} \
-         nacks={} held={} stale={} overloaded={} slow_answers={} expirations={} \
+         nacks={} held={} extended={} stale={} overloaded={} slow_answers={} expirations={} \
          push_p50_us={:.0} push_p99_us={:.0} push_p999_us={:.0} push_max_us={:.0} \
          memory_mb_idle={:.1} memory_mb_after={} threads={}->{} descriptors={}->{}{restart}",
         a.num("shards", 4),
@@ -828,6 +934,7 @@ fn stress(a: &Args) {
         sh.claims.load(Relaxed),
         sh.nacks.load(Relaxed),
         sh.held.load(Relaxed),
+        sh.extended.load(Relaxed),
         sh.stale.load(Relaxed),
         sh.refused.load(Relaxed),
         sh.slow_answers.load(Relaxed),
