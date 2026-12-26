@@ -2,18 +2,21 @@
 //!
 //! It converts nothing and moves nothing. It writes `ROUTES`, then the line `requires=routes-1` of `META`: the second one activates the
 //! directory. From then on this engine writes records and snapshots that the older ones cannot read, and they refuse the directory. The only
-//! way back is a copy made before: `activate` demands it and compares it with the directory.
+//! way back is a copy made before: `activate` demands it, compares it with the directory and forces it to the disk.
 //!
 //! The start of an engine never activates a directory, and never finishes an activation that a crash has interrupted: in between, the
 //! directory is not activated and any engine still opens it.
 
 use crate::recovery::inspect_shard;
-use crate::{channels, engine_gen, meta, open_data_dir, routes, DataDirLock, ExactValidator};
+use crate::testfault::fault;
+use crate::{
+    channels, engine_gen, meta, open_data_dir, routes, sync_dir, DataDirLock, ExactValidator,
+};
 use solid_engine_core::channel_ref::ChannelKind;
 use solid_engine_core::config::{Config, Durability};
 use solid_engine_core::partition::Partitions;
 use solid_engine_core::shard::Unpartitioned;
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fs::{self, File};
 use std::io::{self, BufRead, BufReader};
 use std::os::unix::fs::MetadataExt;
@@ -31,9 +34,13 @@ pub struct Report {
     pub shards: Vec<Unpartitioned>,
 }
 
-/// Checks that `dir` can be activated. Changes nothing.
-pub fn check(dir: &Path, cfg: Arc<Config>) -> Result<Report, String> {
-    inspect(dir, cfg).map(|(_lock, report)| report)
+/// Checks that `dir` can be activated and that `copy`, if there is one, is a complete copy of it. Changes nothing.
+pub fn check(dir: &Path, cfg: Arc<Config>, copy: Option<&Path>) -> Result<Report, String> {
+    let (_lock, report) = inspect(dir, cfg)?;
+    if let (Some(copy), false) = (copy, report.activated) {
+        compare(dir, copy)?;
+    }
+    Ok(report)
 }
 
 /// Activates `dir`. `copy` is a complete copy of it, made while no engine was using it.
@@ -42,6 +49,8 @@ pub fn activate(dir: &Path, cfg: Arc<Config>, copy: &Path) -> Result<Report, Str
     let (_lock, report) = inspect(dir, cfg)?;
     if !report.activated {
         compare(dir, copy)?;
+        force_to_disk(copy)
+            .map_err(|e| format!("{} cannot be forced to the disk: {e}", copy.display()))?;
         routes::publish(dir, report.partitions).map_err(|e| e.to_string())?;
         meta::install_routes_marker(dir, shards).map_err(|e| e.to_string())?;
     }
@@ -135,6 +144,22 @@ fn compare(dir: &Path, copy: &Path) -> Result<(), String> {
         Some(path) => refused(path, "only in the copy"),
         None => Ok(()),
     }
+}
+
+/// A power cut must not leave an activated directory without its way back: the files of the copy, their names and its own name are on the disk
+/// before the directory changes.
+fn force_to_disk(copy: &Path) -> io::Result<()> {
+    let files = list(copy)?;
+    for file in files.keys() {
+        fault("copy_sync")?;
+        File::open(copy.join(file))?.sync_data()?;
+    }
+    let directories: BTreeSet<_> = files.keys().flat_map(|f| f.ancestors().skip(1)).collect();
+    for directory in directories {
+        fault("copy_dirsync")?;
+        sync_dir(&copy.join(directory))?;
+    }
+    fs::canonicalize(copy)?.parent().map_or(Ok(()), sync_dir)
 }
 
 /// Files under `root`, by relative path. The lock file is left out, and what is neither a file nor a directory (a socket).

@@ -6,8 +6,8 @@
 //!   recover-kill --servers A,B,.. --dir D --mode M --shards N --jobs N --cycles N --seed N     SIGKILL during the recovery itself
 //!                [--activated 1]          the directory is divided into partitions after half of the jobs, by the last server
 //!   activate-kill --servers A,B --dir D --mode M --shards N --jobs N --cycles N --seed N       SIGKILL during the division by the last server
-//!   one-way      --servers A,B --dir D --mode M --shards N --seed N    A is an earlier release: it refuses the directory divided by B
-//!                without changing it, and opens the copy made before
+//!   one-way      --servers A,B --dir D --mode M --shards N --seed N    A is an earlier release: it refuses the directory divided by B, and a
+//!                backup of it once restored, without changing them, and opens the copy made before the division
 //!   trace-run    --servers A --dir D --mode M --shards N --seed N --ops N --lives N            history for the power cut model
 //!                [--activated 1]          the directory is divided after the first life, which counts as one more life without answer
 //!                [--interrupted 1]        this command is expected to be killed: whatever it left is used as it is
@@ -22,7 +22,7 @@ use solid_engine_core::*;
 use solid_engine_protocol::client::Client;
 use solid_engine_protocol::{ProtocolError, Request, Response};
 use solid_engine_qualification::{
-    activate, copy_tree, cut_unfinished_record, is_divided, partitions, reservation,
+    activate, copy_tree, cut_unfinished_record, division, is_divided, partitions, reservation,
     unequal_incarnations, Args, Rng, Server,
 };
 use std::collections::BTreeMap;
@@ -1076,18 +1076,20 @@ fn activate_kill(a: &Args) -> i32 {
     verify(&mut s.client(), known, strict, &mut t, 0);
     s.kill();
     copy_tree(&data, &copy);
-    let whole = Instant::now();
-    partitions(new, &cfg, Some(&copy)).unwrap();
-    let whole = whole.elapsed().as_micros() as u64;
+    // The shortest of three: the first run of an executable can take ten times longer.
+    let complete = |_| {
+        std::fs::remove_dir_all(&data).unwrap();
+        copy_tree(&copy, &data);
+        let start = Instant::now();
+        partitions(new, &cfg, Some(&copy)).unwrap();
+        start.elapsed().as_micros() as u64
+    };
+    let whole = (0..3).map(complete).min().unwrap();
     let (mut left, mut previous_starts) = (BTreeMap::<String, u64>::new(), 0);
     for cycle in 0..cycles {
         std::fs::remove_dir_all(&data).unwrap();
         copy_tree(&copy, &data);
-        let mut command = Command::new(new)
-            .arg("--config")
-            .arg(&cfg)
-            .args(["--activate-partitions", "--copy"])
-            .arg(&copy)
+        let mut command = division(new, &cfg, Some(&copy))
             .stdout(Stdio::null())
             .stderr(Stdio::null())
             .spawn()
@@ -1996,16 +1998,24 @@ fn one_way(a: &Args) -> i32 {
     let before = w.clone();
     mark_old(std::slice::from_mut(&mut w));
 
-    // Refused as soon as it is divided, then with new jobs, then after two more lives. Each life is judged with the contract of the mode.
+    // Refused as soon as it is divided, then with new jobs, then after two more lives, then once restored from a backup: what happened after the
+    // backup is lost, and only that. Each life is judged with the contract of the mode.
     let judge = |bin: &str, w: &mut Worker, t: &mut Tally, life: u64| {
         let s = Server::start(bin, &cfg).unwrap();
         let strict = a.get("mode").unwrap_or("strict") == "strict";
         verify(&mut s.client(), std::slice::from_mut(w), strict, t, life);
         s
     };
-    for life in 0..3 {
+    let mut backup = w.clone();
+    for life in 0..4 {
+        if life == 3 {
+            std::fs::remove_dir_all(&data).unwrap();
+            copy_tree(&last, &data);
+            w = backup;
+        }
         let _ = std::fs::remove_dir_all(&last);
         copy_tree(&data, &last);
+        backup = w.clone();
         match Server::start(previous, &cfg) {
             Ok(s) => {
                 s.kill();
@@ -2027,7 +2037,7 @@ fn one_way(a: &Args) -> i32 {
         std::thread::sleep(Duration::from_millis(100));
         s.kill();
     }
-    judge(new, &mut w, &mut t, 3).kill();
+    judge(new, &mut w, &mut t, 4).kill();
     check_old(std::slice::from_ref(&w), new, &cfg, &mut t.violations);
 
     // The way back: the copy takes the place of the directory. The jobs pushed since are lost, and only them.

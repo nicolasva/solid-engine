@@ -15,8 +15,9 @@ The engine is started on each distinct survivor and every job is compared with t
 assumed to be honoured by the disk.
 
   powercut.py               every configuration of the engine, strict and balanced
-  powercut.py --activated   the directory is divided into partitions between the first two lives: the command is one more life. It is also
-                            killed at each of its synchronizations, and the next life goes on with what it left
+  powercut.py --activated   the directory is divided into partitions between the first two lives: the command is one more life. The copy, the
+                            only way back, must be on the disk before the division. The command is also killed at each synchronization of the
+                            directory, and the next life goes on with what it left
   powercut.py --controls    removes one barrier at a time from a copy of the sources: each removal must be detected
 """
 import argparse
@@ -56,13 +57,19 @@ BARRIERS = {
         "crates/solid-engine-storage/src/coordinator.rs", "sync_dir_stamped(self.writer.dir(), self.writer.clock())?;", "",
         "tiny-segments"),
 }
+# `fsync` of the command in the `default` configuration of DIVIDED. The files of the copy use `fdatasync`.
+SYNCS_OF_THE_COPY = 4  # its directory, two shards, its name
 SYNCS_OF_THE_DIVISION = 4  # ROUTES, its name, META, its name
+ACTIVATION = "crates/solid-engine-storage/src/activation.rs"
 # The same for the division into partitions, in the `default` configuration of DIVIDED.
 BARRIERS_OF_THE_DIVISION = {
+    "sync of the files of the copy": (ACTIVATION, "File::open(copy.join(file))?.sync_data()?;", ""),
+    "directory sync of the copy": (ACTIVATION, "sync_dir(&copy.join(directory))?;", ""),
+    "directory sync of the name of the copy": (ACTIVATION, "fs::canonicalize(copy)?.parent().map_or(Ok(()), sync_dir)", "Ok(())"),
     "sync of ROUTES": ("crates/solid-engine-storage/src/routes.rs", "f.sync_all()?;", ""),
     "directory sync of ROUTES": ("crates/solid-engine-storage/src/routes.rs", "    sync_dir(dir)?;\n", ""),
     "ROUTES before META": (
-        "crates/solid-engine-storage/src/activation.rs",
+        ACTIVATION,
         """        routes::publish(dir, report.partitions).map_err(|e| e.to_string())?;
         meta::install_routes_marker(dir, shards).map_err(|e| e.to_string())?;
 """, """        meta::install_routes_marker(dir, shards).map_err(|e| e.to_string())?;
@@ -109,6 +116,7 @@ class Disk:
         self.parent, self.root = Directory(), Directory()  # `parent` holds the name of the data directory itself
         self.parent.entries["data"] = self.root
         self.removed, self.survivors, self.count = set(), {}, collections.Counter()
+        self.copy, self.copied, self.unprotected = work + "/copy", set(), None
 
     def locate(self, path):
         """(directory, name) of a path of the data directory, else (None, None)."""
@@ -143,7 +151,16 @@ class Disk:
             state[2].add(variant)
             state[0], state[1] = max((state[0], state[1]), (life, answers))
 
+    def divided(self):
+        """META has just received the line that divides the directory: from now on, the only way back is the copy, which was complete when the
+        command started. Finds what the command has not synchronized in it."""
+        names = {"", "copy"} | {f"copy/{path.rstrip('/')}" for path, _, _ in self.walk(self.root, "B")}
+        names -= {"copy/LOCK", "copy/ROUTES"}
+        self.unprotected = sorted(names - self.copied)
+        self.count["names in the copy"] = len(names)
+
     def replay(self, life, trace):
+        self.copied = set()
         descriptors, answers = {}, 0  # number -> [kind, object, position, append]
         begun = {}  # thread -> (arguments, content covered by the synchronization under way)
         for line in open(trace):
@@ -218,6 +235,10 @@ class Disk:
             entry[1].sync(covered)
             self.count["directory syncs"] += 1
             self.instant(*now)
+            if entry[1] is self.parent:
+                self.copied.add("")
+        elif name in ("fsync", "fdatasync") and kind == "copy":
+            self.copied.add(entry[1])
         elif name in ("renameat", "linkat"):
             (d1, old), (d2, new) = map(self.locate, paths)
             if d1 is not None:
@@ -227,6 +248,8 @@ class Disk:
                 self.removed.discard((d1, new))
                 self.count["names published"] += 1
                 self.instant(*now)
+                if d2 is self.root and new == "META" and self.unprotected is None and b"requires=routes-1" in d2.entries[new].content:
+                    self.divided()
         elif name == "unlinkat":
             d, old = self.locate(paths[0])
             if d is not None:
@@ -238,6 +261,8 @@ class Disk:
     def opened(self, path, text, now):
         if path == self.work:
             return ["directory", self.parent]
+        if (path + "/").startswith(self.copy + "/"):
+            return ["copy", path[len(self.work) + 1:].rstrip("/")]
         d, name = self.locate(path)
         if d is None:
             return ["other"]
@@ -304,6 +329,14 @@ def simulate(server, checker, work, mode, configuration, seed, operations, lives
     wrong = disk.differences()
     if wrong:
         return 2, f"the model is not the disk: {'; '.join(wrong)}"
+    if disk.unprotected:
+        return 1, f"divided before its copy was on the disk: {disk.unprotected}"
+    if divided and not killed_at:
+        if disk.unprotected is None:
+            return 2, "no division in the traces"
+        syncs = len(re.findall(r" fsync\(", open(f"{work}/trace.1").read()))
+        if server == checker and configuration == "default" and syncs != SYNCS_OF_THE_COPY + SYNCS_OF_THE_DIVISION:
+            return 2, f"{syncs} fsync in the command: SYNCS_OF_THE_COPY and SYNCS_OF_THE_DIVISION are wrong"
     with open(f"{work}/list.txt", "w") as f:
         f.writelines(disk.write(f"{work}/states"))
     report = p.stdout.strip()
@@ -339,7 +372,7 @@ def main():
         modes = ("strict", "balanced")
         cases = [(mode, configuration, 0) for configuration in (DIVIDED if a.activated else CONFIGURATIONS) for mode in modes]
         if a.activated:
-            cases += [(mode, "default", n) for n in range(1, SYNCS_OF_THE_DIVISION + 1) for mode in modes]
+            cases += [(mode, "default", SYNCS_OF_THE_COPY + n) for n in range(SYNCS_OF_THE_DIVISION + 1) for mode in modes]
         return common.campaign("power cut", list(enumerate(cases)), one, a)
 
     failed = 0

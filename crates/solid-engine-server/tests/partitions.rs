@@ -281,14 +281,21 @@ fn the_modes_that_a_transfer_would_not_cover_are_refused() {
 }
 
 #[test]
-fn the_command_changes_nothing_without_a_copy_and_the_copy_is_the_way_back() {
+fn the_command_needs_a_copy_and_a_confirmation_and_the_copy_is_the_way_back() {
     let site = Site::new("command");
     let (data, copy) = (site.data(), site.copy());
     let run = |arguments: &[&str]| finish(site.program().args(arguments));
-    let with_copy = ["--activate-partitions", "--copy", copy.to_str().unwrap()];
+    let (d, c) = (data.to_str().unwrap(), copy.to_str().unwrap());
+    let confirmed = [
+        "--activate-partitions",
+        "--copy",
+        c,
+        "--confirm-irreversible",
+        d,
+    ];
     let before = content(&data);
 
-    let (code, text) = run(&["--activate-partitions"]);
+    let (code, text) = run(&confirmed[..1]);
     assert_eq!(code, Some(0), "{text}");
     for part in ["1024 partitions", "Nothing has been changed", "--copy"] {
         assert!(text.contains(part), "{part}: {text}");
@@ -296,9 +303,12 @@ fn the_command_changes_nothing_without_a_copy_and_the_copy_is_the_way_back() {
     let old = text.matches("job(s) and 0 trace(s) have no partition");
     assert!((1..=2).contains(&old.count()), "{text}");
     for (arguments, why) in [
-        (&with_copy[..], "copy"),
-        (&["--copy", "x"], "only for --activate-partitions"),
-        (&["--copy"], "requires a directory"),
+        (&confirmed[..], "copy"),
+        (&confirmed[1..], "only for --activate-partitions"),
+        (&confirmed[3..], "only for --activate-partitions"),
+        (&confirmed[..2], "--copy requires a directory"),
+        (&confirmed[..4], "requires the value of storage.data_dir"),
+        (&[confirmed[0], confirmed[3], d], "requires --copy"),
     ] {
         let (code, text) = run(arguments);
         assert_eq!(code, Some(2), "{text}");
@@ -309,7 +319,7 @@ fn the_command_changes_nothing_without_a_copy_and_the_copy_is_the_way_back() {
     // While the engine runs, neither the check nor the activation touches the directory.
     let (server, addr, _) = site.serve();
     copy_tree(&data, &copy);
-    for arguments in [&with_copy[..1], &with_copy[..]] {
+    for arguments in [&confirmed[..1], &confirmed[..3], &confirmed[..]] {
         let (code, text) = run(arguments);
         assert_eq!(code, Some(2), "{text}");
         assert!(text.contains("locked"), "{text}");
@@ -318,19 +328,42 @@ fn the_command_changes_nothing_without_a_copy_and_the_copy_is_the_way_back() {
     let answer = client.call(&Request::PushJob(request(3, b"key"))).unwrap();
     assert!(matches!(answer, Response::Push(o) if !o.duplicate));
     stop(server);
-    let (code, text) = run(&with_copy);
-    assert_eq!(code, Some(2), "copy made before the last push: {text}");
-    assert!(text.contains("is not a copy"), "{text}");
+    for arguments in [&confirmed[..3], &confirmed[..]] {
+        let (code, text) = run(arguments);
+        assert_eq!(code, Some(2), "copy made before the last push: {text}");
+        assert!(text.contains("is not a copy"), "{text}");
+    }
 
     std::fs::remove_dir_all(&copy).unwrap();
     copy_tree(&data, &copy);
-    let (code, text) = run(&with_copy);
+    let before = content(&data);
+    let (code, text) = run(&confirmed[..3]);
+    assert_eq!(code, Some(0), "{text}");
+    let what_is_missing = format!("--confirm-irreversible {d}\n");
+    for part in [
+        "complete copy",
+        "Nothing has been changed",
+        &what_is_missing,
+    ] {
+        assert!(text.contains(part), "{part}: {text}");
+    }
+    let slash = format!("{d}/");
+    for other in ["yes", "", c, &slash] {
+        let (code, text) = run(&[&confirmed[..4], &[other]].concat());
+        assert_eq!(code, Some(2), "{text}");
+        let why = format!("the data directory of this configuration is {d}.");
+        assert!(text.contains(&why), "{text}");
+    }
+    assert_eq!(content(&data), before);
+    let (code, text) = run(&confirmed);
     assert_eq!(code, Some(0), "{text}");
     assert!(text.contains("is now divided into 1024 partitions"));
     let activated = content(&data);
-    let (code, text) = run(&with_copy);
-    assert_eq!(code, Some(0), "{text}");
-    assert!(text.contains("already divided into 1024 partitions"));
+    for arguments in [&confirmed[..1], &confirmed[..3], &confirmed[..]] {
+        let (code, text) = run(arguments);
+        assert_eq!(code, Some(0), "{text}");
+        assert!(text.contains("already divided into 1024 partitions"));
+    }
     assert_eq!(content(&data), activated);
 
     // The same configuration serves the directory with its partitions, then the copy without them.

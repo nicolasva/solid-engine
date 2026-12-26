@@ -5,12 +5,13 @@ use std::path::Path;
 use std::sync::Arc;
 
 const USAGE: &str = "usage: solid-engine-server [--config solid-engine.toml]
-       solid-engine-server --config solid-engine.toml --activate-partitions [--copy <directory>]";
+       solid-engine-server --config solid-engine.toml --activate-partitions
+         [--copy <directory> [--confirm-irreversible <storage.data_dir>]]";
 
 fn main() {
     let mut args = std::env::args().skip(1);
     let mut cfg = Config::default();
-    let (mut activate, mut copy) = (false, None);
+    let (mut activate, mut copy, mut confirmation) = (false, None, None);
     while let Some(a) = args.next() {
         match a.as_str() {
             "--config" => {
@@ -27,6 +28,12 @@ fn main() {
                 let dir = args.next();
                 copy = Some(dir.unwrap_or_else(|| die("--copy requires a directory")));
             }
+            "--confirm-irreversible" => {
+                let dir = args.next();
+                confirmation = Some(dir.unwrap_or_else(|| {
+                    die("--confirm-irreversible requires the value of storage.data_dir")
+                }));
+            }
             "--help" | "-h" => {
                 println!("{USAGE}");
                 return;
@@ -35,10 +42,10 @@ fn main() {
         }
     }
     if activate {
-        return activate_partitions(cfg, copy.as_deref());
+        return activate_partitions(cfg, copy.as_deref(), confirmation.as_deref());
     }
-    if copy.is_some() {
-        die("--copy is only for --activate-partitions");
+    if copy.is_some() || confirmation.is_some() {
+        die("--copy and --confirm-irreversible are only for --activate-partitions");
     }
     let server = Server::start(cfg).unwrap_or_else(|e| die(&format!("failed to start: {e}")));
     if let Some(addr) = server.tcp_addr() {
@@ -78,22 +85,36 @@ fn main() {
     eprintln!("stopped");
 }
 
-/// Divides the data directory into partitions, without starting the engine. Without a copy of it, changes nothing and says what would change.
-fn activate_partitions(cfg: Config, copy: Option<&str>) {
+/// Divides the data directory into partitions, without starting the engine. Changes nothing without a copy of the directory and a confirmation
+/// that repeats its name: until then, says what would change and what is missing.
+fn activate_partitions(cfg: Config, copy: Option<&str>, confirmation: Option<&str>) {
     let Some(dir) = cfg.storage.data_dir.clone() else {
         die("--activate-partitions requires storage.data_dir")
     };
+    if let Some(other) = confirmation.filter(|c| *c != dir) {
+        die(&format!(
+            "--confirm-irreversible {other}: the data directory of this configuration is {dir}. Nothing has been changed."
+        ));
+    }
+    if confirmation.is_some() && copy.is_none() {
+        die("--confirm-irreversible requires --copy. Nothing has been changed.");
+    }
     let (path, cfg) = (Path::new(&dir), Arc::new(cfg));
-    let report = match copy {
-        None => activation::check(path, cfg),
-        Some(copy) => activation::activate(path, cfg, Path::new(copy)),
+    let report = match (copy, confirmation) {
+        (Some(copy), Some(_)) => activation::activate(path, cfg, Path::new(copy)),
+        _ => activation::check(path, cfg, copy.map(Path::new)),
     }
     .unwrap_or_else(|e| die(&format!("--activate-partitions: {e}")));
     let count = report.partitions.count();
     match copy {
         _ if report.activated => println!("{dir} is already divided into {count} partitions."),
-        Some(copy) => println!(
+        Some(copy) if confirmation.is_some() => println!(
             "{dir} is now divided into {count} partitions. Keep {copy}: solid-engine 1.3.0 and older can only read this copy."
+        ),
+        Some(copy) => println!(
+            "{dir} can be divided into {count} partitions, and {copy} is a complete copy of it. Nothing has been changed.
+This cannot be undone: solid-engine 1.3.0 and older will refuse the directory, and the only way back is this copy.
+To divide the directory, add: --confirm-irreversible {dir}"
         ),
         None => println!(
             "{dir} can be divided into {count} partitions. Nothing has been changed.

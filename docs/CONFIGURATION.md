@@ -8,7 +8,8 @@ Environment variables are read once at process startup. Durability campaigns wer
 |---|---|
 | `solid-engine-server [--config <file>]` | Starts the server |
 | `solid-engine-server --config <file> --activate-partitions` | Server stopped: says whether the data directory can be divided into partitions, and changes nothing |
-| `solid-engine-server --config <file> --activate-partitions --copy <directory>` | The same, then divides the directory. **There is no way back** except the copy ([PARTITIONS.md](PARTITIONS.md)) |
+| … `--activate-partitions --copy <directory>` | The same, and says whether `<directory>` is a complete copy of the data directory. Changes nothing |
+| … `--activate-partitions --copy <directory> --confirm-irreversible <storage.data_dir>` | Divides the data directory. **There is no way back** except the copy ([PARTITIONS.md](PARTITIONS.md)) |
 
 ## Defaults (verified in code)
 

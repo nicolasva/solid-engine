@@ -11,8 +11,9 @@ given by --previous (see build_previous.sh). Virtual clock and seeded operations
            changed by a refusal, and an accepted state is the complete history or a prefix that the format cannot tell apart.
            One difference is expected with 1.2.1: it refuses a last record cut between two pages. Since 1.3.0 the record is removed and
            its bytes are kept
-  one-way  with the released servers: the previous release refuses a directory divided into partitions and changes nothing in it, now
-           and after new jobs; it opens the copy made before, with every job; the new version can divide the copy again
+  one-way  with the released servers: the previous release refuses a directory divided into partitions and changes nothing in it, now,
+           after new jobs and once restored from a backup; it opens the copy made before, with every job; the new version can divide the
+           copy again
 """
 import argparse
 import collections

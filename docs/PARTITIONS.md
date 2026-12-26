@@ -29,21 +29,35 @@ All the jobs of one channel and one key are in the same partition, which is neve
    shard 0: 124 job(s) and 0 trace(s) have no partition; they stay in this shard until they end.
    ```
 
-4. Copy the whole directory (`cp -R data /backup/data`), then run `sync`: the command reads the copy but does not force it to the disk, and a power cut would lose what is still in memory. **Test this copy**: start the older version on a second copy of it, on a machine that no producer and no worker can reach, and check that the jobs are there. Do not start any server on the first copy.
-5. Divide the directory. The command compares the copy with it, byte for byte, and refuses if anything differs or is missing:
+4. Copy the whole directory: `cp -R data /backup/data`, where `/backup` exists, on another disk if you can, and `/backup/data` does not exist yet. **Test this copy** ([Backup and restore](#backup-and-restore)).
+5. Check the copy, still without changing anything. The command compares it with the directory, byte for byte, and refuses if anything differs or is missing:
 
    ```sh
    solid-engine-server --config solid-engine.toml --activate-partitions --copy /backup/data
    ```
 
    ```text
+   data can be divided into 1024 partitions, and /backup/data is a complete copy of it. Nothing has been changed.
+   This cannot be undone: solid-engine 1.3.0 and older will refuse the directory, and the only way back is this copy.
+   To divide the directory, add: --confirm-irreversible data
+   ```
+
+6. Divide the directory. The confirmation repeats `storage.data_dir` exactly as the configuration writes it: nobody divides a directory without having written its name. The copy is compared again, then forced to the disk, and only then does the directory change:
+
+   ```sh
+   solid-engine-server --config solid-engine.toml --activate-partitions --copy /backup/data --confirm-irreversible data
+   ```
+
+   ```text
    data is now divided into 1024 partitions. Keep /backup/data: solid-engine 1.3.0 and older can only read this copy.
    ```
 
-6. Start the server. Its first line is `data: 1024 partitions`.
-7. Keep the copy for as long as you may need to go back.
+7. Start the server. Its first line is `data: 1024 partitions`.
+8. Keep the copy for as long as you may need to go back.
 
-No start of the server divides a directory, and none finishes a command that was interrupted.
+Each of these commands reads every shard as a start does, and the last two also read the copy: on a large directory, plan this time in the interruption of the service.
+
+Nothing else divides a directory: no start of the server, no request of the protocol. No start finishes a command that was interrupted.
 
 ## What changes
 
@@ -86,11 +100,38 @@ When `META` requires `ROUTES` and this file is missing, damaged or written for a
 | `data directory is locked by another process` | The server is running: stop it |
 | `no engine has used it`, `no engine has completed a start in it` | New or unfinished directory: start the server once, stop it, try again |
 | `… is not a copy of …: <file>: missing`, `different content`, `only in the copy`, `same file, not a copy` | The copy is old, incomplete, or shares its files with the directory (links). Make a new one |
+| `… cannot be forced to the disk` | The file system of the copy refuses to synchronize it. Nothing is changed: put the copy elsewhere |
+| `--confirm-irreversible …: the data directory of this configuration is …` | The confirmation names another directory. Nothing is changed: check the configuration file |
 | `ROUTES already exists with another content` | Unknown file: it is kept, nothing is changed |
 
-## Going back to the copy
+## Backup and restore
+
+The general rules are in [DURABILITY.md](DURABILITY.md#copies-clones-and-restored-backups): one lineage of data, one active server. This page adds what the division changes.
+
+### Make and test the copy before the division
+
+1. The server is stopped, with the exit code 0. A copy made while it runs is not a backup.
+2. Copy the whole directory, not a list of files.
+3. Make a second copy of this copy, on a machine that no producer and no worker can reach, and start the version that you would go back to on it. Check that the jobs are there, then delete this second copy. Never start a server on the copy itself: it would change, and the command would refuse it.
+4. Give the copy to the command (`--copy`), which proves that nothing is missing. After the division, move it to a safe place: a copy on the same disk does not survive this disk.
+
+### Go back to the version before
+
+What happened after the copy is lost: the jobs pushed since are missing, and the jobs finished since will be executed again.
 
 1. Stop the server for good, then every worker and every producer.
-2. Move the divided directory away, and put a copy of the copy in its place.
-3. Follow the rules of the restored backups, from rule 4 ([DURABILITY.md](DURABILITY.md#copies-clones-and-restored-backups)): the old reservations and tokens must not become valid again, the jobs pushed after the copy are missing, and the jobs finished after it will be executed again.
+2. Move the divided directory away, without deleting it, and put a copy of the copy in its place.
+3. Follow the rules of the restored backups, from rule 4: the old reservations and tokens must not become valid again.
 4. Start the older version.
+
+### Back up and restore a divided directory
+
+Nothing special to do: server stopped or atomic snapshot of the volume, and the whole directory. `ROUTES` and `META` belong together, with the shards of the same copy: a backup that forgets `ROUTES` is refused at the start, and files of two copies must never be mixed.
+
+To restore, follow the rules of the restored backups. For rule 4, the highest incarnation in the log of the lost server counts for all the shards. Only a version that knows the partitions opens the restored directory.
+
+| | Copy made before the division | Backup made after the division |
+|---|---|---|
+| Opened by 1.3.0 and older | Yes | No |
+| Opened by this version | Yes, without partitions | Yes, with its partitions |
+| Can be divided | Again, with a new copy | Already divided |

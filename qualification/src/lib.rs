@@ -211,16 +211,24 @@ pub fn activate(bin: &str, config: &Path, data: &Path, cut: &mut u64) -> Result<
     }
 }
 
-/// Runs the command of the server that divides a directory into partitions; without a copy, it only reads the directory. Returns the number of
-/// jobs and traces that have no partition. An error if the directory is not divided in the end.
-pub fn partitions(bin: &str, config: &Path, copy: Option<&Path>) -> Result<u64, String> {
+/// Command of the server that divides the directory `data`, beside its configuration. Without a copy, it only reads the directory.
+pub fn division(bin: &str, config: &Path, copy: Option<&Path>) -> Command {
     let mut command = Command::new(bin);
     command.arg("--config").arg(config);
     command.arg("--activate-partitions");
     if let Some(copy) = copy {
         command.arg("--copy").arg(copy);
+        let data = config.with_file_name("data");
+        command.arg("--confirm-irreversible").arg(data);
     }
-    let out = command.output().map_err(|e| format!("{bin}: {e}"))?;
+    command
+}
+
+/// Runs the command of `division`. Returns the number of jobs and traces that have no partition. An error if the directory is not divided in the
+/// end.
+pub fn partitions(bin: &str, config: &Path, copy: Option<&Path>) -> Result<u64, String> {
+    let out = division(bin, config, copy).output();
+    let out = out.map_err(|e| format!("{bin}: {e}"))?;
     let said = String::from_utf8([out.stdout, out.stderr].concat()).unwrap();
     let divided = said.contains("is now divided") || said.contains("is already divided");
     if !out.status.success() || !divided {

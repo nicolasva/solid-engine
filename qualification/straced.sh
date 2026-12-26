@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # straced.sh --config <dir>/engine.toml: runs $SERVER under strace, one trace per life of the process (see powercut.py). With
-# KILL_AT_SYNC=N, SIGKILL ends the command `--activate-partitions` when it begins its synchronization number N.
+# KILL_AT_SYNC=N, SIGKILL ends the command `--activate-partitions` when it begins its `fsync` number N.
 set -euo pipefail
 dir=$(dirname "$2")
 life=$(find "$dir" -maxdepth 1 -name 'trace.*' | wc -l | tr -d ' ')

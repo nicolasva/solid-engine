@@ -55,6 +55,10 @@ impl Dir {
         fs::write(self.0.join(name), content).unwrap();
     }
 
+    fn check(&self) -> Result<Report, String> {
+        check(&self.0, config(), None)
+    }
+
     fn activate(&self, copy: &Dir) -> Result<Report, String> {
         activate(&self.0, config(), &copy.0)
     }
@@ -203,7 +207,10 @@ fn hex(b: &[u8]) -> String {
 fn an_activation_only_adds_routes_and_one_line_of_meta() {
     let dir = Dir::used();
     let mut expected = dir.content();
-    let report = check(&dir.0, config()).unwrap();
+    let copy = dir.copy();
+    check(&dir.0, config(), Some(&copy.0)).unwrap();
+    assert_eq!(copy.content(), expected);
+    let report = dir.check().unwrap();
     assert!(!report.activated);
     assert_eq!(report.partitions.count(), 768);
     for shard in &report.shards {
@@ -212,7 +219,7 @@ fn an_activation_only_adds_routes_and_one_line_of_meta() {
     }
     assert_eq!(dir.content(), expected, "a check changes nothing");
 
-    assert!(!dir.activate(&dir.copy()).unwrap().activated);
+    assert!(!dir.activate(&copy).unwrap().activated);
     let meta = b"format=1\nshards=3\nrequires=routes-1\n".to_vec();
     expected.insert("META".into(), meta);
     let found = dir.content();
@@ -221,12 +228,13 @@ fn an_activation_only_adds_routes_and_one_line_of_meta() {
     assert_eq!(found, expected);
 
     // Once activated, always activated: a second call changes nothing and needs no copy.
-    assert!(check(&dir.0, config()).unwrap().activated);
-    assert!(
-        activate(&dir.0, config(), Path::new("/nowhere"))
-            .unwrap()
-            .activated
-    );
+    let nowhere = Path::new("/nowhere");
+    for again in [
+        check(&dir.0, config(), Some(nowhere)),
+        activate(&dir.0, config(), nowhere),
+    ] {
+        assert!(again.unwrap().activated);
+    }
     assert_eq!(dir.content(), expected);
 }
 
@@ -263,9 +271,9 @@ fn an_activated_directory_keeps_its_old_jobs_and_every_new_partition() {
         let left: Vec<_> = node.shards.iter().map(|s| s.0.unpartitioned(0)).collect();
         assert!(left.iter().all(|u| (u.jobs, u.traces) == (2, 1)));
         // The offline check needs the directory for itself.
-        assert!(check(&dir.0, config()).unwrap_err().contains("locked"));
+        assert!(dir.check().unwrap_err().contains("locked"));
     }
-    let report = check(&dir.0, config()).unwrap();
+    let report = dir.check().unwrap();
     assert!(report.activated && report.shards.iter().all(|u| (u.jobs, u.traces) == (2, 1)));
 
     // The copy is the way back: it still opens without partitions, with the jobs of the day it was made.
@@ -279,6 +287,8 @@ fn an_activated_directory_keeps_its_old_jobs_and_every_new_partition() {
 #[test]
 fn a_crash_at_any_step_leaves_the_directory_usable_and_the_activation_can_be_repeated() {
     let points = [
+        "copy_sync",
+        "copy_dirsync",
         "routes_write",
         "routes_sync",
         "routes_rename",
@@ -296,13 +306,16 @@ fn a_crash_at_any_step_leaves_the_directory_usable_and_the_activation_can_be_rep
         let e = dir.activate(&copy).unwrap_err();
         arm(None);
         assert!(e.contains(point), "{e}");
+        if point.starts_with("copy") {
+            assert_eq!(dir.content(), before, "the copy comes first");
+        }
 
         let activated = point == "meta_dirsync";
         assert_eq!(lock_data_dir(&dir.0, SHARDS).is_err(), activated, "{point}");
-        assert_eq!(check(&dir.0, config()).unwrap().activated, activated);
+        assert_eq!(dir.check().unwrap().activated, activated);
         // Each opening of an activated directory synchronizes the names that this crash may have left out, or fails.
         arm(Some("open_dirsync"));
-        assert_eq!(check(&dir.0, config()).is_err(), activated, "{point}");
+        assert_eq!(dir.check().is_err(), activated, "{point}");
         arm(None);
         for (path, content) in &before {
             if activated && path == Path::new("META") {
@@ -320,7 +333,7 @@ fn a_crash_at_any_step_leaves_the_directory_usable_and_the_activation_can_be_rep
         node.check_old_jobs();
         node.push(0, None, 40, 0);
         drop(node);
-        assert_eq!(check(&dir.0, config()).unwrap().activated, activated);
+        assert_eq!(dir.check().unwrap().activated, activated);
 
         // The first copy is too old after this start: a new one is demanded.
         if !activated {
@@ -339,8 +352,9 @@ fn every_refusal_leaves_the_directory_as_it_was() {
     let dir = Dir::used();
     let refused = |dir: &Dir, cfg: Arc<Config>, copy: &Path, why: &str| {
         let before = dir.content();
-        let e = activate(&dir.0, cfg, copy).unwrap_err();
+        let e = check(&dir.0, cfg.clone(), Some(copy)).unwrap_err();
         assert!(e.contains(why), "{why}: {e}");
+        assert_eq!(activate(&dir.0, cfg, copy).unwrap_err(), e);
         assert_eq!(dir.content(), before, "{why}");
         assert!(lock_data_dir(&dir.0, SHARDS).is_ok(), "{why}");
     };
@@ -466,7 +480,7 @@ fn a_missing_or_damaged_routes_file_closes_the_directory() {
         let before = dir.content();
         let e = Node::start(&dir.0).err().unwrap();
         assert!(e.contains("ROUTES") && e.contains(why), "{why}: {e}");
-        assert!(check(&dir.0, config()).is_err());
+        assert!(dir.check().is_err());
         assert_eq!(dir.content(), before);
     };
     fs::remove_file(dir.0.join("ROUTES")).unwrap();
@@ -534,7 +548,7 @@ fn exact_channels_and_partitions_can_be_required_in_any_order() {
         push.unwrap();
         node.write(2);
         drop(node);
-        assert_eq!(check(&dir.0, config()).unwrap().shards.len(), SHARDS);
+        assert_eq!(dir.check().unwrap().shards.len(), SHARDS);
         let node = Node::start(&dir.0).unwrap();
         assert_eq!(node.shards[2].0.partition_of(50), partition);
         assert_eq!(node.shards[2].0.exact_channels(), [channel]);
@@ -621,7 +635,7 @@ fn a_record_cut_by_a_signal_is_removed_in_an_activated_directory_too() {
     for length in (PAGE..after).step_by(PAGE as usize) {
         assert!(length > before);
         let cut = cut_at(length);
-        assert_eq!(check(&cut.0, config()).unwrap().shards[1].jobs, 2);
+        assert_eq!(cut.check().unwrap().shards[1].jobs, 2);
         let mut node = Node::start(&cut.0).unwrap();
         node.check_old_jobs();
         assert!(node.shards[1].0.get(70, 1).is_err());
@@ -635,7 +649,7 @@ fn a_record_cut_by_a_signal_is_removed_in_an_activated_directory_too() {
     for length in [before + 1, before + 32, before + 40, PAGE + 1, after - 1] {
         let cut = cut_at(length);
         let content = cut.content();
-        assert!(check(&cut.0, config()).is_err(), "cut at {length}");
+        assert!(cut.check().is_err(), "cut at {length}");
         assert_eq!(cut.content(), content);
     }
 }
