@@ -22,6 +22,7 @@ use std::sync::Arc;
 
 /// What a directory contains, read shard by shard as the next start will do.
 #[derive(Debug)]
+#[non_exhaustive]
 pub struct Report {
     pub partitions: Partitions,
     /// True if the directory was already activated.

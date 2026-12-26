@@ -16,7 +16,7 @@ All the jobs of one channel and one key are in the same partition, which is neve
 
 1. Run this version on the directory first, as long as you need to be sure that you will not go back.
 2. Stop the server in order: SIGTERM, then exit code 0 ([DURABILITY.md](DURABILITY.md#stopping-the-server)). The command refuses a directory in use.
-3. Look, without changing anything. The command reads every shard as a start would do:
+3. Look, without changing anything. Give the command with the same system account and the same `SOLID_ENGINE_*` variables as the server: it reads every shard as a start would do, and the files that it writes must be readable by the server.
 
    ```sh
    solid-engine-server --config solid-engine.toml --activate-partitions

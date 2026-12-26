@@ -24,6 +24,7 @@ pub const LEN: usize = 24;
 
 /// What the shards of an activated directory need to start.
 #[derive(Debug)]
+#[non_exhaustive]
 pub struct Routes {
     pub partitions: Partitions,
     pub floor: incarnation::Floor,

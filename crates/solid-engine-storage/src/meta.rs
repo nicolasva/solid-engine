@@ -24,6 +24,7 @@ pub const REQUIRES_ROUTES: &str = "routes-1";
 
 /// What an engine must know to read a directory: the `requires=` lines of its `META`, always written in this order.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+#[non_exhaustive]
 pub struct Requirements {
     /// Exact channels: the registry `CHANNELS` exists.
     pub exact_channels: bool,

@@ -455,21 +455,17 @@ fn jobs_from_before_the_activation_live_until_their_own_end() {
             *s = Shard::from_snapshot_in(Some(partitions()), SHARD, cfg.clone(), &blob).unwrap();
             s.set_incarnation(3);
             s.set_logging(true);
-            s.unpartitioned(now)
+            let old = s.unpartitioned(now);
+            (old.jobs, old.traces, old.until)
         };
-        let expected = |jobs, traces, until| Unpartitioned {
-            jobs,
-            traces,
-            until,
-        };
-        assert_eq!(state(&mut s, now), expected(3, 2, 40 * DAY));
+        assert_eq!(state(&mut s, now), (3, 2, 40 * DAY));
 
         // A new job goes with its partition, and is known beside the old ones.
         done(s.push_in(Some(own(0)), channel, request(6, 0, b"new"), false, now));
         assert!(
             done(s.push_in(Some(own(0)), channel, request(3, 0, b"new"), false, now)).duplicate
         );
-        assert_eq!(state(&mut s, now), expected(3, 2, 40 * DAY));
+        assert_eq!(state(&mut s, now), (3, 2, 40 * DAY));
 
         // Every ready job is executed on day 8: the traces of the old ones keep their unknown partition.
         now = 8 * DAY;
@@ -485,7 +481,7 @@ fn jobs_from_before_the_activation_live_until_their_own_end() {
         }
         executed.sort();
         assert_eq!(executed, [1, 5, 6]);
-        assert_eq!(state(&mut s, now), expected(1, 4, 40 * DAY));
+        assert_eq!(state(&mut s, now), (1, 4, 40 * DAY));
 
         // Day 11: the completed job is purged, the dead one is kept for 20 days.
         now = 11 * DAY;
@@ -495,13 +491,13 @@ fn jobs_from_before_the_activation_live_until_their_own_end() {
         assert!(
             done(s.push_in(Some(own(9)), channel, request(4, 0, b"new"), false, now)).duplicate
         );
-        assert_eq!(state(&mut s, now), expected(1, 3, 40 * DAY));
+        assert_eq!(state(&mut s, now), (1, 3, 40 * DAY));
 
         // Its identifier is free again after its own end, and the new job has a partition.
         now = 20 * DAY + 1_000;
         done(s.push_in(Some(own(9)), channel, request(4, 0, b"new"), false, now));
         assert_eq!(s.partition_of(4), Some(own(9)));
-        assert_eq!(state(&mut s, now), expected(1, 0, 40 * DAY));
+        assert_eq!(state(&mut s, now), (1, 0, 40 * DAY));
 
         // Day 30: the last old job is due, not before.
         assert_eq!(
@@ -518,9 +514,9 @@ fn jobs_from_before_the_activation_live_until_their_own_end() {
             };
             s.ack(r, now).unwrap();
         }
-        assert_eq!(state(&mut s, now), expected(0, 1, 40 * DAY));
+        assert_eq!(state(&mut s, now), (0, 1, 40 * DAY));
         now = 40 * DAY + 1_000;
         s.tick(now);
-        assert_eq!(state(&mut s, now), Unpartitioned::default());
+        assert_eq!(state(&mut s, now), (0, 0, 0));
     }
 }

@@ -163,6 +163,7 @@ pub struct MemReport {
 /// What a shard still holds from before the activation of its directory. No partition is known for these jobs: as long as one remains,
 /// no partition can leave the shard.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[non_exhaustive]
 pub struct Unpartitioned {
     pub jobs: usize,
     pub traces: usize,
