@@ -29,7 +29,7 @@ All the jobs of one channel and one key are in the same partition, which is neve
    shard 0: 124 job(s) and 0 trace(s) have no partition; they stay in this shard until they end.
    ```
 
-4. Copy the whole directory (`cp -R data /backup/data`), and **test this copy**: start the older version on a second copy of it, on a machine that no producer and no worker can reach, and check that the jobs are there. Do not start any server on the first copy.
+4. Copy the whole directory (`cp -R data /backup/data`), then run `sync`: the command reads the copy but does not force it to the disk, and a power cut would lose what is still in memory. **Test this copy**: start the older version on a second copy of it, on a machine that no producer and no worker can reach, and check that the jobs are there. Do not start any server on the first copy.
 5. Divide the directory. The command compares the copy with it, byte for byte, and refuses if anything differs or is missing:
 
    ```sh
