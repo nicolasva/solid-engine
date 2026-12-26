@@ -9,7 +9,8 @@ given by --previous (see build_previous.sh). Virtual clock and seeded operations
   chain    directories handed over between the versions four times give the same files as without any change of version
   damage   every truncation, flipped byte, forged checksum, lost, renamed or exchanged file: same verdict in both versions, no file
            changed by a refusal, and an accepted state is the complete history or a prefix that the format cannot tell apart.
-           One difference is expected: 1.2.1 refuses a last record cut between two pages, the new version removes it and keeps its bytes
+           One difference is expected with 1.2.1: it refuses a last record cut between two pages. Since 1.3.0 the record is removed and
+           its bytes are kept
   one-way  with the released servers: the previous release refuses a directory divided into partitions and changes nothing in it, now
            and after new jobs; it opens the copy made before, with every job; the new version can divide the copy again
 """
@@ -195,9 +196,9 @@ class Harness:
         results = self.parallel(damaged, [(s, v) for s in (*picks, "crafted") for v in "pn"])
         for scenario in (*picks, "crafted"):
             before, after = (results[(scenario, v)].splitlines() for v in "pn")
-            differences = [(x, y) for x, y in itertools.zip_longest(before, after, fillvalue="") if x != y]
-            removed = {y.split("\t")[0] for x, y in differences if unfinished_record(x, y)}
-            for x, y in [d for d in differences if not unfinished_record(*d)][:1]:
+            pairs = list(itertools.zip_longest(before, after, fillvalue=""))
+            removed = {y.split("\t")[0] for x, y in pairs if unfinished_record(x, y)}
+            for x, y in [(x, y) for x, y in pairs if x != y and not unfinished_record(x, y)][:1]:
                 self.problem(f"damage {scenario}: the versions differ\n    previous {x}\n    new      {y}")
             print(f"damage {scenario}: {self.verdicts(scenario, after, removed)}")
 
@@ -253,14 +254,18 @@ class Harness:
 
 
 def unfinished_record(before, after):
-    """The expected difference: the last segment ends inside a record, on a page (docs/DURABILITY.md, "Torn or doubtful WAL tail")."""
-    case, *old = before.split("\t")
-    same, *new = after.split("\t")
+    """The last segment ends inside a record, on a page (docs/DURABILITY.md, "Torn or doubtful WAL tail"): the new version removes the
+    record and keeps its bytes. The previous release does exactly the same (1.3.0), or refuses the record at the same offset (1.2.1)."""
+    case, *new = after.split("\t")
     cut = re.fullmatch(r"(wal-\d+\.log) trunc@(\d+)", case)
-    if case != same or not cut or int(cut[2]) % 4096 or (old[0], old[2], new[0]) != ("refused", "intact", "accepted"):
+    if not cut or int(cut[2]) % 4096 or new[0] != "accepted":
         return False
-    at = re.search(rf"{cut[1]}: incomplete record(?: header)? at offset (\d+) ", old[1])
-    return bool(at and re.fullmatch(rf"REWRITTEN:{cut[1]}:{cut[2]}->\d+,created:cut-{cut[1]}-{at[1]}", new[2]))
+    kept = re.fullmatch(rf"REWRITTEN:{cut[1]}:{cut[2]}->\d+,created:cut-{cut[1]}-(\d+)", new[2])
+    if not kept or before == after:
+        return bool(kept)
+    same, *old = before.split("\t")
+    return [same, *old[:1], *old[2:]] == [case, "refused", "intact"] and bool(
+        re.search(rf"{cut[1]}: incomplete record(?: header)? at offset {kept[1]} ", old[1]))
 
 
 def name(version):
