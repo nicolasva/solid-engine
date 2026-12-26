@@ -144,6 +144,35 @@ mod tests {
         }
     }
 
+    /// The numbers are on disk for as long as the directory exists. Expected values computed outside the engine: FNV-1a on 64 bits of the
+    /// channel and of the key, modulo the number of partitions.
+    #[test]
+    fn the_partition_of_a_key_never_changes() {
+        let (legacy, exact) = (ChannelRef::legacy, |id| ChannelRef::exact(id).unwrap());
+        let job = 42u128.to_le_bytes();
+        for (shards, expected) in [
+            (2, [114, 153, 164, 110, 464, 499, 433]),
+            (4, [626, 153, 676, 110, 976, 1011, 945]),
+            (16, [1650, 153, 2724, 2158, 4048, 3059, 2993]),
+        ] {
+            let partitions = Partitions::for_shards(shards).unwrap();
+            let number = |channel, key: &[u8]| partitions.of(channel, key).number();
+            assert_eq!(
+                [
+                    number(legacy(7), b""),
+                    number(legacy(7), b"key"),
+                    number(legacy(65_535), b"customer-42"),
+                    number(legacy(1), &job),
+                    number(exact(5), b"key"),
+                    number(exact(5), &job),
+                    number(exact(0x7FFF_FFFF), b"customer-42"),
+                ],
+                expected,
+                "{shards} shards"
+            );
+        }
+    }
+
     #[test]
     fn numbers_survive_the_snapshot_encoding() {
         let p = Partitions::for_shards(2).unwrap();

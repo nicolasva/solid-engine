@@ -1,5 +1,6 @@
 //! Partitions of an activated directory, seen from one shard: numbers kept by the records and by the snapshots, jobs created before the
 //! activation, refusals. The clock is virtual.
+use solid_engine_core::capacity::{CapacityController, ROTATION_MARGIN};
 use solid_engine_core::channel_ref::ChannelRef;
 use solid_engine_core::config::{BackoffStrategy, Config, Durability};
 use solid_engine_core::partition::{Partition, Partitions};
@@ -270,6 +271,26 @@ fn partitions_change_no_answer_and_survive_replay_and_snapshots() {
                 jobs(&copy).iter().map(|j| j.0).collect::<Vec<_>>(),
                 jobs(&plain_copy).iter().map(|j| j.0).collect::<Vec<_>>()
             );
+        }
+    }
+}
+
+/// The capacity reserved before a push is the size of its record, partition included.
+#[test]
+fn the_capacity_reserved_for_a_push_is_the_size_of_its_record() {
+    let cfg = config(1_000);
+    for all in [None, Some(partitions())] {
+        for channel in [legacy(), exact()] {
+            let mut s = live(all, &cfg);
+            let controller = CapacityController::new(1 << 20);
+            s.set_capacity(Some(controller.clone()));
+            let partition = all.map(|_| own(0));
+            done(s.push_in(partition, channel, request(1, 0, b"abc"), false, 10));
+            let written = s.take_batch().wire_len();
+            assert_eq!(controller.diag().used, written + ROTATION_MARGIN);
+            let confirmed = s.take_credit().unwrap().confirm(false);
+            assert_eq!(confirmed.push_bytes, written, "{all:?}, {channel:?}");
+            assert_eq!(controller.diag().used, written);
         }
     }
 }
