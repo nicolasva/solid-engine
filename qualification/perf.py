@@ -101,6 +101,8 @@ def command(scenario, version, a):
         found = lambda text: (m := re.search(expression, text)) and f"{metric}={m[1]}"
         return [release(repository, f"examples/{name}"), *arguments], {}, found
     options = SCENARIOS[scenario].split()
+    if a.seconds and "--secs" in options:
+        options[options.index("--secs") + 1] = str(a.seconds)
     options += [] if "--snapshot-every" in options else ["--snapshot-every", "100000"]
     extra = {"SOLID_ENGINE_WAL_ROTATE_BYTES": "4194304"} if scenario.startswith("snapshots-") else {}
     extra.update(REACTORS.get(scenario.split("-")[0], {}))
@@ -212,6 +214,7 @@ def main():
     run.add_argument("--first", type=int, default=0, help="number of the first block, to add blocks to a campaign")
     run.add_argument("--only", default="", help="regular expression on the scenario")
     run.add_argument("--activated", action="store_true", help="the version under test runs on directories divided into partitions")
+    run.add_argument("--seconds", type=int, help="length of a measure, instead of the one of the scenario")
     run.add_argument("--seed", type=int, default=1)
     commands.add_parser("report").add_argument("runs", nargs="+")
     a = parser.parse_args()

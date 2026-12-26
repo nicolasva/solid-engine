@@ -141,6 +141,16 @@ jobs:
             performance: '^(backlog|drain|snapshots|direct|spsc).*(balanced|strict)$'
             blocks: 20
             work: /dev/shm/qualification
+          - name: performance d'un répertoire divisé, sans disque
+            previous: true
+            performance: '.'
+            options: --activated
+            blocks: 15
+            work: /dev/shm/qualification
+          - name: limites du processeur et du disque
+            run: |
+              ./limits.py --out /tmp/results/limits.tsv > /tmp/results/limits.md
+              tee "$GITHUB_STEP_SUMMARY" < /tmp/results/limits.md
           - name: macOS, arrêts brutaux
             os: macos-latest
             previous: true
@@ -166,11 +176,11 @@ jobs:
             run: ./long_tests.py long --out /tmp/results/long-tests.tsv
     env:
       G3C_T4_BUDGET_SECS: 1200
-    defaults:
+    defaults: &defaults
       run:
         shell: bash
         working-directory: qualification
-    steps:
+    steps: &steps
       - uses: actions/checkout@v4
         with:
           fetch-depth: ${{ matrix.previous && '0' || '1' }}
@@ -222,7 +232,7 @@ jobs:
         if: matrix.performance
         run: |
           ./perf.py run --previous /tmp/previous --out /tmp/results/performance.tsv --blocks ${{ matrix.blocks }} \
-            --only '${{ matrix.performance }}' --work '${{ matrix.work || '/tmp/solid-engine-qualification' }}'
+            --only '${{ matrix.performance }}' ${{ matrix.options }} --work '${{ matrix.work || '/tmp/solid-engine-qualification' }}'
           ./perf.py report /tmp/results/performance.tsv | tee /tmp/results/performance.md "$GITHUB_STEP_SUMMARY"
       - name: campagne
         if: matrix.run
@@ -231,7 +241,7 @@ jobs:
         if: always()
         uses: actions/upload-artifact@v4
         with:
-          name: ${{ matrix.name }}
+          name: ${{ matrix.name || matrix.performance }}
           if-no-files-found: ignore
           path: |
             /tmp/results
@@ -239,3 +249,22 @@ jobs:
             /tmp/fuzz/artifacts
             /tmp/solid-engine-qualification/crash-*
             /tmp/solid-engine-qualification/**/*.log
+
+  # The p99 of the pushes at full load is the pause of a shard that copies its state for a snapshot. A window of 3 seconds holds too few of them,
+  # and longer windows still vary from one run to the next: only many runs can compare two versions. By hand only: nine hours of machine.
+  p99:
+    name: p99 des envois, ${{ matrix.performance }}
+    if: github.event_name == 'workflow_dispatch'
+    runs-on: ubuntu-latest
+    timeout-minutes: 120
+    strategy:
+      fail-fast: false
+      matrix:
+        performance: [cycle-high-balanced, cycle-high-strict, backlog-balanced, backlog-strict, direct-high-balanced, spsc-high-balanced]
+        include:
+          - previous: true
+            options: --seconds 10
+            blocks: 150
+            work: /dev/shm/qualification
+    defaults: *defaults
+    steps: *steps

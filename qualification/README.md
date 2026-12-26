@@ -38,6 +38,7 @@ description of the machine (`machine.txt`).
 | Miri (nightly) | `./miri.sh` | undefined behaviour, data races and leaks in the queues and in the per-shard table |
 | Sanitizers (nightly, Linux) | `./sanitizer.sh thread`, `./sanitizer.sh address` | data races, invalid accesses and leaks in the tests of the queues, of the storage and of the server |
 | Performance | `./perf.py run --previous /tmp/previous --out runs.tsv`, then `./perf.py report runs.tsv` | throughput within −5 % and p99 within +10 % of the previous release |
+| Limits (Linux) | `./limits.py --work <directory on the disk>` | in `memory`, `balanced` and `strict`, whether the disk, the processor of a shard or the whole machine limits the throughput |
 
 ## Directories divided into partitions
 
@@ -74,7 +75,9 @@ To decide:
 3. `--work` on the SSD to measure, with at least 20 GB free (a full SSD has irregular `fsync` times);
 4. `./perf.py run --previous /tmp/previous --out runs.tsv --blocks 12` (the command can be interrupted and repeated);
 5. `./perf.py report runs.tsv`. The last line gives the CPU used by other programs: it must be close to 0;
-6. for the results that are still not conclusive, more blocks: `--first 12 --blocks 12 --only '<scenario>'`, same file.
+6. for the results that are still not conclusive, more blocks: `--first 12 --blocks 12 --only '<scenario>'`, same file. When the p99 of the
+   pushes varies as much between two runs of the same release, the window holds too few snapshots: `--seconds 10 --blocks 150`, in another
+   file. Longer windows do not replace the number of blocks.
 
 Without such a machine, `--work /dev/shm/perf` (files in memory) removes the irregular disk from the durable modes: what is left is the
 cost of the software, for the same writes and the same synchronizations. It completes the measurement on a disk and does not replace it.
