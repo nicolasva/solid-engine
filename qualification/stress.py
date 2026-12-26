@@ -1,8 +1,11 @@
 #!/usr/bin/env python3
 """Concurrent stress on a released server, with an exact account of every job: accepted once, never two valid reservations at the
-same time, increasing fencing tokens, acknowledged once, nothing left, no descriptor or thread leaked.
+same time, increasing fencing tokens, acknowledged once, nothing left, no descriptor or thread leaked. With many keys, the first
+reservations of each key also follow the order of its pushes.
 
-Topologies x durability modes x shards x seeds x ways to run the engine."""
+Topologies x durability modes x shards x seeds x ways to run the engine.
+
+  stress.py --controls    the client plays one defect of an engine at a time: the checks must see each of them"""
 import argparse
 import itertools
 import re
@@ -20,6 +23,15 @@ TOPOLOGIES = {
     "expirations": ("--hold 2 --nack 10 --lease 1000 --jobs 6000", {}),
     "snapshots-rotations": ("--snapshot-every 500 --payload 2048", {"SOLID_ENGINE_WAL_ROTATE_BYTES": "65536"}),
     "two-generations": ("--snapshot-every 700", {**common.TWO_GENERATIONS, "SOLID_ENGINE_WAL_ROTATE_BYTES": "131072"}),
+    "many-keys": ("--keys 1024 --push-batch 64 --nack 5", {}),
+}
+FAULTS = {  # defect played by the client: what the checks must say
+    "lost": "stopped at",
+    "again": "delivered after its acknowledgement",
+    "order": "pushed earlier with the same key",
+    "owner": "before the end of a valid reservation",
+    "token": "not greater than the previous one",
+    "payload": "altered",
 }
 ENGINES = {"threads": {}}
 if common.LINUX:
@@ -30,12 +42,28 @@ if common.LINUX:
     })
 
 
+def controls(a):
+    def one(fault):
+        command = [common.tool("stress"), "stress", "--server", a.new, "--dir", f"{a.work}/control-{fault or 'none'}", "--mode", "strict",
+                   "--keys", "64", "--jobs", "1280", "--rounds", "2", "--nack", "20"]
+        command += ["--fault", fault] if fault else []
+        command += ["--activated", "1"] if a.activated else []
+        code, text, seconds = common.run(command, {}, timeout=300)
+        seen = code == 1 and FAULTS[fault] in text if fault else code == 0
+        return f"defect played: {fault or 'none'}", 0 if seen else 1, text, seconds
+
+    return common.campaign("stress controls", ["", *FAULTS], one, a)
+
+
 def main():
     parser = common.options(argparse.ArgumentParser(description=__doc__), previous=False)
     parser.add_argument("--seeds", default="1,2")
     parser.add_argument("--shards", default="1,4,16")
     parser.add_argument("--only", default="", help="regular expression on the topology or the way to run the engine")
+    parser.add_argument("--controls", action="store_true", help="defects played by the client, to check the checks")
     a = parser.parse_args()
+    if a.controls:
+        return controls(a)
 
     if a.activated:
         for engine in [e for e, extra in ENGINES.items() if common.WITHOUT_PARTITIONS & extra.keys()]:

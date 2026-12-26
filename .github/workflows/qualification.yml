@@ -54,7 +54,9 @@ jobs:
           - name: coupures de courant, contrôles négatifs
             run: ./powercut.py --controls
           - name: stress (threads, réacteurs)
-            run: ./stress.py --only ' (threads|reactors)$' --seeds ${RUN}1,${RUN}2 --out /tmp/results/stress-1.tsv
+            run: |
+              ./stress.py --controls
+              ./stress.py --only ' (threads|reactors)$' --seeds ${RUN}1,${RUN}2 --out /tmp/results/stress-1.tsv
           - name: stress (réacteurs directs, SPSC)
             run: ./stress.py --only ' (direct|spsc)$' --seeds ${RUN}1,${RUN}2 --out /tmp/results/stress-2.tsv
           - name: compatibilité avec la version précédente

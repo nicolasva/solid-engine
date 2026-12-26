@@ -3,12 +3,17 @@
 //!   stress --server BIN --dir D --mode memory|balanced|strict [--shards 4] [--rounds 3] [--jobs 20000 per round] [--seed 1]
 //!          [--producers 8] [--window 16] [--push-batch 8] [--consumers 8] [--claim-batch 16] [--subscribers 0] [--slow 0]
 //!          [--mailbox 4096] [--max-jobs 1000000] [--snapshot-every 100000] [--payload 512] [--lease 2000] [--nack 3] [--hold 0]
+//!          [--keys 0] [--fault lost|again|order|owner|token|payload]
 //!   stop   --server BIN --dir D --mode balanced|strict [--signal TERM|KILL] [--ms 1500] ...      acknowledged pushes lost by one stop under load
 //!
 //! `--activated 1`: the data directory is first divided into partitions.
 //!
 //! Checked for every job: accepted once (a refused push leaves no trace), payload intact, never two valid reservations at the same time
 //! (server clock), a new fencing token at each reservation, acknowledged exactly once, nothing left at the end.
+//!
+//! `--keys N`: every job has one of N partition keys. A producer waits for the answer before the next job of the same key; the first
+//! reservations of a key must then follow the order of its pushes.
+//! `--fault NAME`: the client plays one defect of an engine. The checks must see it: these are their negative controls.
 use solid_engine_core::*;
 use solid_engine_protocol::client::Client;
 use solid_engine_protocol::{Request, Response};
@@ -20,8 +25,19 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant, SystemTime};
 
 const ACCEPTED: u8 = 1;
+const FAULTS: [&str; 6] = ["lost", "again", "order", "owner", "token", "payload"];
+#[derive(Clone, Copy)]
+struct First {
+    token: u64,
+    /// Shard in the 16 high bits, then the rank of the reservation in this shard.
+    reservation: u64,
+    /// Server clock, in milliseconds.
+    at: u64,
+}
 struct Sh {
     seed: u64,
+    keys: u64,
+    fault: String,
     payload: u64,
     lease: u32,
     nack: u64,
@@ -31,6 +47,8 @@ struct Sh {
     /// Server deadline of the reservation that a client still considers valid; 0 once released.
     owner: Vec<AtomicU64>,
     fence: Vec<AtomicU64>,
+    /// First reservation of each job, that is, the one with the smallest token.
+    first: Vec<Mutex<First>>,
     completed: AtomicU64,
     refused: AtomicU64,
     claims: AtomicU64,
@@ -49,6 +67,9 @@ impl Sh {
             b.push(m);
         }
     }
+    fn plays(&self, fault: &str) -> bool {
+        self.fault == fault
+    }
     fn id(&self, i: u64) -> u128 {
         ((Rng(i ^ self.seed << 40).draw() as u128) << 64) | (i as u128 + 1)
     }
@@ -66,6 +87,17 @@ impl Sh {
     fn req(&self, i: u64) -> PushRequest {
         let mut r = Rng(i ^ 0xABCD ^ self.seed);
         let x = r.draw();
+        if self.keys > 0 {
+            return PushRequest {
+                job_id: self.id(i),
+                channel_id: 1,
+                priority: 0,
+                max_attempts: 1000,
+                delay_ms: 0,
+                partition_key: ((i % self.keys) as u32).to_le_bytes().to_vec(),
+                payload: self.body(i),
+            };
+        }
         PushRequest {
             job_id: self.id(i),
             channel_id: 1,
@@ -103,7 +135,17 @@ impl Sh {
                 prev - (j.lease_deadline - self.lease as u64)
             ));
         }
-        if self.fence[k].fetch_max(j.fencing_token, AcqRel) >= j.fencing_token {
+        let mut first = self.first[k].lock().unwrap();
+        if j.fencing_token < first.token {
+            *first = First {
+                token: j.fencing_token,
+                reservation: j.reservation_id,
+                at: j.lease_deadline - self.lease as u64,
+            };
+        }
+        drop(first);
+        let token = j.fencing_token + ((self.plays("token") as u64) << 40);
+        if self.fence[k].fetch_max(token, AcqRel) >= j.fencing_token {
             self.violation(format!(
                 "job {i}: fencing token {} not greater than the previous one",
                 j.fencing_token
@@ -115,12 +157,60 @@ impl Sh {
             return Action::Hold;
         }
         // Released before sending: the server may apply the request before its answer is read.
-        self.owner[k].store(0, Release);
+        if !self.plays("owner") {
+            self.owner[k].store(0, Release);
+        }
         if x < self.hold + self.nack {
             Action::Nack
         } else {
             Action::Ack
         }
+    }
+    /// Notes the answer to a push; `false` when it was refused by back-pressure and must be sent again.
+    fn accepted(&self, i: u64, o: std::result::Result<PushOutcome, EngineError>) -> bool {
+        match o {
+            Ok(o) => {
+                if o.duplicate {
+                    self.violation(format!(
+                        "job {i} reported as a duplicate at its first acceptance"
+                    ));
+                }
+                self.pushed[i as usize].store(ACCEPTED, Release);
+            }
+            Err(e) if e.code == ErrorCode::Overloaded => {
+                self.refused.fetch_add(1, Relaxed);
+                return false;
+            }
+            Err(e) => {
+                if !self.stop.load(Relaxed) {
+                    self.violation(format!("push of job {i}: {e:?}"));
+                }
+            }
+        }
+        true
+    }
+    /// The first reservations of each key follow the order of its pushes. Returns the number of pairs compared.
+    fn check_order(&self) -> usize {
+        if self.keys == 0 {
+            return 0;
+        }
+        let keys = self.keys as usize;
+        for i in keys..self.first.len() {
+            let before = *self.first[i - keys].lock().unwrap();
+            let after = *self.first[i].lock().unwrap();
+            let ordered = if before.reservation >> 48 == after.reservation >> 48 {
+                before.reservation < after.reservation
+            } else {
+                before.at <= after.at
+            };
+            if !ordered {
+                self.violation(format!(
+                    "job {i} reserved before job {}, pushed earlier with the same key",
+                    i - keys
+                ));
+            }
+        }
+        self.first.len() - keys
     }
     /// Returns `true` when the acknowledgement was refused by back-pressure and must be sent again.
     fn acked(&self, id: u128, e: Option<EngineError>) -> bool {
@@ -154,6 +244,74 @@ enum Action {
     Nack,
     Hold,
 }
+
+/// Pushes the jobs of one producer key by key: the next job of a key leaves after the answer to the previous one. Each request has at most
+/// one job of a key; a refused job is sent again before the following ones.
+fn ordered_producer(
+    mut c: Client<TcpStream>,
+    sh: &Sh,
+    range: std::ops::Range<u64>,
+    producer: (u64, u64),
+    batch: usize,
+) {
+    // The job on which a fault is played, and the next one of the same key.
+    let (one, next) = (range.start, range.start + sh.keys);
+    let (mut l, mut at) = (vec![], range.start);
+    while at < range.end {
+        // One job for each key, from the oldest.
+        let end = (at + sh.keys).min(range.end);
+        let mine = (at..end).filter(|i| i % sh.keys % producer.1 == producer.0);
+        let wave: Vec<u64> = mine
+            .map(|i| match i {
+                i if sh.plays("order") && i == one => next,
+                i if sh.plays("order") && i == next => one,
+                i => i,
+            })
+            .collect();
+        for part in wave.chunks(batch) {
+            let mut left = part.to_vec();
+            if sh.plays("lost") {
+                left.retain(|i| *i != one);
+                sh.pushed[one as usize].store(ACCEPTED, Release);
+            }
+            while !left.is_empty() {
+                let mut jobs: Vec<_> = left.iter().map(|&i| sh.req(i)).collect();
+                if sh.plays("payload") && left[0] == one {
+                    jobs[0].payload.push(1);
+                }
+                let sent = Instant::now();
+                let Ok(answer) = c.call(&Request::PushBatch(jobs)) else {
+                    return;
+                };
+                l.push((sent.elapsed().as_nanos() / 10).min(u32::MAX as u128) as u32);
+                let outs = match answer {
+                    Response::PushBatch(o) => o,
+                    Response::Error(e) => left.iter().map(|_| Err(e.clone())).collect(),
+                    x => panic!("{x:?}"),
+                };
+                left = left
+                    .into_iter()
+                    .zip(outs)
+                    .filter_map(|(i, o)| (!sh.accepted(i, o)).then_some(i))
+                    .collect();
+                if !left.is_empty() {
+                    std::thread::sleep(Duration::from_micros(300));
+                }
+            }
+        }
+        at = end;
+    }
+    if sh.plays("again") && producer.0 == 0 {
+        // Once its trace is gone, the engine takes the same job for a new one.
+        while sh.done[one as usize].load(Acquire) == 0 {
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        std::thread::sleep(Duration::from_millis(1600));
+        let _ = c.call(&Request::PushJob(sh.req(one)));
+    }
+    sh.lat.lock().unwrap().extend(l);
+}
+
 fn producer(
     mut c: Client<TcpStream>,
     sh: &Sh,
@@ -193,25 +351,9 @@ fn producer(
         };
         let mut refused = false;
         for (i, o) in v.into_iter().zip(outs) {
-            match o {
-                Ok(o) => {
-                    if o.duplicate {
-                        sh.violation(format!(
-                            "job {i} reported as a duplicate at its first acceptance"
-                        ));
-                    }
-                    sh.pushed[i as usize].store(ACCEPTED, Release);
-                }
-                Err(e) if e.code == ErrorCode::Overloaded => {
-                    sh.refused.fetch_add(1, Relaxed);
-                    refused = true;
-                    todo.push_back(i);
-                }
-                Err(e) => {
-                    if !sh.stop.load(Relaxed) {
-                        sh.violation(format!("push of job {i}: {e:?}"));
-                    }
-                }
+            if !sh.accepted(i, o) {
+                refused = true;
+                todo.push_back(i);
             }
         }
         if refused {
@@ -492,8 +634,16 @@ fn stress(a: &Args) {
     let cfg = config(a, &dir, &mode);
     let (rounds, jobs, seed) = (a.num("rounds", 3), a.num("jobs", 20_000), a.num("seed", 1));
     let n = (rounds * jobs) as usize;
+    let (keys, fault) = (
+        a.num("keys", 0),
+        a.get("fault").unwrap_or_default().to_string(),
+    );
+    // The producers of `--keys` play a fault on the first two jobs of one key, at each round.
+    assert!(fault.is_empty() || FAULTS.contains(&&*fault) && (1..=jobs / 2).contains(&keys));
     let sh = Arc::new(Sh {
         seed,
+        keys,
+        fault,
         payload: a.num("payload", 512),
         lease: a.num("lease", 2000) as u32,
         nack: a.num("nack", 3),
@@ -502,6 +652,15 @@ fn stress(a: &Args) {
         done: (0..n).map(|_| 0.into()).collect(),
         owner: (0..n).map(|_| 0.into()).collect(),
         fence: (0..n).map(|_| 0.into()).collect(),
+        first: (0..n)
+            .map(|_| {
+                Mutex::new(First {
+                    token: u64::MAX,
+                    reservation: 0,
+                    at: 0,
+                })
+            })
+            .collect(),
         completed: 0.into(),
         refused: 0.into(),
         claims: 0.into(),
@@ -560,8 +719,12 @@ fn stress(a: &Args) {
         let ps: Vec<_> = (0..p)
             .map(|k| {
                 let (c, sh) = (s.client(), sh.clone());
-                let range = r * jobs + k * jobs / p..r * jobs + (k + 1) * jobs / p;
-                std::thread::spawn(move || producer(c, &sh, range, pb, w))
+                let whole = r * jobs..(r + 1) * jobs;
+                let range = whole.start + k * jobs / p..whole.start + (k + 1) * jobs / p;
+                std::thread::spawn(move || match sh.keys {
+                    0 => producer(c, &sh, range, pb, w),
+                    _ => ordered_producer(c, &sh, whole, (k, p), pb),
+                })
             })
             .collect();
         let (mut last, mut since) = (0, Instant::now());
@@ -593,7 +756,9 @@ fn stress(a: &Args) {
     }
     let secs = t0.elapsed().as_secs_f64();
     let st = s.stats();
+    let mut ordered = 0;
     if sh.bad.lock().unwrap().is_empty() {
+        ordered = sh.check_order();
         for i in 0..n {
             if (sh.pushed[i].load(Relaxed), sh.done[i].load(Relaxed)) != (ACCEPTED, 1) {
                 sh.violation(format!(
@@ -654,7 +819,7 @@ fn stress(a: &Args) {
     };
     let bad = sh.bad.lock().unwrap();
     println!(
-        "mode={mode} shards={} seed={seed} jobs={n} secs={secs:.1} violations={} claims={} \
+        "mode={mode} shards={} seed={seed} jobs={n} secs={secs:.1} violations={} ordered_pairs={ordered} claims={} \
          nacks={} held={} stale={} overloaded={} slow_answers={} expirations={} \
          push_p50_us={:.0} push_p99_us={:.0} push_p999_us={:.0} push_max_us={:.0} \
          memory_mb_idle={:.1} memory_mb_after={} threads={}->{} descriptors={}->{}{restart}",
