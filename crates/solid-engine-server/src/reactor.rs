@@ -1397,12 +1397,12 @@ impl Reactor {
                 c.put_resp(&resp.to_frame(ty, rid));
             }
             Ok(Request::PushJob(mut p)) if self.direct.is_some() => {
-                let (shard, auto) = engine.push_shard(&mut p);
+                let (shard, mark) = engine.push_shard(&mut p);
                 let mut slot = Some(p);
                 let mut collided = false;
                 let served = shard == self.index()
                     && self.run_local(c, id, ty, rid, |sh, now| {
-                        match sh.push_marked(slot.take().unwrap(), auto, now) {
+                        match sh.push_marked(slot.take().unwrap(), mark.auto, now) {
                             Ok(solid_engine_core::shard::AutoPush::Collision(req)) => {
                                 slot = Some(req);
                                 collided = true;

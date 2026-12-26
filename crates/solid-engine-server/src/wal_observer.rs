@@ -4,7 +4,7 @@
 //! refuses nothing, changes neither ordering nor durability, and causes no fail-stop. An inconsistency produces
 //! a diagnostic (`Report::divergences`), never a change of behavior.
 //!
-//! Observed path: flush (take_log) -> `WalMsg::{Append,Commit}` -> `Wal::append` -> `Wal::sync`.
+//! Observed path: flush (take_batch) -> `WalMsg::{Append,Commit}` -> `Wal::append_batch` -> `Wal::sync`.
 //! The writer processes its channel in order: the batches sealed by the shard are matched in FIFO order.
 //! No release on error: any uncertain batch goes to `frozen` and never leaves it.
 use std::collections::{HashMap, VecDeque};
@@ -105,7 +105,7 @@ pub fn rebase(shard: u16, dir: &Path) {
     });
 }
 
-/// Shard: batch taken by `take_log`, before being sent to the writer (InLog -> InFlight). Returns the batch identifier.
+/// Shard: batch taken by `take_batch`, before being sent to the writer (InLog -> InFlight). Returns the batch identifier.
 pub fn seal(shard: u16, bytes: u64) -> u64 {
     with(shard, |o| {
         o.next_batch += 1;

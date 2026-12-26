@@ -1,9 +1,16 @@
 use solid_engine_core::config::Config;
 use solid_engine_server::Server;
+use solid_engine_storage::activation;
+use std::path::Path;
+use std::sync::Arc;
+
+const USAGE: &str = "usage: solid-engine-server [--config solid-engine.toml]
+       solid-engine-server --config solid-engine.toml --activate-partitions [--copy <directory>]";
 
 fn main() {
     let mut args = std::env::args().skip(1);
     let mut cfg = Config::default();
+    let (mut activate, mut copy) = (false, None);
     while let Some(a) = args.next() {
         match a.as_str() {
             "--config" => {
@@ -15,12 +22,23 @@ fn main() {
                 cfg = Config::from_toml(&text)
                     .unwrap_or_else(|e| die(&format!("invalid config: {e}")));
             }
+            "--activate-partitions" => activate = true,
+            "--copy" => {
+                let dir = args.next();
+                copy = Some(dir.unwrap_or_else(|| die("--copy requires a directory")));
+            }
             "--help" | "-h" => {
-                println!("usage: solid-engine-server [--config solid-engine.toml]");
+                println!("{USAGE}");
                 return;
             }
             other => die(&format!("unknown argument: {other}")),
         }
+    }
+    if activate {
+        return activate_partitions(cfg, copy.as_deref());
+    }
+    if copy.is_some() {
+        die("--copy is only for --activate-partitions");
     }
     let server = Server::start(cfg).unwrap_or_else(|e| die(&format!("failed to start: {e}")));
     if let Some(addr) = server.tcp_addr() {
@@ -58,6 +76,39 @@ fn main() {
         std::process::exit(1);
     }
     eprintln!("stopped");
+}
+
+/// Divides the data directory into partitions, without starting the engine. Without a copy of it, changes nothing and says what would change.
+fn activate_partitions(cfg: Config, copy: Option<&str>) {
+    let Some(dir) = cfg.storage.data_dir.clone() else {
+        die("--activate-partitions requires storage.data_dir")
+    };
+    let (path, cfg) = (Path::new(&dir), Arc::new(cfg));
+    let report = match copy {
+        None => activation::check(path, cfg),
+        Some(copy) => activation::activate(path, cfg, Path::new(copy)),
+    }
+    .unwrap_or_else(|e| die(&format!("--activate-partitions: {e}")));
+    let count = report.partitions.count();
+    match copy {
+        _ if report.activated => println!("{dir} is already divided into {count} partitions."),
+        Some(copy) => println!(
+            "{dir} is now divided into {count} partitions. Keep {copy}: solid-engine 1.3.0 and older can only read this copy."
+        ),
+        None => println!(
+            "{dir} can be divided into {count} partitions. Nothing has been changed.
+This cannot be undone: solid-engine 1.3.0 and older will refuse the directory, and the only way back is a copy made before.
+Leave the engine stopped, copy the whole directory, then add: --copy <directory of the copy>"
+        ),
+    }
+    for (shard, old) in report.shards.iter().enumerate() {
+        if old.jobs + old.traces > 0 {
+            println!(
+                "shard {shard}: {} job(s) and {} trace(s) have no partition; they stay in this shard until they end.",
+                old.jobs, old.traces
+            );
+        }
+    }
 }
 
 /// SIGTERM and SIGINT ask for an orderly stop; a second signal ends the process at once, like a crash.

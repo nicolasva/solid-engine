@@ -99,8 +99,9 @@ fn inspect(dir: &Path, cfg: Arc<Config>) -> Result<(DataDirLock, Report), String
     Ok((lock, report))
 }
 
-/// Succeeds only if both directories hold the same files with the same content, `LOCK` excepted. A file shared by both, by a link or
-/// because they are the same directory, is not a copy: the engine would change it too.
+/// Succeeds only if both directories hold the same files with the same content, `LOCK` excepted, and what an interrupted activation leaves:
+/// the same copy serves again for the next attempt. A file shared by both, by a link or because they are the same directory, is not a copy:
+/// the engine would change it too.
 fn compare(dir: &Path, copy: &Path) -> Result<(), String> {
     let refused = |path: &Path, why: &str| {
         Err(format!(
@@ -111,7 +112,11 @@ fn compare(dir: &Path, copy: &Path) -> Result<(), String> {
         ))
     };
     let error = |e: io::Error| format!("comparison with the copy {}: {e}", copy.display());
-    let (files, mut copied) = (list(dir).map_err(error)?, list(copy).map_err(error)?);
+    let (mut files, mut copied) = (list(dir).map_err(error)?, list(copy).map_err(error)?);
+    for name in [routes::FILE, routes::TMP, meta::TMP] {
+        files.remove(Path::new(name));
+        copied.remove(Path::new(name));
+    }
     for (path, original) in files {
         let Some(found) = copied.remove(&path) else {
             return refused(&path, "missing");

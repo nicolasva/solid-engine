@@ -1,5 +1,5 @@
 //! D1644: witnesses W1–W11 of `Append` coalescing in the `Commit` groups of the WAL writer.
-//! Each witness drives a real `WalWriter` (real files, real `Wal::append`/`Wal::sync`). The injection points are those of the repository:
+//! Each witness drives a real `WalWriter` (real files, real `Wal::append_batch`/`Wal::sync`). The injection points are those of the repository:
 //! `WRITER_COMMIT_DELAY_MS` (forms the group deterministically: the writer waits after the first `Commit`, while the test
 //! stacks the following messages), `HOLD_SYNC`/`SYNC_BLOCKED` (held sync), `INJECT_IO_ERROR`, `WAL_BATCH_CAP_OVERRIDE`.
 //! Identity: each record carries a distinct `job_id`; FIFO order is read from the position of this identifier in the WAL files.
@@ -37,6 +37,11 @@ fn rec(id: u128, pad: usize) -> Record {
         scheduled_at: 0,
         payload: vec![7u8; pad],
     }
+}
+
+fn batch(ids: &[u128], pad: usize) -> LogBatch {
+    let records: Vec<Record> = ids.iter().map(|i| rec(*i, pad)).collect();
+    records.into()
 }
 
 fn reset_faults() {
@@ -91,21 +96,14 @@ impl H {
         let r = Responsible::new(vec![cb], self.w.as_ref().unwrap().orphans.clone());
         self.sent_records += ids.len() as u64;
         self.tx()
-            .send(WalMsg::Commit(
-                ids.iter().map(|i| rec(*i, pad)).collect(),
-                r,
-                None,
-            ))
+            .send(WalMsg::Commit(batch(ids, pad), r, None))
             .unwrap();
         self.base_seq + self.sent_records
     }
     fn append(&mut self, ids: &[u128], pad: usize) {
         self.sent_records += ids.len() as u64;
         self.tx()
-            .send(WalMsg::Append(
-                ids.iter().map(|i| rec(*i, pad)).collect(),
-                None,
-            ))
+            .send(WalMsg::Append(batch(ids, pad), None))
             .unwrap();
     }
     fn wait_answers(&self, n: usize) {

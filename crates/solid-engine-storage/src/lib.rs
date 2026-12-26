@@ -205,7 +205,13 @@ pub fn open_data_dir(dir: &Path, shard_count: usize) -> Result<DataDirLock, Stor
         Err(e) => return Err(e.into()),
     };
     let routes = match requirements.routes {
-        true => Some(Arc::new(routes::Routes::read(&auth, shard_count)?)),
+        true => {
+            // A signal may have ended the activation before it synchronized the names of `META` and `ROUTES`. They must be on the disk
+            // before any record that only an activated directory accepts.
+            testfault::fault("open_dirsync")?;
+            sync_dir(dir)?;
+            Some(Arc::new(routes::Routes::read(&auth, shard_count)?))
+        }
         false => None,
     };
     Ok(DataDirLock {

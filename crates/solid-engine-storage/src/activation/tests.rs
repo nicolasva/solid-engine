@@ -300,12 +300,20 @@ fn a_crash_at_any_step_leaves_the_directory_usable_and_the_activation_can_be_rep
         let activated = point == "meta_dirsync";
         assert_eq!(lock_data_dir(&dir.0, SHARDS).is_err(), activated, "{point}");
         assert_eq!(check(&dir.0, config()).unwrap().activated, activated);
+        // Each opening of an activated directory synchronizes the names that this crash may have left out, or fails.
+        arm(Some("open_dirsync"));
+        assert_eq!(check(&dir.0, config()).is_err(), activated, "{point}");
+        arm(None);
         for (path, content) in &before {
             if activated && path == Path::new("META") {
                 continue;
             }
             assert_eq!(&dir.content()[path], content, "{point}: {}", path.display());
         }
+        // The same command can be repeated at once, with the same copy.
+        let repeated = dir.copy();
+        assert_eq!(repeated.activate(&copy).unwrap().activated, activated);
+        assert!(lock_data_dir(&repeated.0, SHARDS).is_err(), "{point}");
         // A start neither finishes the activation nor repairs anything.
         let mut node = Node::start(&dir.0).unwrap();
         assert_eq!(node.lock.routes().is_some(), activated, "{point}");
