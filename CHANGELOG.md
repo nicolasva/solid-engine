@@ -1,6 +1,6 @@
 # Changelog
 
-## 1.3.0 (in preparation)
+## 1.3.0 (2026-12-26)
 
 Corrections, and the storage split into independent crates. **Nothing changes on disk, on the wire or in the configuration**: this version opens the data directories of 1.2.1, 1.2.1 opens those of this version, and the existing SDKs work as they are.
 
