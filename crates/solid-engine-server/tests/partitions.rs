@@ -365,41 +365,41 @@ fn the_command_changes_nothing_without_a_copy_and_the_copy_is_the_way_back() {
     }
 }
 
-/// Kills the program during its start, a little later each time, until only some of the shards have written their new incarnation. Then
-/// lets it start completely.
-fn start_after_a_partial_one(site: &Site) -> Vec<u32> {
-    let begin = Instant::now();
-    let (server, ..) = site.serve();
-    kill(server);
-    let whole = begin.elapsed();
-    let steps = 40;
-    for step in (0..steps).cycle().take(20 * steps as usize) {
+/// Kills the program during its start, until only some of the shards have written their new incarnation. Then lets it start completely.
+/// `delay` before the kill: longer after a kill that came too early, shorter after one that came too late, whatever the speed of the disk.
+fn start_after_a_partial_one(site: &Site, delay: &mut Duration) -> Vec<u32> {
+    for _ in 0..500 {
+        let before = site.incarnations();
         let mut child = site.program().stderr(Stdio::null()).spawn().unwrap();
-        std::thread::sleep(whole * step / steps);
+        std::thread::sleep(*delay);
         child.kill().unwrap();
         child.wait().unwrap();
-        let found = site.incarnations();
-        if found.iter().any(|i| *i != found[0]) {
-            let (server, ..) = site.serve();
-            kill(server);
-            return site.incarnations();
+        let after = site.incarnations();
+        match (0..SHARDS).filter(|s| before[*s] != after[*s]).count() {
+            0 => *delay = delay.mul_f64(1.5),
+            SHARDS => *delay = delay.div_f64(1.3),
+            _ => {
+                let (server, ..) = site.serve();
+                kill(server);
+                return site.incarnations();
+            }
         }
     }
-    panic!("no start was killed between two shards ({whole:?} for a complete one)");
+    panic!("no start was killed between two shards, last delay {delay:?}");
 }
 
 #[test]
 fn starts_killed_at_any_moment_leave_equal_incarnations_once_activated() {
     let site = Site::activated("starts");
-    let mut last = 0;
+    let (mut last, mut delay) = (0, Duration::from_millis(1));
     for _ in 0..4 {
-        let found = start_after_a_partial_one(&site);
+        let found = start_after_a_partial_one(&site, &mut delay);
         assert!(found.iter().all(|i| *i == found[0]), "{found:?}");
         assert!(found[0] > last);
         last = found[0];
     }
     // Control: without partitions, the same kills leave the shards with different numbers for ever.
     let plain = Site::new("starts-control");
-    let found = start_after_a_partial_one(&plain);
+    let found = start_after_a_partial_one(&plain, &mut delay);
     assert!(found.iter().any(|i| *i != found[0]), "{found:?}");
 }
