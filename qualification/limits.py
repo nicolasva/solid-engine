@@ -6,13 +6,16 @@
 The same load runs in `memory`, `balanced` and `strict`. In the durable modes it runs twice: data directory on the disk, then on files in
 memory, where a synchronization costs nothing: the difference is what the disk takes. In the meantime, the threads of the server are observed:
 
-  shard    share of the time that the busiest shard thread spends computing. Close to 100 %, the shard is the limit, and only this limit can
-           be relieved by moving a part of the work to another shard
+  shard    share of the time that the busiest shard thread spends computing. Close to 100 %, the shard is the limit
   journal  the same for the busiest writer of a journal, then the share of the time that writers spend waiting for the disk
   machine  share of the processors used by everything, load generator included. Close to 100 %, the machine is the limit
 
-When nothing is close to its limit, the time goes in the exchanges: the threads and the client wait for each other. A value is the median of the
-repetitions. It proves nothing on a machine that also does something else, nor in a container that cannot use every processor of the machine."""
+When nothing is close to its limit, the time goes in the exchanges: the threads and the client wait for each other. With one shard in a durable
+mode, the shard and its journal work in turn: neither is busy all the time, but together they are. More shards can then help although no
+processor is full: compare the rows with one and with four shards.
+
+A value is the median of the repetitions. It proves nothing on a machine that also does something else, nor in a container that cannot use every
+processor of the machine."""
 import argparse
 import collections
 import glob
