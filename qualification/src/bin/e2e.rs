@@ -1347,6 +1347,35 @@ fn shared(a: &Args) -> i32 {
 
 // ---- Power cut model, driven by tools/powercut.py ----
 
+/// Position of the last record written in the journal of a shard. A segment has the position of its first record in its name and 8 bytes of
+/// header; a record is length u32, 4 bytes, position u64, job u128, content, checksum u32.
+fn last_position(shard: &Path) -> u64 {
+    loop {
+        let segments = std::fs::read_dir(shard).unwrap().filter_map(|e| {
+            let path = e.unwrap().path();
+            let name = path.file_name()?.to_str()?;
+            let first = name.strip_prefix("wal-")?.strip_suffix(".log")?;
+            Some((first.parse::<u64>().unwrap(), path))
+        });
+        let Some((first, path)) = segments.max() else {
+            return 0;
+        };
+        // Removed in the meantime: there is a newer one.
+        let Ok(bytes) = std::fs::read(path) else {
+            continue;
+        };
+        let (mut at, mut last) = (8, first - 1);
+        while let Some(head) = bytes.get(at..at + 16) {
+            at += 36 + u32::from_le_bytes(head[..4].try_into().unwrap()) as usize;
+            if at > bytes.len() {
+                break;
+            }
+            last = u64::from_le_bytes(head[8..].try_into().unwrap());
+        }
+        return last;
+    }
+}
+
 /// Kills the server run by `strace` (child of our child), then waits for `strace` itself.
 fn kill_traced(mut s: Server) {
     let st = s.child.id();
@@ -1378,7 +1407,8 @@ struct Line {
 }
 
 /// One sequential client against servers run under `strace`. Each answer with an effect gives one line of `history.txt` per job.
-/// Each life ends with a SIGKILL; in `balanced` the last operations are then written but not synchronised (long sync interval).
+/// Each life ends with a SIGKILL; in `balanced` the last operations are then written but not synchronised (long sync interval). The kill waits
+/// until they are written, however slow the disk is: the next life must find them.
 fn trace_run(a: &Args) -> i32 {
     use std::fmt::Write;
     let dir = PathBuf::from(a.required("dir"));
@@ -1410,6 +1440,9 @@ fn trace_run(a: &Args) -> i32 {
         }
         held.clear();
         let s = Server::start(a.required("servers"), &cfg).unwrap();
+        let written = |shard: usize| last_position(&dir.join(format!("data/shard-{shard}")));
+        // One record for each effect.
+        let mut expected: Vec<u64> = (0..shards).map(written).collect();
         let mut c = s.client();
         let mut k = 0;
         for _ in 0..a.num("ops", 220) {
@@ -1420,6 +1453,7 @@ fn trace_run(a: &Args) -> i32 {
                 .map(|(i, _)| *i)
                 .collect();
             let mut say = |l: &Line| {
+                expected[l.shard] += 1;
                 writeln!(
                     out,
                     "{}\t{}\t{:?}\t{:x}\t{}\t{}\t{}\t{}\t{}",
@@ -1554,6 +1588,11 @@ fn trace_run(a: &Args) -> i32 {
             }
         }
         std::thread::sleep(Duration::from_millis(120));
+        let start = Instant::now();
+        while (0..shards).any(|shard| written(shard) < expected[shard]) {
+            assert!(start.elapsed().as_secs() < 60, "a journal is stuck");
+            std::thread::sleep(Duration::from_millis(5));
+        }
         kill_traced(s);
     }
     std::fs::write(dir.join("history.txt"), &out).unwrap();
