@@ -8201,9 +8201,11 @@ mod cmd_size_tests {
     }
 
     /// The queue of the journal reserves its 65,536 places when the engine starts: one more byte per message costs 64 KB per shard, always.
+    /// The diagnostic feature `wal-perf-stats` dates every reply: 16 bytes more, in 1.3.0 too.
     #[test]
     fn a_message_to_the_journal_is_as_small_as_in_1_3_0() {
-        assert_eq!(std::mem::size_of::<WalMsg>(), 88);
+        let dated = 16 * cfg!(feature = "wal-perf-stats") as usize;
+        assert_eq!(std::mem::size_of::<WalMsg>(), 88 + dated);
     }
 }
 
