@@ -2,6 +2,14 @@
 
 Environment variables are read once at process startup. Durability campaigns were run with 2 to 4 shards.
 
+## Command line
+
+| Command | Effect |
+|---|---|
+| `solid-engine-server [--config <file>]` | Starts the server |
+| `solid-engine-server --config <file> --activate-partitions` | Server stopped: says whether the data directory can be divided into partitions, and changes nothing |
+| `solid-engine-server --config <file> --activate-partitions --copy <directory>` | The same, then divides the directory. **There is no way back** except the copy ([PARTITIONS.md](PARTITIONS.md)) |
+
 ## Defaults (verified in code)
 
 | Setting | Default | Note |
@@ -75,6 +83,7 @@ The three `_US` variables are capped at 100 µs (`MAX_SPIN_US`; a larger value i
 - `SOLID_ENGINE_REACTOR_PIN`: pins reactors to cores (enabled when set; not measured).
 - `SOLID_ENGINE_REACTOR_DRAIN_US`: reactor drain parameter (default 0).
 - `SOLID_ENGINE_SPSC=1`, `SOLID_ENGINE_SPSC_SLOTS`: SPSC queues; Linux only (ignored elsewhere), requires `SOLID_ENGINE_REACTORS>0`, incompatible with `SOLID_ENGINE_REACTOR_DIRECT`; an invalid slot count is a startup error.
+- The fusion mode and the SPSC queues are refused at startup when the data directory is divided into partitions.
 
 ## Environment variable reference
 
@@ -96,7 +105,7 @@ Stability: **stable** = documented behaviour; **experimental** = disabled or tun
 | `SOLID_ENGINE_SNAPSHOT_RETAIN_GENERATIONS` | 1 | Snapshot generations kept (`1` or `2`; other value is an error) | experimental |
 | `SOLID_ENGINE_WAL_ROTATE_BYTES` | 0 (off) | WAL segment rotation threshold in bytes | experimental |
 | `SOLID_ENGINE_WAL_SEGMENT_HARD_BYTES` | 2 × rotate threshold (never below it) | Hard segment cap, used with the above | experimental |
-| `SOLID_ENGINE_WAL_CAPACITY_BYTES` | unset | WAL capacity limit passed to `Engine::start`; no effect in `memory` mode | experimental |
+| `SOLID_ENGINE_WAL_CAPACITY_BYTES` | unset | WAL capacity limit passed to `Engine::start`; no effect in `memory` mode; refused when the data directory is divided into partitions | experimental |
 | `SOLID_ENGINE_WAL_CAPACITY_RELEASE` | off | `1` enables capacity release (needs `SOLID_ENGINE_WAL_CAPACITY_BYTES`) | experimental |
 | `SOLID_ENGINE_WAL_CAPACITY_EXPLICIT_SYNC` | off | `1` enables explicit sync requests in the capacity registry | experimental |
 | `SOLID_ENGINE_WAL_CAPACITY_PRESSURE_SNAPSHOT` | off | `1` enables snapshot under capacity pressure | experimental |

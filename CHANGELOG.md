@@ -1,5 +1,15 @@
 # Changelog
 
+## Unreleased
+
+**Without the command below, nothing changes on disk, on the wire or in the configuration**: this version and 1.3.0 open the data directories of each other.
+
+### Added
+
+- **A data directory can be divided into partitions** ([PARTITIONS.md](docs/PARTITIONS.md)), so that a later version can move part of a shard to another one. This version moves nothing. The division needs an explicit command on a stopped server, `solid-engine-server --activate-partitions --copy <directory>`, and a complete copy that the command compares with the directory. **There is no way back**: 1.3.0 and older refuse a divided directory, and only the copy opens with them. No start of the server divides a directory.
+- In a divided directory, `SOLID_ENGINE_SPSC`, `SOLID_ENGINE_REACTOR_DIRECT` and `SOLID_ENGINE_WAL_CAPACITY_BYTES` are refused at startup.
+- For programs that use the crates: `solid_engine_core::partition`, `solid_engine_core::record::LogBatch` and `solid_engine_storage::activation`. No public type has a new variant or a new field, and `lock_data_dir` refuses a divided directory: a program compiled against 1.3.0 cannot write in one by mistake.
+
 ## 1.3.0 (2026-12-26)
 
 Corrections, and the storage split into independent crates. **Nothing changes on disk, on the wire or in the configuration**: this version opens the data directories of 1.2.1, 1.2.1 opens those of this version, and the existing SDKs work as they are.

@@ -82,6 +82,8 @@ Use `strict` whenever an acknowledged operation must survive, in particular when
   4. durably records the new incarnation, then removes the `.tmp` files (interrupted snapshots, never visible) and the record that a signal cut, if there is one ([below](#torn-or-doubtful-wal-tail-decision-q-c10));
   5. durably invalidates the reservations (leases) of the previous incarnation before any answer: a job reserved before the crash becomes available again (at-least-once delivery). This synchronisation also covers the records that the previous process had written without synchronising them.
 
+A data directory can also be divided into **partitions**, by an explicit command and without any way back: its records and snapshots then have their own forms, that 1.3.0 and older refuse. The contracts of this page are the same ([PARTITIONS.md](PARTITIONS.md)).
+
 Create the data directory **before** the first start, on the final file system: the engine synchronises everything it creates inside, but not the entry of the data directory in its parent.
 
 ### Torn or doubtful WAL tail (decision Q-C10)
@@ -159,7 +161,7 @@ In `balanced`, non-claim ACKs precede the write: acknowledged operations can be 
 1. Never start a copy (snapshot of a volume, virtual machine, backup, replica) while the original can still run or restart. For a test, use a copy that no real worker can reach.
 2. Copy a directory only while its server is stopped, or from an atomic snapshot of the volume.
 3. Before restoring: stop the old server for good, then **every** worker and producer.
-4. For each shard, find the last incarnation of the lost server in its log (`shard 0: incarnation 7 établie durablement`). Start and stop the restored server, without any client, until it prints a **greater** incarnation for every shard: each start adds one. Old reservations are then refused for good. If the old log is lost, count the starts since the copy and add a wide margin; if that is impossible, no worker that ran before the restore may ever come back.
+4. For each shard, find the last incarnation of the lost server in its log (`shard 0: incarnation 7 établie durablement`). Start and stop the restored server, without any client, until it prints a **greater** incarnation for every shard: each start adds one. In a directory divided into partitions, each start gives the same incarnation to all the shards, above the highest one. Old reservations are then refused for good. If the old log is lost, count the starts since the copy and add a wide margin; if that is impossible, no worker that ran before the restore may ever come back.
 5. What happened after the copy is lost: jobs pushed later are missing, and jobs finished later are ready again and **will be executed again**. Compare with the external effects (payments, e-mails) before letting the workers in.
 6. **An empty directory that replaces a lost one is a restore too.** Its incarnation starts again at 1: when the producers send the same jobs again, the first claims carry the same reservations and the same tokens as at the time of the first directory, and the ack of an old worker is accepted. Apply rules 3 to 5.
 

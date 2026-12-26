@@ -26,9 +26,9 @@ Shared-nothing means: no lock on the shard's internal state, no cross-shard tran
 
 | Crate | Role |
 |---|---|
-| `solid-engine-core` | Job model, shard state machine (leases, fencing, retries, deduplication), configuration, records, channel naming |
+| `solid-engine-core` | Job model, shard state machine (leases, fencing, retries, deduplication), configuration, records, channel naming, partitions |
 | `solid-engine-protocol` | Binary wire protocol (frames, message types, error codes) |
-| `solid-engine-storage` | Per-shard storage: recovery (last valid snapshot, then WAL replay), coordination of the WAL and of snapshot publication, WAL disk-capacity accounting, channel registry, incarnation |
+| `solid-engine-storage` | Per-shard storage: recovery (last valid snapshot, then WAL replay), coordination of the WAL and of snapshot publication, WAL disk-capacity accounting, channel registry, incarnation, activation of the partitions |
 | `solid-engine-server` | Engine runtime (shard threads, WAL writers), TCP/Unix network layer, optional reactor, `solid-engine-server` binary |
 | `solid-wal` | Write-ahead log: record framing and checksum, segments, strict reader, writer, rotation, group commit, directory sync |
 | `solid-snapshot` | Snapshot files: format and checksum, writer, strict reader, atomic publication, retention |
@@ -42,7 +42,7 @@ Outside `crates/`: `tests/` (cross-crate tests of the persistent formats), `benc
 ## Request path
 
 1. **Network layer**: a reader decodes frames (64 KiB buffered), a writer coalesces every ready response into one `write`. Responses are matched to requests by `request_id`, so a connection can pipeline many requests. The output queue of each connection is bounded in both number of responses and bytes (see [CONFIGURATION.md](CONFIGURATION.md)).
-2. **Routing**: a command is routed to a shard by `shard_for(channel_id, partition_key, shard_count)`. Batches (`PushBatch`, `ClaimBatch`, `AckBatch`) are split per shard and sent as one command per shard.
+2. **Routing**: a command is routed to a shard by `shard_for(channel_id, partition_key, shard_count)`. Batches (`PushBatch`, `ClaimBatch`, `AckBatch`) are split per shard and sent as one command per shard. In a data directory divided into partitions, the same hash gives a partition, and the partition gives the shard, which is the same one: no partition moves in this version ([PARTITIONS.md](PARTITIONS.md)).
 3. **Shard**: applies the command in memory, produces WAL records, and hands them to its WAL writer in a batch.
 4. **WAL writer** (`balanced`, `strict`): one thread per shard writes frames sequentially and synchronises. In `strict`, responses travel with the batch and are released after the `fsync` (group commit).
 5. **Response**: encoded on the writer thread (default) and written to the socket.
@@ -74,6 +74,7 @@ Hyperlane is a credit-based push subscription: the server dispatches jobs to a s
 | Mode contracts, recovery, failure semantics | [DURABILITY.md](DURABILITY.md) |
 | Wire protocol, batches, Hyperlane | [PROTOCOL.md](PROTOCOL.md) |
 | Options and environment variables | [CONFIGURATION.md](CONFIGURATION.md) |
+| Partitions of a data directory | [PARTITIONS.md](PARTITIONS.md) |
 | Memory footprint and retention | [MEMORY.md](MEMORY.md) |
 | Current benchmarks | [BENCHMARKS.md](BENCHMARKS.md) |
 | Qualification and known reserves | [VALIDATION.md](VALIDATION.md) |

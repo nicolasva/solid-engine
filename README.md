@@ -98,6 +98,7 @@ SolidEngine is under active development. Every push is tested on Linux (x86_64) 
 | [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) | Shards, network, concurrency, crates |
 | [docs/DURABILITY.md](docs/DURABILITY.md) | Memory, balanced and strict contracts; recovery |
 | [docs/CONFIGURATION.md](docs/CONFIGURATION.md) | Options and environment variables |
+| [docs/PARTITIONS.md](docs/PARTITIONS.md) | Division of a data directory into partitions |
 | [docs/PROTOCOL.md](docs/PROTOCOL.md) | Binary protocol |
 | [docs/MEMORY.md](docs/MEMORY.md) | Tables, retention, RSS |
 | [docs/BENCHMARKS.md](docs/BENCHMARKS.md) | Current performance |

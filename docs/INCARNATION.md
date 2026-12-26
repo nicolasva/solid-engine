@@ -21,6 +21,13 @@ Une procédure de migration hors ligne dotée de preuves adaptées pourra être 
 Garanties préservées : récupération normale avec `INCARNATION` valide (incarnation strictement croissante), refus sûr en cas d'absence,
 de corruption, de snapshot ancien ou de contexte d'autorité étranger, aucune écriture lors des refus.
 
+## Répertoire divisé en partitions
+
+Dans un répertoire divisé en partitions ([PARTITIONS.md](PARTITIONS.md)), chaque démarrage donne **la même incarnation à tous les shards**. Le moteur
+lit d'abord, sous le verrou du répertoire, l'`INCARNATION` de chaque shard ; chaque shard s'établit ensuite au-dessus de la plus haute. Un démarrage
+interrompu peut laisser des valeurs différentes ; le démarrage complet suivant les égalise. Un job garde ainsi le jeton le plus récent quel que soit
+le shard qui le sert. Un `INCARNATION` absent ou illisible ferme le répertoire entier : tous les shards ont déjà démarré une fois avant la division.
+
 ## Contrat de `recover_shard` (rupture volontaire)
 
 `recover_shard` rend un **shard de récupération**, pas un shard opérationnel :
