@@ -16,7 +16,7 @@ use std::net::TcpStream;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Output, Stdio};
 use std::sync::Arc;
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 const SHARDS: usize = 4;
 const THIRTY_DAYS_S: u64 = 30 * 86_400;
@@ -155,6 +155,27 @@ fn kill(mut child: Child) {
     child.wait().unwrap();
 }
 
+/// Exit code and texts of a program that must end by itself. Without the refusal that a test expects, a server starts and never ends: it is
+/// killed after a minute, and has no exit code.
+fn finish(program: &mut Command) -> (Option<i32>, String) {
+    let program = program.stdout(Stdio::piped()).stderr(Stdio::piped());
+    let mut child = program.spawn().unwrap();
+    let end = Instant::now() + Duration::from_secs(60);
+    while child.try_wait().unwrap().is_none() {
+        if Instant::now() > end {
+            child.kill().unwrap();
+        }
+        std::thread::sleep(Duration::from_millis(2));
+    }
+    let Output {
+        status,
+        stdout,
+        stderr,
+    } = child.wait_with_output().unwrap();
+    let text = String::from_utf8([stdout, stderr].concat()).unwrap();
+    (status.code(), text)
+}
+
 fn stop(mut child: Child) {
     let pid = child.id().to_string();
     let signal = Command::new("kill").args(["-TERM", &pid]).status();
@@ -249,10 +270,8 @@ fn the_modes_that_a_transfer_would_not_cover_are_refused() {
     // The reactors exist on Linux only; elsewhere, the variable has no effect.
     if cfg!(target_os = "linux") {
         let mut direct = site.program();
-        direct.env("SOLID_ENGINE_REACTOR_DIRECT", "1");
-        let out = direct.output().unwrap();
-        let text = String::from_utf8_lossy(&out.stderr);
-        assert_eq!(out.status.code(), Some(2), "{text}");
+        let (code, text) = finish(direct.env("SOLID_ENGINE_REACTOR_DIRECT", "1"));
+        assert_eq!(code, Some(2), "{text}");
         assert!(text.contains("SOLID_ENGINE_REACTOR_DIRECT is refused"));
     }
     assert_eq!(content(&site.data()), before, "a refusal changes nothing");
@@ -265,15 +284,7 @@ fn the_modes_that_a_transfer_would_not_cover_are_refused() {
 fn the_command_changes_nothing_without_a_copy_and_the_copy_is_the_way_back() {
     let site = Site::new("command");
     let (data, copy) = (site.data(), site.copy());
-    let run = |arguments: &[&str]| -> (Option<i32>, String) {
-        let Output {
-            status,
-            stdout,
-            stderr,
-        } = site.program().args(arguments).output().unwrap();
-        let text = [stdout, stderr].concat();
-        (status.code(), String::from_utf8(text).unwrap())
-    };
+    let run = |arguments: &[&str]| finish(site.program().args(arguments));
     let with_copy = ["--activate-partitions", "--copy", copy.to_str().unwrap()];
     let before = content(&data);
 
