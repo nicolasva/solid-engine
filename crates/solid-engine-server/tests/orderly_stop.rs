@@ -192,7 +192,10 @@ fn a_stop_with_a_failed_journal_is_not_reported_as_orderly() {
         limited.arg(env!("CARGO_BIN_EXE_solid-engine-server"));
         let (server, addr) = start_with(limited, &dir, mode);
         let mut c = Client::new(TcpStream::connect(&addr).unwrap());
-        let refused = (1..=10_000u128)
+        // `balanced` confirms before it writes: on a slow disk, the error comes after thousands of pushes.
+        let limit = Instant::now() + Duration::from_secs(60);
+        let refused = (1..)
+            .take_while(|_| Instant::now() < limit)
             .map(|id| c.call(&push(id)).unwrap())
             .find(|r| !matches!(r, Response::Push(_)));
         assert!(
