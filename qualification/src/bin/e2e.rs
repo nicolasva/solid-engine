@@ -2,20 +2,32 @@
 //! data directory with the next executable, and judges every job against the history of the operations it had sent.
 //!
 //!   crash        --servers A,B,.. --dir D --mode strict|balanced --shards N --phases N --seed N [--clients N] [--snapshot-every N]
+//!                [--activate-at N]        divides the directory into partitions before phase N, then uses the last server only
 //!   recover-kill --servers A,B,.. --dir D --mode M --shards N --jobs N --cycles N --seed N     SIGKILL during the recovery itself
+//!                [--activated 1]          the directory is divided into partitions after half of the jobs, by the last server
+//!   activate-kill --servers A,B --dir D --mode M --shards N --jobs N --cycles N --seed N       SIGKILL during the division by the last server
+//!   one-way      --servers A,B --dir D --mode M --shards N --seed N    A is an earlier release: it refuses the directory divided by B
+//!                without changing it, and opens the copy made before
 //!   trace-run    --servers A --dir D --mode M --shards N --seed N --ops N --lives N            history for the power cut model
+//!                [--activated 1]          the directory is divided after the first life, which counts as one more life without answer
+//!                [--interrupted 1]        this command is expected to be killed: whatever it left is used as it is
 //!   check-states --servers A --list F --history F --mode M --shards N                          judges the survivors of the model
 //!   shared       --servers A --dir D       exclusivity of the data directory, copies and restored backups
 //!   purge        --servers A --dir D --reuse 0|1 --restart 0|1    retention of terminal traces after an identifier reuse
+//!   divided      --servers A --dir D --mode M --shards N --seed N      leaves a small directory that was divided, then used
 //!   drain        --servers A --dir D       restarts on a directory left by `crash` and delivers what is ready
 //!   push         --addr A --first N --count N [--hold N]          pushes on a running server, every answer checked; claims N jobs
 //!   get          --addr A --first N --count N                     number of these jobs that a running server knows
 use solid_engine_core::*;
 use solid_engine_protocol::client::Client;
 use solid_engine_protocol::{ProtocolError, Request, Response};
-use solid_engine_qualification::{cut_unfinished_record, reservation, Args, Rng, Server};
+use solid_engine_qualification::{
+    activate, copy_tree, cut_unfinished_record, is_divided, partitions, reservation,
+    unequal_incarnations, Args, Rng, Server,
+};
 use std::collections::BTreeMap;
 use std::net::TcpStream;
+use std::ops::Range;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -42,6 +54,8 @@ struct Job {
     /// State and attempts already established when the last server started.
     base: Option<(JobState, u32)>,
     held: Option<(Reservation, u64)>,
+    /// Pushed before the division of the directory: it has no partition.
+    old: bool,
 }
 
 /// State expected after a restart once the first `k` operations have been applied. `None` = job absent.
@@ -84,7 +98,7 @@ fn after(j: &Job, k: usize) -> Option<(JobState, u32)> {
     })
 }
 
-#[derive(Default)]
+#[derive(Clone, Default)]
 struct Worker {
     jobs: BTreeMap<u128, Job>,
     inflight_claims: u32,
@@ -143,6 +157,7 @@ fn work(
                         ops: vec![(Op::Push, false)],
                         base: None,
                         held: None,
+                        old: false,
                     },
                 );
             }
@@ -459,6 +474,24 @@ fn verify(c: &mut Client<TcpStream>, ws: &mut [Worker], strict: bool, t: &mut Ta
     }
 }
 
+/// Every job known so far becomes older than the division of the directory.
+fn mark_old(ws: &mut [Worker]) {
+    let jobs = ws.iter_mut().flat_map(|w| w.jobs.values_mut());
+    jobs.for_each(|j| j.old = true);
+}
+
+/// The jobs without a partition are exactly those that existed before the division.
+fn check_old(ws: &[Worker], bin: &str, cfg: &Path, violations: &mut Vec<String>) {
+    let jobs = ws.iter().flat_map(|w| w.jobs.values());
+    let old = jobs.filter(|j| j.old).count() as u64;
+    let found = partitions(bin, cfg, None);
+    if found != Ok(old) {
+        violations.push(format!(
+            "{old} jobs are older than the division, without a partition: {found:?}"
+        ));
+    }
+}
+
 /// Claims and acknowledges everything, by batches (one durable barrier per batch). Stops when nothing has been delivered for 10 s: a fixed total
 /// time would confuse a slow disk with a lost job.
 fn drain_all(
@@ -587,11 +620,22 @@ fn crash(a: &Args) -> i32 {
     let servers: Vec<&str> = a.required("servers").split(',').collect();
     let strict = a.get("mode").unwrap_or("strict") == "strict";
     let (seed, clients, phases) = (a.num("seed", 1), a.num("clients", 6), a.num("phases", 12));
+    let division = a.num("activate-at", u64::MAX);
     let mut r = Rng(seed);
     let mut ws: Vec<Worker> = (0..clients).map(|_| Worker::default()).collect();
     let mut t = Tally::default();
     for ph in 0..=phases {
-        let bin = servers[ph as usize % servers.len()];
+        let mut bin = servers[ph as usize % servers.len()];
+        if ph >= division {
+            bin = servers[servers.len() - 1];
+        }
+        if ph == division {
+            if let Err(e) = activate(bin, &cfg, &data, &mut t.records_cut) {
+                println!("phase {ph}: DIVISION REFUSED: {e}");
+                return 1;
+            }
+            mark_old(&mut ws);
+        }
         let t0 = Instant::now();
         let before = t.records_cut;
         let s = match Server::start_after_signal(bin, &cfg, &data, &mut t.records_cut) {
@@ -608,6 +652,11 @@ fn crash(a: &Args) -> i32 {
         if ph > 0 {
             verify(&mut c, &mut ws, strict, &mut t, ph);
         }
+        if ph >= division {
+            let wrong = unequal_incarnations(&data, a.num("shards", 2));
+            t.violations
+                .extend(wrong.map(|w| format!("phase {ph}: {w}")));
+        }
         if ph == phases {
             // Drain: every remaining job is still deliverable, once, then nothing is left.
             let mut left: BTreeMap<u128, u32> = ws
@@ -622,6 +671,9 @@ fn crash(a: &Args) -> i32 {
                     .push(format!("drain: {} jobs never delivered", left.len()));
             }
             s.kill();
+            if ph >= division {
+                check_old(&ws, bin, &cfg, &mut t.violations);
+            }
             break;
         }
         let stop = Arc::new(AtomicBool::new(false));
@@ -808,18 +860,9 @@ fn tree(dir: &Path) -> (u64, u64) {
     (n, b)
 }
 
-/// SIGKILL at a random instant of the recovery, many times in a row: the final state must be the one of the first crash.
-fn recover_kill(a: &Args) -> i32 {
-    let dir = PathBuf::from(a.required("dir"));
-    let _ = std::fs::remove_dir_all(&dir);
-    let (cfg, data) = (config(&dir, a, 3_600_000, 1_000_000), dir.join("data"));
-    let servers: Vec<&str> = a.required("servers").split(',').collect();
-    let (seed, jobs, cycles) = (a.num("seed", 1), a.num("jobs", 60_000), a.num("cycles", 40));
-    let mut r = Rng(seed);
-    let s = Server::start(servers[0], &cfg).unwrap();
-    let mut c = s.client();
-    let mut w = Worker::default();
-    for b in 0..jobs / 250 {
+/// Pushes these batches of 250 jobs.
+fn push_batches(c: &mut Client<TcpStream>, r: &mut Rng, w: &mut Worker, batches: Range<u64>) {
+    for b in batches {
         let v: Vec<_> = (0..250)
             .map(|i| PushRequest {
                 job_id: ((r.draw() as u128) << 64) | (b * 250 + i + 1) as u128,
@@ -840,6 +883,7 @@ fn recover_kill(a: &Args) -> i32 {
                     ops: vec![(Op::Push, true)],
                     base: None,
                     held: None,
+                    old: false,
                 },
             );
         }
@@ -847,7 +891,11 @@ fn recover_kill(a: &Args) -> i32 {
             matches!(c.call(&Request::PushBatch(v)).unwrap(), Response::PushBatch(x) if x.iter().all(|o| o.is_ok()))
         );
     }
-    for round in 0..jobs / 1000 {
+}
+
+/// Claims 200 jobs per round; acknowledges some of them, fails others, keeps the rest.
+fn claim_rounds(c: &mut Client<TcpStream>, w: &mut Worker, rounds: u64) {
+    for round in 0..rounds {
         let Response::ClaimBatch(v) = c
             .call(&Request::ClaimBatch {
                 channel_id: 0,
@@ -878,6 +926,31 @@ fn recover_kill(a: &Args) -> i32 {
             m.ops.push((op, true));
         }
     }
+}
+
+/// SIGKILL at a random instant of the recovery, many times in a row: the final state must be the one of the first crash.
+fn recover_kill(a: &Args) -> i32 {
+    let dir = PathBuf::from(a.required("dir"));
+    let _ = std::fs::remove_dir_all(&dir);
+    let (cfg, data) = (config(&dir, a, 3_600_000, 1_000_000), dir.join("data"));
+    let mut servers: Vec<&str> = a.required("servers").split(',').collect();
+    let (seed, jobs, cycles) = (a.num("seed", 1), a.num("jobs", 60_000), a.num("cycles", 40));
+    let divided = a.num("activated", 0) == 1;
+    let mut r = Rng(seed);
+    let mut s = Server::start(servers[0], &cfg).unwrap();
+    let mut w = Worker::default();
+    let half = jobs / 500;
+    push_batches(&mut s.client(), &mut r, &mut w, 0..half);
+    if divided {
+        std::thread::sleep(Duration::from_millis(500));
+        s.kill();
+        servers.drain(..servers.len() - 1);
+        activate(servers[0], &cfg, &data, &mut 0).unwrap();
+        mark_old(std::slice::from_mut(&mut w));
+        s = Server::start(servers[0], &cfg).unwrap();
+    }
+    push_batches(&mut s.client(), &mut r, &mut w, half..jobs / 250);
+    claim_rounds(&mut s.client(), &mut w, jobs / 1000);
     std::thread::sleep(Duration::from_millis(500));
     s.kill();
     let t0 = Instant::now();
@@ -918,6 +991,10 @@ fn recover_kill(a: &Args) -> i32 {
     let mut c = s.client();
     let mut ws = [w];
     verify(&mut c, &mut ws, true, &mut t, cycles);
+    if divided {
+        let wrong = unequal_incarnations(&data, a.num("shards", 2));
+        t.violations.extend(wrong);
+    }
     let mut left: BTreeMap<u128, u32> = ws[0]
         .jobs
         .iter()
@@ -931,6 +1008,9 @@ fn recover_kill(a: &Args) -> i32 {
             .push(format!("drain: {} jobs never delivered", left.len()));
     }
     s.kill();
+    if divided {
+        check_old(&ws, servers[0], &cfg, &mut t.violations);
+    }
     println!(
         "recover-kill mode={} seed={seed} shards={} jobs={jobs} snapshot_every={} \
          uninterrupted_start={start} ms cycles={cycles} killed_before_listening={early} \
@@ -946,6 +1026,119 @@ fn recover_kill(a: &Args) -> i32 {
         t.records_cut,
         t.lost_unclaimed,
         t.rolled_back,
+        t.violations.len()
+    );
+    t.violations
+        .iter()
+        .take(8)
+        .for_each(|v| println!("  VIOLATION {v}"));
+    if t.violations.is_empty() {
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+    !t.violations.is_empty() as i32
+}
+
+/// Files that differ between two directories. The server writes its process number in `LOCK`.
+fn differences(copy: &Path, data: &Path) -> Vec<String> {
+    let out = Command::new("diff").arg("-rq").args([copy, data]).output();
+    let out = String::from_utf8(out.unwrap().stdout).unwrap();
+    let kept = out.lines().filter(|l| !l.contains("LOCK"));
+    kept.map(str::to_owned).collect()
+}
+
+/// SIGKILL at a random instant of the command that divides a directory into partitions, many times from the same directory. What remains is
+/// either the directory as it was, which every server opens, or a divided one. The command can always be repeated with the same copy.
+fn activate_kill(a: &Args) -> i32 {
+    let dir = PathBuf::from(a.required("dir"));
+    let _ = std::fs::remove_dir_all(&dir);
+    let cfg = config(&dir, a, 3_600_000, 1_000_000);
+    let (data, copy) = (dir.join("data"), dir.join("copy"));
+    let servers: Vec<&str> = a.required("servers").split(',').collect();
+    let new = servers[servers.len() - 1];
+    let (seed, cycles, shards) = (a.num("seed", 1), a.num("cycles", 100), a.num("shards", 2));
+    let mut r = Rng(seed);
+    let mut w = Worker::default();
+    let s = Server::start(servers[0], &cfg).unwrap();
+    push_batches(
+        &mut s.client(),
+        &mut r,
+        &mut w,
+        0..a.num("jobs", 1000) / 250,
+    );
+    claim_rounds(&mut s.client(), &mut w, 2);
+    std::thread::sleep(Duration::from_millis(100));
+    s.kill();
+    // The contract of the mode after a SIGKILL. Every cycle must then find exactly this state.
+    let mut t = Tally::default();
+    let strict = a.get("mode").unwrap_or("strict") == "strict";
+    let s = Server::start(servers[0], &cfg).unwrap();
+    let known = std::slice::from_mut(&mut w);
+    verify(&mut s.client(), known, strict, &mut t, 0);
+    s.kill();
+    copy_tree(&data, &copy);
+    let whole = Instant::now();
+    partitions(new, &cfg, Some(&copy)).unwrap();
+    let whole = whole.elapsed().as_micros() as u64;
+    let (mut left, mut previous_starts) = (BTreeMap::<String, u64>::new(), 0);
+    for cycle in 0..cycles {
+        std::fs::remove_dir_all(&data).unwrap();
+        copy_tree(&copy, &data);
+        let mut command = Command::new(new)
+            .arg("--config")
+            .arg(&cfg)
+            .args(["--activate-partitions", "--copy"])
+            .arg(&copy)
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .unwrap();
+        std::thread::sleep(Duration::from_micros(r.below(whole * 11 / 10)));
+        command.kill().unwrap();
+        command.wait().unwrap();
+        // What the command has left, and what it had no right to change.
+        let own = ["META.tmp", "ROUTES", "ROUTES.tmp"];
+        let mut found: Vec<&str> = own.into_iter().filter(|f| data.join(f).exists()).collect();
+        found.extend(is_divided(&data).then_some("META"));
+        *left.entry(found.join("+")).or_default() += 1;
+        let mut wrong = differences(&copy, &data);
+        wrong.retain(|l| !found.iter().any(|f| l.contains(f)));
+        t.violations
+            .extend(wrong.iter().map(|l| format!("cycle {cycle}: {l}")));
+        if cycle % 2 == 0 {
+            if let Err(e) = partitions(new, &cfg, Some(&copy)) {
+                t.violations
+                    .push(format!("cycle {cycle}: repeated command refused: {e}"));
+            }
+        }
+        let divided = is_divided(&data);
+        let bin = if divided {
+            new
+        } else {
+            servers[cycle as usize / 2 % servers.len()]
+        };
+        previous_starts += (bin != new) as u64;
+        let s = match Server::start(bin, &cfg) {
+            Ok(s) => s,
+            Err(e) => {
+                t.violations.push(format!("cycle {cycle}: {bin}: {e}"));
+                continue;
+            }
+        };
+        let mut ws = [w.clone()];
+        verify(&mut s.client(), &mut ws, true, &mut t, cycle);
+        s.kill();
+        if divided {
+            t.violations.extend(unequal_incarnations(&data, shards));
+            mark_old(&mut ws);
+            check_old(&ws, new, &cfg, &mut t.violations);
+        }
+    }
+    println!(
+        "activate-kill mode={} seed={seed} shards={shards} jobs={} cycles={cycles} complete_command={whole} us \
+         left={left:?} started_by_the_previous_version={previous_starts} job_checks={} violations={}",
+        a.get("mode").unwrap_or("strict"),
+        w.jobs.len(),
+        t.jobs,
         t.violations.len()
     );
     t.violations
@@ -1200,7 +1393,14 @@ fn trace_run(a: &Args) -> i32 {
     let mut out = String::new();
     let mut model: BTreeMap<u128, (JobState, u32, Line)> = BTreeMap::new();
     let mut held: Vec<Reservation> = vec![];
-    for life in 0..a.num("lives", 3) {
+    let divided = a.num("activated", 0) == 1;
+    for mut life in 0..a.num("lives", 3) {
+        if divided && life == 1 {
+            let done = activate(a.required("servers"), &cfg, &dir.join("data"), &mut 0);
+            let interrupted = a.num("interrupted", 0) == 1;
+            assert_eq!(done.is_err(), interrupted, "{done:?}");
+        }
+        life += (divided && life > 0) as u64;
         for (st, n, l) in model.values_mut().filter(|v| v.0 == JobState::Claimed) {
             *st = if *n >= l.max {
                 JobState::Dead
@@ -1581,6 +1781,7 @@ fn check_states(a: &Args) -> i32 {
     let states = read_survivors(a.required("list"));
     let (strict, shards) = (a.required("mode") == "strict", a.num("shards", 2) as usize);
     let next = std::sync::atomic::AtomicUsize::new(0);
+    let divided = std::sync::atomic::AtomicUsize::new(0);
     let refused = std::sync::Mutex::new(BTreeMap::<String, u64>::new());
     let all = std::sync::Mutex::new(Judgement::default());
     std::thread::scope(|scope| {
@@ -1588,6 +1789,9 @@ fn check_states(a: &Args) -> i32 {
             scope.spawn(|| {
                 while let Some(state) = states.get(next.fetch_add(1, Ordering::Relaxed)) {
                     let config = config(&state.dir, a, 3_600_000, 1_000_000);
+                    let data = state.dir.join("data");
+                    let is_divided = is_divided(&data);
+                    divided.fetch_add(is_divided as usize, Ordering::Relaxed);
                     match Server::start(a.required("servers"), &config) {
                         Err(e) => {
                             let why = e.split("failed to start: ").nth(1).unwrap_or(&e);
@@ -1602,8 +1806,12 @@ fn check_states(a: &Args) -> i32 {
                             *refused.lock().unwrap().entry(key).or_default() += 1;
                         }
                         Ok(s) => {
-                            let one = judge(&mut s.client(), &history, state, strict, shards);
+                            let mut one = judge(&mut s.client(), &history, state, strict, shards);
                             s.kill();
+                            if is_divided {
+                                one.violations
+                                    .extend(unequal_incarnations(&data, shards as u64));
+                            }
                             let mut all = all.lock().unwrap();
                             all.checks += one.checks;
                             all.lost = all.lost.max(one.lost);
@@ -1623,7 +1831,7 @@ fn check_states(a: &Args) -> i32 {
     });
     let (all, refused) = (all.into_inner().unwrap(), refused.into_inner().unwrap());
     println!(
-        "states={} job_checks={} refused_starts={} max_answered_effects_lost={} violations={}",
+        "states={} divided={divided:?} job_checks={} refused_starts={} max_answered_effects_lost={} violations={}",
         states.len(),
         all.checks,
         refused.values().sum::<u64>(),
@@ -1691,13 +1899,138 @@ fn get_all(a: &Args) -> i32 {
     0
 }
 
+/// A small divided directory, with jobs from before and after the division.
+fn divided(a: &Args) -> i32 {
+    let dir = PathBuf::from(a.required("dir"));
+    let _ = std::fs::remove_dir_all(&dir);
+    let (cfg, bin) = (config(&dir, a, 3_600_000, 1_000_000), a.required("servers"));
+    let (mut r, mut w) = (Rng(a.num("seed", 1)), Worker::default());
+    for life in 0..2 {
+        if life == 1 {
+            activate(bin, &cfg, &dir.join("data"), &mut 0).unwrap();
+        }
+        let s = Server::start(bin, &cfg).unwrap();
+        push_batches(&mut s.client(), &mut r, &mut w, 0..1);
+        claim_rounds(&mut s.client(), &mut w, 1);
+        std::thread::sleep(Duration::from_millis(100));
+        s.kill();
+    }
+    0
+}
+
+/// The division has no way back: the earlier release refuses the directory and leaves it as it is, whatever has been written since. It opens
+/// the copy made before, with all its jobs, and the new version can divide the copy again.
+fn one_way(a: &Args) -> i32 {
+    let dir = PathBuf::from(a.required("dir"));
+    let _ = std::fs::remove_dir_all(&dir);
+    let cfg = config(&dir, a, 3_600_000, 1_000_000);
+    let (data, copy, last) = (dir.join("data"), dir.join("copy"), dir.join("last"));
+    let (previous, new) = a.required("servers").split_once(',').unwrap();
+    let mut r = Rng(a.num("seed", 1));
+    let (mut w, mut t) = (Worker::default(), Tally::default());
+    let mut wrong = vec![];
+    let mut refusals = 0;
+    let mut check = |what: &str, ok: bool| {
+        if !ok {
+            wrong.push(what.to_owned());
+        }
+    };
+
+    let s = Server::start(previous, &cfg).unwrap();
+    push_batches(&mut s.client(), &mut r, &mut w, 0..4);
+    claim_rounds(&mut s.client(), &mut w, 2);
+    std::thread::sleep(Duration::from_millis(100));
+    s.kill();
+    copy_tree(&data, &copy);
+    let unknown = partitions(previous, &cfg, Some(&copy));
+    check("the earlier release knows the command", unknown.is_err());
+    let only_read = partitions(new, &cfg, None);
+    check(
+        "without a copy, the command does more than explain",
+        only_read.is_err_and(|said| said.contains("Nothing has been changed")),
+    );
+    check(
+        "the directory has changed",
+        differences(&copy, &data).is_empty(),
+    );
+    partitions(new, &cfg, Some(&copy)).unwrap();
+    let before = w.clone();
+    mark_old(std::slice::from_mut(&mut w));
+
+    // Refused as soon as it is divided, then with new jobs, then after two more lives. Each life is judged with the contract of the mode.
+    let judge = |bin: &str, w: &mut Worker, t: &mut Tally, life: u64| {
+        let s = Server::start(bin, &cfg).unwrap();
+        let strict = a.get("mode").unwrap_or("strict") == "strict";
+        verify(&mut s.client(), std::slice::from_mut(w), strict, t, life);
+        s
+    };
+    for life in 0..3 {
+        let _ = std::fs::remove_dir_all(&last);
+        copy_tree(&data, &last);
+        match Server::start(previous, &cfg) {
+            Ok(s) => {
+                s.kill();
+                check("the earlier release opens a divided directory", false);
+            }
+            Err(e) => {
+                let expected = e.contains("exit status: 2") && e.contains("META mismatch");
+                check(&format!("another refusal: {e}"), expected);
+                refusals += 1;
+            }
+        }
+        check(
+            "a refusal changes a file",
+            differences(&last, &data).is_empty(),
+        );
+        let s = judge(new, &mut w, &mut t, life);
+        push_batches(&mut s.client(), &mut r, &mut w, 0..2);
+        claim_rounds(&mut s.client(), &mut w, 1);
+        std::thread::sleep(Duration::from_millis(100));
+        s.kill();
+    }
+    judge(new, &mut w, &mut t, 3).kill();
+    check_old(std::slice::from_ref(&w), new, &cfg, &mut t.violations);
+
+    // The way back: the copy takes the place of the directory. The jobs pushed since are lost, and only them.
+    std::fs::remove_dir_all(&data).unwrap();
+    copy_tree(&copy, &data);
+    let mut w = before;
+    for (life, bin) in (10..).zip([previous, new, previous]) {
+        judge(bin, &mut w, &mut t, life).kill();
+    }
+    let _ = std::fs::remove_dir_all(&copy);
+    activate(new, &cfg, &data, &mut 0).unwrap();
+    judge(new, &mut w, &mut t, 20).kill();
+
+    t.violations.extend(wrong);
+    println!(
+        "one-way mode={} shards={} refusals={refusals} job_checks={} old_reservations_refused={} violations={}",
+        a.get("mode").unwrap_or("strict"),
+        a.num("shards", 2),
+        t.jobs,
+        t.old_refused,
+        t.violations.len()
+    );
+    t.violations
+        .iter()
+        .take(8)
+        .for_each(|v| println!("  VIOLATION {v}"));
+    if t.violations.is_empty() {
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+    !t.violations.is_empty() as i32
+}
+
 fn main() {
     let (command, a) = Args::command();
     std::process::exit(match command.as_str() {
         "crash" => crash(&a),
         "recover-kill" => recover_kill(&a),
+        "activate-kill" => activate_kill(&a),
+        "one-way" => one_way(&a),
         "trace-run" => trace_run(&a),
         "check-states" => check_states(&a),
+        "divided" => divided(&a),
         "drain" => drain(&a),
         "purge" => purge(&a),
         "shared" => shared(&a),

@@ -1837,6 +1837,8 @@ fn seeds(out: &Path, from: &Path) {
                     put("snapshot_file", format!("snap{k}"), &b);
                     put("snapshot_file", format!("state{k}"), &b[26..b.len() - 4]);
                 }
+            } else if n == "ROUTES" {
+                put("routes_file", n, &fs::read(&p).unwrap());
             }
         }
     }

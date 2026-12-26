@@ -4,16 +4,19 @@
 A SIGKILL leaves the written pages to the kernel: a server that answers before its fsync passes every crash test. Here one
 sequential client runs against the released server under strace, over several lives ended by SIGKILL. The trace is replayed on a
 model of the file system which keeps, for each file, the content covered by its last successful fsync and, for each directory, the
-names covered by its last fsync. At every instant (each effect on the disk, the start of each answer) three survivors are built:
+names covered by its last fsync. At every instant (each effect on the disk, the start of each answer) four survivors are built:
 
   A  only synchronized content under synchronized names (the strictest reading of POSIX)
   B  every name change survives at once, but only synchronized content (a rename ahead of the data)
   U  like A, but removals survive at once (a segment removed before the snapshot that replaces it is durable)
+  L  like A, with the last name change of each directory (two changes of one directory reach the disk in any order)
 
 The engine is started on each distinct survivor and every job is compared with the history of the answers. A completed fsync is
 assumed to be honoured by the disk.
 
   powercut.py               every configuration of the engine, strict and balanced
+  powercut.py --activated   the directory is divided into partitions between the first two lives: the command is one more life. It is also
+                            killed at each of its synchronizations, and the next life goes on with what it left
   powercut.py --controls    removes one barrier at a time from a copy of the sources: each removal must be detected
 """
 import argparse
@@ -37,6 +40,12 @@ CONFIGURATIONS = {  # name: (shards, server options)
     "direct+worker": (2, {"SOLID_ENGINE_REACTORS": "2", "SOLID_ENGINE_REACTOR_DIRECT": "1", "SOLID_ENGINE_SNAPSHOT_WORKER": "1"}),
     "spsc+segments": (2, {"SOLID_ENGINE_REACTORS": "2", "SOLID_ENGINE_SPSC": "1", **SMALL_SEGMENTS}),
 }
+DIVIDED = {  # one shard cannot be divided; the direct reactors and SPSC refuse a divided directory
+    "default": (2, {}),
+    "generations+segments": (3, {**common.TWO_GENERATIONS, **SMALL_SEGMENTS}),
+    "tiny-segments": (2, TINY_SEGMENTS),
+    "reactors+worker": (4, {"SOLID_ENGINE_REACTORS": "2", "SOLID_ENGINE_SNAPSHOT_WORKER": "1"}),
+}
 # One durability barrier removed from the sources: file, line, replacement, configuration that shows it.
 BARRIERS = {
     "sync of the WAL": ("crates/solid-wal/src/sync.rs", "self.file.sync_data()?;", "", "default"),
@@ -46,6 +55,19 @@ BARRIERS = {
     "directory sync of a snapshot": (
         "crates/solid-engine-storage/src/coordinator.rs", "sync_dir_stamped(self.writer.dir(), self.writer.clock())?;", "",
         "tiny-segments"),
+}
+SYNCS_OF_THE_DIVISION = 4  # ROUTES, its name, META, its name
+# The same for the division into partitions, in the `default` configuration of DIVIDED.
+BARRIERS_OF_THE_DIVISION = {
+    "sync of ROUTES": ("crates/solid-engine-storage/src/routes.rs", "f.sync_all()?;", ""),
+    "directory sync of ROUTES": ("crates/solid-engine-storage/src/routes.rs", "    sync_dir(dir)?;\n", ""),
+    "ROUTES before META": (
+        "crates/solid-engine-storage/src/activation.rs",
+        """        routes::publish(dir, report.partitions).map_err(|e| e.to_string())?;
+        meta::install_routes_marker(dir, shards).map_err(|e| e.to_string())?;
+""", """        meta::install_routes_marker(dir, shards).map_err(|e| e.to_string())?;
+        routes::publish(dir, report.partitions).map_err(|e| e.to_string())?;
+"""),
 }
 
 
@@ -65,7 +87,18 @@ class File:
 
 class Directory:
     def __init__(self):
-        self.entries, self.durable = {}, {}
+        self.entries, self.durable, self.last = {}, {}, {}
+
+    def change(self, names):
+        """One atomic change of names: {name: its file or directory, or None if it is removed}."""
+        self.last = names
+        self.entries.update(names)
+        self.entries = {name: x for name, x in self.entries.items() if x}
+
+    def sync(self, covered):
+        self.durable = covered
+        if covered == self.entries:
+            self.last = {}
 
 
 class Disk:
@@ -81,6 +114,7 @@ class Disk:
         """(directory, name) of a path of the data directory, else (None, None)."""
         if not path.startswith("/"):
             sys.exit(f"relative path {path}: not modelled")
+        path = path.rstrip("/")
         if path == self.path:
             return self.parent, "data"
         if not path.startswith(self.path + "/"):
@@ -91,9 +125,9 @@ class Disk:
         return d, parts[-1]
 
     def walk(self, d, variant, prefix=""):
-        names = d.entries if variant == "B" else d.durable
+        names = d.entries if variant == "B" else d.durable | d.last if variant == "L" else d.durable
         for name, x in sorted(names.items()):
-            if variant == "U" and name not in d.entries and (d, name) in self.removed:
+            if x is None or variant == "U" and name not in d.entries and (d, name) in self.removed:
                 continue
             if isinstance(x, Directory):
                 yield prefix + name + "/", None, None
@@ -102,7 +136,7 @@ class Disk:
                 yield prefix + name, x.digest, x.durable
 
     def instant(self, life, answers):
-        for variant in "ABU":
+        for variant in "ABUL":
             files = list(self.walk(self.root, variant))
             key = tuple((path, digest) for path, digest, _ in files)
             state = self.survivors.setdefault(key, [life, answers, set(), files])
@@ -161,7 +195,7 @@ class Disk:
         elif name == "mkdirat":
             d, new = self.locate(paths[0])
             if d is not None:
-                d.entries[new] = self.root if d is self.parent else Directory()
+                d.change({new: self.root if d is self.parent else Directory()})
                 self.instant(*now)
         elif name == "openat":
             descriptors[result] = self.opened(paths[0], text, now)
@@ -181,22 +215,22 @@ class Disk:
             self.count["file syncs"] += 1
             self.instant(*now)
         elif name in ("fsync", "fdatasync") and kind == "directory":
-            entry[1].durable = covered
+            entry[1].sync(covered)
             self.count["directory syncs"] += 1
             self.instant(*now)
         elif name in ("renameat", "linkat"):
             (d1, old), (d2, new) = map(self.locate, paths)
             if d1 is not None:
-                d2.entries[new] = d1.entries[old]
-                self.removed.discard((d2, new))
-                if name != "linkat":
-                    del d1.entries[old]
+                if d1 is not d2:
+                    sys.exit(f"{paths}: a change of directory is not modelled")
+                d1.change({new: d1.entries[old], **({} if name == "linkat" else {old: None})})
+                self.removed.discard((d1, new))
                 self.count["names published"] += 1
                 self.instant(*now)
         elif name == "unlinkat":
             d, old = self.locate(paths[0])
             if d is not None:
-                del d.entries[old]
+                d.change({old: None})
                 self.removed.add((d, old))
                 self.count["removals"] += 1
                 self.instant(*now)
@@ -209,7 +243,8 @@ class Disk:
             return ["other"]
         x = d.entries.get(name)
         if x is None:
-            x = d.entries[name] = File()
+            x = File()
+            d.change({name: x})
             self.removed.discard((d, name))
             self.instant(*now)
         if isinstance(x, Directory):
@@ -251,17 +286,20 @@ def strings(text):
     return [bytes.fromhex(m.replace("\\x", "")) for m in re.findall(r'"((?:\\x[0-9a-f]{2})*)"', text)]
 
 
-def simulate(server, checker, work, mode, configuration, seed, operations, lives, parallel):
+def simulate(server, checker, work, mode, configuration, seed, operations, lives, parallel, divided=False, killed_at=0):
     """One run: (exit code, report). The survivors are judged with `checker`, a sound server."""
-    shards, extra = CONFIGURATIONS[configuration]
-    client, environment = common.tool("e2e"), common.environment({**extra, "SERVER": server})
+    shards, extra = (DIVIDED if divided else CONFIGURATIONS)[configuration]
+    interruption = {"KILL_AT_SYNC": str(killed_at)} if killed_at else {}
+    client, environment = common.tool("e2e"), common.environment({**extra, **interruption, "SERVER": server})
     shared = ["--mode", mode, "--shards", str(shards), "--snapshot-every", "60"]
+    division = (["--activated", "1"] if divided else []) + (["--interrupted", "1"] if killed_at else [])
     p = subprocess.run([client, "trace-run", "--servers", f"{common.HERE}/straced.sh", "--dir", work, *shared, "--seed", str(seed),
-                        "--ops", str(operations), "--lives", str(lives)], env=environment, capture_output=True, text=True)
+                        "--ops", str(operations), "--lives", str(lives), *division],
+                       env=environment, capture_output=True, text=True)
     if p.returncode:
         return 2, f"trace-run failed: {p.stdout} {p.stderr[-1500:]}"
     disk = Disk(work)
-    for life in range(lives):
+    for life in range(lives + divided):
         disk.replay(life, f"{work}/trace.{life}")
     wrong = disk.differences()
     if wrong:
@@ -291,20 +329,25 @@ def main():
 
     if not a.controls:
         def one(numbered):
-            i, (mode, configuration) = numbered
-            label = f"{mode} {configuration} seed={a.seed + i}"
+            i, (mode, configuration, killed_at) = numbered
+            label = f"{mode} {configuration}{f' killed at sync {killed_at}' if killed_at else ''} seed={a.seed + i}"
             code, report = simulate(a.new, a.new, f"{a.work}/powercut-{i}", mode, configuration, a.seed + i, a.operations,
-                                    a.lives, parallel)
+                                    a.lives, parallel, a.activated, killed_at)
             # Before the first answer of the first life, INCARNATION.md accepts a refusal that needs an operator; never after.
             return label, code or (3 if refused_after_an_answer(report) else 0), report, 0
 
-        cases = [(mode, configuration) for configuration in CONFIGURATIONS for mode in ("strict", "balanced")]
+        modes = ("strict", "balanced")
+        cases = [(mode, configuration, 0) for configuration in (DIVIDED if a.activated else CONFIGURATIONS) for mode in modes]
+        if a.activated:
+            cases += [(mode, "default", n) for n in range(1, SYNCS_OF_THE_DIVISION + 1) for mode in modes]
         return common.campaign("power cut", list(enumerate(cases)), one, a)
 
     failed = 0
+    divided = [(name, (*barrier, "default")) for name, barrier in BARRIERS_OF_THE_DIVISION.items()]
+    controls = divided if a.activated else BARRIERS.items()
     with tempfile.TemporaryDirectory() as copy:
         shutil.copytree(common.REPOSITORY, copy, dirs_exist_ok=True, ignore=shutil.ignore_patterns(".git", "target"))
-        for i, (barrier, (file, line, replacement, configuration)) in enumerate([("none", ("", "", "", "default")), *BARRIERS.items()]):
+        for i, (barrier, (file, line, replacement, configuration)) in enumerate([("none", ("", "", "", "default")), *controls]):
             pristine = open(f"{copy}/{file}").read() if file else ""
             if file:
                 if pristine.count(line) != 1:
@@ -313,7 +356,7 @@ def main():
             subprocess.run(["cargo", "build", "--release", "--locked", "-p", "solid-engine-server", "--target-dir", f"{a.work}/mutant"],
                            cwd=copy, check=True, capture_output=True)
             code, report = simulate(f"{a.work}/mutant/release/solid-engine-server", a.new, f"{a.work}/control-{i}", "strict",
-                                    configuration, a.seed + 200, 120, 2, os.cpu_count() or 4)
+                                    configuration, a.seed + 200, 120, 2, os.cpu_count() or 4, a.activated)
             detected = code == 1 or bool(refused_after_an_answer(report))
             expected = bool(file)
             failed += detected != expected or code == 2

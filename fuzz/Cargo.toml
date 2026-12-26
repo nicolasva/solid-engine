@@ -13,6 +13,7 @@ cargo-fuzz = true
 libfuzzer-sys = "0.4"
 solid-engine-core = { path = "../crates/solid-engine-core" }
 solid-engine-protocol = { path = "../crates/solid-engine-protocol" }
+solid-engine-storage = { path = "../crates/solid-engine-storage" }
 solid-snapshot = { path = "../crates/solid-snapshot" }
 solid-wal = { path = "../crates/solid-wal" }
 # Recomputes the checksums that blind mutation cannot pass.
@@ -46,6 +47,13 @@ bench = false
 [[bin]]
 name = "snapshot_crc"
 path = "fuzz_targets/snapshot_crc.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "routes_file"
+path = "fuzz_targets/routes_file.rs"
 test = false
 doc = false
 bench = false

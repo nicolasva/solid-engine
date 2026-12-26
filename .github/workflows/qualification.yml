@@ -21,8 +21,8 @@ env:
   RUST_TOOLCHAIN: "1.97.1"
   # Pinned: a new nightly must not change the verdict of a campaign without a commit.
   NIGHTLY: nightly-2026-12-24
-  # Earlier release of the mixed sequences and of the byte comparison.
-  PREVIOUS_TAG: v1.2.1
+  # Earlier release of the mixed sequences and of the comparisons; `tag` names another one for one job.
+  PREVIOUS_TAG: v1.3.0
   # Other seeds at each run. Every line of a result names its seed: `--seed` or `--seeds` gives the same case again.
   RUN: ${{ github.run_number }}
 
@@ -60,6 +60,24 @@ jobs:
           - name: compatibilité avec la version précédente
             previous: true
             run: ./compat.py --previous /tmp/previous --seeds 1,2,3,4,${RUN}1,${RUN}2
+          - name: compatibilité avec la 1.2.1
+            previous: true
+            tag: v1.2.1
+            run: ./compat.py --previous /tmp/previous --seeds 1,2,${RUN}1
+          # Data directories divided into partitions (docs/PARTITIONS.md).
+          - name: répertoire divisé, arrêts brutaux
+            previous: true
+            run: |
+              ./crash.py activation --previous /tmp/previous --seed ${RUN}000 --out /tmp/results/crash-activation.tsv
+              ./crash.py load --activated --previous /tmp/previous --seed ${RUN}000 --out /tmp/results/crash-load.tsv
+              ./crash.py recovery --activated --previous /tmp/previous --seed ${RUN}000 --out /tmp/results/crash-recovery.tsv
+              ./crash.py stop --activated --seed ${RUN}700 --out /tmp/results/stop.tsv
+          - name: répertoire divisé, coupures de courant
+            run: |
+              ./powercut.py --activated --seed ${RUN}100 --out /tmp/results/power-cut.tsv
+              ./powercut.py --activated --controls
+          - name: répertoire divisé, stress
+            run: ./stress.py --activated --seeds ${RUN}1,${RUN}2 --out /tmp/results/stress.tsv
           - name: tests longs
             run: |
               ./long_tests.py list
@@ -94,6 +112,9 @@ jobs:
           - name: fuzzing 31 min (wal_replay)
             nightly: true
             fuzz: wal_replay
+          - name: fuzzing 31 min (routes_file)
+            nightly: true
+            fuzz: routes_file
           # A shared virtual machine: "not conclusive" results stay open (see README.md). Fails only beyond a threshold.
           - name: performance 1 sur 3 (cycles, admission)
             previous: true
@@ -131,6 +152,13 @@ jobs:
             run: |
               ./stress.py --seeds ${RUN}3 --out /tmp/results/stress.tsv
               ./compat.py --previous /tmp/previous --stride 5
+          - name: macOS, répertoire divisé
+            os: macos-latest
+            previous: true
+            run: |
+              ./crash.py activation --previous /tmp/previous --cycles 20 --seed ${RUN}500 --out /tmp/results/crash-activation.tsv
+              ./crash.py load --activated --previous /tmp/previous --phases 6 --seed ${RUN}500 --out /tmp/results/crash-load.tsv
+              ./stress.py --activated --seeds ${RUN}3 --out /tmp/results/stress.tsv
           - name: macOS, tests longs
             os: macos-latest
             run: ./long_tests.py long --out /tmp/results/long-tests.tsv
@@ -175,7 +203,7 @@ jobs:
           cargo build --release --locked
       - name: version précédente
         if: matrix.previous
-        run: ./build_previous.sh "$PREVIOUS_TAG" /tmp/previous
+        run: ./build_previous.sh "${{ matrix.tag || env.PREVIOUS_TAG }}" /tmp/previous
       # The corpus grows from one campaign to the next.
       - uses: actions/cache@v4
         if: matrix.fuzz

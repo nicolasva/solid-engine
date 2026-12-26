@@ -13,7 +13,7 @@ on a `qualification/**` branch, every Monday, and by hand.
 cargo build --release --locked --workspace --bins --examples
 cd qualification
 cargo build --release --locked
-./build_previous.sh v1.2.1 /tmp/previous      # the release to compare with
+./build_previous.sh v1.3.0 /tmp/previous      # the release to compare with
 ```
 
 Every driver prints its failures and a last line with the number of runs. It exits with an error if a run failed, or if none
@@ -37,6 +37,24 @@ description of the machine (`machine.txt`).
 | Miri (nightly) | `./miri.sh` | undefined behaviour, data races and leaks in the queues and in the per-shard table |
 | Sanitizers (nightly, Linux) | `./sanitizer.sh thread`, `./sanitizer.sh address` | data races, invalid accesses and leaks in the tests of the queues, of the storage and of the server |
 | Performance | `./perf.py run --previous /tmp/previous --out runs.tsv`, then `./perf.py report runs.tsv` | throughput within −5 % and p99 within +10 % of the previous release |
+
+## Directories divided into partitions
+
+An engine that nobody has asked to divide a directory must behave as before: the campaigns above show it. The next ones run on directories
+divided by the command of [PARTITIONS.md](../docs/PARTITIONS.md).
+
+| Campaign | Command | What it shows |
+|---|---|---|
+| Kills of the command | `./crash.py activation --previous /tmp/previous` | the command is killed at a random instant, 40 times per run, always from the same directory: every directory it leaves is opened by the new server with every job, and by the previous release as long as it is not divided; the same copy serves for the next attempt |
+| Crashes and stops | `./crash.py load --activated --previous /tmp/previous`, then `recovery` and `stop` | the same as above. `load` divides the directory between two kills, `recovery` after half of the jobs, `stop` before the load. After every start, all the shards have the same incarnation, and the jobs without a partition are exactly those that existed before the division |
+| Power cuts (Linux, `strace`) | `./powercut.py --activated`, and with `--controls` | the command is one more life of the server; it is also killed at each of its four synchronizations; three barriers of the division are removed one at a time |
+| Stress | `./stress.py --activated` | the same account of every job |
+| Refusal and copy | `./compat.py --previous /tmp/previous one-way` | part of the compatibility campaign: the previous release refuses a divided directory and changes nothing in it; it opens the copy made before, with every job |
+| Performance | `./perf.py run --activated --previous /tmp/previous --out divided.tsv` | cost of the partitions: the previous release on an ordinary directory, the new one on a divided one |
+
+One shard cannot be divided, the mode `memory` has no directory, and the direct reactors and the SPSC lane refuse a divided one: these cases are left out.
+
+## Reading the results
 
 **Starts refused after a signal.** A signal can cut the record that the server is writing. The server removes it at its next start; 1.2.1 refuses
 to start, and so does every version when macOS leaves a last page that holds only zeros (`docs/DURABILITY.md`, decision Q-C10). For these two

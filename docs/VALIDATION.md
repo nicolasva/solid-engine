@@ -29,19 +29,22 @@ One complete run contains:
 
 | Campaign | Linux x86_64 | macOS arm64 | A failure means |
 |---|---|---|---|
-| Kills under load | 162 runs of 12 kills, also with 1.2.1 before or after | 90 runs of 6 kills | a confirmed operation lost in `strict`, a job invented, an old reservation accepted, a start refused. Two repairs are allowed: an unfinished last record opened by 1.2.1, which does not remove it, and the pages of zeros of macOS |
+| Kills under load | 162 runs of 12 kills, also with the previous release before or after | 90 runs of 6 kills | a confirmed operation lost in `strict`, a job invented, an old reservation accepted, a start refused. One repair is allowed: the pages of zeros of macOS (with 1.2.1, also an unfinished last record, which it does not remove) |
 | Stops by a signal under a heavy load of pushes | 160 stops | 64 stops | the same; after an orderly stop, any acknowledged job lost, in `balanced` too |
 | Kills during the recovery | 18 runs of 40 kills | 18 runs of 10 kills | the recovery loses something or does not converge |
 | Power cuts, by a model of the page cache | 3 seeds, then a running ext4 | – | a confirmed operation lost in `strict` |
 | Power cuts, 4 synchronizations removed one at a time | one run each | – | the removal is **not** detected |
 | Stress with an exact account of every job | 576 runs | 81 runs | a job lost, executed twice under two valid reservations, or left at the end |
-| Byte compatibility with 1.2.1, in both directions, and damaged files | 36 scenarios | 24 scenarios, one damage out of five | a different byte, state or verdict |
+| Byte compatibility with 1.3.0, in both directions, and damaged files | 36 scenarios; 18 more with 1.2.1 | 24 scenarios, one damage out of five | a different byte, state or verdict |
+| Directories divided into partitions: kills of the command, then under load, during the recovery and by a signal | 24 runs of 40 kills, 72 of 12, 12 of 40, 80 stops | 24 runs of 20 kills, 60 of 6 | the same as above; a directory that neither release can open; shards with different incarnations; a job without its partition |
+| The same: power cuts, and 3 barriers of the division removed one at a time | 16 runs, then one run each | – | the same as above |
+| The same: stress with an exact account of every job | 128 runs | 36 runs | the same as above |
 | Ignored tests of the repository (load, SIGKILL, endurance) | 37 runs | 36 runs | a failed test |
 | Full disk | 19 runs | – | a false confirmation, a shard that goes on after the failure |
 | Stops under load with the SPSC lane | 20 min | – | a command lost or executed after the stop |
-| Fuzzing | 5 targets, 31 min each | – | a crash, a hang, too much memory |
+| Fuzzing | 6 targets, 31 min each | – | a crash, a hang, too much memory |
 | Miri, ThreadSanitizer, AddressSanitizer | all their targets | – | undefined behaviour, a data race, a leak |
-| Performance against 1.2.1 | every scenario, 15 or 20 blocks each | – | a result beyond a threshold |
+| Performance against 1.3.0 | every scenario, 15 or 20 blocks each | – | a result beyond a threshold |
 
 The options of the server (reactors, direct mode, SPSC lane, rotation, two snapshot generations, one snapshot at a time, snapshot worker) go through the kills; the stress covers the first five. The seeds change at each run; every line of a result names its own.
 
@@ -60,10 +63,11 @@ No deadlock has been observed, which is not a proof that there is none.
 
 ## Persistent formats and parsers
 
-- `tests/persistent_formats.rs`: a WAL segment and a snapshot are compared byte for byte with their documented layout, then recovered.
+- `tests/persistent_formats.rs`: a WAL segment and a snapshot are compared byte for byte with their documented layout, then recovered. The
+  same for the files of a directory divided into partitions.
 - `tests/previous_release.rs`: data directories written by the released 1.2.1 server are opened with every job in its exact state, and the reservations of their previous life are refused.
-- `qualification/compat.py`: the same operations give the same bytes with 1.2.1 and with this version; each reads the directories of the other, damaged files get the same verdict.
-- **Fuzz targets** (`fuzz/`): `wal_segment`, `snapshot_file` and `protocol_frame` read arbitrary bytes; `snapshot_crc` and `wal_replay` correct the checksums and so reach the checks behind them. Every input must be decoded or refused with an error, never cause a panic.
+- `qualification/compat.py`: the same operations give the same bytes with the previous release and with this version; each reads the directories of the other, damaged files get the same verdict. A directory divided into partitions is refused by the previous release, which changes nothing in it.
+- **Fuzz targets** (`fuzz/`): `wal_segment`, `snapshot_file`, `routes_file` and `protocol_frame` read arbitrary bytes; `snapshot_crc` and `wal_replay` correct the checksums and so reach the checks behind them. Every input must be decoded or refused with an error, never cause a panic. All of them, except `protocol_frame`, read the files of an ordinary directory and of a divided one.
 
 ## Performance against the previous release
 

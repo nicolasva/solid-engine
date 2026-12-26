@@ -1,9 +1,10 @@
 #![no_main]
 //! Segment whose record checksums are recomputed, replayed into a shard as the recovery does. The recovered state must survive a
-//! snapshot round trip with the same counters.
+//! snapshot round trip with the same counters. Replayed in a shard of an ordinary directory, and of one divided into partitions.
 
 use libfuzzer_sys::fuzz_target;
 use solid_engine_core::config::{Config, MAX_CLAIM_RESPONSE_MAX_BYTES};
+use solid_engine_core::partition::Partitions;
 use solid_engine_core::record::Record;
 use solid_engine_core::shard::Shard;
 use std::sync::Arc;
@@ -24,15 +25,27 @@ fuzz_target!(|data: &[u8]| {
         f[end - 4..end].copy_from_slice(&c);
         off = end;
     }
-    let cfg = Arc::new(Config::default());
-    let mut s = Shard::new(0, cfg.clone());
     let _ = solid_wal::reader::walk_segment_bounds(&f, 0, MAX_PAYLOAD);
-    let Ok(frames) = solid_wal::reader::frames(&f, MAX_PAYLOAD) else {
+    replay(&f, None);
+    replay(&f, Some(Partitions::for_shards(2).unwrap()));
+});
+
+fn replay(f: &[u8], partitions: Option<Partitions>) {
+    let cfg = Arc::new(Config::default());
+    let Ok(frames) = solid_wal::reader::frames(f, MAX_PAYLOAD) else {
         return;
     };
+    // The shard written in the first record, for the seeds of both shards of a divided directory.
+    let id = f.get(14).map_or(0, |shard| shard & 1) as u16;
+    let mut s = Shard::new_in(partitions, id, cfg.clone());
     let mut n = 0;
     for frame in frames.map_while(Result::ok) {
-        let Ok(rec) = Record::decode(frame.record_type, frame.job_id, frame.payload) else {
+        let (kind, job, payload) = (frame.record_type, frame.job_id, frame.payload);
+        let decoded = match partitions {
+            Some(partitions) => Record::decode_in(partitions, kind, job, payload),
+            None => Record::decode(kind, job, payload).map(|rec| (rec, None)),
+        };
+        let Ok((rec, partition)) = decoded else {
             return;
         };
         let late = match &rec {
@@ -43,7 +56,7 @@ fuzz_target!(|data: &[u8]| {
         if late > 1 << 62 {
             return;
         }
-        if s.apply(&rec).is_err() {
+        if s.apply_in(partition, &rec).is_err() {
             return;
         }
         n += 1;
@@ -55,8 +68,8 @@ fuzz_target!(|data: &[u8]| {
     s.set_logging(true);
     s.finish_recovery(NOW);
     let blob = s.encode_snapshot();
-    let mut back =
-        Shard::from_snapshot(0, cfg, &blob).expect("a replayed state must be snapshotable");
+    let mut back = Shard::from_snapshot_in(partitions, id, cfg, &blob)
+        .expect("a replayed state must be snapshotable");
     let (a, b) = (s.stats_ref(None, NOW), back.stats_ref(None, NOW));
     assert_eq!(
         (
@@ -76,4 +89,9 @@ fuzz_target!(|data: &[u8]| {
             b.cancelled
         )
     );
-});
+    let left = |s: &Shard| {
+        let old = s.unpartitioned(NOW);
+        (old.jobs, old.traces)
+    };
+    assert_eq!(left(&s), left(&back));
+}

@@ -26,6 +26,7 @@ def options(parser, previous=True):
     parser.add_argument("--new", default=built(REPOSITORY, "solid-engine-server"), help="server under test")
     if previous:
         parser.add_argument("--previous", help="earlier release built by build_previous.sh, for the mixed sequences")
+    parser.add_argument("--activated", action="store_true", help="data directories divided into partitions")
     parser.add_argument("--work", default="/tmp/solid-engine-qualification", help="working directory")
     parser.add_argument("--out", help="complete results, one line per run")
     parser.add_argument("-j", "--jobs", type=int, default=os.cpu_count() or 4, help="runs at the same time")
@@ -42,7 +43,11 @@ ROTATION = {"SOLID_ENGINE_WAL_ROTATE_BYTES": "16384", "SOLID_ENGINE_WAL_SEGMENT_
 TWO_GENERATIONS = {"SOLID_ENGINE_SNAPSHOT_RETAIN_GENERATIONS": "2"}
 
 
-def server_options(shards):
+# Refused by the engine in a directory divided into partitions.
+WITHOUT_PARTITIONS = {"SOLID_ENGINE_SPSC", "SOLID_ENGINE_REACTOR_DIRECT"}
+
+
+def server_options(shards, activated=False):
     """Every way to run the engine that the campaigns cover."""
     every = {
         "default": {},
@@ -59,7 +64,7 @@ def server_options(shards):
             "spsc": spsc,
             "spsc+rotation+generations": {**spsc, **ROTATION, **TWO_GENERATIONS},
         })
-    return every
+    return {name: extra for name, extra in every.items() if not (activated and WITHOUT_PARTITIONS & extra.keys())}
 
 
 def run(command, extra, timeout=600):

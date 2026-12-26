@@ -10,6 +10,8 @@ given by --previous (see build_previous.sh). Virtual clock and seeded operations
   damage   every truncation, flipped byte, forged checksum, lost, renamed or exchanged file: same verdict in both versions, no file
            changed by a refusal, and an accepted state is the complete history or a prefix that the format cannot tell apart.
            One difference is expected: 1.2.1 refuses a last record cut between two pages, the new version removes it and keeps its bytes
+  one-way  with the released servers: the previous release refuses a directory divided into partitions and changes nothing in it, now
+           and after new jobs; it opens the copy made before, with every job; the new version can divide the copy again
 """
 import argparse
 import collections
@@ -199,6 +201,25 @@ class Harness:
                 self.problem(f"damage {scenario}: the versions differ\n    previous {x}\n    new      {y}")
             print(f"damage {scenario}: {self.verdicts(scenario, after, removed)}")
 
+    # ------------------------------------------------------------------------------------------ one-way
+
+    def one_way(self):
+        servers = f"{self.a.previous}/target/release/solid-engine-server,{self.a.new}"
+
+        def one(mode, shards, every, seed):
+            at = f"{self.work}/one-way/{mode}-{shards}-{every}-{seed}"
+            command = [common.tool("e2e"), "one-way", "--servers", servers, "--dir", at, "--mode", mode, "--shards", str(shards),
+                       "--snapshot-every", str(every), "--seed", str(seed)]
+            return common.run(command, {})
+
+        jobs = list(itertools.product(("strict", "balanced"), (2, 4, 16), (150, 100_000), self.seeds))
+        count = collections.Counter()
+        for case, (code, text, _) in self.parallel(one, jobs).items():
+            if code != 0:
+                self.problem(f"one-way {case}: {text}")
+            count.update({k: int(n) for k, n in re.findall(r"(refusals|job_checks)=(\d+)", text)})
+        print(f"one-way: {len(jobs)} directories, " + ", ".join(f"{n} {k}" for k, n in sorted(count.items())))
+
     def verdicts(self, scenario, lines, removed):
         lines = [l.split("\t") for l in lines]
         prefixes = {l[4].removeprefix("sem="): int(l[2].removeprefix("upto=")) for l in lines if l[0] == "expected"}
@@ -302,7 +323,7 @@ def comparable(output, due):
 
 def main():
     parser = common.options(argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawTextHelpFormatter))
-    parser.add_argument("what", nargs="*", help="bytes, cross, chain, damage; everything by default")
+    parser.add_argument("what", nargs="*", help="bytes, cross, chain, damage, one-way; everything by default")
     parser.add_argument("--seeds", default="1,2,3,4")
     parser.add_argument("--steps", type=int, default=120, help="operations between two milestones")
     parser.add_argument("--stride", type=int, default=1, help="damage: one byte out of N")
@@ -312,8 +333,8 @@ def main():
     h = Harness(a)
     shutil.rmtree(h.work, ignore_errors=True)
     os.makedirs(f"{h.work}/tmp")
-    for step in a.what or ("bytes", "cross", "chain", "damage"):
-        getattr(h, step)()
+    for step in a.what or ("bytes", "cross", "chain", "damage", "one-way"):
+        getattr(h, step.replace("-", "_"))()
         shutil.rmtree(f"{h.work}/{step}", ignore_errors=True)
     print(f"compat: {len(h.problems)} problems")
     return 1 if h.problems else 0

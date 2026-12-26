@@ -37,13 +37,19 @@ def main():
     parser.add_argument("--only", default="", help="regular expression on the topology or the way to run the engine")
     a = parser.parse_args()
 
+    if a.activated:
+        for engine in [e for e, extra in ENGINES.items() if common.WITHOUT_PARTITIONS & extra.keys()]:
+            del ENGINES[engine]
+    modes = ("balanced", "strict") if a.activated else ("memory", "balanced", "strict")
+
     def possible(topology, engine):
         # Reactors without the direct mode refuse subscriptions (documented limit).
         subscribers = "--subscribers" in TOPOLOGIES[topology][0]
         return re.search(a.only, f"{topology} {engine}") and not (subscribers and engine in ("reactors", "spsc"))
 
-    cases = [c for c in itertools.product(ENGINES, TOPOLOGIES, ("memory", "balanced", "strict"), a.shards.split(","),
-                                          a.seeds.split(",")) if possible(c[1], c[0])]
+    cases = [c for c in itertools.product(ENGINES, TOPOLOGIES, modes, a.shards.split(","), a.seeds.split(",")) if possible(c[1], c[0])]
+    if a.activated:  # one shard cannot be divided
+        cases = [c for c in cases if int(c[3]) > 1]
 
     def one(case):
         engine, topology, mode, shards, seed = case
@@ -53,6 +59,7 @@ def main():
         command = [common.tool("stress"), "stress", "--server", a.new, "--dir", f"{a.work}/stress-{label.replace(' ', '-')}",
                    "--mode", mode, "--shards", shards, "--seed", seed, *text.split()]
         command += [] if "--jobs" in text else ["--jobs", "8000"]
+        command += ["--activated", "1"] if a.activated else []
         return (label, *common.run(command, extra, timeout=300))
 
     return common.campaign("stress", cases, one, a)

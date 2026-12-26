@@ -50,6 +50,8 @@ REACTORS = {  # measured on Linux only, reported everywhere
 }
 SCENARIOS.update({f"{r}-high-{m}": SCENARIOS[f"cycle-high-{m}"] for r in REACTORS for m in MODES[:2]})
 EVERY = [*SCENARIOS, *EXAMPLES, "micro"]
+# What can run on a directory divided into partitions.
+DIVISIBLE = [s for s, options in SCENARIOS.items() if "--mode memory" not in options and s.split("-")[0] not in REACTORS]
 
 # metric: (label, +1 when higher is better, threshold in %)
 METRICS = {
@@ -102,6 +104,7 @@ def command(scenario, version, a):
     options += [] if "--snapshot-every" in options else ["--snapshot-every", "100000"]
     extra = {"SOLID_ENGINE_WAL_ROTATE_BYTES": "4194304"} if scenario.startswith("snapshots-") else {}
     extra.update(REACTORS.get(scenario.split("-")[0], {}))
+    options += ["--activated", "1"] if a.activated and version == "new" else []
     # One client for both versions: only the server changes.
     return [common.tool("load"), "--server", release(repository, "solid-engine-server"), "--dir", f"{a.work}/load", *options], extra, whole
 
@@ -114,6 +117,8 @@ def measure(a):
         for block in range(a.first, a.first + a.blocks):
             order = random.Random(f"{a.seed}-{block}")
             scenarios = [s for s in EVERY if re.search(a.only, s) and (common.LINUX or s.split("-")[0] not in REACTORS)]
+            if a.activated:
+                scenarios = [s for s in scenarios if s in DIVISIBLE]
             order.shuffle(scenarios)
             for scenario in scenarios:
                 variants = ["previous", "previous-again", "new"]
@@ -206,6 +211,7 @@ def main():
     run.add_argument("--blocks", type=int, default=12)
     run.add_argument("--first", type=int, default=0, help="number of the first block, to add blocks to a campaign")
     run.add_argument("--only", default="", help="regular expression on the scenario")
+    run.add_argument("--activated", action="store_true", help="the version under test runs on directories divided into partitions")
     run.add_argument("--seed", type=int, default=1)
     commands.add_parser("report").add_argument("runs", nargs="+")
     a = parser.parse_args()

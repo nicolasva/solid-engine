@@ -14,21 +14,30 @@ case $target in # seeds and longest input
   wal_segment | wal_replay) seeds=wal_segment length=16384 ;;
   snapshot_file | snapshot_crc) seeds=snapshot_file length=65536 ;;
   protocol_frame) seeds=protocol_frame length=16384 ;;
+  routes_file) seeds=routes_file length=64 ;;
   *) echo "unknown target: $target" >&2 && exit 1 ;;
 esac
 
 mkdir -p "$work/corpus/$target" "$work/artifacts/$target" "$work/tmp"
-compat() { TMPDIR=$work/tmp cargo run --release --locked --quiet --bin compat -- "$@"; }
+tool() { TMPDIR=$work/tmp cargo run --release --locked --quiet --bin "$@"; }
 for exact in 0 1; do
   SOLID_ENGINE_WAL_ROTATE_BYTES=4096 SOLID_ENGINE_WAL_SEGMENT_HARD_BYTES=8192 \
-    compat gen "$work/fixture-$exact" --seed 11 --steps 40 --exact "$exact"
+    tool compat -- gen "$work/fixture-$exact" --seed 11 --steps 40 --exact "$exact"
 done
-compat seeds "$work/seeds" --from "$work/fixture-0"
-compat seeds "$work/seeds-exact" --from "$work/fixture-1"
+tool compat -- seeds "$work/seeds" --from "$work/fixture-0"
+tool compat -- seeds "$work/seeds-exact" --from "$work/fixture-1"
+# The files of a directory divided into partitions, written by the server: with snapshots, then with every record.
+server=$(python3 -c 'import common; print(common.built(common.REPOSITORY, "solid-engine-server"))')
+for every in 100 100000; do
+  SOLID_ENGINE_WAL_ROTATE_BYTES=4096 SOLID_ENGINE_WAL_SEGMENT_HARD_BYTES=8192 \
+    tool e2e -- divided --servers "$server" --dir "$work/fixture-divided/$every" --mode strict --shards 2 --snapshot-every $every --seed 11
+done
+tool compat -- seeds "$work/seeds-divided" --from "$work/fixture-divided"
 rm -rf "$work"/fixture-*
 
 cd ..
 echo "== $target: $(find "$work/corpus/$target" -type f | wc -l) inputs in the corpus, $seconds s"
-cargo +"${NIGHTLY:-nightly}" fuzz run "$target" "$work/corpus/$target" "$work/seeds/$seeds" "$work/seeds-exact/$seeds" -- \
+mkdir -p "$work"/seeds{,-exact,-divided}/$seeds
+cargo +"${NIGHTLY:-nightly}" fuzz run "$target" "$work/corpus/$target" "$work"/seeds{,-exact,-divided}/$seeds -- \
   -max_total_time="$seconds" -max_len="$length" -rss_limit_mb=2048 -timeout=10 -use_value_profile=1 -print_final_stats=1 \
   -artifact_prefix="$work/artifacts/$target/" 2>&1 | tee "$work/$target.log" | grep -vE '^#[0-9]+\s+(NEW|REDUCE|RELOAD|pulse)'

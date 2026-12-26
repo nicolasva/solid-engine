@@ -3,10 +3,11 @@
 //!
 //!   load --server BIN --dir D --mode memory|balanced|strict --scenario cycle|admission|drain|recover [--shards 4] [--secs 4] [--warm 1]
 //!        [--producers P] [--consumers C] [--batch B] [--window W] [--payload N] [--backlog N] [--snapshot-every N]
+//!        [--activated 1]        the data directory is first divided into partitions
 use solid_engine_core::*;
 use solid_engine_protocol::client::Client;
 use solid_engine_protocol::{Request, Response};
-use solid_engine_qualification::{reservation, usage, Args, Server};
+use solid_engine_qualification::{activate, reservation, usage, Args, Server};
 use std::net::TcpStream;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering::Relaxed};
@@ -229,6 +230,10 @@ fn main() {
         refused_claims: 0.into(),
         ids: 1.into(),
     });
+    if a.num("activated", 0) == 1 {
+        Server::start(&bin, &cfg).unwrap().kill();
+        activate(&bin, &cfg, &dir.join("data"), &mut 0).unwrap();
+    }
     let mut s = Server::start(&bin, &cfg).unwrap();
     let mut out = format!(
         "scenario={sc} mode={mode} shards={shards} batch={batch} payload={payload} \

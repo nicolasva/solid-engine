@@ -5,12 +5,14 @@
 //!          [--mailbox 4096] [--max-jobs 1000000] [--snapshot-every 100000] [--payload 512] [--lease 2000] [--nack 3] [--hold 0]
 //!   stop   --server BIN --dir D --mode balanced|strict [--signal TERM|KILL] [--ms 1500] ...      acknowledged pushes lost by one stop under load
 //!
+//! `--activated 1`: the data directory is first divided into partitions.
+//!
 //! Checked for every job: accepted once (a refused push leaves no trace), payload intact, never two valid reservations at the same time
 //! (server clock), a new fencing token at each reservation, acknowledged exactly once, nothing left at the end.
 use solid_engine_core::*;
 use solid_engine_protocol::client::Client;
 use solid_engine_protocol::{Request, Response};
-use solid_engine_qualification::{reservation, usage, Args, Rng, Server, Usage};
+use solid_engine_qualification::{activate, reservation, usage, Args, Rng, Server, Usage};
 use std::net::{Shutdown, TcpStream};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicU8, Ordering::*};
@@ -511,6 +513,10 @@ fn stress(a: &Args) {
         bad: Mutex::new(vec![]),
         lat: Mutex::new(vec![]),
     });
+    if a.num("activated", 0) == 1 {
+        Server::start(&bin, &cfg).unwrap().kill();
+        activate(&bin, &cfg, &dir.join("data"), &mut 0).unwrap();
+    }
     let s = Server::start(&bin, &cfg).unwrap();
     let pid = s.child.id();
     let idle = usage(pid);
@@ -694,6 +700,10 @@ fn stop(a: &Args) {
     let _ = std::fs::remove_dir_all(&dir);
     std::fs::create_dir_all(&dir).unwrap();
     let cfg = config(a, &dir, &mode);
+    if a.num("activated", 0) == 1 {
+        Server::start(&bin, &cfg).unwrap().kill();
+        activate(&bin, &cfg, &dir.join("data"), &mut 0).unwrap();
+    }
     let mut s = Server::start(&bin, &cfg).unwrap();
     let next = Arc::new(AtomicU64::new(0));
     let (batch, window) = (a.num("push-batch", 1), a.num("window", 64) as usize);

@@ -186,6 +186,67 @@ pub fn cut_unfinished_record(data: &Path, refusal: &str) -> bool {
     expected
 }
 
+/// `cp -R from to`; `to` must not exist.
+pub fn copy_tree(from: &Path, to: &Path) {
+    let copied = Command::new("cp").arg("-R").args([from, to]).status();
+    assert!(copied.unwrap().success());
+}
+
+/// Divides the data directory of a stopped engine into partitions as an operator does: a copy beside it, then the command of the server. After a
+/// signal received under load, a journal may first need the procedure of `cut_unfinished_record`.
+pub fn activate(bin: &str, config: &Path, data: &Path, cut: &mut u64) -> Result<(), String> {
+    let copy = data.with_file_name("copy");
+    let divide = || {
+        copy_tree(data, &copy);
+        let divided = partitions(bin, config, Some(&copy));
+        std::fs::remove_dir_all(&copy).unwrap();
+        divided.map(|_| ())
+    };
+    match divide() {
+        Err(refusal) if refusal.contains("storage corruption") => {
+            Server::start_after_signal(bin, config, data, cut)?.kill();
+            divide()
+        }
+        result => result,
+    }
+}
+
+/// Runs the command of the server that divides a directory into partitions; without a copy, it only reads the directory. Returns the number of
+/// jobs and traces that have no partition. An error if the directory is not divided in the end.
+pub fn partitions(bin: &str, config: &Path, copy: Option<&Path>) -> Result<u64, String> {
+    let mut command = Command::new(bin);
+    command.arg("--config").arg(config);
+    command.arg("--activate-partitions");
+    if let Some(copy) = copy {
+        command.arg("--copy").arg(copy);
+    }
+    let out = command.output().map_err(|e| format!("{bin}: {e}"))?;
+    let said = String::from_utf8([out.stdout, out.stderr].concat()).unwrap();
+    let divided = said.contains("is now divided") || said.contains("is already divided");
+    if !out.status.success() || !divided {
+        return Err(said);
+    }
+    // "shard 2: 10 job(s) and 3 trace(s) have no partition; ..."
+    let old = said.lines().filter(|l| l.contains("have no partition"));
+    let number = |l: &str, i: usize| l.split(' ').nth(i).unwrap().parse::<u64>().unwrap();
+    Ok(old.map(|l| number(l, 2) + number(l, 5)).sum())
+}
+
+pub fn is_divided(data: &Path) -> bool {
+    std::fs::read_to_string(data.join("META")).is_ok_and(|m| m.contains("requires=routes-1"))
+}
+
+/// Every complete start of a divided directory gives the same incarnation to all the shards. Returns what is wrong.
+pub fn unequal_incarnations(data: &Path, shards: u64) -> Option<String> {
+    let read = |shard: u16| {
+        let file = data.join(format!("shard-{shard}/INCARNATION"));
+        solid_engine_storage::incarnation::decode(shard, &std::fs::read(file).unwrap()).unwrap()
+    };
+    let found: Vec<u32> = (0..shards as u16).map(read).collect();
+    let equal = found.iter().all(|i| *i == found[0]);
+    (!equal).then(|| format!("incarnations {found:?} in a divided directory"))
+}
+
 pub fn reservation(j: &ClaimedJob) -> Reservation {
     Reservation {
         job_id: j.job_id,
