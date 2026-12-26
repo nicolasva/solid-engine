@@ -228,6 +228,39 @@ fn parse(data: &[u8]) -> Result<Parsed, ChannelError> {
     })
 }
 
+/// Content of the registry, as announced by `META`: `None` without any Exact channel. Changes nothing.
+fn read(dir: &Path, shards: usize) -> Result<Option<(Vec<u8>, Parsed)>, ChannelError> {
+    let marker = meta::read_requirements(dir, shards)?.exact_channels;
+    let data = match fs::read(dir.join(FILE)) {
+        Ok(d) => Some(d),
+        Err(e) if e.kind() == io::ErrorKind::NotFound => None,
+        Err(e) => return Err(e.into()),
+    };
+    match (marker, data) {
+        (false, None) => Ok(None),
+        (false, Some(_)) => corrupt(format!(
+            "{FILE} présent alors que META ne porte pas le marqueur {} : état ambigu (le marqueur précède tout enregistrement), refus",
+            meta::REQUIRES_EXACT
+        )),
+        // No attestation replaces proof: an absence does not prove the absence of historical assignments.
+        (true, None) => corrupt(format!(
+            "{FILE} absent alors que META porte {} : crash entre le marqueur et la publication, ou disparition d'un fichier établi ; \
+             aucun mapping n'est reconstruit, refus (intervention hors moteur avec préservation des preuves)",
+            meta::REQUIRES_EXACT
+        )),
+        (true, Some(data)) => {
+            let parsed = parse(&data)?;
+            Ok(Some((data, parsed)))
+        }
+    }
+}
+
+/// Number of published identifiers of a registry that nobody has opened.
+pub(crate) fn published(dir: &Path, shards: usize) -> Result<u32, ChannelError> {
+    let content = read(dir, shards)?;
+    Ok(content.map_or(0, |(_, parsed)| parsed.names.len() as u32))
+}
+
 impl ChannelRegistry {
     fn from_names(names: Vec<Box<str>>, backend: Backend, quota: u32) -> Self {
         let mut maps = Maps::default();
@@ -273,51 +306,38 @@ impl ChannelRegistry {
         shards: usize,
         quota: u32,
     ) -> Result<Self, ChannelError> {
-        let state = meta::read_state(dir, shards)?;
         let path = dir.join(FILE);
-        let data = match fs::read(&path) {
-            Ok(d) => Some(d),
-            Err(e) if e.kind() == io::ErrorKind::NotFound => None,
-            Err(e) => return Err(e.into()),
-        };
-        let marker = state == meta::MetaState::ExactRequired;
         let backend = |file: Option<File>| Backend::File {
             dir: dir.to_path_buf(),
             shards,
-            marker,
+            marker: file.is_some(),
             file,
         };
-        match (state, data) {
-            (meta::MetaState::Legacy, None) => Ok(Self::from_names(Vec::new(), backend(None), quota)),
-            (meta::MetaState::Legacy, Some(_)) => corrupt(format!(
-                "{FILE} présent alors que META ne porte pas le marqueur {} : état ambigu (le marqueur précède tout enregistrement), refus",
-                meta::REQUIRES_EXACT
-            )),
-            // No attestation replaces proof: an absence does not prove the absence of historical assignments.
-            (meta::MetaState::ExactRequired, None) => corrupt(format!(
-                "{FILE} absent alors que META porte {} : crash entre le marqueur et la publication, ou disparition d'un fichier établi ; \
-                 aucun mapping n'est reconstruit, refus (intervention hors moteur avec préservation des preuves)",
-                meta::REQUIRES_EXACT
-            )),
-            (meta::MetaState::ExactRequired, Some(data)) => {
-                let parsed = parse(&data)?;
-                if parsed.valid_len < data.len() {
-                    // Proof kept before any repair; the tail was never confirmed (publication happens after the sync).
-                    let nanos = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_nanos()).unwrap_or(0);
-                    let ev = dir.join(format!("{FILE}.evidence-{nanos}"));
-                    let mut f = OpenOptions::new().write(true).create_new(true).open(&ev)?;
-                    f.write_all(&data)?;
-                    f.sync_all()?;
-                    sync_dir(dir)?;
-                    let t = OpenOptions::new().write(true).open(&path)?;
-                    t.set_len(parsed.valid_len as u64)?;
-                    t.sync_all()?;
-                    eprintln!("{FILE}: queue incomplète de {} octets supprimée après copie de preuve ({})", data.len() - parsed.valid_len, ev.display());
-                }
-                let file = OpenOptions::new().append(true).open(&path)?;
-                Ok(Self::from_names(parsed.names, backend(Some(file)), quota))
-            }
+        let Some((data, parsed)) = read(dir, shards)? else {
+            return Ok(Self::from_names(Vec::new(), backend(None), quota));
+        };
+        if parsed.valid_len < data.len() {
+            // Proof kept before any repair; the tail was never confirmed (publication happens after the sync).
+            let nanos = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_nanos())
+                .unwrap_or(0);
+            let ev = dir.join(format!("{FILE}.evidence-{nanos}"));
+            let mut f = OpenOptions::new().write(true).create_new(true).open(&ev)?;
+            f.write_all(&data)?;
+            f.sync_all()?;
+            sync_dir(dir)?;
+            let t = OpenOptions::new().write(true).open(&path)?;
+            t.set_len(parsed.valid_len as u64)?;
+            t.sync_all()?;
+            eprintln!(
+                "{FILE}: queue incomplète de {} octets supprimée après copie de preuve ({})",
+                data.len() - parsed.valid_len,
+                ev.display()
+            );
         }
+        let file = OpenOptions::new().append(true).open(&path)?;
+        Ok(Self::from_names(parsed.names, backend(Some(file)), quota))
     }
 
     /// Resolution of an already published name: read lock, no disk access.

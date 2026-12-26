@@ -3,7 +3,7 @@
 //! `snapshot_finish`), rotation of the active segment and removal of the history a durable snapshot makes useless.
 
 use solid_engine_core::channel_ref::ChannelRef;
-use solid_engine_core::record::{Record, RECORD_VERSION};
+use solid_engine_core::record::{LogBatch, Record, RECORD_VERSION};
 use solid_snapshot::publication::{boundary, diag_mode, snapshot_delay_ms};
 use solid_snapshot::writer::{self as snapshot_writer, TmpSnapshot};
 use solid_snapshot::{format as snapshot_format, retention, SnapshotJob};
@@ -20,6 +20,13 @@ pub(crate) fn exact_refused(c: ChannelRef) -> String {
     format!("référence channel Exact {:#010x} absente du registre CHANNELS (ou aucun registre fourni) : refus", c.to_wire())
 }
 
+fn wrong_partitions() -> io::Error {
+    io::Error::new(
+        io::ErrorKind::InvalidInput,
+        "a push carries its partition in an activated directory, and only there",
+    )
+}
+
 /// WAL of a shard and its snapshot state, opened by recovery (`recover_shard*`).
 pub struct Wal {
     pub(crate) exact_validator: Option<ExactValidator>,
@@ -28,6 +35,8 @@ pub struct Wal {
     pub(crate) since_snapshot: u64,
     /// E9-H3 C1 (experimental): number of snapshot generations kept, 1 (historical) or 2.
     pub(crate) retain_generations: u8,
+    /// Activated directory: a push is only written with its partition.
+    pub(crate) activated: bool,
 }
 
 /// WAL diagnostics (camp35). Compiled only with the `wal-diagnostics` feature; without it, the timers
@@ -162,6 +171,29 @@ impl Wal {
 
     /// Appends a batch of records in a single write (group commit).
     pub fn append(&mut self, records: &[Record]) -> io::Result<()> {
+        if self.activated && records.iter().any(Record::is_push) {
+            return Err(wrong_partitions());
+        }
+        let encoded = records
+            .iter()
+            .map(|r| (r.record_type(), r.job_id(), r.encode_payload()));
+        self.append_encoded(records, encoded)
+    }
+
+    /// Like `append`, with the partitions of an activated directory.
+    pub fn append_batch(&mut self, batch: &LogBatch) -> io::Result<()> {
+        if !batch.is_for(self.activated) {
+            return Err(wrong_partitions());
+        }
+        self.append_encoded(batch.records(), batch.encoded())
+    }
+
+    /// `encoded`: type, job and payload of each of the `records`.
+    fn append_encoded(
+        &mut self,
+        records: &[Record],
+        encoded: impl Iterator<Item = (u8, u128, Vec<u8>)>,
+    ) -> io::Result<()> {
         let mut batch = self.writer.batch()?;
         for rec in records {
             if let Record::PushExact { channel, .. } = rec {
@@ -174,13 +206,8 @@ impl Wal {
             }
         }
         let mut timer = AppendTimer::start();
-        for rec in records {
-            batch.push(
-                RECORD_VERSION,
-                rec.record_type(),
-                rec.job_id(),
-                &rec.encode_payload(),
-            );
+        for (record_type, job_id, payload) in encoded {
+            batch.push(RECORD_VERSION, record_type, job_id, &payload);
         }
         timer.encoded();
         // On an I/O failure, the WAL is considered failed and is no longer used.

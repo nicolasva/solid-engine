@@ -2176,9 +2176,9 @@ mod c1_selection {
                 continue;
             }
             let name = path.file_name().unwrap().to_string_lossy().into_owned();
-            let parsed = parse_segment(&fs::read(path).unwrap(), 0, max_payload, &name)
+            let parsed = parse_segment(&fs::read(path).unwrap(), None, 0, max_payload, &name)
                 .map_err(|e| format!("{e:?}"))?;
-            for (seq, rec) in &parsed {
+            for (seq, rec, _) in &parsed {
                 if *seq < expected {
                     continue;
                 }

@@ -8,8 +8,10 @@
 //! (`solid_wal::reader::unfinished_record`). It is removed from the last segment, and its bytes are kept in a file beside it.
 
 use crate::coordinator::{exact_refused, ExactValidator, Wal};
+use crate::routes::Routes;
 use crate::{corrupt, incarnation, StorageError};
 use solid_engine_core::config::Config;
+use solid_engine_core::partition::{Partition, Partitions};
 use solid_engine_core::record::{Record, RECORD_VERSION};
 use solid_engine_core::shard::Shard;
 use solid_snapshot::publication::diag_mode;
@@ -66,14 +68,20 @@ fn rotation_from_env() -> (u64, u64) {
     (rotate, hard)
 }
 
+/// Structural bound of a record, independent of the current configuration: payload compatibility with `max_payload_bytes` is judged on the
+/// final recovered state, not per record (D862/D863).
+const MAX_RECORD_PAYLOAD: usize = solid_engine_core::config::MAX_CLAIM_RESPONSE_MAX_BYTES + 4096;
+
 /// Strict parsing of a WAL segment: each record is checked structurally (`solid_wal::reader::frames`), then its
-/// version, its shard and its decoding, before the next one is read. Returns the records with their sequence.
+/// version, its shard and its decoding, before the next one is read. Returns the records with their sequence, and with the partition of
+/// each push of an activated directory.
 pub(crate) fn parse_segment(
     data: &[u8],
+    partitions: Option<Partitions>,
     shard_id: u16,
     max_payload: usize,
     name: &str,
-) -> Result<Vec<(u64, Record)>, StorageError> {
+) -> Result<Vec<(u64, Record, Option<Partition>)>, StorageError> {
     let anomaly = |e| StorageError::Corrupt(format!("{name}: {e}"));
     let mut records = Vec::new();
     for frame in frames(data, max_payload).map_err(anomaly)? {
@@ -90,9 +98,13 @@ pub(crate) fn parse_segment(
                 frame.shard_id
             ));
         }
-        let rec = Record::decode(frame.record_type, frame.job_id, frame.payload)
-            .map_err(|e| StorageError::Corrupt(format!("{name}: {e}")))?;
-        records.push((frame.seq, rec));
+        let (kind, job_id, payload) = (frame.record_type, frame.job_id, frame.payload);
+        let (rec, partition) = match partitions {
+            Some(partitions) => Record::decode_in(partitions, kind, job_id, payload),
+            None => Record::decode(kind, job_id, payload).map(|rec| (rec, None)),
+        }
+        .map_err(|e| StorageError::Corrupt(format!("{name}: {e}")))?;
+        records.push((frame.seq, rec, partition));
     }
     Ok(records)
 }
@@ -173,6 +185,7 @@ pub(crate) fn recover_shard_with(
             skip_unneeded,
             authority: None,
             exact_validator: None,
+            routes: None,
         },
     )
 }
@@ -196,6 +209,7 @@ pub fn recover_shard_exact_at(
             skip_unneeded: two_generations && !test_skip_disabled(),
             authority: None,
             exact_validator: Some(validator),
+            routes: None,
         },
     )
 }
@@ -203,6 +217,18 @@ pub fn recover_shard_exact_at(
 /// Like `recover_shard_durable`, with an Exact references validator.
 pub fn recover_shard_durable_exact(
     auth: &solid_engine_core::incarnation::DirAuthority,
+    dir: &Path,
+    shard_id: u16,
+    cfg: Arc<Config>,
+    validator: ExactValidator,
+) -> Result<(Shard, Wal), StorageError> {
+    recover_shard_durable_in(auth, None, dir, shard_id, cfg, validator)
+}
+
+/// Like `recover_shard_durable_exact`, for a shard of an activated directory when `routes` is given (`DataDirLock::routes`).
+pub fn recover_shard_durable_in(
+    auth: &solid_engine_core::incarnation::DirAuthority,
+    routes: Option<&Routes>,
     dir: &Path,
     shard_id: u16,
     cfg: Arc<Config>,
@@ -219,6 +245,7 @@ pub fn recover_shard_durable_exact(
             skip_unneeded: two_generations && !test_skip_disabled(),
             authority: Some(auth),
             exact_validator: Some(validator),
+            routes,
         },
     )
 }
@@ -243,6 +270,7 @@ pub fn recover_shard_durable(
             skip_unneeded: two_generations && !test_skip_disabled(),
             authority: Some(auth),
             exact_validator: None,
+            routes: None,
         },
     )
 }
@@ -253,25 +281,63 @@ struct RecoverOpts<'a> {
     skip_unneeded: bool,
     authority: Option<&'a solid_engine_core::incarnation::DirAuthority>,
     exact_validator: Option<ExactValidator>,
+    routes: Option<&'a Routes>,
 }
 
-fn recover_shard_impl(
+/// State of a shard as its files give it.
+struct Loaded {
+    shard: Shard,
+    snapshot_seq: u64,
+    /// Snapshots that were discarded for an older one, with the reason.
+    snapshot_errors: Vec<String>,
+    /// Sequence of the next record.
+    next_seq: u64,
+    /// Last segment (always parsed, never skipped): path, length, first sequence. The WAL reopens it in append mode.
+    last_segment: Option<(PathBuf, u64, u64)>,
+    /// Bytes of the last segment after this length: the record that the process was writing when it ended.
+    unfinished: Option<Vec<u8>>,
+}
+
+/// Reads a shard as the next start will do, and changes nothing. The traces that have expired are left out.
+pub(crate) fn inspect_shard(
+    routes: Option<&Routes>,
     dir: &Path,
     shard_id: u16,
     cfg: Arc<Config>,
-    opts: RecoverOpts<'_>,
-) -> Result<(Shard, Wal), StorageError> {
-    let RecoverOpts {
+    now: u64,
+    validator: ExactValidator,
+) -> Result<Shard, StorageError> {
+    let two_generations = retain_generations_from_env()? >= 2;
+    let opts = RecoverOpts {
         now,
+        decode_fallback: two_generations,
+        skip_unneeded: two_generations && !test_skip_disabled(),
+        authority: None,
+        exact_validator: Some(validator),
+        routes,
+    };
+    let mut shard = load(dir, shard_id, &cfg, &opts)?.shard;
+    shard.tick(now);
+    Ok(shard)
+}
+
+/// First part of the recovery: reads and validates everything, writes nothing.
+fn load(
+    dir: &Path,
+    shard_id: u16,
+    cfg: &Arc<Config>,
+    opts: &RecoverOpts<'_>,
+) -> Result<Loaded, StorageError> {
+    let RecoverOpts {
         decode_fallback,
         skip_unneeded,
         authority,
         exact_validator,
+        routes,
+        ..
     } = opts;
-    fs::create_dir_all(dir)?;
-    // Structural bound of a record, independent of the current configuration: payload compatibility with
-    // `max_payload_bytes` is judged on the final recovered state (below), not per record (D862/D863).
-    let max_payload = solid_engine_core::config::MAX_CLAIM_RESPONSE_MAX_BYTES + 4096;
+    let partitions = routes.map(|r| r.partitions);
+    let max_payload = MAX_RECORD_PAYLOAD;
     let configured_max = cfg.limits.max_payload_bytes;
 
     let mut chosen: Option<(u64, Shard)> = None;
@@ -279,16 +345,18 @@ fn recover_shard_impl(
     for (_, path) in solid_snapshot::format::list(dir)?.into_iter().rev() {
         match snapshot_reader::read(&path, shard_id) {
             // Each attempt starts from a blank state: `from_snapshot` builds a new shard.
-            Ok((seq, data)) => match Shard::from_snapshot(shard_id, cfg.clone(), &data) {
-                Ok(sh) => {
-                    chosen = Some((seq, sh));
-                    break;
+            Ok((seq, data)) => {
+                match Shard::from_snapshot_in(partitions, shard_id, cfg.clone(), &data) {
+                    Ok(sh) => {
+                        chosen = Some((seq, sh));
+                        break;
+                    }
+                    Err(e) if *decode_fallback => {
+                        snapshot_errors.push(format!("{}: snapshot state: {e}", path.display()))
+                    }
+                    Err(e) => return Err(StorageError::Corrupt(format!("snapshot state: {e}"))),
                 }
-                Err(e) if decode_fallback => {
-                    snapshot_errors.push(format!("{}: snapshot state: {e}", path.display()))
-                }
-                Err(e) => return Err(StorageError::Corrupt(format!("snapshot state: {e}"))),
-            },
+            }
             Err(ReadError::Corrupt(m)) => snapshot_errors.push(m),
             Err(ReadError::Io(e)) => return Err(StorageError::Io(e)),
         }
@@ -301,14 +369,11 @@ fn recover_shard_impl(
     };
     let mut shard = match chosen {
         Some((_, sh)) => sh,
-        None => Shard::new(shard_id, cfg.clone()),
+        None => Shard::new_in(partitions, shard_id, cfg.clone()),
     };
     // G3-b2-R1: binds the shard to the directory and to the authority of THIS recovery before any replay.
     if let Some(auth) = authority {
-        incarnation::bind_recovery(auth, dir, &mut shard).map_err(|e| match e {
-            incarnation::EstablishError::Io(e) => StorageError::Io(e),
-            incarnation::EstablishError::Corrupt(m) => StorageError::Corrupt(m),
-        })?;
+        incarnation::bind_recovery(auth, dir, &mut shard)?;
     }
     // Exact references of the snapshot (active jobs and terminal traces): each must be published in CHANNELS.
     for c in shard.exact_channels() {
@@ -319,10 +384,8 @@ fn recover_shard_impl(
 
     let segments = segment::list(dir)?;
     let mut expected = snapshot_seq + 1;
-    // Last segment (always parsed, never skipped): path, length, first sequence. The WAL reopens it in append mode.
-    let mut last_valid: Option<(PathBuf, u64, u64)> = None;
-    // Bytes of the last segment after this length: the record that the process was writing when it ended.
-    let mut unfinished: Option<Vec<u8>> = None;
+    let mut last_segment = None;
+    let mut unfinished = None;
     // Recovery counters (off the ACK path): classes, bytes walked, classification time.
     let (mut n_skip, mut n_req, mut n_unk, mut walk_bytes, mut classify_ns) =
         (0u32, 0u32, 0u32, 0u64, 0u128);
@@ -331,7 +394,7 @@ fn recover_shard_impl(
         let is_last = i + 1 == segments.len();
         let name = path.file_name().unwrap().to_string_lossy().into_owned();
         let mut data = fs::read(path)?;
-        if skip_unneeded {
+        if *skip_unneeded {
             let t = Instant::now();
             let class = classify_segment(&segments, i, &data, snapshot_seq, shard_id, max_payload);
             classify_ns += t.elapsed().as_nanos();
@@ -348,7 +411,7 @@ fn recover_shard_impl(
                 }
             }
         }
-        let (records, cut) = match parse_segment(&data, shard_id, max_payload, &name) {
+        let (records, cut) = match parse_segment(&data, partitions, shard_id, max_payload, &name) {
             Ok(records) => (records, None),
             Err(refusal) => {
                 let cut = unfinished_record(&data, *first, RECORD_VERSION, shard_id, max_payload);
@@ -356,11 +419,11 @@ fn recover_shard_impl(
                     return Err(refusal);
                 };
                 unfinished = Some(data.split_off(cut.offset));
-                let records = parse_segment(&data, shard_id, max_payload, &name)?;
+                let records = parse_segment(&data, partitions, shard_id, max_payload, &name)?;
                 (records, Some((cut.seq, refusal)))
             }
         };
-        for (seq, rec) in &records {
+        for (seq, rec, partition) in &records {
             if *seq < expected {
                 continue; // already included in the snapshot
             }
@@ -378,7 +441,7 @@ fn recover_shard_impl(
                 }
             }
             // Necessary inconsistency: open refused, WAL and snapshot intact (no destructive repair).
-            if let Err(e) = shard.apply(rec) {
+            if let Err(e) = shard.apply_in(*partition, rec) {
                 return corrupt(format!(
                     "{name}: replay refused at sequence {seq}: {e}{skipped}"
                 ));
@@ -398,13 +461,13 @@ fn recover_shard_impl(
                     "{name}: sequence gap (expected {expected}, empty segment){skipped}"
                 ));
             }
-            last_valid = Some((path.clone(), data.len() as u64, *first));
+            last_segment = Some((path.clone(), data.len() as u64, *first));
         }
     }
     #[cfg(feature = "snapshot-fault-injection")]
     eprintln!(
         "wal_recovery shard={shard_id} skip={} segments={} skippable={n_skip} required={n_req} unknown={n_unk} walk_bytes={walk_bytes} classify_us={} replay_us={} snapshot_seq={snapshot_seq}",
-        skip_unneeded as u8,
+        *skip_unneeded as u8,
         segments.len(),
         classify_ns / 1000,
         t_replay.elapsed().as_micros()
@@ -435,13 +498,37 @@ fn recover_shard_impl(
         }
     }
 
+    Ok(Loaded {
+        shard,
+        snapshot_seq,
+        snapshot_errors,
+        next_seq: expected,
+        last_segment,
+        unfinished,
+    })
+}
+
+fn recover_shard_impl(
+    dir: &Path,
+    shard_id: u16,
+    cfg: Arc<Config>,
+    opts: RecoverOpts<'_>,
+) -> Result<(Shard, Wal), StorageError> {
+    fs::create_dir_all(dir)?;
+    let Loaded {
+        mut shard,
+        snapshot_seq,
+        snapshot_errors,
+        next_seq,
+        last_segment,
+        unfinished,
+    } = load(dir, shard_id, &cfg, &opts)?;
+
     // AD-5 / E.3: the state is read and validated; the incarnation is durably established before any recovery
     // write (cleanup of .tmp files, WAL opening, invalidation of reservations).
-    if let Some(auth) = authority {
-        let (grant, origin) = incarnation::establish(auth, dir, &shard).map_err(|e| match e {
-            incarnation::EstablishError::Io(e) => StorageError::Io(e),
-            incarnation::EstablishError::Corrupt(m) => StorageError::Corrupt(m),
-        })?;
+    if let Some(auth) = opts.authority {
+        let floor = opts.routes.map(|r| &r.floor);
+        let (grant, origin) = incarnation::establish_above(auth, floor, dir, &shard)?;
         // Durable proof published (file synced): the authority could only be built inside `establish` (core crate).
         let inc = grant.incarnation();
         shard.establish_incarnation(grant).map_err(|e| {
@@ -459,13 +546,13 @@ fn recover_shard_impl(
         }
     }
 
-    let (file, segment_first_seq, segment_bytes) = match last_valid {
+    let (file, segment_first_seq, segment_bytes) = match last_segment {
         Some((path, len, first)) => {
             let file = OpenOptions::new().append(true).open(&path)?;
             if let Some(bytes) = unfinished {
                 remove_unfinished(&file, &path, len, &bytes)?;
                 eprintln!(
-                    "wal shard {shard_id}: record {expected} was being written when the process ended: {} bytes removed after offset {len} of {}, kept in {}",
+                    "wal shard {shard_id}: record {next_seq} was being written when the process ended: {} bytes removed after offset {len} of {}, kept in {}",
                     bytes.len(),
                     path.display(),
                     kept_name(&path, len).display()
@@ -474,8 +561,8 @@ fn recover_shard_impl(
             (file, first, len)
         }
         None => (
-            segment::create(dir, expected, None)?,
-            expected,
+            segment::create(dir, next_seq, None)?,
+            next_seq,
             segment::MAGIC.len() as u64,
         ),
     };
@@ -487,26 +574,26 @@ fn recover_shard_impl(
         file,
         segment_first_seq,
         segment_bytes,
-        expected,
+        next_seq,
     );
     writer.set_rotation(rotate_bytes, hard_bytes);
     let mut wal = Wal {
-        exact_validator,
+        exact_validator: opts.exact_validator,
         writer,
         snapshot_seq,
-        since_snapshot: expected - 1 - snapshot_seq,
+        since_snapshot: next_seq - 1 - snapshot_seq,
         retain_generations,
+        activated: opts.routes.is_some(),
     };
 
     // Durable invalidation of the previous incarnation's reservations before any assignment.
     shard.set_logging(true);
-    shard.finish_recovery(now);
-    let records = shard.take_log();
-    wal.append(&records)?;
+    shard.finish_recovery(opts.now);
+    wal.append_batch(&shard.take_batch())?;
     wal.sync()?;
     // Cleanup is optional: a failure leaves the segments in place (replayed at the next startup).
     if snapshot_errors.is_empty() {
-        if let Err(e) = wal.finish_covered_cleanup(max_payload) {
+        if let Err(e) = wal.finish_covered_cleanup(MAX_RECORD_PAYLOAD) {
             eprintln!("wal shard {shard_id}: nettoyage des segments couverts reporté : {e}");
         }
     }

@@ -13,7 +13,8 @@
 //! - `recovery`: recovery rules (Q-C10: any doubtful tail or anomaly is an explicit `Corrupt` error and the WAL stays intact byte for byte;
 //!   only the record that the process was writing when it was killed is removed, once its bytes prove it);
 //! - `capacity`: bridge with the disk-capacity registry (segment events, `sync_dir` proofs, reclaim bounds);
-//! - `channels`, `engine_gen`, `incarnation`, `meta`: registries of the data directory.
+//! - `channels`, `engine_gen`, `incarnation`, `meta`, `routes`: registries of the data directory;
+//! - `activation`: offline and irreversible change of a directory, which divides it into partitions.
 
 use solid_snapshot::publication::diag_mode;
 use solid_wal::sync::sync_dir;
@@ -23,6 +24,7 @@ use std::io;
 use std::path::Path;
 use std::sync::Arc;
 
+pub mod activation;
 mod capacity;
 pub mod channels;
 mod coordinator;
@@ -30,6 +32,7 @@ pub mod engine_gen;
 pub mod incarnation;
 pub mod meta;
 mod recovery;
+pub mod routes;
 pub(crate) mod testfault;
 
 #[cfg(feature = "wal-diagnostics")]
@@ -37,7 +40,7 @@ pub use coordinator::{diag_encode_ns, diag_epoch, diag_write_ns, DIAG_ON, DIAG_S
 pub use coordinator::{ExactValidator, Wal};
 pub use recovery::{
     recover_shard, recover_shard_at, recover_shard_durable, recover_shard_durable_exact,
-    recover_shard_exact_at,
+    recover_shard_durable_in, recover_shard_exact_at,
 };
 pub use solid_snapshot::SnapshotJob;
 /// Snapshot phase diagnostics (E9-B6A), see `solid_wal::trace`.
@@ -102,6 +105,15 @@ impl From<io::Error> for StorageError {
     }
 }
 
+impl From<incarnation::EstablishError> for StorageError {
+    fn from(e: incarnation::EstablishError) -> Self {
+        match e {
+            incarnation::EstablishError::Io(e) => Self::Io(e),
+            incarnation::EstablishError::Corrupt(m) => Self::Corrupt(m),
+        }
+    }
+}
+
 fn corrupt<T>(msg: impl Into<String>) -> Result<T, StorageError> {
     Err(StorageError::Corrupt(msg.into()))
 }
@@ -136,6 +148,7 @@ fn diag_prepare_dir(dir: &Path) -> Result<(), StorageError> {
 /// Exclusive lock on the data directory + shard count verification.
 pub struct DataDirLock {
     auth: Arc<solid_engine_core::incarnation::DirAuthority>,
+    routes: Option<Arc<routes::Routes>>,
 }
 
 impl DataDirLock {
@@ -143,9 +156,28 @@ impl DataDirLock {
     pub fn authority(&self) -> Arc<solid_engine_core::incarnation::DirAuthority> {
         self.auth.clone()
     }
+
+    /// Partitions of an activated directory, `None` for the others.
+    pub fn routes(&self) -> Option<Arc<routes::Routes>> {
+        self.routes.clone()
+    }
 }
 
+/// Like `open_data_dir`, for a program that does not know the partitions: an activated directory is refused.
 pub fn lock_data_dir(dir: &Path, shard_count: usize) -> Result<DataDirLock, StorageError> {
+    let lock = open_data_dir(dir, shard_count)?;
+    if lock.routes.is_some() {
+        return Err(StorageError::ConfigIncompatible(format!(
+            "{} is divided into partitions (requires={})",
+            dir.display(),
+            meta::REQUIRES_ROUTES
+        )));
+    }
+    Ok(lock)
+}
+
+/// Locks the data directory and checks what it requires: number of shards, exact channels, partitions.
+pub fn open_data_dir(dir: &Path, shard_count: usize) -> Result<DataDirLock, StorageError> {
     if diag_mode() != 0 {
         diag_prepare_dir(dir)?;
     } else if dir.join(DIAG_MARKER).exists() {
@@ -157,22 +189,28 @@ pub fn lock_data_dir(dir: &Path, shard_count: usize) -> Result<DataDirLock, Stor
     let auth = solid_engine_core::incarnation::DirAuthority::acquire(dir)?;
     let meta = dir.join("META");
     let expected = format!("format={FORMAT_VERSION}\nshards={shard_count}\n");
-    match fs::read_to_string(&meta) {
-        Ok(found) if meta::classify(&found, shard_count).is_some() => {}
-        Ok(found) => {
-            return corrupt(format!(
+    let requirements = match fs::read_to_string(&meta) {
+        Ok(found) => match meta::parse(&found, shard_count) {
+            Some(requirements) => requirements,
+            None => return corrupt(format!(
                 "META mismatch (found {:?}, expected {:?}): changing the shard count requires a migration",
                 found.replace('\n', " "),
                 expected.replace('\n', " ")
-            ))
-        }
+            )),
+        },
         Err(e) if e.kind() == io::ErrorKind::NotFound => {
             meta::create(dir, shard_count)?;
+            meta::Requirements::default()
         }
         Err(e) => return Err(e.into()),
-    }
+    };
+    let routes = match requirements.routes {
+        true => Some(Arc::new(routes::Routes::read(&auth, shard_count)?)),
+        false => None,
+    };
     Ok(DataDirLock {
         auth: Arc::new(auth),
+        routes,
     })
 }
 
