@@ -10,6 +10,10 @@
 - In a divided directory, `SOLID_ENGINE_SPSC`, `SOLID_ENGINE_REACTOR_DIRECT` and `SOLID_ENGINE_WAL_CAPACITY_BYTES` are refused at startup.
 - For programs that use the crates: `solid_engine_core::partition`, `solid_engine_core::record::LogBatch` and `solid_engine_storage::activation`. No public type has a new variant or a new field, and `lock_data_dir` refuses a divided directory: a program compiled against 1.3.0 cannot write in one by mistake.
 
+### Changed
+
+- A SIGTERM or SIGINT received during the start lets the start finish, then stops the server in order, with exit code 0. Before, it ended the process like a crash. A second signal still ends it at once.
+
 ## 1.3.0 (2026-12-26)
 
 Corrections, and the storage split into independent crates. **Nothing changes on disk, on the wire or in the configuration**: this version opens the data directories of 1.2.1, 1.2.1 opens those of this version, and the existing SDKs work as they are.

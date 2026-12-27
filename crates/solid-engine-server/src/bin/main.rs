@@ -47,6 +47,7 @@ fn main() {
     if copy.is_some() || confirmation.is_some() {
         die("--copy and --confirm-irreversible are only for --activate-partitions");
     }
+    stop::watch();
     let server = Server::start(cfg).unwrap_or_else(|e| die(&format!("failed to start: {e}")));
     if let Some(addr) = server.tcp_addr() {
         eprintln!("solid-engine listening on tcp://{addr}");
@@ -73,7 +74,7 @@ fn main() {
             }
         });
     }
-    stop::wait_for_signal();
+    stop::wait();
     eprintln!("stopping: the admitted requests are finished and every journal is synchronized");
     let engine = server.engine().clone();
     server.shutdown();
@@ -149,22 +150,26 @@ mod stop {
 
     extern "C" fn request(_signum: i32) {
         REQUESTED.store(true, Ordering::Relaxed);
+        set(SIG_DFL);
     }
 
     fn set(handler: usize) {
         for signum in [SIGINT, SIGTERM] {
-            // SAFETY: `handler` is SIG_DFL or `request`, whose signature is the one of a signal handler; it only stores into an atomic, which is
-            // allowed at any point of the program.
+            // SAFETY: `handler` is SIG_DFL or `request`, whose signature is the one of a signal handler. `request` stores into an atomic and
+            // calls `signal`: POSIX allows both in a handler.
             unsafe { signal(signum, handler) };
         }
     }
 
-    pub fn wait_for_signal() {
+    /// Called before the start: a signal received during the start lets it finish, then stops the server.
+    pub fn watch() {
         set(request as extern "C" fn(i32) as usize);
+    }
+
+    pub fn wait() {
         while !REQUESTED.load(Ordering::Relaxed) {
             std::thread::sleep(Duration::from_millis(50));
         }
-        set(SIG_DFL);
     }
 }
 

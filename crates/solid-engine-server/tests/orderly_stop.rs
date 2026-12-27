@@ -8,7 +8,7 @@ use std::io::{BufRead, BufReader};
 use std::net::TcpStream;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, ExitStatus, Stdio};
-use std::sync::mpsc::channel;
+use std::sync::mpsc::{channel, Receiver};
 use std::time::{Duration, Instant};
 
 const WINDOW: usize = 200;
@@ -57,7 +57,7 @@ fn start(dir: &Path, mode: &str) -> (Child, String) {
     start_with(server, dir, mode)
 }
 
-fn start_with(mut command: Command, dir: &Path, mode: &str) -> (Child, String) {
+fn spawn(command: &mut Command, dir: &Path, mode: &str) -> Child {
     let cfg = dir.join("engine.toml");
     let toml = format!(
         "[engine]\nshards = 2\n[server]\ntcp_addr = \"127.0.0.1:0\"\n\
@@ -65,12 +65,12 @@ fn start_with(mut command: Command, dir: &Path, mode: &str) -> (Child, String) {
         dir.join("data").display()
     );
     std::fs::write(&cfg, toml).unwrap();
-    let mut child = command
-        .arg("--config")
-        .arg(&cfg)
-        .stderr(Stdio::piped())
-        .spawn()
-        .unwrap();
+    let command = command.arg("--config").arg(&cfg);
+    command.stderr(Stdio::piped()).spawn().unwrap()
+}
+
+fn start_with(mut command: Command, dir: &Path, mode: &str) -> (Child, String) {
+    let mut child = spawn(&mut command, dir, mode);
     let mut lines = BufReader::new(child.stderr.take().unwrap()).lines();
     let addr = lines
         .by_ref()
@@ -87,13 +87,18 @@ fn start_with(mut command: Command, dir: &Path, mode: &str) -> (Child, String) {
     (child, addr)
 }
 
-fn stop(mut child: Child) -> ExitStatus {
+fn send(signal: &str, child: &Child) {
     let pid = child.id().to_string();
-    assert!(Command::new("kill")
-        .args(["-TERM", &pid])
-        .status()
-        .unwrap()
-        .success());
+    let sent = Command::new("kill").args([signal, &pid]).status();
+    assert!(sent.unwrap().success());
+}
+
+fn stop(child: Child) -> ExitStatus {
+    send("-TERM", &child);
+    wait(child)
+}
+
+fn wait(mut child: Child) -> ExitStatus {
     let deadline = Instant::now() + Duration::from_secs(20);
     loop {
         if let Some(status) = child.try_wait().unwrap() {
@@ -205,4 +210,69 @@ fn a_stop_with_a_failed_journal_is_not_reported_as_orderly() {
         assert_eq!(stop(server).code(), Some(1), "{mode}");
         let _ = std::fs::remove_dir_all(&dir);
     }
+}
+
+/// Starts a server and suspends it before it listens: what it has printed proves that its start is not finished.
+fn suspended_start(dir: &Path) -> (Child, Receiver<String>) {
+    for _ in 0..20 {
+        let mut command = Command::new(env!("CARGO_BIN_EXE_solid-engine-server"));
+        let mut child = spawn(&mut command, dir, "balanced");
+        let lines = BufReader::new(child.stderr.take().unwrap()).lines();
+        let (print, printed) = channel();
+        std::thread::spawn(move || {
+            lines
+                .map_while(std::io::Result::ok)
+                .try_for_each(|l| print.send(l))
+        });
+        let first = printed.recv().unwrap();
+        send("-STOP", &child);
+        std::thread::sleep(Duration::from_millis(50));
+        let mut before = printed.try_iter().chain([first]);
+        if before.all(|l| !l.contains("listening")) {
+            return (child, printed);
+        }
+        send("-CONT", &child);
+        assert!(stop(child).success());
+    }
+    panic!("the server always listens before it is suspended");
+}
+
+#[test]
+fn a_signal_during_the_start_is_an_orderly_stop() {
+    let dir = temp_dir("start");
+    let (server, addr) = start(&dir, "balanced");
+    let mut c = Client::new(TcpStream::connect(&addr).unwrap());
+    // One key: its shard has much to read at the next start, the other one nothing.
+    for batch in 0..400u128 {
+        let jobs = (1..=250).map(|n| match push(batch * 250 + n) {
+            Request::PushJob(mut job) => {
+                job.partition_key = vec![1];
+                job
+            }
+            _ => unreachable!(),
+        });
+        let answer = c.call(&Request::PushBatch(jobs.collect())).unwrap();
+        assert!(matches!(answer, Response::PushBatch(v) if v.iter().all(Result::is_ok)));
+    }
+    assert!(stop(server).success());
+    // A second signal ends the process at once. It is repeated: a signal is lost while the previous one is not handled.
+    for repeated in [true, false] {
+        let (mut child, printed) = suspended_start(&dir);
+        send("-TERM", &child);
+        send("-CONT", &child);
+        while repeated && child.try_wait().unwrap().is_none() {
+            send("-TERM", &child);
+        }
+        let status = wait(child);
+        assert_eq!(status.code(), (!repeated).then_some(0), "{status}");
+        let after: Vec<String> = printed.iter().collect();
+        let stopped = after.last().is_some_and(|l| l == "stopped");
+        assert_eq!(stopped, !repeated, "{after:?}");
+    }
+    let (server, addr) = start(&dir, "balanced");
+    let mut c = Client::new(TcpStream::connect(&addr).unwrap());
+    let stats = c.call(&Request::GetQueueStats { channel_id: None });
+    assert!(matches!(stats.unwrap(), Response::Stats(s) if s.ready == 100_000));
+    assert!(stop(server).success());
+    let _ = std::fs::remove_dir_all(&dir);
 }
