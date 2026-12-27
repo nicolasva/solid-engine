@@ -1,7 +1,8 @@
 #![no_main]
 //! Start of a directory of two shards whose migrations were interrupted anywhere: any records in `ROUTES` and in both journals, with right
 //! checksums and positions. When this start succeeds, each partition is only in the shard that `ROUTES` gives it to, no migration is left to end,
-//! and the next start finds the same jobs in the same shards.
+//! and the next start finds the same jobs in the same shards. One exception: a forged token can bring a shard to the last incarnation there is. The
+//! next start must then be refused.
 //!
 //! Input: number of records to remove from the end of `ROUTES`, of the first journal and of the second one (3 bytes), lengths of the first two of
 //! these contents (u16, u16), then the three of them, without the head of `ROUTES` and without the first 8 bytes of the journals.
@@ -37,9 +38,25 @@ fuzz_target!(|data: &[u8]| {
     let Ok(jobs) = start(&DIRECTORY) else {
         return;
     };
-    let again = start(&DIRECTORY).expect("a start that succeeds leaves a directory that starts");
-    assert_eq!(again, jobs);
+    let last = (0..2).any(|shard| last_incarnation(&DIRECTORY, shard));
+    match start(&DIRECTORY) {
+        Ok(again) => {
+            assert!(!last, "a start without a new incarnation");
+            assert_eq!(again, jobs);
+        }
+        Err(e) => assert!(
+            last,
+            "a start that succeeds leaves a directory that starts: {e}"
+        ),
+    }
 });
+
+/// True if the last start has taken the highest incarnation. Each start adds 1, from 1: only a forged token leads there.
+fn last_incarnation(dir: &Path, shard: u16) -> bool {
+    let file = dir.join(format!("shard-{shard}")).join(incarnation::FILE);
+    let content = fs::read(file).expect("written by the start");
+    incarnation::decode(shard, &content).expect("written by the start") == u32::MAX
+}
 
 /// Writes the directory that this input describes.
 fn write(dir: &Path, data: &[u8]) -> Option<()> {
