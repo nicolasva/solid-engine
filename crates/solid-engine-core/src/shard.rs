@@ -139,6 +139,91 @@ impl Done {
     }
 }
 
+/// Form of the jobs and of the traces in a snapshot. A trace is written as a job without payload.
+#[derive(Clone, Copy)]
+enum Form {
+    /// Historical form: Legacy channels only (u16).
+    Legacy,
+    /// Any channel (u32).
+    V3,
+    /// Any channel (u32), then the partition (u32, `u32::MAX` when it is not known).
+    V4(Partitions),
+}
+
+impl Form {
+    /// Size of an entry without its payload.
+    fn entry_len(self) -> usize {
+        match self {
+            Self::Legacy => 92,
+            Self::V3 => 94,
+            Self::V4(_) => 98,
+        }
+    }
+
+    /// `purge_at` is 0 for an active job.
+    fn write(self, w: &mut Wr, j: &Job, purge_at: u64) {
+        w.u128(j.id);
+        match self {
+            Self::Legacy => w.u16(j.channel.legacy_id().expect("no Exact channel below V3")),
+            Self::V3 => w.u32(j.channel.to_wire()),
+            Self::V4(_) => {
+                w.u32(j.channel.to_wire());
+                w.u32(Partitions::encode(j.partition));
+            }
+        }
+        w.u8(j.state as u8);
+        w.u8(j.priority);
+        w.u32(j.attempts);
+        w.u32(j.max_attempts);
+        w.u64(j.fencing_token);
+        w.u64(j.reservation_id);
+        w.u64(j.lease_deadline);
+        w.u64(j.scheduled_at);
+        w.u64(j.created_at);
+        w.u64(j.seq);
+        w.u64(purge_at);
+        w.u32(j.payload_len);
+        w.bytes(&j.payload);
+    }
+
+    /// The job, and `purge_at`.
+    fn read(self, r: &mut Rd) -> std::result::Result<(Job, u64), String> {
+        let id = r.u128()?;
+        let channel = match self {
+            Self::Legacy => ChannelRef::legacy(r.u16()?),
+            _ => ChannelRef::from_wire(r.u32()?).map_err(|e| format!("snapshot v3: {e}"))?,
+        };
+        let partition = match self {
+            Self::V4(partitions) => partitions.decode(r.u32()?)?,
+            _ => None,
+        };
+        let state = crate::record::state_from(r.u8()?)?;
+        let (priority, attempts, max_attempts) = (r.u8()?, r.u32()?, r.u32()?);
+        let (fencing_token, reservation_id, lease_deadline) = (r.u64()?, r.u64()?, r.u64()?);
+        let (scheduled_at, created_at) = (r.u64()?, r.u64()?);
+        let (seq, purge_at, payload_len) = (r.u64()?, r.u64()?, r.u32()?);
+        let job = Job {
+            id,
+            channel,
+            partition,
+            state,
+            priority,
+            attempts,
+            max_attempts,
+            fencing_token,
+            reservation_id,
+            lease_deadline,
+            scheduled_at,
+            created_at,
+            birth: 0,
+            seq,
+            payload_len,
+            payload: r.bytes()?,
+        };
+        Ok((job, purge_at))
+    }
+}
+
 #[derive(Debug, Default, Clone, Copy)]
 pub struct MemReport {
     pub active_jobs: usize,
@@ -1668,74 +1753,63 @@ impl Shard {
     /// moved (u32, always 0: no migration exists yet), then V3 with the partition of each job after its channel (u32, `u32::MAX` when it is
     /// not known).
     pub fn encode_snapshot(&self) -> Vec<u8> {
-        let v4 = self.partitions.is_some();
-        let v3 = !v4 && self.has_exact();
-        // Exact size: 24 header bytes (+8 in V3, +16 in V4), then 92 fixed bytes per job (+2 in V3, +6 in V4) and the payloads.
-        let payloads: usize = self.jobs.values().map(|j| j.payload.len()).sum();
-        let expected = 24
-            + 8 * v3 as usize
-            + 16 * v4 as usize
-            + (92 + 2 * v3 as usize + 6 * v4 as usize) * (self.jobs.len() + self.done.len())
-            + payloads;
-        let mut w = Wr(Vec::with_capacity(expected));
-        if v3 {
-            w.u64(SNAPSHOT_V3_SENTINEL);
-        }
-        if let Some(partitions) = self.partitions {
-            w.u64(SNAPSHOT_V4_SENTINEL);
-            w.u32(partitions.count());
-            w.u32(0);
-        }
-        let channel = |w: &mut Wr, c: ChannelRef, partition: Option<Partition>| {
-            if v4 {
-                w.u32(c.to_wire());
-                w.u32(Partitions::encode(partition));
-            } else if v3 {
-                w.u32(c.to_wire())
-            } else {
-                w.u16(c.legacy_id().expect("non-V3 : aucune référence Exact"))
-            }
+        let form = match self.partitions {
+            Some(partitions) => Form::V4(partitions),
+            None if self.has_exact() => Form::V3,
+            None => Form::Legacy,
         };
+        let header = match form {
+            Form::Legacy => 24,
+            Form::V3 => 32,
+            Form::V4(_) => 40,
+        };
+        let count = self.jobs.len() + self.done.len();
+        let payloads: usize = self.jobs.values().map(|j| j.payload.len()).sum();
+        let expected = header + form.entry_len() * count + payloads;
+        let mut w = Wr(Vec::with_capacity(expected));
+        match form {
+            Form::Legacy => {}
+            Form::V3 => w.u64(SNAPSHOT_V3_SENTINEL),
+            Form::V4(partitions) => {
+                w.u64(SNAPSHOT_V4_SENTINEL);
+                w.u32(partitions.count());
+                w.u32(0);
+            }
+        }
         w.u64(self.next_reservation);
         w.u64(self.next_seq);
-        w.u64((self.jobs.len() + self.done.len()) as u64);
+        w.u64(count as u64);
         for (id, d) in self.done.iter() {
-            let (created_at, scheduled_at) = self.done_times(id, d);
-            w.u128(id.get());
-            channel(&mut w, d.channel_id(), d.partition);
-            w.u8(d.state as u8);
-            w.u8(d.priority);
-            w.u32(d.attempts);
-            w.u32(d.max_attempts);
-            w.u64(d.fencing_token);
-            w.u64(0);
-            w.u64(0);
-            w.u64(scheduled_at);
-            w.u64(created_at);
-            w.u64(0);
-            w.u64(d.purge_at);
-            w.u32(d.payload_len);
-            w.bytes(&[]);
+            form.write(&mut w, &self.trace(id, d), d.purge_at);
         }
         for j in self.jobs.values() {
-            w.u128(j.id);
-            channel(&mut w, j.channel_id(), j.partition);
-            w.u8(j.state as u8);
-            w.u8(j.priority);
-            w.u32(j.attempts);
-            w.u32(j.max_attempts);
-            w.u64(j.fencing_token);
-            w.u64(j.reservation_id);
-            w.u64(j.lease_deadline);
-            w.u64(j.scheduled_at);
-            w.u64(j.created_at);
-            w.u64(j.seq);
-            w.u64(0);
-            w.u32(j.payload_len);
-            w.bytes(&j.payload);
+            form.write(&mut w, j, 0);
         }
         debug_assert_eq!(w.0.len(), expected);
         w.0
+    }
+
+    /// Trace in the form of a job, for a snapshot.
+    fn trace(&self, id: Id, d: &Done) -> Job {
+        let (created_at, scheduled_at) = self.done_times(id, d);
+        Job {
+            id: id.get(),
+            channel: d.channel,
+            partition: d.partition,
+            state: d.state,
+            priority: d.priority,
+            attempts: d.attempts,
+            max_attempts: d.max_attempts,
+            fencing_token: d.fencing_token,
+            reservation_id: 0,
+            lease_deadline: 0,
+            scheduled_at,
+            created_at,
+            birth: 0,
+            seq: 0,
+            payload_len: d.payload_len,
+            payload: Vec::new(),
+        }
     }
 
     /// True if the blob is in V3 format (4-byte channel references, Exact possible).
@@ -1793,14 +1867,13 @@ impl Shard {
     ) -> std::result::Result<Self, String> {
         let mut shard = Self::new_in(partitions, id, cfg);
         let mut r = Rd(data);
-        let v3 = Self::snapshot_blob_is_v3(data);
-        let v4 = Self::snapshot_starts_with(data, SNAPSHOT_V4_SENTINEL);
-        if v3 || v4 {
+        // The forms older than V4 were written before the activation of the directory.
+        let mut form = Form::Legacy;
+        if Self::snapshot_blob_is_v3(data) {
             r.u64()?;
-        }
-        // Division of the jobs that follow: none before the activation.
-        let mut division = None;
-        if v4 {
+            form = Form::V3;
+        } else if Self::snapshot_starts_with(data, SNAPSHOT_V4_SENTINEL) {
+            r.u64()?;
             let expected =
                 partitions.ok_or("snapshot v4: this directory has no partitions".to_string())?;
             let (count, moved) = (r.u32()?, r.u32()?);
@@ -1810,52 +1883,18 @@ impl Shard {
                     expected.count()
                 ));
             }
-            division = Some(expected);
+            form = Form::V4(expected);
         }
         shard.next_reservation = r.u64()?;
         shard.next_seq = r.u64()?;
         let n = r.u64()?;
         let mut jobs = Vec::new();
         for _ in 0..n {
-            let j = Job {
-                id: r.u128()?,
-                channel: if v3 || v4 {
-                    ChannelRef::from_wire(r.u32()?).map_err(|e| format!("snapshot v3: {e}"))?
-                } else {
-                    ChannelRef::legacy(r.u16()?)
-                },
-                partition: match division {
-                    Some(partitions) => partitions.decode(r.u32()?)?,
-                    None => None,
-                },
-                state: crate::record::state_from(r.u8()?)?,
-                priority: r.u8()?,
-                attempts: r.u32()?,
-                max_attempts: r.u32()?,
-                fencing_token: r.u64()?,
-                reservation_id: r.u64()?,
-                lease_deadline: r.u64()?,
-                scheduled_at: r.u64()?,
-                created_at: r.u64()?,
-                birth: 0,
-                seq: r.u64()?,
-                payload_len: 0,
-                payload: Vec::new(),
-            };
+            let (j, purge_at) = form.read(&mut r)?;
             if let Some(p) = j.partition.filter(|p| !shard.owns(*p)) {
                 return Err(format!("snapshot v4: {p:?} does not belong to shard {id}"));
             }
-            let purge_at = r.u64()?;
-            let payload_len = r.u32()?;
-            let payload = r.bytes()?;
-            jobs.push((
-                Job {
-                    payload_len,
-                    payload,
-                    ..j
-                },
-                purge_at,
-            ));
+            jobs.push((j, purge_at));
         }
         r.finish()?;
         // FIFO order is restored thanks to the sequence number.
