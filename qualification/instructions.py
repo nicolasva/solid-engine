@@ -7,6 +7,9 @@ A number of instructions does not depend on what else the machine does: one perc
 machine and hours. It is only the work of the program itself: neither the kernel, nor the disk, nor the caches of the processor. It completes
 perf.py and does not replace it.
 
+On x86_64 the C library copies a large block with one repeated instruction, which valgrind counts once for each byte: whether a buffer moves when it
+grows would then weigh as much as the operation. This instruction is not used here.
+
 Fails when an operation needs more than 10 % more instructions than with the previous release."""
 import argparse
 import concurrent.futures as futures
@@ -21,6 +24,7 @@ import common
 LIMIT = 10  # %
 REPEAT = 3  # the keys of the hash tables are random
 NOT_OPERATIONS = {"start", "stop"}
+NO_REPEATED_INSTRUCTION = {"GLIBC_TUNABLES": f"glibc.cpu.x86_rep_movsb_threshold={1 << 30}:glibc.cpu.x86_rep_stosb_threshold={1 << 30}"}
 
 
 def measure(program, directory, stage):
@@ -28,7 +32,7 @@ def measure(program, directory, stage):
     counted = []
     for _ in range(REPEAT):
         p = subprocess.run(["valgrind", "--tool=cachegrind", "--cache-sim=no", "--cachegrind-out-file=/dev/null", program, directory, str(stage)],
-                           env=common.environment({}), capture_output=True, text=True)
+                           env=common.environment(NO_REPEATED_INSTRUCTION), capture_output=True, text=True)
         shutil.rmtree(directory, ignore_errors=True)
         if p.returncode:
             sys.exit(f"{program}: {p.stderr[-2000:]}")
