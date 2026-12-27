@@ -151,11 +151,16 @@ jobs:
             performance: '^(backlog|drain|snapshots|direct|spsc).*(balanced|strict)$'
             blocks: 20
             work: /dev/shm/qualification
+          - name: performance d'un répertoire divisé
+            previous: true
+            performance: '.'
+            options: --activated
+            blocks: 20
           - name: performance d'un répertoire divisé, sans disque
             previous: true
             performance: '.'
             options: --activated
-            blocks: 15
+            blocks: 20
             work: /dev/shm/qualification
           - name: instructions par opération
             previous: true
@@ -258,7 +263,7 @@ jobs:
         if: always()
         uses: actions/upload-artifact@v4
         with:
-          name: ${{ matrix.name || matrix.performance }}
+          name: ${{ matrix.name || format('{0}, répertoire {1}', matrix.performance, matrix.directory) }}
           if-no-files-found: ignore
           path: |
             /tmp/results
@@ -267,21 +272,33 @@ jobs:
             /tmp/solid-engine-qualification/crash-*
             /tmp/solid-engine-qualification/**/*.log
 
-  # The p99 of the pushes at full load is the pause of a shard that copies its state for a snapshot. A window of 3 seconds holds too few of them,
-  # and longer windows still vary from one run to the next: only many runs can compare two versions. By hand only: nine hours of machine.
-  p99:
-    name: p99 des envois, ${{ matrix.performance }}
+  # Comparisons that the jobs above rarely close. The p99 of the pushes at full load is the pause of a shard that copies its state for a snapshot. A
+  # window of 3 seconds holds too few of them, and longer windows still vary from one run to the next: only many runs can compare two versions. By
+  # hand only: about 24 hours of machine.
+  series:
+    name: longue série, ${{ matrix.performance }}, répertoire ${{ matrix.directory }}
     if: github.event_name == 'workflow_dispatch'
     runs-on: ubuntu-latest
-    timeout-minutes: 120
+    timeout-minutes: 240
     strategy:
       fail-fast: false
       matrix:
-        performance: [cycle-high-balanced, cycle-high-strict, backlog-balanced, backlog-strict, direct-high-balanced, spsc-high-balanced]
+        directory: [ordinaire, divisé]
+        performance: [cycle-high-balanced, cycle-high-strict, backlog-balanced, backlog-strict, drain-balanced, snapshots-balanced, snapshots-strict,
+                      direct-high-balanced, spsc-high-balanced]
+        exclude:
+          - { directory: ordinaire, performance: snapshots-balanced }
+          - { directory: ordinaire, performance: snapshots-strict }
+          - { directory: divisé, performance: backlog-balanced }
+          - { directory: divisé, performance: direct-high-balanced }
+          - { directory: divisé, performance: spsc-high-balanced }
         include:
           - previous: true
             options: --seconds 10
             blocks: 150
             work: /dev/shm/qualification
+          - directory: divisé
+            options: --seconds 10 --activated
+            blocks: 300
     defaults: *defaults
     steps: *steps

@@ -84,7 +84,7 @@ To decide:
 5. `./perf.py report runs.tsv`. The last line gives the CPU used by other programs: it must be close to 0;
 6. for the results that are still not conclusive, more blocks: `--first 12 --blocks 12 --only '<scenario>'`, same file. When the p99 of the
    pushes varies as much between two runs of the same release, the window holds too few snapshots: `--seconds 10 --blocks 150`, in another
-   file. Longer windows do not replace the number of blocks.
+   file. Longer windows do not replace the number of blocks. The workflow measures these long series when it is started by hand.
 
 Without such a machine, `--work /dev/shm/perf` (files in memory) removes the irregular disk from the durable modes: what is left is the
 cost of the software, for the same writes and the same synchronizations. It completes the measurement on a disk and does not replace it.
