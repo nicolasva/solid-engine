@@ -2,7 +2,7 @@
 
 A key always goes to the same shard: a shard that receives too much work keeps it. To move part of its keys to another shard, the data directory must first be divided into **partitions**, the unit that moves.
 
-**The server has no command that moves a partition yet.** It divides a directory, when you ask for it, and it opens a directory whose partitions have moved ([Moves](#moves)). Without the command of this page, it writes the same files as 1.3.0, byte for byte, and each version opens the directories of the other.
+**The server has no command that moves a partition yet**, so dividing a directory brings nothing by itself today. The server divides a directory, when you ask for it, and it opens a directory whose partitions have moved ([Moves](#moves)). Without the command of this page, it writes the same files as 1.3.0, byte for byte, and each version opens the directories of the other.
 
 > **There is no way back.** Once a directory is divided into partitions, 1.3.0 and every older version refuse it. The only return is a copy made before, and what happened after the copy is lost.
 
