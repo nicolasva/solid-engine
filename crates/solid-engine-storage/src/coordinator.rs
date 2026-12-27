@@ -3,7 +3,7 @@
 //! `snapshot_finish`), rotation of the active segment and removal of the history a durable snapshot makes useless.
 
 use solid_engine_core::channel_ref::ChannelRef;
-use solid_engine_core::record::{LogBatch, Record, RECORD_VERSION};
+use solid_engine_core::record::{LogBatch, MigrationStep, Record, RECORD_VERSION};
 use solid_snapshot::publication::{boundary, diag_mode, snapshot_delay_ms};
 use solid_snapshot::writer::{self as snapshot_writer, TmpSnapshot};
 use solid_snapshot::{format as snapshot_format, retention, SnapshotJob};
@@ -186,6 +186,23 @@ impl Wal {
             return Err(wrong_partitions());
         }
         self.append_encoded(batch.records(), batch.encoded())
+    }
+
+    /// Appends the steps of a migration in a single write.
+    pub(crate) fn append_steps<'a>(
+        &mut self,
+        steps: impl IntoIterator<Item = MigrationStep<'a>>,
+    ) -> io::Result<()> {
+        let mut batch = self.writer.batch()?;
+        let mut count = 0;
+        for step in steps {
+            let (record_type, id, payload) = step.encoded();
+            batch.push(RECORD_VERSION, record_type, id, &payload);
+            count += 1;
+        }
+        batch.commit()?;
+        self.since_snapshot += count;
+        Ok(())
     }
 
     /// `encoded`: type, job and payload of each of the `records`.

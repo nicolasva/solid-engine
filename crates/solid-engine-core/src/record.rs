@@ -4,6 +4,7 @@
 use crate::channel_ref::ChannelRef;
 use crate::partition::{Partition, Partitions};
 use crate::JobState;
+use std::borrow::Cow;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Record {
@@ -250,6 +251,90 @@ impl Record {
         };
         r.finish()?;
         Ok(rec)
+    }
+}
+
+const IMAGE_BEGIN: u8 = 11;
+const IMAGE_ENTRY: u8 = 12;
+const IMAGE_END: u8 = 13;
+const ACTIVATE: u8 = 14;
+const RELEASE: u8 = 15;
+
+/// Step of a migration in the journal of one of its two shards. Only an activated directory has some: any other one refuses these types.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum MigrationStep<'a> {
+    /// The image of the partitions begins in the journal of their target. It replaces an older one that was not activated.
+    ImageBegin { migration: u64, source: u16 },
+    /// A job or a trace of the image, as `Shard::image` gives it.
+    ImageEntry { job_id: u128, entry: &'a [u8] },
+    /// The image is complete: number of its entries, checksum of their bytes, and `Shard::image_date`.
+    ImageEnd {
+        migration: u64,
+        entries: u64,
+        checksum: u32,
+        date: u64,
+    },
+    /// The target takes the partitions with their image.
+    Activate { migration: u64 },
+    /// The source removes the partitions.
+    Release { migration: u64 },
+}
+
+impl<'a> MigrationStep<'a> {
+    /// Type, identifier and payload, as written in the WAL.
+    pub fn encoded(&self) -> (u8, u128, Cow<'a, [u8]>) {
+        let mut w = Wr::default();
+        let (record_type, migration) = match *self {
+            Self::ImageBegin { migration, source } => {
+                w.u16(source);
+                (IMAGE_BEGIN, migration)
+            }
+            Self::ImageEntry { job_id, entry } => return (IMAGE_ENTRY, job_id, entry.into()),
+            Self::ImageEnd {
+                migration,
+                entries,
+                checksum,
+                date,
+            } => {
+                w.u64(entries);
+                w.u32(checksum);
+                w.u64(date);
+                (IMAGE_END, migration)
+            }
+            Self::Activate { migration } => (ACTIVATE, migration),
+            Self::Release { migration } => (RELEASE, migration),
+        };
+        (record_type, migration.into(), w.0.into())
+    }
+
+    /// `None` for a record of another type.
+    pub fn decode(record_type: u8, id: u128, payload: &'a [u8]) -> Result<Option<Self>, String> {
+        let migration = match record_type {
+            IMAGE_ENTRY => {
+                let (job_id, entry) = (id, payload);
+                return Ok(Some(Self::ImageEntry { job_id, entry }));
+            }
+            IMAGE_BEGIN | IMAGE_END | ACTIVATE | RELEASE => u64::try_from(id)
+                .map_err(|_| format!("record type {record_type}: migration {id:#x}"))?,
+            _ => return Ok(None),
+        };
+        let mut r = Rd(payload);
+        let step = match record_type {
+            IMAGE_BEGIN => Self::ImageBegin {
+                migration,
+                source: r.u16()?,
+            },
+            IMAGE_END => Self::ImageEnd {
+                migration,
+                entries: r.u64()?,
+                checksum: r.u32()?,
+                date: r.u64()?,
+            },
+            ACTIVATE => Self::Activate { migration },
+            _ => Self::Release { migration },
+        };
+        r.finish()?;
+        Ok(Some(step))
     }
 }
 

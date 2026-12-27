@@ -3,7 +3,7 @@
 //! engine writes is accepted. The checksums are also recomputed, because blind mutation rarely passes them.
 
 use libfuzzer_sys::fuzz_target;
-use solid_engine_storage::routes::{decode, encode, LEN};
+use solid_engine_storage::routes::{decode, encode, Migration, Progress, LEN};
 
 fuzz_target!(|data: &[u8]| {
     for bytes in [data, &with_right_checksums(data)] {
@@ -15,7 +15,8 @@ fuzz_target!(|data: &[u8]| {
             assert_eq!(all.shards() as usize, shards);
             assert_eq!(encode(&table), bytes[..read]);
             for p in table.migrations().iter().flat_map(|m| &m.partitions) {
-                let mut took_place = table.migrations().iter().filter(|m| m.committed);
+                let moved = |m: &&Migration| m.progress != Progress::Announced;
+                let mut took_place = table.migrations().iter().filter(moved);
                 let last = took_place.rfind(|m| m.partitions.contains(p));
                 let owner = last.map_or(all.initial_owner(*p), |m| m.target as usize);
                 assert_eq!(table.owner(*p), owner);

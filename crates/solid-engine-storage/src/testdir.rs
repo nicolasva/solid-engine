@@ -1,6 +1,7 @@
 //! Data directory of the unit tests, and the engine that uses it. An injected error leaves the files of a process that ended at the same step:
 //! nothing cleans them up.
 use crate::channels::{self, ChannelRegistry};
+use crate::migration::{finish, migrate, MigrationError};
 use crate::routes::Routes;
 use crate::{
     activation, engine_gen, open_data_dir, recover_shard_durable_in, DataDirLock, ExactValidator,
@@ -8,6 +9,7 @@ use crate::{
 };
 use solid_engine_core::channel_ref::ChannelRef;
 use solid_engine_core::config::{Config, Durability};
+use solid_engine_core::partition::Partition;
 use solid_engine_core::shard::Shard;
 use solid_engine_core::{ClaimedJob, JobState, PushRequest, Reservation};
 use std::collections::BTreeMap;
@@ -45,6 +47,14 @@ impl Dir {
         dir
     }
 
+    /// Activated directory without any job.
+    pub(crate) fn divided() -> Self {
+        let dir = Self::new();
+        drop(Node::start(&dir.0).unwrap());
+        dir.activate(&dir.copy()).unwrap();
+        dir
+    }
+
     pub(crate) fn copy(&self) -> Self {
         let copy = Self::new();
         copy_tree(&self.0, &copy.0);
@@ -71,6 +81,21 @@ impl Dir {
 
     pub(crate) fn write(&self, name: &str, content: impl AsRef<[u8]>) {
         fs::write(self.0.join(name), content).unwrap();
+    }
+
+    /// Replaces the file or the directory `name` by the one of `other`.
+    pub(crate) fn take(&self, name: &str, other: &Dir) {
+        let (from, to) = (other.0.join(name), self.0.join(name));
+        if from.is_dir() {
+            fs::remove_dir_all(&to).unwrap();
+            copy_tree(&from, &to);
+        } else {
+            fs::copy(from, to).unwrap();
+        }
+    }
+
+    pub(crate) fn start_error(&self) -> String {
+        Node::start(&self.0).err().unwrap()
     }
 
     pub(crate) fn check(&self) -> Result<activation::Report, String> {
@@ -119,16 +144,18 @@ pub(crate) struct Node {
 impl Node {
     pub(crate) fn start(dir: &Path) -> Result<Self, String> {
         let text = |e: crate::StorageError| e.to_string();
-        let (lock, routes) = open_data_dir(dir, SHARDS).map_err(text)?;
+        let (lock, mut routes) = open_data_dir(dir, SHARDS).map_err(text)?;
         let first = engine_gen::precheck(dir, SHARDS).map_err(text)?;
         let registry = ChannelRegistry::open(&lock, dir, SHARDS, channels::DEFAULT_QUOTA)
             .map_err(|e| e.to_string())?;
-        let registry = Arc::new(registry);
+        let validator: ExactValidator = Arc::new(move |c| registry.is_published(c));
+        if let Some(routes) = &mut routes {
+            finish(routes, &config(), &validator).map_err(text)?;
+        }
         let auth = lock.authority();
         let mut shards = Vec::new();
         for i in 0..SHARDS {
-            let registry = registry.clone();
-            let validator: ExactValidator = Arc::new(move |c| registry.is_published(c));
+            let validator = validator.clone();
             let dir = dir.join(format!("shard-{i}"));
             let opened = recover_shard_durable_in(
                 &auth,
@@ -177,6 +204,31 @@ impl Node {
             .push_in(partition, channel, req, false, now)
             .unwrap();
         self.write(shard);
+    }
+
+    /// Partition `number` of an activated directory.
+    pub(crate) fn partition(&self, number: u32) -> Partition {
+        let routes = self.routes.as_ref().unwrap();
+        routes.partitions.get(number).unwrap()
+    }
+
+    pub(crate) fn owner(&self, number: u32) -> usize {
+        let routes = self.routes.as_ref().unwrap();
+        routes.table().owner(self.partition(number))
+    }
+
+    /// Moves the partitions `numbers`.
+    pub(crate) fn migrate(
+        &mut self,
+        source: usize,
+        target: usize,
+        numbers: &[u32],
+    ) -> Result<u64, MigrationError> {
+        let partitions: Vec<_> = numbers.iter().map(|n| self.partition(*n)).collect();
+        let [a, b] = self.shards.get_disjoint_mut([source, target]).unwrap();
+        let (a, b) = ((&mut a.0, &mut a.1), (&mut b.0, &mut b.1));
+        let now = solid_engine_core::now_ms();
+        migrate(self.routes.as_mut().unwrap(), a, b, &partitions, now)
     }
 
     pub(crate) fn claim(&mut self, shard: usize) -> Option<ClaimedJob> {

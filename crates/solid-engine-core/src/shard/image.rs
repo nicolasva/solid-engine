@@ -4,15 +4,18 @@
 //! by reading these bytes, when the migration runs and each time its journal is replayed: both cannot differ.
 
 use super::*;
+use crate::incarnation::token_incarnation;
 use crate::partition::PartitionSet;
 use std::collections::{BTreeSet, HashSet};
 
+/// Largest image: number of jobs and traces, and bytes. A larger group moves in several times.
+const MAX_ENTRIES: usize = 100_000;
+const MAX_BYTES: usize = 64 << 20;
+
 impl Shard {
     /// Jobs and traces of `group`, with their identifiers. The jobs are in the order of their queues. The shard does not change.
-    pub fn image(&self, group: &[Partition]) -> Vec<(u128, Vec<u8>)> {
-        let Some(all) = self.partitions() else {
-            return Vec::new();
-        };
+    pub fn image(&self, group: &[Partition]) -> std::result::Result<Vec<(u128, Vec<u8>)>, String> {
+        let all = self.check_held(group)?;
         let form = Form::V4(all);
         let entry = |j: &Job, purge_at| {
             let mut w = Wr(Vec::with_capacity(form.entry_len() + j.payload.len()));
@@ -24,11 +27,28 @@ impl Shard {
         let jobs = self.jobs.values().filter(|j| inside(j.partition));
         let mut jobs: Vec<&Job> = jobs.collect();
         jobs.sort_unstable_by_key(|j| j.seq);
-        let traces = self.done.iter().filter(|(_, d)| inside(d.partition));
-        traces
-            .map(|(id, d)| entry(&self.trace(id, d), d.purge_at))
+        let traces = || self.done.iter().filter(|(_, d)| inside(d.partition));
+        let entries = traces().count() + jobs.len();
+        let payloads: usize = jobs.iter().map(|j| j.payload.len()).sum();
+        let bytes = entries * form.entry_len() + payloads;
+        if entries > MAX_ENTRIES || bytes > MAX_BYTES {
+            return Err(format!(
+                "{entries} jobs and traces, {bytes} bytes: at most {MAX_ENTRIES} and {MAX_BYTES} bytes move at once"
+            ));
+        }
+        let traces = traces().map(|(id, d)| entry(&self.trace(id, d), d.purge_at));
+        Ok(traces
             .chain(jobs.into_iter().map(|j| entry(j, 0)))
-            .collect()
+            .collect())
+    }
+
+    fn check_held(&self, group: &[Partition]) -> std::result::Result<Partitions, String> {
+        match group.iter().find(|p| !self.holds(**p)) {
+            Some(p) => Err(format!("{p:?} does not belong to shard {}", self.id)),
+            None => self
+                .partitions()
+                .ok_or("this directory has no partitions".into()),
+        }
     }
 
     /// Date to write with an image that this shard receives: a trace whose `purge_at` is not later does not exist any more.
@@ -37,6 +57,35 @@ impl Shard {
     /// already removed when it accepted the image: the present time alone would not say that it had expired.
     pub fn image_date(&self, now: u64) -> u64 {
         now.max(self.purge_hw)
+    }
+
+    /// Succeeds if the shard can take this image now: `receive` then accepts it, at once and in any replay.
+    pub fn check_image(
+        &self,
+        group: &[Partition],
+        image: &[(u128, Vec<u8>)],
+        date: u64,
+    ) -> std::result::Result<(), String> {
+        let entries = self.read_image(group, image, date)?;
+        let known = self.jobs.len() + self.done.len();
+        if known + entries.len() > self.cfg.limits.max_jobs_per_shard {
+            return Err(format!(
+                "shard {} has {known} jobs and traces: no room for {} more",
+                self.id,
+                entries.len()
+            ));
+        }
+        // This shard would never give a higher token to such a job.
+        match entries
+            .iter()
+            .find(|(j, _)| token_incarnation(j.fencing_token) > self.incarnation)
+        {
+            Some((j, _)) => Err(format!(
+                "job {:#x}: its token is above the incarnation {} of shard {}",
+                j.id, self.incarnation, self.id
+            )),
+            None => Ok(()),
+        }
     }
 
     /// Takes `group`, given by `migration`, with the content of its image. A refused image changes nothing.
@@ -106,13 +155,7 @@ impl Shard {
         migration: u64,
         group: &[Partition],
     ) -> std::result::Result<(), String> {
-        let all = self
-            .partitions()
-            .ok_or("this directory has no partitions")?;
-        if let Some(p) = group.iter().find(|p| !self.holds(**p)) {
-            return Err(format!("{p:?} does not belong to shard {}", self.id));
-        }
-        let gone = PartitionSet::new(all, group.iter().copied());
+        let gone = PartitionSet::new(self.check_held(group)?, group.iter().copied());
         let inside = |p: Option<Partition>| p.is_some_and(|p| gone.contains(p));
         let traces = self.done.iter().filter(|(_, d)| inside(d.partition));
         let traces: Vec<u128> = traces.map(|(id, _)| id.get()).collect();

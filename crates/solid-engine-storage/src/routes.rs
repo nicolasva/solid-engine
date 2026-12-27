@@ -9,9 +9,11 @@
 //! |---|---|
 //! | `INTENT` | `1 (1) | migration u64 (8) | source u32 (4) | target u32 (4) | count u32 (4) | partitions u32, increasing (4 each)` |
 //! | `COMMIT` | `2 (1) | migration u64 (8)` |
+//! | `DONE` | `3 (1) | migration u64 (8)` |
 //!
-//! The migrations have the numbers 1, 2, 3... The `COMMIT` of a migration directly follows its `INTENT`: once it is on the disk, and not
-//! before, the target owns the partitions. A migration without `COMMIT` never took place, and its number does not serve again.
+//! The migrations have the numbers 1, 2, 3... and follow each other: `COMMIT` comes just after the `INTENT` of its migration, `DONE` just after
+//! its `COMMIT`. Once `COMMIT` is on the disk, and not before, the target owns the partitions. Once `DONE` is on the disk, both shards have
+//! their last step (see `migration`). A migration without `COMMIT` never took place, and its number does not serve again.
 //!
 //! An incomplete record at the end was never synchronized: it is ignored. Any other damage closes the directory, because it could hide a
 //! `COMMIT`. The file is never rebuilt from the shards: when `META` requires it, a missing one closes the directory too.
@@ -19,10 +21,10 @@
 use crate::testfault::fault;
 use crate::{corrupt, incarnation, sync_dir, StorageError};
 use solid_engine_core::incarnation::DirAuthority;
-use solid_engine_core::partition::{Partition, Partitions};
+use solid_engine_core::partition::{HeldPartitions, Partition, Partitions};
 use std::fs::{self, File, OpenOptions};
 use std::io::{self, Write};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 pub const FILE: &str = "ROUTES";
@@ -33,6 +35,7 @@ const VERSION: u32 = 1;
 pub const LEN: usize = 24;
 const INTENT: u8 = 1;
 const COMMIT: u8 = 2;
+const DONE: u8 = 3;
 
 /// Partitions that go from one shard to another.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -41,8 +44,17 @@ pub struct Migration {
     pub target: u16,
     /// In increasing order, each of them once.
     pub partitions: Vec<Partition>,
-    /// False if the migration was announced and never took place.
-    pub committed: bool,
+    pub progress: Progress,
+}
+
+/// Last record of a migration.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Progress {
+    /// The partitions stay in their source. For ever, if another migration follows.
+    Announced,
+    /// The target owns the partitions.
+    Committed,
+    Done,
 }
 
 /// Content of `ROUTES`.
@@ -74,44 +86,91 @@ impl Table {
         &self.migrations
     }
 
+    pub fn migration(&self, number: u64) -> Option<&Migration> {
+        let index = usize::try_from(number).ok()?.checked_sub(1)?;
+        self.migrations.get(index)
+    }
+
+    /// Number of the last migration that took place, 0 if nothing has moved.
+    pub fn last_committed(&self) -> u64 {
+        let took_place = |m: &Migration| m.progress != Progress::Announced;
+        let last = self.migrations.iter().rposition(took_place);
+        last.map_or(0, |index| index as u64 + 1)
+    }
+
+    /// Migration that a stop has interrupted after its `COMMIT`: it can only be the last one.
+    pub fn unfinished(&self) -> Option<&Migration> {
+        let last = self.migrations.last();
+        last.filter(|m| m.progress == Progress::Committed)
+    }
+
+    /// Partitions that `shard` holds after the migration `last` and all the previous ones.
+    pub fn held_after(&self, last: u64, shard: u16) -> HeldPartitions {
+        let mut held = HeldPartitions::initial(self.partitions, shard.into());
+        for (number, m) in (1..=last).zip(&self.migrations) {
+            if m.progress != Progress::Announced && (m.source == shard || m.target == shard) {
+                for p in &m.partitions {
+                    held.record(number, *p, m.target == shard);
+                }
+            }
+        }
+        held
+    }
+
     /// Shard that owns a partition of this directory.
     pub fn owner(&self, partition: Partition) -> usize {
         self.owners[partition.number() as usize] as usize
     }
 
-    /// Succeeds if `m` can be the next migration.
-    fn check(&self, m: &Migration) -> Result<(), String> {
-        let (source, target) = (m.source, m.target);
+    /// Succeeds if these partitions can go from `source` to `target`.
+    pub(crate) fn check(
+        &self,
+        source: u16,
+        target: u16,
+        partitions: &[Partition],
+    ) -> Result<(), String> {
+        if self.unfinished().is_some() {
+            return Err(format!(
+                "migration {} is not finished",
+                self.migrations.len()
+            ));
+        }
         if source == target || source.max(target) as u32 >= self.partitions.shards() {
             return Err(format!(
                 "nothing goes from shard {source} to shard {target}"
             ));
         }
-        if m.partitions.is_empty() || !m.partitions.is_sorted_by(|a, b| a < b) {
+        if partitions.is_empty() || !partitions.is_sorted_by(|a, b| a < b) {
             return Err("the partitions are not in increasing order".into());
         }
         let owned = |p: &&Partition| self.owners.get(p.number() as usize) == Some(&source);
-        match m.partitions.iter().find(|p| !owned(p)) {
+        match partitions.iter().find(|p| !owned(p)) {
             Some(p) => Err(format!("{p:?} does not belong to shard {source}")),
             None => Ok(()),
         }
     }
 
-    /// Number of the migration that waits for its `COMMIT`.
-    fn announced(&self) -> Result<u64, String> {
+    /// Number of the last migration, if its last record is the one of `progress`.
+    fn last_if(&self, progress: Progress) -> Result<u64, String> {
         match self.migrations.last() {
-            Some(m) if !m.committed => Ok(self.migrations.len() as u64),
-            _ => Err("no migration waits for a COMMIT".into()),
+            Some(m) if m.progress == progress => Ok(self.migrations.len() as u64),
+            _ => Err(format!("the last migration is not {progress:?}")),
         }
     }
 
     /// The announced migration takes place.
     fn commit(&mut self) {
         if let Some(m) = self.migrations.last_mut() {
-            m.committed = true;
+            m.progress = Progress::Committed;
             for p in &m.partitions {
                 self.owners[p.number() as usize] = m.target;
             }
+        }
+    }
+
+    fn done(&mut self) {
+        if let Some(m) = self.migrations.last_mut() {
+            m.progress = Progress::Done;
         }
     }
 
@@ -121,7 +180,8 @@ impl Table {
         let number = u64::from_le_bytes(content[1..9].try_into().unwrap());
         let next = self.migrations.len() as u64 + 1;
         match (content[0], content.len()) {
-            (COMMIT, 9) if self.announced()? == number => self.commit(),
+            (COMMIT, 9) if self.last_if(Progress::Announced)? == number => self.commit(),
+            (DONE, 9) if self.last_if(Progress::Committed)? == number => self.done(),
             (INTENT, 21..) if number == next && content.len() == 21 + 4 * u32_at(17) as usize => {
                 let shard =
                     |i| u16::try_from(u32_at(i)).map_err(|_| format!("shard {}", u32_at(i)));
@@ -131,15 +191,16 @@ impl Table {
                         .get(n)
                         .ok_or_else(|| format!("partition {n}"))
                 };
+                let (source, target) = (shard(9)?, shard(13)?);
                 let partitions = content[21..].chunks_exact(4).map(partition);
-                let migration = Migration {
-                    source: shard(9)?,
-                    target: shard(13)?,
-                    partitions: partitions.collect::<Result<_, _>>()?,
-                    committed: false,
-                };
-                self.check(&migration)?;
-                self.migrations.push(migration);
+                let partitions = partitions.collect::<Result<Vec<_>, _>>()?;
+                self.check(source, target, &partitions)?;
+                self.migrations.push(Migration {
+                    source,
+                    target,
+                    partitions,
+                    progress: Progress::Announced,
+                });
             }
             (kind, len) => {
                 return Err(format!(
@@ -202,19 +263,20 @@ impl Routes {
 
     /// Announces a migration and returns its number. Nothing moves before `commit`, and nothing will if another migration is announced or if
     /// the process ends.
-    pub fn announce(
+    pub(crate) fn announce(
         &mut self,
         source: u16,
         target: u16,
         partitions: Vec<Partition>,
     ) -> Result<u64, StorageError> {
+        let refused = self.table.check(source, target, &partitions);
+        refused.map_err(io::Error::other)?;
         let migration = Migration {
             source,
             target,
             partitions,
-            committed: false,
+            progress: Progress::Announced,
         };
-        self.table.check(&migration).map_err(io::Error::other)?;
         let number = self.table.migrations.len() as u64 + 1;
         let record = encode_intent(number, &migration);
         self.append(&record, ["routes_intent_write", "routes_intent_sync"])?;
@@ -224,12 +286,26 @@ impl Routes {
 
     /// Gives the partitions of the announced migration to their target, now and after any restart. An error does not tell whether this has
     /// happened: only the next start knows, and this process must not use these partitions any more.
-    pub fn commit(&mut self) -> Result<(), StorageError> {
-        let number = self.table.announced().map_err(io::Error::other)?;
-        let record = encode_commit(number);
+    pub(crate) fn commit(&mut self) -> Result<(), StorageError> {
+        let number = self.table.last_if(Progress::Announced);
+        let record = encode_end(COMMIT, number.map_err(io::Error::other)?);
         self.append(&record, ["routes_commit_write", "routes_commit_sync"])?;
         self.table.commit();
         Ok(())
+    }
+
+    /// Both shards have the last step of the committed migration on the disk: another one can be announced.
+    pub(crate) fn done(&mut self) -> Result<(), StorageError> {
+        let number = self.table.last_if(Progress::Committed);
+        let record = encode_end(DONE, number.map_err(io::Error::other)?);
+        self.append(&record, ["routes_done_write", "routes_done_sync"])?;
+        self.table.done();
+        Ok(())
+    }
+
+    /// Directory of a shard.
+    pub(crate) fn shard_dir(&self, shard: u16) -> PathBuf {
+        self.auth.root().join(format!("shard-{shard}"))
     }
 
     /// After an error, the end of the file is unknown: it takes no other record before the next start.
@@ -259,8 +335,11 @@ pub fn encode(table: &Table) -> Vec<u8> {
     b.extend_from_slice(&crc32fast::hash(&b).to_le_bytes());
     for (number, m) in (1..).zip(&table.migrations) {
         b.extend(encode_intent(number, m));
-        if m.committed {
-            b.extend(encode_commit(number));
+        if m.progress != Progress::Announced {
+            b.extend(encode_end(COMMIT, number));
+        }
+        if m.progress == Progress::Done {
+            b.extend(encode_end(DONE, number));
         }
     }
     b
@@ -280,8 +359,9 @@ fn encode_intent(number: u64, m: &Migration) -> Vec<u8> {
     encode_record(&content)
 }
 
-fn encode_commit(number: u64) -> Vec<u8> {
-    let mut content = vec![COMMIT];
+/// `COMMIT` or `DONE`.
+fn encode_end(kind: u8, number: u64) -> Vec<u8> {
+    let mut content = vec![kind];
     content.extend_from_slice(&number.to_le_bytes());
     encode_record(&content)
 }

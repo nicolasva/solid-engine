@@ -1333,7 +1333,7 @@ mod c1_boundary {
 #[cfg(feature = "snapshot-fault-injection")]
 mod c1_selection {
     use super::*;
-    use crate::recovery::{parse_segment, recover_shard_with, TEST_RETAIN};
+    use crate::recovery::{parse_segment, recover_shard_with, Entry, TEST_RETAIN};
     use solid_snapshot::reader::read as read_snapshot;
     use solid_wal::checksum::CRC_LEN;
     use solid_wal::reader::walk_segment_bounds;
@@ -2176,9 +2176,10 @@ mod c1_selection {
                 continue;
             }
             let name = path.file_name().unwrap().to_string_lossy().into_owned();
-            let parsed = parse_segment(&fs::read(path).unwrap(), None, 0, max_payload, &name)
-                .map_err(|e| format!("{e:?}"))?;
-            for (seq, rec, _) in &parsed {
+            let data = fs::read(path).unwrap();
+            let parsed =
+                parse_segment(&data, None, 0, max_payload, &name).map_err(|e| format!("{e:?}"))?;
+            for (seq, entry) in &parsed {
                 if *seq < expected {
                     continue;
                 }
@@ -2187,7 +2188,10 @@ mod c1_selection {
                         "{name}: sequence gap (expected {expected}, found {seq}) first={first}"
                     ));
                 }
-                shard.apply(rec).unwrap();
+                match entry {
+                    Entry::Job(rec, _) => shard.apply(rec).unwrap(),
+                    Entry::Migration(step) => panic!("{step:?} in an ordinary directory"),
+                }
                 expected += 1;
             }
         }

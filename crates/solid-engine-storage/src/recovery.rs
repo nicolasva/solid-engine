@@ -8,11 +8,12 @@
 //! (`solid_wal::reader::unfinished_record`). It is removed from the last segment, and its bytes are kept in a file beside it.
 
 use crate::coordinator::{exact_refused, ExactValidator, Wal};
+use crate::migration::{record, Replay};
 use crate::routes::Routes;
 use crate::{corrupt, incarnation, StorageError};
 use solid_engine_core::config::Config;
 use solid_engine_core::partition::{Partition, Partitions};
-use solid_engine_core::record::{Record, RECORD_VERSION};
+use solid_engine_core::record::{MigrationStep, Record, RECORD_VERSION};
 use solid_engine_core::shard::Shard;
 use solid_snapshot::publication::diag_mode;
 use solid_snapshot::reader::{self as snapshot_reader, ReadError};
@@ -72,16 +73,41 @@ fn rotation_from_env() -> (u64, u64) {
 /// final recovered state, not per record (D862/D863).
 const MAX_RECORD_PAYLOAD: usize = solid_engine_core::config::MAX_CLAIM_RESPONSE_MAX_BYTES + 4096;
 
+/// Content of a record of the WAL.
+pub(crate) enum Entry<'a> {
+    /// In an activated directory, a push has its partition.
+    Job(Record, Option<Partition>),
+    /// Activated directory only.
+    Migration(MigrationStep<'a>),
+}
+
+impl<'a> Entry<'a> {
+    fn decode(
+        partitions: Option<Partitions>,
+        kind: u8,
+        id: u128,
+        payload: &'a [u8],
+    ) -> Result<Self, String> {
+        let Some(partitions) = partitions else {
+            return Ok(Self::Job(Record::decode(kind, id, payload)?, None));
+        };
+        if let Some(step) = MigrationStep::decode(kind, id, payload)? {
+            return Ok(Self::Migration(step));
+        }
+        let (rec, partition) = Record::decode_in(partitions, kind, id, payload)?;
+        Ok(Self::Job(rec, partition))
+    }
+}
+
 /// Strict parsing of a WAL segment: each record is checked structurally (`solid_wal::reader::frames`), then its
-/// version, its shard and its decoding, before the next one is read. Returns the records with their sequence, and with the partition of
-/// each push of an activated directory.
-pub(crate) fn parse_segment(
-    data: &[u8],
+/// version, its shard and its decoding, before the next one is read. Returns the records with their sequence.
+pub(crate) fn parse_segment<'a>(
+    data: &'a [u8],
     partitions: Option<Partitions>,
     shard_id: u16,
     max_payload: usize,
     name: &str,
-) -> Result<Vec<(u64, Record, Option<Partition>)>, StorageError> {
+) -> Result<Vec<(u64, Entry<'a>)>, StorageError> {
     let anomaly = |e| StorageError::Corrupt(format!("{name}: {e}"));
     let mut records = Vec::new();
     for frame in frames(data, max_payload).map_err(anomaly)? {
@@ -98,13 +124,9 @@ pub(crate) fn parse_segment(
                 frame.shard_id
             ));
         }
-        let (kind, job_id, payload) = (frame.record_type, frame.job_id, frame.payload);
-        let (rec, partition) = match partitions {
-            Some(partitions) => Record::decode_in(partitions, kind, job_id, payload),
-            None => Record::decode(kind, job_id, payload).map(|rec| (rec, None)),
-        }
-        .map_err(|e| StorageError::Corrupt(format!("{name}: {e}")))?;
-        records.push((frame.seq, rec, partition));
+        let entry = Entry::decode(partitions, frame.record_type, frame.job_id, frame.payload)
+            .map_err(|e| StorageError::Corrupt(format!("{name}: {e}")))?;
+        records.push((frame.seq, entry));
     }
     Ok(records)
 }
@@ -296,6 +318,8 @@ struct Loaded {
     last_segment: Option<(PathBuf, u64, u64)>,
     /// Bytes of the last segment after this length: the record that the process was writing when it ended.
     unfinished: Option<Vec<u8>>,
+    /// Step of an unfinished migration that the shard has taken and that the WAL does not have.
+    missing_step: Option<MigrationStep<'static>>,
 }
 
 /// Reads a shard as the next start will do, and changes nothing. The traces that have expired are left out.
@@ -336,9 +360,6 @@ fn load(
         routes,
         ..
     } = opts;
-    if routes.is_some_and(|r| !r.table().migrations().is_empty()) {
-        return corrupt("partitions have moved, which this engine does not know: opening refused");
-    }
     let partitions = routes.map(|r| r.partitions);
     let max_payload = MAX_RECORD_PAYLOAD;
     let configured_max = cfg.limits.max_payload_bytes;
@@ -379,12 +400,17 @@ fn load(
         incarnation::bind_recovery(auth, dir, &mut shard)?;
     }
     // Exact references of the snapshot (active jobs and terminal traces): each must be published in CHANNELS.
-    for c in shard.exact_channels() {
-        if !exact_validator.as_ref().is_some_and(|v| v(c)) {
-            return corrupt(format!("snapshot: {}", exact_refused(c)));
-        }
-    }
+    let check_exact = |shard: &Shard, origin: &str| match shard
+        .exact_channels()
+        .into_iter()
+        .find(|c| !exact_validator.as_ref().is_some_and(|v| v(*c)))
+    {
+        Some(c) => corrupt(format!("{origin}: {}", exact_refused(c))),
+        None => Ok(()),
+    };
+    check_exact(&shard, "snapshot")?;
 
+    let mut migrations = Replay::new(routes.map(Routes::table));
     let segments = segment::list(dir)?;
     let mut expected = snapshot_seq + 1;
     let mut last_segment = None;
@@ -426,7 +452,7 @@ fn load(
                 (records, Some((cut.seq, refusal)))
             }
         };
-        for (seq, rec, partition) in &records {
+        for (seq, entry) in &records {
             if *seq < expected {
                 continue; // already included in the snapshot
             }
@@ -435,7 +461,7 @@ fn load(
                     "{name}: sequence gap (expected {expected}, found {seq}){skipped}"
                 ));
             }
-            if let Record::PushExact { channel, .. } = rec {
+            if let Entry::Job(Record::PushExact { channel, .. }, _) = entry {
                 if !exact_validator.as_ref().is_some_and(|v| v(*channel)) {
                     return corrupt(format!(
                         "{name}: sequence {seq}: {}",
@@ -443,8 +469,12 @@ fn load(
                     ));
                 }
             }
+            let applied = match entry {
+                Entry::Job(rec, partition) => shard.apply_in(*partition, rec),
+                Entry::Migration(step) => migrations.apply(&mut shard, *step),
+            };
             // Necessary inconsistency: open refused, WAL and snapshot intact (no destructive repair).
-            if let Err(e) = shard.apply_in(*partition, rec) {
+            if let Err(e) = applied {
                 return corrupt(format!(
                     "{name}: replay refused at sequence {seq}: {e}{skipped}"
                 ));
@@ -491,6 +521,11 @@ fn load(
         _ => {}
     }
 
+    let missing_step = migrations
+        .finish(&mut shard)
+        .map_err(StorageError::Corrupt)?;
+    check_exact(&shard, "image")?;
+
     // D862: refusal before any recovery write and before any business admission. No data is modified.
     if let Some((job_id, size)) = shard.largest_job_payload() {
         if size > configured_max {
@@ -508,7 +543,37 @@ fn load(
         next_seq: expected,
         last_segment,
         unfinished,
+        missing_step,
     })
+}
+
+/// Ends an interrupted migration in one of its two shards, before their start: once this succeeds, the last step is on the disk.
+pub(crate) fn add_missing_step(
+    routes: &Routes,
+    shard_id: u16,
+    cfg: &Arc<Config>,
+    validator: &ExactValidator,
+    points: [&str; 2],
+) -> Result<(), StorageError> {
+    let dir = routes.shard_dir(shard_id);
+    let two_generations = retain_generations_from_env()? >= 2;
+    let opts = RecoverOpts {
+        now: 0,
+        decode_fallback: two_generations,
+        skip_unneeded: two_generations && !test_skip_disabled(),
+        authority: None,
+        exact_validator: Some(validator.clone()),
+        routes: Some(routes),
+    };
+    let loaded = load(&dir, shard_id, cfg, &opts)?;
+    let step = loaded.missing_step;
+    if let Some(step) = step {
+        eprintln!("shard {shard_id}: a stop has interrupted a migration, {step:?} is added");
+    }
+    let (_, mut wal) = open_wal(&dir, shard_id, loaded, opts)?;
+    // A step that the journal already has may only be in the memory of the system.
+    record(&mut wal, step, points)?;
+    Ok(())
 }
 
 fn recover_shard_impl(
@@ -517,21 +582,22 @@ fn recover_shard_impl(
     cfg: Arc<Config>,
     opts: RecoverOpts<'_>,
 ) -> Result<(Shard, Wal), StorageError> {
+    if opts
+        .routes
+        .is_some_and(|r| r.table().unfinished().is_some())
+    {
+        let e = "a stop has interrupted a migration: `migration::finish` comes first";
+        return Err(io::Error::other(e).into());
+    }
     fs::create_dir_all(dir)?;
-    let Loaded {
-        mut shard,
-        snapshot_seq,
-        snapshot_errors,
-        next_seq,
-        last_segment,
-        unfinished,
-    } = load(dir, shard_id, &cfg, &opts)?;
+    let mut loaded = load(dir, shard_id, &cfg, &opts)?;
+    let shard = &mut loaded.shard;
 
     // AD-5 / E.3: the state is read and validated; the incarnation is durably established before any recovery
     // write (cleanup of .tmp files, WAL opening, invalidation of reservations).
     if let Some(auth) = opts.authority {
         let floor = opts.routes.map(|r| &r.floor);
-        let (grant, origin) = incarnation::establish_above(auth, floor, dir, &shard)?;
+        let (grant, origin) = incarnation::establish_above(auth, floor, dir, shard)?;
         // Durable proof published (file synced): the authority could only be built inside `establish` (core crate).
         let inc = grant.incarnation();
         shard.establish_incarnation(grant).map_err(|e| {
@@ -541,6 +607,38 @@ fn recover_shard_impl(
     } else {
         shard.mark_recovered_only();
     }
+    let (now, covered) = (opts.now, loaded.snapshot_errors.is_empty());
+    let (mut shard, mut wal) = open_wal(dir, shard_id, loaded, opts)?;
+
+    // Durable invalidation of the previous incarnation's reservations before any assignment.
+    shard.set_logging(true);
+    shard.finish_recovery(now);
+    wal.append_batch(&shard.take_batch())?;
+    wal.sync()?;
+    // Cleanup is optional: a failure leaves the segments in place (replayed at the next startup).
+    if covered {
+        if let Err(e) = wal.finish_covered_cleanup(MAX_RECORD_PAYLOAD) {
+            eprintln!("wal shard {shard_id}: nettoyage des segments couverts reporté : {e}");
+        }
+    }
+    Ok((shard, wal))
+}
+
+/// Second part of the recovery: the WAL, ready for new records.
+fn open_wal(
+    dir: &Path,
+    shard_id: u16,
+    loaded: Loaded,
+    opts: RecoverOpts<'_>,
+) -> Result<(Shard, Wal), StorageError> {
+    let Loaded {
+        shard,
+        snapshot_seq,
+        next_seq,
+        last_segment,
+        unfinished,
+        ..
+    } = loaded;
     // `.tmp` files are interrupted snapshots: they were never visible.
     for entry in fs::read_dir(dir)? {
         let path = entry?.path();
@@ -580,7 +678,7 @@ fn recover_shard_impl(
         next_seq,
     );
     writer.set_rotation(rotate_bytes, hard_bytes);
-    let mut wal = Wal {
+    let wal = Wal {
         exact_validator: opts.exact_validator,
         writer,
         snapshot_seq,
@@ -589,17 +687,6 @@ fn recover_shard_impl(
         activated: opts.routes.is_some(),
     };
 
-    // Durable invalidation of the previous incarnation's reservations before any assignment.
-    shard.set_logging(true);
-    shard.finish_recovery(opts.now);
-    wal.append_batch(&shard.take_batch())?;
-    wal.sync()?;
-    // Cleanup is optional: a failure leaves the segments in place (replayed at the next startup).
-    if snapshot_errors.is_empty() {
-        if let Err(e) = wal.finish_covered_cleanup(MAX_RECORD_PAYLOAD) {
-            eprintln!("wal shard {shard_id}: nettoyage des segments couverts reporté : {e}");
-        }
-    }
     Ok((shard, wal))
 }
 

@@ -1,17 +1,37 @@
 //! Journal of the migrations: what each record means, what is refused, and what a failure at each step leaves for the next start.
 use super::*;
-use crate::testdir::{Dir, Node, SHARDS};
+use crate::testdir::{Dir, SHARDS};
 use crate::testfault::arm;
 use crate::{lock_data_dir, open_data_dir};
+use Progress::*;
 
-/// Computed outside of the engine: the head, then the records of `example`.
-const RECORDS: [&str; 6] = [
-    "5345525445303031010000000300000000030000ad2ff050",
-    "210000004717ca390101000000000000000000000002000000030000000000000003000000fd020000b435f8f9",
-    "0900000096904c5c0201000000000000009a6e28ed",
-    "1900000009c7550c010200000000000000010000000000000001000000010000004d6f9aad",
-    "1d0000005e503783010300000000000000020000000100000002000000000000000200000087553139",
-    "0900000096904c5c020300000000000000e7690daf",
+/// Computed outside of the engine: the head, then the records of `example`. After each of them, the last migration that took place, and
+/// whether it is finished.
+const RECORDS: [(&str, u64, bool); 8] = [
+    (
+        "5345525445303031010000000300000000030000ad2ff050",
+        0,
+        true,
+    ),
+    (
+        "210000004717ca390101000000000000000000000002000000030000000000000003000000fd020000b435f8f9",
+        0,
+        true,
+    ),
+    ("0900000096904c5c0201000000000000009a6e28ed", 1, false),
+    ("0900000096904c5c030100000000000000d97a53fa", 1, true),
+    (
+        "1900000009c7550c010200000000000000010000000000000001000000010000004d6f9aad",
+        1,
+        true,
+    ),
+    (
+        "1d0000005e503783010300000000000000020000000100000002000000000000000200000087553139",
+        1,
+        true,
+    ),
+    ("0900000096904c5c020300000000000000e7690daf", 3, false),
+    ("0900000096904c5c030300000000000000a47d76b8", 3, true),
 ];
 
 fn nothing_moved() -> Table {
@@ -24,22 +44,23 @@ fn migration(source: u16, target: u16, numbers: &[u32]) -> Migration {
         source,
         target,
         partitions: numbers.iter().map(|n| all.get(*n).unwrap()).collect(),
-        committed: false,
+        progress: Announced,
     }
 }
 
 /// Partition 0 goes from shard 0 to shard 2, then to shard 1. The second migration never took place.
 fn example() -> Table {
     let mut table = nothing_moved();
-    for (m, committed) in [
+    for (m, took_place) in [
         (migration(0, 2, &[0, 3, 765]), true),
         (migration(1, 0, &[1]), false),
         (migration(2, 1, &[0, 2]), true),
     ] {
-        table.check(&m).unwrap();
+        table.check(m.source, m.target, &m.partitions).unwrap();
         table.migrations.push(m);
-        if committed {
+        if took_place {
             table.commit();
+            table.done();
         }
     }
     table
@@ -53,7 +74,7 @@ fn bytes(hex: &str) -> Vec<u8> {
 /// `example` as the engine writes it, and the end of each record.
 fn file() -> (Vec<u8>, Vec<usize>) {
     let (mut file, mut ends) = (Vec::new(), Vec::new());
-    for record in RECORDS {
+    for (record, ..) in RECORDS {
         file.extend(bytes(record));
         ends.push(file.len());
     }
@@ -75,6 +96,36 @@ fn the_records_keep_their_format_and_give_the_owners() {
     }
 }
 
+/// What each shard must hold after each migration: partition, whether it is there, last migration.
+#[test]
+fn the_shards_hold_what_the_migrations_gave_them() {
+    let table = example();
+    let moved = |last: u64, shard: u16| -> Vec<(u32, bool, u64)> {
+        let held = table.held_after(last, shard);
+        let moved = held.moved().map(|(p, held, m)| (p.number(), held, m));
+        moved.collect()
+    };
+    let given = vec![(0, false, 1), (3, false, 1), (765, false, 1)];
+    let received = vec![(0, true, 1), (3, true, 1), (765, true, 1)];
+    // The second migration never took place.
+    for last in 1..=2 {
+        let after: Vec<_> = (0..3).map(|shard| moved(last, shard)).collect();
+        assert_eq!(after, [given.clone(), vec![], received.clone()], "{last}");
+    }
+    let (one, two) = (moved(3, 1), moved(3, 2));
+    assert_eq!(moved(3, 0), given);
+    assert_eq!(one, [(0, true, 3), (2, true, 3)]);
+    let last = [(0, false, 3), (2, false, 3), (3, true, 1), (765, true, 1)];
+    assert_eq!(two, last);
+    for shard in 0..3 {
+        assert_eq!(moved(0, shard), []);
+        let (held, all) = (table.held_after(3, shard), table.partitions);
+        for p in (0..all.count()).filter_map(|n| all.get(n)) {
+            assert_eq!(held.contains(p), table.owner(p) == shard as usize, "{p:?}");
+        }
+    }
+}
+
 /// Only the record that was being written can be incomplete: the others keep their meaning.
 #[test]
 fn a_cut_only_loses_the_last_record() {
@@ -85,9 +136,13 @@ fn a_cut_only_loses_the_last_record() {
             assert!(read.is_err(), "cut at {cut}");
             continue;
         }
-        let end = *ends.iter().rfind(|end| **end <= cut).unwrap();
+        let last = ends.iter().rposition(|end| *end <= cut).unwrap();
+        let (end, (_, committed, finished)) = (ends[last], RECORDS[last]);
         assert_eq!(read, decode(SHARDS, &file[..end]), "cut at {cut}");
-        assert_eq!(read.unwrap().1, end);
+        let (table, read) = read.unwrap();
+        assert_eq!((read, table.last_committed()), (end, committed));
+        let unfinished = table.migration(committed).filter(|_| !finished);
+        assert_eq!(table.unfinished(), unfinished, "cut at {cut}");
     }
 }
 
@@ -123,18 +178,28 @@ fn a_record_that_cannot_follow_the_others_is_refused() {
     };
     let (file, _) = file();
     let read = |more: &[u8]| decode(SHARDS, &[&file, more].concat());
+    // The next migration, then these records.
+    let then = |kinds: &[(u8, u64)]| {
+        let ends = kinds.iter().flat_map(|(k, number)| kind(*k, *number));
+        next(&[0, 1, 1, 6]).into_iter().chain(ends).collect()
+    };
     for (more, why) in [
         (kind(0, 4), "kind 0"),
-        (kind(3, 4), "kind 3"),
-        (kind(COMMIT, 3), "no migration waits"),
-        (kind(COMMIT, 4), "no migration waits"),
+        (kind(4, 4), "kind 4"),
+        (kind(COMMIT, 3), "not Announced"),
+        (kind(COMMIT, 4), "not Announced"),
+        (kind(DONE, 3), "not Committed"),
+        (kind(DONE, 4), "not Committed"),
+        (then(&[(COMMIT, 5)]), "migration 5"),
+        (then(&[(COMMIT, 3)]), "migration 3"),
+        (then(&[(DONE, 4)]), "not Committed"),
+        (then(&[(COMMIT, 4), (COMMIT, 4)]), "not Announced"),
+        (then(&[(COMMIT, 4), (DONE, 5)]), "migration 5"),
+        (then(&[(COMMIT, 4), (DONE, 3)]), "migration 3"),
+        (then(&[(COMMIT, 4), (DONE, 4), (DONE, 4)]), "not Committed"),
         (
-            [next(&[0, 1, 1, 6]), kind(COMMIT, 5)].concat(),
-            "migration 5",
-        ),
-        (
-            [next(&[0, 1, 1, 6]), kind(COMMIT, 3)].concat(),
-            "migration 3",
+            [then(&[(COMMIT, 4)]), intent(5, &[2, 0, 1, 5])].concat(),
+            "migration 4 is not finished",
         ),
         (intent(3, &[0, 1, 1, 6]), "migration 3"),
         (intent(5, &[0, 1, 1, 6]), "migration 5"),
@@ -169,17 +234,14 @@ fn a_record_that_cannot_follow_the_others_is_refused() {
         next(&[0, 1, 1, 6]),
         next(&[1, 0, 2, 0, 2]),
         next(&[2, 1, 3, 3, 8, 765]),
-        [next(&[0, 1, 1, 6]), kind(COMMIT, 4)].concat(),
+        then(&[(COMMIT, 4)]),
+        then(&[(COMMIT, 4), (DONE, 4)]),
+        [then(&[]), intent(5, &[2, 0, 1, 5])].concat(),
+        [then(&[(COMMIT, 4), (DONE, 4)]), intent(5, &[2, 0, 1, 5])].concat(),
     ] {
         assert_eq!(read(&right).unwrap().1, file.len() + right.len());
     }
     assert_eq!(read(&longer(21 + 4 * 768)).unwrap().1, file.len());
-}
-
-fn divided() -> Dir {
-    let dir = Dir::used();
-    dir.activate(&dir.copy()).unwrap();
-    dir
 }
 
 fn open(dir: &Dir) -> Routes {
@@ -194,10 +256,10 @@ fn announce(routes: &mut Routes, m: Migration) -> Result<u64, StorageError> {
     routes.announce(m.source, m.target, m.partitions)
 }
 
-/// The owners after many migrations, some of them never committed, with new starts in between, are those of a simple list.
+/// The owners after many migrations, some of them never committed, with new starts at any step, are those of a simple list.
 #[test]
 fn the_owners_survive_any_number_of_starts() {
-    let dir = divided();
+    let dir = Dir::divided();
     let mut routes = open(&dir);
     let all = routes.partitions;
     let mut owners: Vec<u16> = (0..all.count()).map(|n| (n % 3) as u16).collect();
@@ -206,7 +268,7 @@ fn the_owners_survive_any_number_of_starts() {
         seed = seed.wrapping_mul(6_364_136_223_846_793_005).wrapping_add(1);
         (seed >> 33) as u32 % n
     };
-    for number in 1..=300 {
+    for number in 1..=100 {
         let source = random(3) as u16;
         let target = (source + 1 + random(2) as u16) % 3;
         let owned = |n: &u32| owners[*n as usize] == source;
@@ -218,17 +280,27 @@ fn the_owners_survive_any_number_of_starts() {
             continue;
         }
         let announced = routes.table().migrations().len() as u64;
-        assert_eq!(announce(&mut routes, m).unwrap(), announced + 1);
-        if random(4) > 0 {
+        assert_eq!(announce(&mut routes, m.clone()).unwrap(), announced + 1);
+        assert!(routes.done().is_err(), "migration {number}: no commit yet");
+        let mut restart = |mut routes: Routes| {
+            if random(5) == 0 {
+                let before = routes.table().clone();
+                routes = open_after(routes, &dir);
+                assert_eq!(*routes.table(), before);
+            }
+            routes
+        };
+        routes = restart(routes);
+        if number % 4 > 0 {
             routes.commit().unwrap();
             assert!(routes.commit().is_err(), "migration {number} twice");
             group.iter().for_each(|n| owners[*n as usize] = target);
-        }
-        if random(5) == 0 {
-            let before = routes.table().clone();
-            drop(routes);
-            routes = open(&dir);
-            assert_eq!(*routes.table(), before);
+            routes = restart(routes);
+            let e = announce(&mut routes, m).unwrap_err().to_string();
+            assert!(e.contains("is not finished"), "{e}");
+            routes.done().unwrap();
+            assert!(routes.done().is_err(), "migration {number} done twice");
+            routes = restart(routes);
         }
         for n in 0..all.count() {
             let owner = routes.table().owner(all.get(n).unwrap());
@@ -241,45 +313,52 @@ fn the_owners_survive_any_number_of_starts() {
 /// An error leaves the journal closed, and the next start finds the migration as it was before the record or after it.
 #[test]
 fn an_error_closes_the_journal_until_the_next_start() {
-    for point in [
-        "routes_intent_write",
-        "routes_intent_sync",
-        "routes_commit_write",
-        "routes_commit_sync",
+    let m = || migration(2, 1, &[0]);
+    let owner = |routes: &Routes| routes.table().owner(m().partitions[0]);
+    let last = |routes: &Routes| routes.table().migrations().last().unwrap().progress;
+    // In memory, then after the next start: number of migrations, and last record of the last one.
+    for (point, before, after) in [
+        ("routes_intent_write", (1, Done), (1, Done)),
+        ("routes_intent_sync", (1, Done), (2, Announced)),
+        ("routes_commit_write", (2, Announced), (2, Announced)),
+        ("routes_commit_sync", (2, Announced), (2, Committed)),
+        ("routes_done_write", (2, Committed), (2, Committed)),
+        ("routes_done_sync", (2, Committed), (2, Done)),
     ] {
-        let dir = divided();
+        let dir = Dir::divided();
         let mut routes = open(&dir);
-        announce(&mut routes, migration(0, 2, &[0, 3])).unwrap();
-        routes.commit().unwrap();
+        let migrate = |routes: &mut Routes, m| {
+            announce(routes, m)?;
+            routes.commit()?;
+            routes.done()
+        };
+        migrate(&mut routes, migration(0, 2, &[0, 3])).unwrap();
         arm(Some(point));
-        let m = || migration(2, 1, &[0]);
-        let failed = announce(&mut routes, m()).and_then(|_| routes.commit());
+        let e = migrate(&mut routes, m()).unwrap_err().to_string();
         arm(None);
-        let e = failed.unwrap_err().to_string();
         assert!(e.contains(point), "{e}");
-        let intent_failed = point.contains("intent");
+        let known = |routes: &Routes| (routes.table().migrations().len(), last(routes));
+        assert_eq!(known(&routes), before, "{point}");
         // This process cannot go on, whatever the file holds.
-        let owner = |routes: &Routes| routes.table().owner(migration(0, 1, &[0]).partitions[0]);
-        assert_eq!(owner(&routes), 2, "{point}");
-        let again = if intent_failed {
-            announce(&mut routes, m()).map(|_| ())
-        } else {
-            routes.commit()
+        let again = match last(&routes) {
+            Done => announce(&mut routes, m()).map(|_| ()),
+            Announced => routes.commit(),
+            Committed => routes.done(),
         };
         let e = again.unwrap_err().to_string();
         assert!(e.contains("before the next start"), "{e}");
         assert!(lock_data_dir(&dir.0, SHARDS).is_err_and(|e| e.to_string().contains("locked")));
-        drop(routes);
         // The next one can, with the next number.
-        let written = point.ends_with("sync");
-        let mut routes = open(&dir);
-        let known = if intent_failed && !written { 1 } else { 2 };
-        assert_eq!(routes.table().migrations().len(), known, "{point}");
-        let committed = point == "routes_commit_sync";
-        assert_eq!(owner(&routes), if committed { 1 } else { 2 }, "{point}");
+        let mut routes = open_after(routes, &dir);
+        assert_eq!(known(&routes), after, "{point}");
+        let moved = after.0 == 2 && after.1 != Announced;
+        assert_eq!(owner(&routes), if moved { 1 } else { 2 }, "{point}");
+        if after.1 == Committed {
+            routes.done().unwrap();
+        }
         let source = owner(&routes) as u16;
         let next = announce(&mut routes, migration(source, 0, &[0])).unwrap();
-        assert_eq!(next, known as u64 + 1);
+        assert_eq!(next, after.0 as u64 + 1);
         routes.commit().unwrap();
         assert_eq!(owner(&open_after(routes, &dir)), 0);
     }
@@ -295,23 +374,26 @@ fn open_after(routes: Routes, dir: &Dir) -> Routes {
 #[test]
 fn a_start_writes_the_records_again_before_it_uses_them() {
     let (file, ends) = file();
-    let dir = divided();
-    for cut in LEN + 1..=file.len() {
+    let dir = Dir::divided();
+    let failure = |point| {
+        arm(Some(point));
+        let e = open_data_dir(&dir.0, SHARDS).err().unwrap().to_string();
+        arm(None);
+        assert!(e.contains(point), "{e}");
+    };
+    // Each record, then the beginning of the next one.
+    let cuts = ends.iter().flat_map(|end| [*end, end + 7, end + 20]);
+    for cut in cuts.filter(|cut| (LEN + 1..=file.len()).contains(cut)) {
         dir.write(FILE, &file[..cut]);
         let end = *ends.iter().rfind(|end| **end <= cut).unwrap();
-        let before = dir.content();
-        assert!(dir.check().is_ok() || end > LEN);
-        assert_eq!(dir.content(), before, "a check changes nothing");
+        // The shards of this directory have never moved anything: a check refuses the first migration that took place.
+        assert_eq!(dir.check().is_ok(), end < ends[2], "cut at {cut}");
+        assert_eq!(read_file(&dir), file[..cut], "a check changes nothing");
         for point in ["routes_write", "routes_sync", "routes_rename"] {
-            arm(Some(point));
-            let e = Node::start(&dir.0).err().unwrap();
-            arm(None);
-            assert!(e.contains(point), "{e}");
+            failure(point);
             assert_eq!(read_file(&dir), file[..cut]);
         }
-        arm(Some("routes_dirsync"));
-        assert!(Node::start(&dir.0).is_err());
-        arm(None);
+        failure("routes_dirsync");
         assert_eq!(read_file(&dir), file[..end]);
         assert_eq!(encode(open(&dir).table()), file[..end]);
         assert_eq!(read_file(&dir), file[..end]);

@@ -8,9 +8,10 @@ use solid_engine_core::config::Config;
 use solid_engine_core::partition::{Partition, Partitions};
 use solid_engine_core::record::{Record, RECORD_VERSION};
 use solid_engine_core::shard::{AutoPush, Shard};
-use solid_engine_core::{now_ms, JobState, PushRequest};
+use solid_engine_core::{now_ms, JobState, PushRequest, Reservation};
 use solid_engine_storage::{
-    incarnation, open_data_dir, recover_shard, recover_shard_durable_in, routes, Wal,
+    incarnation, migration, open_data_dir, recover_shard, recover_shard_durable_in, routes,
+    ExactValidator, Wal,
 };
 use solid_snapshot::SnapshotJob;
 use solid_wal::{segment, DirSyncClock, Writer};
@@ -75,10 +76,10 @@ fn assert_jobs_present(shard: &mut Shard, ids: &[u128]) {
     assert!(shard.get(9_999, now).is_err());
 }
 
-/// Writes the first segment of `dir`. Each record is its type, its job and its payload.
-fn write_segment(dir: &Path, records: &[(u8, u128, Vec<u8>)]) {
+/// Writes the first segment of the shard whose directory is `dir`. Each record is its type, its job and its payload.
+fn write_segment(shard: u16, dir: &Path, records: &[(u8, u128, Vec<u8>)]) {
     let file = segment::create(dir, 1, None).unwrap();
-    let mut writer = Writer::new(dir, SHARD, file, 1, segment::MAGIC.len() as u64, 1);
+    let mut writer = Writer::new(dir, shard, file, 1, segment::MAGIC.len() as u64, 1);
     let mut batch = writer.batch().unwrap();
     for (record_type, job_id, payload) in records {
         batch.push(RECORD_VERSION, *record_type, *job_id, payload);
@@ -89,14 +90,14 @@ fn write_segment(dir: &Path, records: &[(u8, u128, Vec<u8>)]) {
 
 /// `wal-<first_seq:020>.log` = magic, then per record:
 /// `payload_length u32 | version u8 | record_type u8 | shard_id u16 | seq u64 | job_id u128 | payload | crc32 u32`.
-fn assert_segment(dir: &Path, records: &[(u8, u128, Vec<u8>)]) {
+fn assert_segment(shard: u16, dir: &Path, records: &[(u8, u128, Vec<u8>)]) {
     let mut expected = b"SEWAL\0\0\x01".to_vec();
     for (seq, (record_type, job_id, payload)) in (1u64..).zip(records) {
         let start = expected.len();
         expected.extend_from_slice(&(payload.len() as u32).to_le_bytes());
         expected.push(RECORD_VERSION);
         expected.push(*record_type);
-        expected.extend_from_slice(&SHARD.to_le_bytes());
+        expected.extend_from_slice(&shard.to_le_bytes());
         expected.extend_from_slice(&seq.to_le_bytes());
         expected.extend_from_slice(&job_id.to_le_bytes());
         expected.extend_from_slice(payload);
@@ -117,8 +118,8 @@ fn wal_segment_keeps_its_layout_and_is_replayed_by_storage() {
         .iter()
         .map(|rec| (rec.record_type(), rec.job_id(), rec.encode_payload()))
         .collect();
-    write_segment(&t.0, &records);
-    assert_segment(&t.0, &records);
+    write_segment(SHARD, &t.0, &records);
+    assert_segment(SHARD, &t.0, &records);
 
     let (mut shard, wal) = recover_shard(&t.0, SHARD, cfg()).unwrap();
     assert!(wal.last_seq() >= records.len() as u64);
@@ -252,8 +253,8 @@ fn divided_directory_keeps_its_layout_and_is_recovered_by_storage() {
         assert_eq!(shard.partition_of(33), Some(owned(1023)));
     };
     let t = divided("divided-wal");
-    write_segment(&t.0.join("shard-3"), &records);
-    assert_segment(&t.0.join("shard-3"), &records);
+    write_segment(SHARD, &t.0.join("shard-3"), &records);
+    assert_segment(SHARD, &t.0.join("shard-3"), &records);
     assert_recovered(&t.0);
 
     // State of a snapshot = `marker u64 | partitions u32 | partitions that have moved u32 | next reservation u64 | last rank u64 | jobs u64`,
@@ -298,4 +299,117 @@ fn divided_directory_keeps_its_layout_and_is_recovered_by_storage() {
         .publish(&state)
         .unwrap();
     assert_recovered(&t.0);
+}
+
+/// Partition 4 goes from shard 0 to shard 3 with the job 41, which waits, and the trace of the job 42. Every byte is written here by hand:
+/// `ROUTES`, then the journals of both shards.
+#[test]
+fn a_migration_keeps_its_layout_and_is_finished_by_storage() {
+    let now = now_ms();
+    let max_attempts = cfg().jobs.default_max_attempts;
+    let partitions = Partitions::for_shards(SHARDS).unwrap();
+    let group = [partitions.get(4).unwrap()];
+    // A record of `ROUTES` = `length u32 | crc32 u32 | content | crc32 u32`. The content of an intent is
+    // `1 | migration u64 | source u32 | target u32 | number of partitions u32 | partitions u32`, the one of a commit `2 | migration u64`.
+    let in_routes = |content: &[u8]| {
+        let mut b = (content.len() as u32).to_le_bytes().to_vec();
+        b.extend_from_slice(&crc32fast::hash(&b).to_le_bytes());
+        b.extend_from_slice(content);
+        b.extend_from_slice(&crc32fast::hash(&b).to_le_bytes());
+        b
+    };
+    let intent = [
+        &[1, 1, 0, 0, 0, 0, 0, 0, 0][..],
+        &[0, 0, 0, 0, 3, 0, 0, 0],
+        &[1, 0, 0, 0, 4, 0, 0, 0],
+    ];
+    let last = |kind: u8| in_routes(&[kind, 1, 0, 0, 0, 0, 0, 0, 0]);
+    let (intent, commit, done) = (in_routes(&intent.concat()), last(2), last(3));
+
+    // An entry of the image = a job of a snapshot. The trace comes first: a completed job, without its payload.
+    let entry = |id: u8, state: u8, attempts: u32, token: u64, rank: u64, purge: u64| {
+        let mut b = (id as u128).to_le_bytes().to_vec();
+        b.extend_from_slice(&[1, 0, 0, 0, 4, 0, 0, 0, state, 0]);
+        b.extend_from_slice(&attempts.to_le_bytes());
+        b.extend_from_slice(&max_attempts.to_le_bytes());
+        for n in [token, 0, 0, now, now, rank, purge] {
+            b.extend_from_slice(&n.to_le_bytes());
+        }
+        let payload = if purge == 0 { vec![id; 3] } else { vec![] };
+        b.extend_from_slice(&3u32.to_le_bytes());
+        b.extend_from_slice(&(payload.len() as u32).to_le_bytes());
+        b.extend_from_slice(&payload);
+        b
+    };
+    let purge = now + cfg().jobs.completed_retention_ms;
+    // The token is the one of a first claim. The job 41 has the third rank, after the push and the claim of the other one.
+    let image = [
+        (42, entry(42, 2, 1, 1, 0, purge)),
+        (41, entry(41, 0, 0, 0, 3, 0)),
+    ];
+    let mut source = Shard::new_in(Some(partitions), 0, cfg());
+    source.set_logging(true);
+    for id in [42, 41] {
+        let pushed = source.push_in(Some(group[0]), ChannelRef::legacy(1), job(id), false, now);
+        assert!(matches!(pushed, Ok(AutoPush::Done(_))));
+        if id == 42 {
+            let claimed = source.claim(1, 1000, now).unwrap().unwrap();
+            let r = Reservation {
+                job_id: id,
+                reservation_id: claimed.reservation_id,
+                fencing_token: claimed.fencing_token,
+            };
+            source.ack(r, now).unwrap();
+        }
+    }
+    assert_eq!(source.image(&group).unwrap(), image);
+
+    // Types 11 to 15: the image (its source u16, its entries, then their number u64, their crc32 u32 and its date u64), the activation, and
+    // the release in the other shard. All but the entries have the migration as identifier.
+    let entries = [&image[0].1[..], &image[1].1].concat();
+    let mut end = 2u64.to_le_bytes().to_vec();
+    end.extend_from_slice(&crc32fast::hash(&entries).to_le_bytes());
+    end.extend_from_slice(&now.to_le_bytes());
+    let target = vec![
+        (11, 1, vec![0, 0]),
+        (12, 42, image[0].1.clone()),
+        (12, 41, image[1].1.clone()),
+        (13, 1, end),
+        (14, 1, vec![]),
+    ];
+    let mut source: Vec<_> = source.take_batch().encoded().collect();
+    source.push((15, 1, vec![]));
+
+    // The whole migration, then without the last step of each file: the start adds them.
+    for missing in [0, 1] {
+        let t = divided(&format!("migration-{missing}"));
+        let head = fs::read(t.0.join("ROUTES")).unwrap();
+        let file = [&head[..], &intent, &commit, &done].concat();
+        let known = &file[..file.len() - missing * done.len()];
+        fs::write(t.0.join("ROUTES"), known).unwrap();
+        for (shard, records) in [(0, &source), (SHARD, &target)] {
+            let dir = t.0.join(format!("shard-{shard}"));
+            write_segment(shard, &dir, &records[..records.len() - missing]);
+        }
+        let (lock, mut routes) = open_data_dir(&t.0, SHARDS).unwrap();
+        let known: ExactValidator = Arc::new(|_| true);
+        migration::finish(routes.as_mut().unwrap(), &cfg(), &known).unwrap();
+        assert_eq!(fs::read(t.0.join("ROUTES")).unwrap(), file);
+        for (shard, records) in [(0, &source), (SHARD, &target)] {
+            assert_segment(shard, &t.0.join(format!("shard-{shard}")), records);
+        }
+        let open = |shard: u16| {
+            let dir = t.0.join(format!("shard-{shard}"));
+            let auth = lock.authority();
+            let opened =
+                recover_shard_durable_in(&auth, routes.as_ref(), &dir, shard, cfg(), known.clone());
+            opened.unwrap().0
+        };
+        let mut target = open(SHARD);
+        assert!(open(0).is_empty());
+        let state = |shard: &mut Shard, id| shard.get(id, now).unwrap().state;
+        assert_eq!(state(&mut target, 41), JobState::Ready);
+        assert_eq!(state(&mut target, 42), JobState::Completed);
+        assert_eq!(target.partition_of(41), Some(group[0]));
+    }
 }

@@ -12,6 +12,7 @@
 //! - `coordinator`: the shard's `Wal` (batches of records, snapshot boundaries, rotation, removal of covered history);
 //! - `recovery`: recovery rules (Q-C10: any doubtful tail or anomaly is an explicit `Corrupt` error and the WAL stays intact byte for byte;
 //!   only the record that the process was writing when it was killed is removed, once its bytes prove it);
+//! - `migration`: partitions that go from one shard to another, in an activated directory;
 //! - `capacity`: bridge with the disk-capacity registry (segment events, `sync_dir` proofs, reclaim bounds);
 //! - `channels`, `engine_gen`, `incarnation`, `meta`, `routes`: registries of the data directory;
 //! - `activation`: offline and irreversible change of a directory, which divides it into partitions.
@@ -31,6 +32,7 @@ mod coordinator;
 pub mod engine_gen;
 pub mod incarnation;
 pub mod meta;
+pub mod migration;
 mod recovery;
 pub mod routes;
 pub(crate) mod testfault;
