@@ -57,12 +57,28 @@ pub enum Progress {
     Done,
 }
 
+/// Shard that owns each partition of a directory.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Owners {
+    partitions: Partitions,
+    shards: Vec<u16>,
+}
+
+impl Owners {
+    pub fn partitions(&self) -> Partitions {
+        self.partitions
+    }
+
+    pub fn of(&self, partition: Partition) -> usize {
+        self.shards[partition.number() as usize] as usize
+    }
+}
+
 /// Content of `ROUTES`.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Table {
-    partitions: Partitions,
-    /// Shard that owns each partition now.
-    owners: Vec<u16>,
+    /// After the last migration.
+    owners: Owners,
     migrations: Vec<Migration>,
 }
 
@@ -70,15 +86,19 @@ impl Table {
     /// Nothing has moved.
     pub fn new(partitions: Partitions) -> Self {
         let all = (0..partitions.count()).filter_map(|number| partitions.get(number));
+        let shards = all.map(|p| partitions.initial_owner(p) as u16).collect();
         Self {
-            partitions,
-            owners: all.map(|p| partitions.initial_owner(p) as u16).collect(),
+            owners: Owners { partitions, shards },
             migrations: Vec::new(),
         }
     }
 
     pub fn partitions(&self) -> Partitions {
-        self.partitions
+        self.owners.partitions
+    }
+
+    pub fn owners(&self) -> &Owners {
+        &self.owners
     }
 
     /// Migration 1, then the others in their order.
@@ -106,7 +126,7 @@ impl Table {
 
     /// Partitions that `shard` holds after the migration `last` and all the previous ones.
     pub fn held_after(&self, last: u64, shard: u16) -> HeldPartitions {
-        let mut held = HeldPartitions::initial(self.partitions, shard.into());
+        let mut held = HeldPartitions::initial(self.partitions(), shard.into());
         for (number, m) in (1..=last).zip(&self.migrations) {
             if m.progress != Progress::Announced && (m.source == shard || m.target == shard) {
                 for p in &m.partitions {
@@ -115,11 +135,6 @@ impl Table {
             }
         }
         held
-    }
-
-    /// Shard that owns a partition of this directory.
-    pub fn owner(&self, partition: Partition) -> usize {
-        self.owners[partition.number() as usize] as usize
     }
 
     /// Succeeds if these partitions can go from `source` to `target`.
@@ -135,7 +150,7 @@ impl Table {
                 self.migrations.len()
             ));
         }
-        if source == target || source.max(target) as u32 >= self.partitions.shards() {
+        if source == target || source.max(target) as u32 >= self.partitions().shards() {
             return Err(format!(
                 "nothing goes from shard {source} to shard {target}"
             ));
@@ -143,7 +158,7 @@ impl Table {
         if partitions.is_empty() || !partitions.is_sorted_by(|a, b| a < b) {
             return Err("the partitions are not in increasing order".into());
         }
-        let owned = |p: &&Partition| self.owners.get(p.number() as usize) == Some(&source);
+        let owned = |p: &&Partition| self.owners.shards.get(p.number() as usize) == Some(&source);
         match partitions.iter().find(|p| !owned(p)) {
             Some(p) => Err(format!("{p:?} does not belong to shard {source}")),
             None => Ok(()),
@@ -163,7 +178,7 @@ impl Table {
         if let Some(m) = self.migrations.last_mut() {
             m.progress = Progress::Committed;
             for p in &m.partitions {
-                self.owners[p.number() as usize] = m.target;
+                self.owners.shards[p.number() as usize] = m.target;
             }
         }
     }
@@ -187,7 +202,7 @@ impl Table {
                     |i| u16::try_from(u32_at(i)).map_err(|_| format!("shard {}", u32_at(i)));
                 let partition = |n: &[u8]| {
                     let n = u32::from_le_bytes(n.try_into().unwrap());
-                    self.partitions
+                    self.partitions()
                         .get(n)
                         .ok_or_else(|| format!("partition {n}"))
                 };
@@ -239,7 +254,7 @@ impl Routes {
         let (table, _) = decode(shards, &data)
             .map_err(|e| StorageError::Corrupt(format!("{FILE}: {e}: opening refused")))?;
         Ok(Self {
-            partitions: table.partitions,
+            partitions: table.partitions(),
             floor: incarnation::Floor::read(auth, shards)?,
             table,
             auth: auth.clone(),
@@ -328,7 +343,7 @@ impl Routes {
 /// Content of the file.
 pub fn encode(table: &Table) -> Vec<u8> {
     let mut b = MAGIC.to_vec();
-    let partitions = table.partitions;
+    let partitions = table.partitions();
     for n in [VERSION, partitions.shards(), partitions.count()] {
         b.extend_from_slice(&n.to_le_bytes());
     }

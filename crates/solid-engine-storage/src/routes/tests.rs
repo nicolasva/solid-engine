@@ -39,7 +39,7 @@ fn nothing_moved() -> Table {
 }
 
 fn migration(source: u16, target: u16, numbers: &[u32]) -> Migration {
-    let all = nothing_moved().partitions;
+    let all = nothing_moved().partitions();
     Migration {
         source,
         target,
@@ -86,12 +86,12 @@ fn the_records_keep_their_format_and_give_the_owners() {
     let (file, _) = file();
     assert_eq!(encode(&example()), file);
     assert_eq!(decode(SHARDS, &file), Ok((example(), file.len())));
-    let (table, all) = (example(), nothing_moved().partitions);
+    let (table, all) = (example(), nothing_moved().partitions());
     let moved = [(0, 1), (2, 1), (3, 2), (765, 2)];
     for number in 0..all.count() {
         let initial = (number as usize % SHARDS, number);
         let expected = moved.iter().find(|m| m.0 == number).map(|m| m.1);
-        let owner = table.owner(all.get(number).unwrap());
+        let owner = table.owners().of(all.get(number).unwrap());
         assert_eq!(owner, expected.unwrap_or(initial.0), "partition {number}");
     }
 }
@@ -119,9 +119,13 @@ fn the_shards_hold_what_the_migrations_gave_them() {
     assert_eq!(two, last);
     for shard in 0..3 {
         assert_eq!(moved(0, shard), []);
-        let (held, all) = (table.held_after(3, shard), table.partitions);
+        let (held, all) = (table.held_after(3, shard), table.partitions());
         for p in (0..all.count()).filter_map(|n| all.get(n)) {
-            assert_eq!(held.contains(p), table.owner(p) == shard as usize, "{p:?}");
+            assert_eq!(
+                held.contains(p),
+                table.owners().of(p) == shard as usize,
+                "{p:?}"
+            );
         }
     }
 }
@@ -303,7 +307,7 @@ fn the_owners_survive_any_number_of_starts() {
             routes = restart(routes);
         }
         for n in 0..all.count() {
-            let owner = routes.table().owner(all.get(n).unwrap());
+            let owner = routes.table().owners().of(all.get(n).unwrap());
             assert_eq!(owner, owners[n as usize] as usize, "partition {n}");
         }
         assert_eq!(read_file(&dir), encode(routes.table()));
@@ -314,7 +318,7 @@ fn the_owners_survive_any_number_of_starts() {
 #[test]
 fn an_error_closes_the_journal_until_the_next_start() {
     let m = || migration(2, 1, &[0]);
-    let owner = |routes: &Routes| routes.table().owner(m().partitions[0]);
+    let owner = |routes: &Routes| routes.table().owners().of(m().partitions[0]);
     let last = |routes: &Routes| routes.table().migrations().last().unwrap().progress;
     // In memory, then after the next start: number of migrations, and last record of the last one.
     for (point, before, after) in [

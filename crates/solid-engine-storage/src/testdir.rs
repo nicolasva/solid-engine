@@ -150,7 +150,7 @@ impl Node {
             .map_err(|e| e.to_string())?;
         let validator: ExactValidator = Arc::new(move |c| registry.is_published(c));
         if let Some(routes) = &mut routes {
-            finish(routes, &config(), &validator).map_err(text)?;
+            finish(routes, &config(), &validator)?;
         }
         let auth = lock.authority();
         let mut shards = Vec::new();
@@ -214,7 +214,7 @@ impl Node {
 
     pub(crate) fn owner(&self, number: u32) -> usize {
         let routes = self.routes.as_ref().unwrap();
-        routes.table().owner(self.partition(number))
+        routes.table().owners().of(self.partition(number))
     }
 
     /// Moves the partitions `numbers`.

@@ -5,11 +5,11 @@ use crate::wal_observer;
 use solid_engine_core::capacity::CapacityController;
 use solid_engine_core::channel_ref::ChannelRef;
 use solid_engine_core::config::{Config, Durability};
-use solid_engine_core::partition::{Partition, Partitions};
+use solid_engine_core::partition::Partition;
 use solid_engine_core::record::LogBatch;
 use solid_engine_core::shard::{AutoPush, Shard, AUTO_ID_ATTEMPTS};
 use solid_engine_core::*;
-use solid_engine_storage::{open_data_dir, routes, DataDirLock, Wal};
+use solid_engine_storage::{migration, open_data_dir, routes, DataDirLock, ExactValidator, Wal};
 use std::path::Path;
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::mpsc::{sync_channel, Receiver, RecvTimeoutError, SyncSender, TrySendError};
@@ -864,8 +864,9 @@ pub struct Engine {
     capacity: Option<Arc<CapacityController>>,
     /// C2.4-c3: CHANNELS registry validated at startup (None in Memory or without a data directory).
     registry: Option<Arc<solid_engine_storage::channels::ChannelRegistry>>,
-    /// Division of an activated data directory (`solid_engine_storage::activation`); `None` in every other case.
-    partitions: Option<Partitions>,
+    /// Shard of each partition in an activated data directory (`solid_engine_storage::activation`); `None` in every other case. No partition
+    /// moves while the engine runs.
+    owners: Option<routes::Owners>,
 }
 
 /// Direct mode (shards entrusted to reactors): Linux only (and tests).
@@ -1300,6 +1301,7 @@ impl Engine {
         // all INCARNATIONs are established.
         let mut publish_gen = false;
         let mut opened: Option<OpenedDir> = None;
+        let mut owners = None;
         let registry: Option<Arc<solid_engine_storage::channels::ChannelRegistry>>;
         let lock = match (&cfg.storage.durability, &cfg.storage.data_dir) {
             // D176: volatile registry (bijection, quota, non-reuse during the session), no META/CHANNELS file.
@@ -1312,7 +1314,7 @@ impl Engine {
                 None
             }
             (_, Some(dir)) => {
-                let (l, routes) =
+                let (l, mut routes) =
                     open_data_dir(Path::new(dir), cfg.engine.shards).map_err(|e| e.to_string())?;
                 if let Some(routes) = &routes {
                     refuse_with_partitions(spsc_opts.is_some(), capacity.is_some())?;
@@ -1335,9 +1337,14 @@ impl Engine {
                 );
                 // C2.4-c3: the validated registry governs recovery (Exact references of the WALs/snapshots).
                 let r = reg.clone();
+                let validator: ExactValidator = Arc::new(move |c| r.is_published(c));
+                if let Some(routes) = &mut routes {
+                    migration::finish(routes, &cfg, &validator)?;
+                    owners = Some(routes.table().owners().clone());
+                }
                 opened = Some(OpenedDir {
                     authority: l.authority(),
-                    validator: Arc::new(move |c| r.is_published(c)),
+                    validator,
                     routes: routes.map(Arc::new),
                 });
                 registry = Some(reg);
@@ -1353,7 +1360,7 @@ impl Engine {
         #[cfg(any(test, target_os = "linux"))]
         let spawned = if direct_enabled() {
             for id in 0..cfg.engine.shards {
-                let (shard, durable) = open_shard(id, &cfg, capacity.clone(), opened.as_ref())?;
+                let (shard, durable) = open_shard(id, &cfg, capacity.clone(), opened.clone())?;
                 let (tx, mailbox) = solid_mpsc::channel(cfg.engine.mailbox_capacity);
                 if let Some(c) = capacity.as_ref() {
                     let tx = tx.clone();
@@ -1469,7 +1476,7 @@ impl Engine {
             failed_journals,
             lock: Mutex::new(lock),
             registry,
-            partitions: opened.and_then(|o| o.routes).map(|r| r.partitions),
+            owners,
             #[cfg(any(test, target_os = "linux"))]
             direct: Mutex::new(direct),
             lane_prods: Mutex::new(lane_prods),
@@ -1727,10 +1734,12 @@ impl Engine {
         } else {
             &req.partition_key
         };
-        let partition = self.partitions.map(|all| all.of(channel, key));
-        let shard = match self.partitions.zip(partition) {
-            None => shard_for_ref(channel, key, self.shards.len()),
-            Some((all, partition)) => all.initial_owner(partition),
+        let (shard, partition) = match &self.owners {
+            None => (shard_for_ref(channel, key, self.shards.len()), None),
+            Some(owners) => {
+                let partition = owners.partitions().of(channel, key);
+                (owners.of(partition), Some(partition))
+            }
         };
         (shard, PushMark { auto, partition })
     }
@@ -5577,7 +5586,7 @@ fn abort_start(
 #[derive(Clone)]
 struct OpenedDir {
     authority: Arc<solid_engine_core::incarnation::DirAuthority>,
-    validator: solid_engine_storage::ExactValidator,
+    validator: ExactValidator,
     /// `Some` if the directory is activated.
     routes: Option<Arc<routes::Routes>>,
 }
@@ -5602,7 +5611,7 @@ fn open_shard(
     id: usize,
     cfg: &Arc<Config>,
     capacity: Option<Arc<CapacityController>>,
-    opened: Option<&OpenedDir>,
+    opened: Option<OpenedDir>,
 ) -> std::result::Result<(Shard, Option<Durable>), String> {
     let storage = &cfg.storage;
     if storage.durability == Durability::Memory {
@@ -6491,8 +6500,9 @@ fn shard_thread(params: ShardParams) {
         failed_journals,
     } = params;
     pin_shard_thread(id);
-    // `opened` stays held until the thread ends: the storage lock outlives the shards.
-    let (mut shard, mut durable) = match open_shard(id, &cfg, capacity, opened.as_ref()) {
+    // Held until the thread ends: the storage lock outlives the shards. The list of the migrations does not.
+    let _authority = opened.as_ref().map(|o| o.authority.clone());
+    let (mut shard, mut durable) = match open_shard(id, &cfg, capacity, opened) {
         Ok(v) => {
             let _ = ready.send(Ok(()));
             v

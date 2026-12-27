@@ -1934,7 +1934,8 @@ impl Shard {
 
     fn validate(&self, r: &Reservation) -> Result<()> {
         let Some(j) = self.jobs.get(&r.job_id) else {
-            return Err(if self.done.contains_key(&Id::new(r.job_id)) {
+            let finished = self.done.contains_key(&Id::new(r.job_id));
+            return Err(if finished || self.may_have_left(r) {
                 stale()
             } else {
                 not_found()

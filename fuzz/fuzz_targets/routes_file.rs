@@ -19,7 +19,7 @@ fuzz_target!(|data: &[u8]| {
                 let mut took_place = table.migrations().iter().filter(moved);
                 let last = took_place.rfind(|m| m.partitions.contains(p));
                 let owner = last.map_or(all.initial_owner(*p), |m| m.target as usize);
-                assert_eq!(table.owner(*p), owner);
+                assert_eq!(table.owners().of(*p), owner);
             }
         }
     }

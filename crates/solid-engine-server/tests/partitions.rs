@@ -1,7 +1,8 @@
-//! Data directory divided into partitions: the partition that each push carries to the journal, the refused modes, the command that activates a
-//! directory, and the starts killed at any moment.
+//! Data directory divided into partitions: the partition that each push carries to the journal, the moves between two lives of the engine, the
+//! refused modes, the command that activates a directory, and the starts killed at any moment.
 use solid_engine_core::channel_ref::ChannelRef;
 use solid_engine_core::config::{Config, Durability};
+use solid_engine_core::partition::Partition;
 use solid_engine_core::shard::Shard;
 use solid_engine_core::*;
 use solid_engine_protocol::client::Client;
@@ -9,7 +10,9 @@ use solid_engine_protocol::{Request, Response};
 use solid_engine_server::engine::SpscOpts;
 use solid_engine_server::Engine;
 use solid_engine_storage::routes::Routes;
-use solid_engine_storage::{activation, incarnation, open_data_dir, recover_shard_durable_in};
+use solid_engine_storage::{
+    activation, incarnation, migration, open_data_dir, recover_shard_durable_in, DataDirLock, Wal,
+};
 use std::collections::BTreeMap;
 use std::io::{BufRead, BufReader};
 use std::net::TcpStream;
@@ -78,9 +81,10 @@ impl Site {
     }
 
     /// Starts the program and waits until it accepts connections. Returns its address and what it printed before.
-    fn serve(&self) -> (Child, String, Vec<String>) {
-        let mut child = self.program().stderr(Stdio::piped()).spawn().unwrap();
-        let lines = BufReader::new(child.stderr.take().unwrap()).lines();
+    fn serve(&self) -> (Running, String, Vec<String>) {
+        let child = self.program().stderr(Stdio::piped()).spawn();
+        let mut child = Running(child.unwrap());
+        let lines = BufReader::new(child.0.stderr.take().unwrap()).lines();
         let mut lines = lines.map_while(std::io::Result::ok);
         let mut printed = Vec::new();
         let addr = lines.find_map(|line| {
@@ -95,12 +99,43 @@ impl Site {
         (child, addr, printed)
     }
 
+    /// Opens the activated directory like a start of the engine.
+    fn open(&self) -> (DataDirLock, Routes, Vec<(Shard, Wal)>) {
+        let (lock, routes) = open_data_dir(&self.data(), SHARDS).unwrap();
+        let (routes, cfg) = (routes.unwrap(), Arc::new(self.config(Durability::Strict)));
+        let open = |id: usize| {
+            let (auth, dir) = (lock.authority(), self.data().join(format!("shard-{id}")));
+            let (cfg, all) = (cfg.clone(), Arc::new(|_: ChannelRef| true));
+            recover_shard_durable_in(&auth, Some(&routes), &dir, id as u16, cfg, all).unwrap()
+        };
+        let shards = (0..SHARDS).map(open).collect();
+        (lock, routes, shards)
+    }
+
+    /// Moves partitions between two lives of the engine.
+    fn migrate(&self, source: usize, target: usize, partitions: &[Partition]) {
+        let (_lock, mut routes, mut shards) = self.open();
+        let [a, b] = shards.get_disjoint_mut([source, target]).unwrap();
+        let (a, b) = ((&mut a.0, &mut a.1), (&mut b.0, &mut b.1));
+        migration::migrate(&mut routes, a, b, partitions, now_ms()).unwrap();
+    }
+
     fn incarnations(&self) -> Vec<u32> {
         let read = |shard: usize| {
             let file = self.data().join(format!("shard-{shard}/INCARNATION"));
             incarnation::decode(shard as u16, &std::fs::read(file).unwrap()).unwrap()
         };
         (0..SHARDS).map(read).collect()
+    }
+}
+
+/// The program: a test that fails does not leave it behind.
+struct Running(Child);
+
+impl Drop for Running {
+    fn drop(&mut self) {
+        let _ = self.0.kill();
+        let _ = self.0.wait();
     }
 }
 
@@ -150,11 +185,6 @@ fn request(id: u128, key: &[u8]) -> PushRequest {
     }
 }
 
-fn kill(mut child: Child) {
-    child.kill().unwrap();
-    child.wait().unwrap();
-}
-
 /// Exit code and texts of a program that must end by itself. Without the refusal that a test expects, a server starts and never ends: it is
 /// killed after a minute, and has no exit code.
 fn finish(program: &mut Command) -> (Option<i32>, String) {
@@ -176,11 +206,11 @@ fn finish(program: &mut Command) -> (Option<i32>, String) {
     (status.code(), text)
 }
 
-fn stop(mut child: Child) {
-    let pid = child.id().to_string();
+fn stop(mut child: Running) {
+    let pid = child.0.id().to_string();
     let signal = Command::new("kill").args(["-TERM", &pid]).status();
     assert!(signal.unwrap().success());
-    assert!(child.wait().unwrap().success());
+    assert!(child.0.wait().unwrap().success());
 }
 
 /// With and without a key, with an identifier given by the client or left to the engine.
@@ -193,11 +223,26 @@ fn mixed_requests() -> impl Iterator<Item = PushRequest> {
 }
 
 /// Each way to push, with and without a key, with an identifier given by the client or by the engine, on both kinds of channels. The files
-/// are then read again: every job is in the shard that it would have without partitions, with the partition of its key.
+/// are then read again: every job is in the shard that owns the partition of its key. It is the one that it would have without partitions, as
+/// long as the partition has not moved.
 #[test]
-fn every_push_reaches_the_journal_with_the_partition_of_its_key() {
-    for mode in [Durability::Balanced, Durability::Strict] {
+fn every_push_reaches_the_shard_that_owns_the_partition_of_its_key() {
+    let (balanced, strict) = (Durability::Balanced, Durability::Strict);
+    for (mode, moves) in [(balanced, false), (strict, false), (strict, true)] {
         let site = Site::activated("push");
+        if moves {
+            // Every other partition of each shard that has no job older than the activation.
+            let (lock, routes, shards) = site.open();
+            let old = shards.iter().map(|s| s.0.unpartitioned(now_ms()).jobs > 0);
+            let old: Vec<bool> = old.collect();
+            let all = routes.partitions;
+            drop((lock, routes, shards));
+            for source in (0..SHARDS).filter(|s| !old[*s]) {
+                let half = (source as u32..all.count()).step_by(2 * SHARDS);
+                let half: Vec<Partition> = half.filter_map(|n| all.get(n)).collect();
+                site.migrate(source, (source + 1) % SHARDS, &half);
+            }
+        }
         let engine = Engine::start(site.config(mode)).unwrap();
         let exact = engine.resolve_channel("exact", true).unwrap();
         let mut pushed: Vec<(u128, ChannelRef, Vec<u8>)> = Vec::new();
@@ -218,29 +263,195 @@ fn every_push_reaches_the_journal_with_the_partition_of_its_key() {
         engine.shutdown();
         drop(engine);
 
-        let (lock, routes) = open_data_dir(&site.data(), SHARDS).unwrap();
-        let routes: Routes = routes.unwrap();
-        let shards = (0..SHARDS).map(|i| {
-            let dir = site.data().join(format!("shard-{i}"));
-            let cfg = Arc::new(site.config(mode));
-            let all = Arc::new(|_: ChannelRef| true);
-            let (auth, id) = (lock.authority(), i as u16);
-            let opened = recover_shard_durable_in(&auth, Some(&routes), &dir, id, cfg, all);
-            opened.unwrap().0
-        });
-        let shards: Vec<Shard> = shards.collect();
+        let (_lock, routes, shards) = site.open();
         assert_eq!(pushed.len(), 2 * 20 * 24);
+        let mut elsewhere = 0;
         for (id, channel, key) in pushed {
             let id_bytes = id.to_le_bytes();
             let key = if key.is_empty() { &id_bytes[..] } else { &key };
             let partition = routes.partitions.of(channel, key);
-            let place = shard_for_ref(channel, key, SHARDS);
-            assert_eq!(routes.partitions.initial_owner(partition), place);
-            let found: Vec<_> = shards.iter().map(|s| s.partition_of(id)).collect();
+            let place = routes.table().owners().of(partition);
+            elsewhere += (place != shard_for_ref(channel, key, SHARDS)) as usize;
+            let found: Vec<_> = shards.iter().map(|s| s.0.partition_of(id)).collect();
             let mut expected = vec![None; SHARDS];
             expected[place] = Some(partition);
             assert_eq!(found, expected, "job {id} of {channel:?}");
         }
+        // Two shards at least give half of their partitions.
+        assert_eq!(elsewhere > 100, moves, "{elsewhere}");
+    }
+}
+
+/// Channel of the jobs whose partition moves.
+const MOVING: u16 = 9;
+
+/// Key of a partition whose shard has no job older than the activation, the partition, its shard and another one.
+fn moving_key() -> ([u8; 1], usize, usize) {
+    let old = [1u128, 2].map(|id| shard_for(7, &id.to_le_bytes(), SHARDS));
+    let place = |key: u8| shard_for(MOVING, &[key], SHARDS);
+    let key = (0..=u8::MAX).find(|key| !old.contains(&place(*key)));
+    let source = place(key.unwrap());
+    ([key.unwrap()], source, (source + 1) % SHARDS)
+}
+
+fn moving_request(id: u128, key: &[u8]) -> PushRequest {
+    PushRequest {
+        channel_id: MOVING,
+        ..request(id, key)
+    }
+}
+
+/// Everything that a client receives after a restart during which the partition of its jobs has moved, or not. The jobs are numbered from 10:
+/// completed, claimed, dead, ready, planned.
+fn answers_after_a_restart(moves: bool) -> Vec<String> {
+    let site = Site::activated(if moves { "moved" } else { "stays" });
+    let (key, source, target) = moving_key();
+    let engine = Engine::start(site.config(Durability::Strict)).unwrap();
+    for id in 10..15 {
+        let mut r = moving_request(id, &key);
+        r.delay_ms = if id == 14 { THIRTY_DAYS_S * 1000 } else { 0 };
+        engine.push(r).unwrap();
+    }
+    let claim = |engine: &Engine| engine.claim(MOVING, 60_000, 0).unwrap();
+    let reservation = |c: &ClaimedJob| Reservation {
+        job_id: c.job_id,
+        reservation_id: c.reservation_id,
+        fencing_token: c.fencing_token,
+    };
+    let old = [(); 3].map(|_| reservation(&claim(&engine).unwrap()));
+    engine.ack(old[0]).unwrap();
+    engine.nack(old[2], NackKind::Fail).unwrap();
+    engine.shutdown();
+    drop(engine);
+    // One life in both cases: the incarnations stay equal.
+    let partition = {
+        let (_lock, routes, _shards) = site.open();
+        routes.partitions.of(ChannelRef::legacy(MOVING), &key)
+    };
+    if moves {
+        site.migrate(source, target, &[partition]);
+    } else {
+        drop(site.open());
+    }
+
+    let engine = Engine::start(site.config(Durability::Strict)).unwrap();
+    let mut seen = Vec::new();
+    let mut see = |what: &str, answer: String| seen.push(format!("{what}: {answer}"));
+    let view = |id: u128| {
+        let job = engine.get(id).map(|j| (j.state, j.attempts, j.priority));
+        format!("{job:?}")
+    };
+    for id in 10..16 {
+        see("job", view(id));
+    }
+    for r in old {
+        see("ack", format!("{:?}", engine.ack(r)));
+        see("nack", format!("{:?}", engine.nack(r, NackKind::Fail)));
+        see("lease", format!("{:?}", engine.extend_lease(r, 1_000)));
+    }
+    see("acks", format!("{:?}", engine.ack_many(old.to_vec())));
+    for id in 10..16 {
+        let pushed = engine.push(moving_request(id, &key));
+        see("push", format!("{pushed:?}"));
+    }
+    while let Some(c) = claim(&engine) {
+        let done = engine.ack(reservation(&c));
+        let token = c.fencing_token;
+        see(
+            "claim",
+            format!("{:?}", (c.job_id, c.attempts, token, done)),
+        );
+    }
+    for id in 10..16 {
+        see("cancel", format!("{:?}", engine.cancel(id)));
+        see("job", view(id));
+    }
+    engine.shutdown();
+    drop(engine);
+    let (_lock, _routes, shards) = site.open();
+    let owner = if moves { target } else { source };
+    for id in 10..16 {
+        let place = shards.iter().position(|s| s.0.partition_of(id).is_some());
+        assert_eq!(place, Some(owner), "job {id}");
+    }
+    seen
+}
+
+#[test]
+fn a_client_sees_no_difference_after_a_move() {
+    let seen = answers_after_a_restart(false);
+    assert_eq!(answers_after_a_restart(true), seen);
+    // What is compared is not empty: refused reservations and pushes, two jobs claimed again and one new.
+    let count = |part: &str| seen.iter().filter(|s| s.contains(part)).count();
+    assert_eq!(count("StaleReservation"), 10, "{seen:#?}");
+    assert_eq!(count("duplicate: true"), 5, "{seen:#?}");
+    assert_eq!(count("claim: "), 3, "{seen:#?}");
+}
+
+/// The program ends a migration that a stop has interrupted just after its `COMMIT`, before it opens its shards.
+#[test]
+fn the_server_ends_an_interrupted_migration() {
+    let site = Site::activated("interrupted");
+    let (key, source, target) = moving_key();
+    let engine = Engine::start(site.config(Durability::Strict)).unwrap();
+    for id in 10..15 {
+        engine.push(moving_request(id, &key)).unwrap();
+    }
+    engine.shutdown();
+    drop(engine);
+    let partition = {
+        let (_lock, routes, _shards) = site.open();
+        routes.partitions.of(ChannelRef::legacy(MOVING), &key)
+    };
+    site.migrate(source, target, &[partition]);
+    // The last record of each file: `DONE`, then the step of each shard.
+    let cut = |file: PathBuf, length: u64| {
+        let file = std::fs::OpenOptions::new().write(true).open(file).unwrap();
+        file.set_len(file.metadata().unwrap().len() - length)
+            .unwrap();
+    };
+    cut(site.data().join("ROUTES"), 21);
+    for shard in [source, target] {
+        let journal = format!("shard-{shard}/wal-{:020}.log", 1);
+        cut(site.data().join(journal), 36);
+    }
+
+    // A damaged journal: the refusal names it, as in any start.
+    let journal = format!("wal-{:020}.log", 1);
+    let file = site.data().join(format!("shard-{target}/{journal}"));
+    let good = std::fs::read(&file).unwrap();
+    let mut damaged = good.clone();
+    damaged[good.len() / 2] ^= 1;
+    std::fs::write(&file, damaged).unwrap();
+    let (code, text) = finish(&mut site.program());
+    assert_ne!(code, Some(0), "{text}");
+    let place = format!("shard {target}: storage corruption: {journal}: ");
+    assert!(text.contains(&place), "{text}");
+    std::fs::write(&file, good).unwrap();
+
+    let (server, addr, printed) = site.serve();
+    let added = printed.iter().filter(|line| line.contains("is added"));
+    let added: Vec<&str> = added.map(|line| line.split(':').next().unwrap()).collect();
+    assert_eq!(
+        added,
+        [format!("shard {target}"), format!("shard {source}")],
+        "{printed:?}"
+    );
+    let mut client = Client::new(TcpStream::connect(&addr).unwrap());
+    for id in 10..16 {
+        let answer = client.call(&Request::PushJob(moving_request(id, &key)));
+        let known = id < 15;
+        assert!(
+            matches!(&answer, Ok(Response::Push(o)) if o.duplicate == known),
+            "{answer:?}"
+        );
+    }
+    stop(server);
+    let (_lock, routes, shards) = site.open();
+    assert!(routes.table().unfinished().is_none());
+    for id in 10..16 {
+        assert_eq!(shards[target].0.partition_of(id), Some(partition));
+        assert_eq!(shards[source].0.partition_of(id), None);
     }
 }
 
@@ -412,8 +623,7 @@ fn start_after_a_partial_one(site: &Site, delay: &mut Duration) -> Vec<u32> {
             0 => *delay = delay.mul_f64(1.5),
             SHARDS => *delay = delay.div_f64(1.3),
             _ => {
-                let (server, ..) = site.serve();
-                kill(server);
+                drop(site.serve());
                 return site.incarnations();
             }
         }

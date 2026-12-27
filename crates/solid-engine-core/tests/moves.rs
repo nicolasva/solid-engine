@@ -422,6 +422,61 @@ fn an_image_that_the_target_cannot_take_is_refused() {
     assert!(plain.receive(1, &[], &[], T0).is_err() && plain.release(1, &[]).is_err());
 }
 
+/// Between two lives of the engine, a job goes to another shard. The shard that had given a reservation still refuses it, with the same answer.
+#[test]
+fn a_reservation_of_a_previous_life_is_refused_wherever_its_job_is() {
+    let cfg = config();
+    let (mut source, mut target) = (shard(Some(two()), 0, &cfg), shard(Some(two()), 1, &cfg));
+    let group = [own(0, 0)];
+    push(&mut source, group[0], 1, 0, T0);
+    push(&mut source, group[0], 2, 0, T0);
+    push(&mut source, own(0, 1), 3, 0, T0);
+    let claims = [(); 3].map(|_| source.claim_ref(channel(), 300, T0).unwrap().unwrap());
+    let mut old = claims.map(|c| reservation(&c));
+    source.ack(old[0], T0).unwrap();
+    // Unknown everywhere, as after the purge of its trace.
+    let gone = Reservation {
+        job_id: 4,
+        ..old[0]
+    };
+    old.sort_by_key(|r| r.job_id);
+
+    let blob = source.encode_snapshot();
+    let mut source = Shard::from_snapshot_in(Some(two()), 0, cfg.clone(), &blob).unwrap();
+    for s in [&mut source, &mut target] {
+        s.set_incarnation(2);
+        s.finish_recovery(T0);
+    }
+    let refusal = |s: &mut Shard, r: Reservation| {
+        let codes = [
+            s.ack(r, T0).unwrap_err().code,
+            s.nack(r, NackKind::Fail, T0).unwrap_err().code,
+            s.extend_lease(r, 500, T0).unwrap_err().code,
+        ];
+        assert!(codes.iter().all(|c| *c == codes[0]), "{codes:?}");
+        codes[0]
+    };
+    let (stale, unknown) = (ErrorCode::StaleReservation, ErrorCode::NotFound);
+    assert_eq!(old.map(|r| refusal(&mut source, r)), [stale; 3]);
+    assert_eq!(refusal(&mut source, gone), unknown);
+
+    let image = source.image(&group).unwrap();
+    target.receive(1, &group, &image, T0).unwrap();
+    source.release(1, &group).unwrap();
+    assert_eq!(source.partition_of(1), None);
+    assert_eq!(old.map(|r| refusal(&mut source, r)), [stale; 3]);
+    // It may have left, too. A reservation of this life has not: nothing moves before the next one.
+    assert_eq!(refusal(&mut source, gone), stale);
+    push(&mut source, own(0, 1), 5, 0, T0);
+    let now = source.claim_ref(channel(), 300, T0).unwrap().unwrap();
+    let mut present = reservation(&now);
+    present.job_id = 4;
+    assert_eq!(refusal(&mut source, present), unknown);
+    // The other shard has given nothing.
+    assert_eq!(refusal(&mut target, gone), unknown);
+    assert_eq!(refusal(&mut target, old[0]), stale);
+}
+
 /// `check_image` refuses what `receive` would take in a replay: the shard could not work with it.
 #[test]
 fn the_target_needs_room_and_a_higher_incarnation() {

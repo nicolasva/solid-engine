@@ -167,6 +167,14 @@ impl Shard {
         Ok(())
     }
 
+    /// True if the job of this reservation, unknown here, may be in the shard that received its partition. The partitions only move between two
+    /// lives of the engine, and a reservation ends with the one that gave it: its answer does not depend on where the job is now.
+    pub(super) fn may_have_left(&self, r: &Reservation) -> bool {
+        let given = |all: &HeldPartitions| all.moved().any(|(_, held, _)| !held);
+        token_incarnation(r.fencing_token) < self.incarnation
+            && self.held.as_ref().is_some_and(given)
+    }
+
     fn record_move(&mut self, migration: u64, group: &[Partition], held: bool) {
         if let Some(all) = &mut self.held {
             for p in group {

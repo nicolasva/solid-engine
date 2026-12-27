@@ -136,17 +136,19 @@ pub fn migrate(
     Ok(migration)
 }
 
-/// Ends the last migration, if a stop has interrupted it after its `COMMIT`. The shards refuse to open before that.
+/// Ends the last migration, if a stop has interrupted it after its `COMMIT`. The shards refuse to open before that. An error names the shard whose
+/// journal must be examined, like the ones of the start of a shard.
 pub fn finish(
     routes: &mut Routes,
     cfg: &Arc<Config>,
     validator: &ExactValidator,
-) -> Result<(), StorageError> {
+) -> Result<(), String> {
     if let Some(m) = routes.table().unfinished() {
         for (shard, points) in [(m.target, ACTIVATE_POINTS), (m.source, RELEASE_POINTS)] {
-            add_missing_step(routes, shard, cfg, validator, points)?;
+            add_missing_step(routes, shard, cfg, validator, points)
+                .map_err(|e| format!("shard {shard}: {e}"))?;
         }
-        routes.done()?;
+        routes.done().map_err(|e| e.to_string())?;
     }
     Ok(())
 }
