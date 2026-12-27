@@ -393,6 +393,31 @@ fn the_formats_of_an_activated_directory_are_fixed() {
         "03000000 03000000616263"
     );
     assert_eq!(hex(&one.encode_snapshot()), snapshot.replace(' ', ""));
+
+    // The same job reserved, then finished. In the reserved one, two fields exchanged would be seen.
+    let after_the_partition = |s: &Shard, payload| {
+        let blob = s.encode_snapshot();
+        hex(&blob[blob.len() - 74 - payload..])
+    };
+    let job = one.claim(5, 30_000, 2_000).unwrap().unwrap();
+    let reserved = concat!(
+        "01 00 01000000 03000000 0000000001000000 0100000000000100 007d000000000000 ", // state … lease
+        "ed03000000000000 e803000000000000 0300000000000000 0000000000000000 ", // dates, sequence, purge
+        "03000000 03000000616263"
+    );
+    assert_eq!(after_the_partition(&one, 3), reserved.replace(' ', ""));
+    let reservation = Reservation {
+        job_id: job.job_id,
+        reservation_id: job.reservation_id,
+        fencing_token: job.fencing_token,
+    };
+    one.ack(reservation, 2_500).unwrap();
+    let trace = concat!(
+        "02 00 01000000 03000000 0000000001000000 0000000000000000 0000000000000000 ",
+        "ed03000000000000 e803000000000000 0000000000000000 ac0d000000000000 ",
+        "03000000 00000000"
+    );
+    assert_eq!(after_the_partition(&one, 0), trace.replace(' ', ""));
 }
 
 #[test]

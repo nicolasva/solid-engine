@@ -462,6 +462,15 @@ impl Wr {
     pub fn u128(&mut self, v: u128) {
         self.0.extend_from_slice(&v.to_le_bytes());
     }
+    /// Several numbers in one copy: the room is checked once, not for each of them.
+    pub fn u32s<const N: usize>(&mut self, v: [u32; N]) {
+        self.0
+            .extend_from_slice(v.map(u32::to_le_bytes).as_flattened());
+    }
+    pub fn u64s<const N: usize>(&mut self, v: [u64; N]) {
+        self.0
+            .extend_from_slice(v.map(u64::to_le_bytes).as_flattened());
+    }
     pub fn bytes(&mut self, b: &[u8]) {
         self.u32(b.len() as u32);
         self.0.extend_from_slice(b);

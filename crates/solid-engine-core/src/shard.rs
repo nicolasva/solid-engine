@@ -170,22 +170,20 @@ impl Form {
         match self {
             Self::Legacy => w.u16(j.channel.legacy_id().expect("no Exact channel below V3")),
             Self::V3 => w.u32(j.channel.to_wire()),
-            Self::V4(_) => {
-                w.u32(j.channel.to_wire());
-                w.u32(Partitions::encode(j.partition));
-            }
+            Self::V4(_) => w.u32s([j.channel.to_wire(), Partitions::encode(j.partition)]),
         }
         w.u8(j.state as u8);
         w.u8(j.priority);
-        w.u32(j.attempts);
-        w.u32(j.max_attempts);
-        w.u64(j.fencing_token);
-        w.u64(j.reservation_id);
-        w.u64(j.lease_deadline);
-        w.u64(j.scheduled_at);
-        w.u64(j.created_at);
-        w.u64(j.seq);
-        w.u64(purge_at);
+        w.u32s([j.attempts, j.max_attempts]);
+        w.u64s([
+            j.fencing_token,
+            j.reservation_id,
+            j.lease_deadline,
+            j.scheduled_at,
+            j.created_at,
+            j.seq,
+            purge_at,
+        ]);
         w.u32(j.payload_len);
         w.bytes(&j.payload);
     }
