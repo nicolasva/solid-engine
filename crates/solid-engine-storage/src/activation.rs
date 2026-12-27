@@ -10,7 +10,7 @@
 use crate::recovery::inspect_shard;
 use crate::testfault::fault;
 use crate::{
-    channels, engine_gen, meta, open_data_dir, routes, sync_dir, DataDirLock, ExactValidator,
+    channels, engine_gen, meta, read_data_dir, routes, sync_dir, DataDirLock, ExactValidator,
 };
 use solid_engine_core::channel_ref::ChannelKind;
 use solid_engine_core::config::{Config, Durability};
@@ -68,7 +68,7 @@ fn inspect(dir: &Path, cfg: Arc<Config>) -> Result<(DataDirLock, Report), String
     if !dir.join(meta::FILE).exists() {
         return Err(format!("{}: no engine has used it", dir.display()));
     }
-    let lock = open_data_dir(dir, shards).map_err(|e| e.to_string())?;
+    let (lock, routes) = read_data_dir(dir, shards).map_err(|e| e.to_string())?;
     if engine_gen::precheck(dir, shards).map_err(|e| e.to_string())? {
         return Err(format!(
             "{}: no engine has completed a start in it; start the engine, stop it, then try again",
@@ -78,20 +78,12 @@ fn inspect(dir: &Path, cfg: Arc<Config>) -> Result<(DataDirLock, Report), String
     let published = channels::published(dir, shards).map_err(|e| e.to_string())?;
     let validator: ExactValidator =
         Arc::new(move |c| matches!(c.kind(), ChannelKind::Exact(id) if id <= published));
-    let routes = lock.routes();
     let now = solid_engine_core::now_ms();
     let inspect_one = |i: usize| {
         let (dir, validator) = (dir.join(format!("shard-{i}")), validator.clone());
-        inspect_shard(
-            routes.as_deref(),
-            &dir,
-            i as u16,
-            cfg.clone(),
-            now,
-            validator,
-        )
-        .map(|shard| shard.unpartitioned(now))
-        .map_err(|e| format!("shard {i}: {e}"))
+        inspect_shard(routes.as_ref(), &dir, i as u16, cfg.clone(), now, validator)
+            .map(|shard| shard.unpartitioned(now))
+            .map_err(|e| format!("shard {i}: {e}"))
     };
     let partitions = match &routes {
         Some(routes) => routes.partitions,

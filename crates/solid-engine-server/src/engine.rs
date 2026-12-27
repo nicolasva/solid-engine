@@ -1312,9 +1312,8 @@ impl Engine {
                 None
             }
             (_, Some(dir)) => {
-                let l =
+                let (l, routes) =
                     open_data_dir(Path::new(dir), cfg.engine.shards).map_err(|e| e.to_string())?;
-                let routes = l.routes();
                 if let Some(routes) = &routes {
                     refuse_with_partitions(spsc_opts.is_some(), capacity.is_some())?;
                     eprintln!("{dir}: {} partitions", routes.partitions.count());
@@ -1339,7 +1338,7 @@ impl Engine {
                 opened = Some(OpenedDir {
                     authority: l.authority(),
                     validator: Arc::new(move |c| r.is_published(c)),
-                    routes,
+                    routes: routes.map(Arc::new),
                 });
                 registry = Some(reg);
                 Some(l)

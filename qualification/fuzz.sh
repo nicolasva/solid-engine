@@ -14,7 +14,7 @@ case $target in # seeds and longest input
   wal_segment | wal_replay) seeds=wal_segment length=16384 ;;
   snapshot_file | snapshot_crc) seeds=snapshot_file length=65536 ;;
   protocol_frame) seeds=protocol_frame length=16384 ;;
-  routes_file) seeds=routes_file length=64 ;;
+  routes_file) seeds=routes_file length=1024 ;;
   *) echo "unknown target: $target" >&2 && exit 1 ;;
 esac
 

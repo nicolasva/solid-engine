@@ -225,7 +225,7 @@ pub fn recover_shard_durable_exact(
     recover_shard_durable_in(auth, None, dir, shard_id, cfg, validator)
 }
 
-/// Like `recover_shard_durable_exact`, for a shard of an activated directory when `routes` is given (`DataDirLock::routes`).
+/// Like `recover_shard_durable_exact`, for a shard of an activated directory when `routes` is given (`open_data_dir`).
 pub fn recover_shard_durable_in(
     auth: &solid_engine_core::incarnation::DirAuthority,
     routes: Option<&Routes>,
@@ -336,6 +336,9 @@ fn load(
         routes,
         ..
     } = opts;
+    if routes.is_some_and(|r| !r.table().migrations().is_empty()) {
+        return corrupt("partitions have moved, which this engine does not know: opening refused");
+    }
     let partitions = routes.map(|r| r.partitions);
     let max_payload = MAX_RECORD_PAYLOAD;
     let configured_max = cfg.limits.max_payload_bytes;

@@ -218,14 +218,14 @@ fn every_push_reaches_the_journal_with_the_partition_of_its_key() {
         engine.shutdown();
         drop(engine);
 
-        let lock = open_data_dir(&site.data(), SHARDS).unwrap();
-        let routes: Arc<Routes> = lock.routes().unwrap();
+        let (lock, routes) = open_data_dir(&site.data(), SHARDS).unwrap();
+        let routes: Routes = routes.unwrap();
         let shards = (0..SHARDS).map(|i| {
             let dir = site.data().join(format!("shard-{i}"));
             let cfg = Arc::new(site.config(mode));
             let all = Arc::new(|_: ChannelRef| true);
             let (auth, id) = (lock.authority(), i as u16);
-            let opened = recover_shard_durable_in(&auth, Some(&*routes), &dir, id, cfg, all);
+            let opened = recover_shard_durable_in(&auth, Some(&routes), &dir, id, cfg, all);
             opened.unwrap().0
         });
         let shards: Vec<Shard> = shards.collect();

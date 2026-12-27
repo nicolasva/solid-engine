@@ -165,10 +165,8 @@ fn divided(tag: &str) -> TempDir {
     }
     let crc = crc32fast::hash(&file);
     file.extend_from_slice(&crc.to_le_bytes());
-    assert_eq!(
-        routes::encode(Partitions::for_shards(SHARDS).unwrap())[..],
-        file
-    );
+    let nothing_moved = routes::Table::new(Partitions::for_shards(SHARDS).unwrap());
+    assert_eq!(routes::encode(&nothing_moved), file);
     fs::write(t.0.join("ROUTES"), file).unwrap();
     let meta = "format=1\nshards=4\nrequires=routes-1\n";
     fs::write(t.0.join("META"), meta).unwrap();
@@ -182,10 +180,10 @@ fn divided(tag: &str) -> TempDir {
 }
 
 fn recover_divided(root: &Path) -> (Shard, Wal) {
-    let lock = open_data_dir(root, SHARDS).unwrap();
+    let (lock, routes) = open_data_dir(root, SHARDS).unwrap();
     recover_shard_durable_in(
         &lock.authority(),
-        lock.routes().as_deref(),
+        routes.as_ref(),
         &root.join("shard-3"),
         SHARD,
         cfg(),

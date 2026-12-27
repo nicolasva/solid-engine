@@ -1,203 +1,12 @@
-//! Activation of a directory: what it changes, what it refuses, and what a failure at each step leaves on the disk. `Node` opens and closes the
-//! shards as the server does. An injected error leaves the files of a process that ended at the same step: nothing cleans them up.
+//! Activation of a directory: what it changes, what it refuses, and what a failure at each step leaves on the disk.
 use super::*;
+use crate::testdir::{config, Dir, Node, SHARDS};
 use crate::testfault::arm;
-use crate::{channels::ChannelRegistry, lock_data_dir, recover_shard_durable_in, Wal};
+use crate::{channels::ChannelRegistry, lock_data_dir, open_data_dir};
 use solid_engine_core::channel_ref::ChannelRef;
-use solid_engine_core::shard::Shard;
-use solid_engine_core::{ClaimedJob, JobState, PushRequest, Reservation};
-use std::sync::atomic::{AtomicU32, Ordering};
+use solid_engine_core::{JobState, PushRequest};
 
-const SHARDS: usize = 3;
 const ROUTES_FILE: &str = "5345525445303031010000000300000000030000ad2ff050";
-
-struct Dir(PathBuf);
-
-impl Dir {
-    fn new() -> Self {
-        static NEXT: AtomicU32 = AtomicU32::new(0);
-        let n = NEXT.fetch_add(1, Ordering::Relaxed);
-        let path = std::env::temp_dir().join(format!("se-activation-{}-{n}", std::process::id()));
-        let _ = fs::remove_dir_all(&path);
-        Self(path)
-    }
-
-    /// Directory used once by an engine without partitions: in each shard, a completed job (id 10 + shard), a ready one (20 + shard) and a
-    /// scheduled one (30 + shard).
-    fn used() -> Self {
-        let dir = Self::new();
-        let mut node = Node::start(&dir.0).unwrap();
-        for shard in 0..SHARDS {
-            let id = shard as u128;
-            node.push(shard, None, 10 + id, 0);
-            let job = node.claim(shard).unwrap();
-            node.ack(shard, &job);
-            node.push(shard, None, 20 + id, 0);
-            node.push(shard, None, 30 + id, 3_600_000);
-        }
-        dir
-    }
-
-    fn copy(&self) -> Self {
-        let copy = Self::new();
-        copy_tree(&self.0, &copy.0);
-        copy
-    }
-
-    /// Every file with its content, `LOCK` excepted.
-    fn content(&self) -> BTreeMap<PathBuf, Vec<u8>> {
-        let files = list(&self.0).unwrap();
-        let read = |p: PathBuf| (p.clone(), fs::read(self.0.join(&p)).unwrap());
-        files.into_keys().map(read).collect()
-    }
-
-    fn write(&self, name: &str, content: impl AsRef<[u8]>) {
-        fs::write(self.0.join(name), content).unwrap();
-    }
-
-    fn check(&self) -> Result<Report, String> {
-        check(&self.0, config(), None)
-    }
-
-    fn activate(&self, copy: &Dir) -> Result<Report, String> {
-        activate(&self.0, config(), &copy.0)
-    }
-}
-
-impl Drop for Dir {
-    fn drop(&mut self) {
-        let _ = fs::remove_dir_all(&self.0);
-    }
-}
-
-fn copy_tree(from: &Path, to: &Path) {
-    fs::create_dir_all(to).unwrap();
-    for entry in fs::read_dir(from).unwrap() {
-        let entry = entry.unwrap();
-        let target = to.join(entry.file_name());
-        if entry.file_type().unwrap().is_dir() {
-            copy_tree(&entry.path(), &target);
-        } else {
-            fs::copy(entry.path(), target).unwrap();
-        }
-    }
-}
-
-fn config() -> Arc<Config> {
-    let mut c = Config::default();
-    c.engine.shards = SHARDS;
-    c.storage.durability = Durability::Strict;
-    c.jobs.completed_retention_ms = 86_400_000;
-    Arc::new(c)
-}
-
-struct Node {
-    lock: DataDirLock,
-    shards: Vec<(Shard, Wal)>,
-}
-
-impl Node {
-    fn start(dir: &Path) -> Result<Self, String> {
-        let text = |e: crate::StorageError| e.to_string();
-        let lock = open_data_dir(dir, SHARDS).map_err(text)?;
-        let first = engine_gen::precheck(dir, SHARDS).map_err(text)?;
-        let registry = ChannelRegistry::open(&lock, dir, SHARDS, channels::DEFAULT_QUOTA)
-            .map_err(|e| e.to_string())?;
-        let registry = Arc::new(registry);
-        let (auth, routes) = (lock.authority(), lock.routes());
-        let mut shards = Vec::new();
-        for i in 0..SHARDS {
-            let registry = registry.clone();
-            let validator: ExactValidator = Arc::new(move |c| registry.is_published(c));
-            let dir = dir.join(format!("shard-{i}"));
-            let opened = recover_shard_durable_in(
-                &auth,
-                routes.as_deref(),
-                &dir,
-                i as u16,
-                config(),
-                validator,
-            );
-            shards.push(opened.map_err(text)?);
-        }
-        if first {
-            engine_gen::publish(dir, SHARDS).map_err(text)?;
-        }
-        Ok(Self { lock, shards })
-    }
-
-    fn write(&mut self, shard: usize) {
-        let (state, wal) = &mut self.shards[shard];
-        wal.append_batch(&state.take_batch()).unwrap();
-        wal.sync().unwrap();
-    }
-
-    fn push(&mut self, shard: usize, key: Option<&[u8]>, id: u128, delay_ms: u64) {
-        let channel = ChannelRef::legacy(7);
-        let partition = self.lock.routes().map(|r| match key {
-            Some(key) => r.partitions.of(channel, key),
-            None => r.partitions.get(shard as u32).unwrap(),
-        });
-        let req = PushRequest {
-            job_id: id,
-            channel_id: 7,
-            priority: 0,
-            max_attempts: 0,
-            delay_ms,
-            partition_key: vec![],
-            payload: format!("job {id}").into_bytes(),
-        };
-        let now = solid_engine_core::now_ms();
-        self.shards[shard]
-            .0
-            .push_in(partition, channel, req, false, now)
-            .unwrap();
-        self.write(shard);
-    }
-
-    fn claim(&mut self, shard: usize) -> Option<ClaimedJob> {
-        let now = solid_engine_core::now_ms();
-        let job = self.shards[shard].0.claim(7, 60_000, now).unwrap();
-        self.write(shard);
-        job
-    }
-
-    fn ack(&mut self, shard: usize, job: &ClaimedJob) {
-        let r = Reservation {
-            job_id: job.job_id,
-            reservation_id: job.reservation_id,
-            fencing_token: job.fencing_token,
-        };
-        let now = solid_engine_core::now_ms();
-        self.shards[shard].0.ack(r, now).unwrap();
-        self.write(shard);
-    }
-
-    fn snapshot(&mut self) {
-        for (state, wal) in &mut self.shards {
-            wal.snapshot(&state.encode_snapshot()).unwrap();
-        }
-    }
-
-    fn incarnations(&self) -> Vec<u32> {
-        self.shards.iter().map(|(s, _)| s.incarnation()).collect()
-    }
-
-    fn state(&mut self, shard: usize, id: u128) -> JobState {
-        let now = solid_engine_core::now_ms();
-        self.shards[shard].0.get(id, now).unwrap().state
-    }
-
-    /// The jobs of `Dir::used` are all there, in their state.
-    fn check_old_jobs(&mut self) {
-        for shard in 0..SHARDS {
-            let id = shard as u128;
-            assert_eq!(self.state(shard, 10 + id), JobState::Completed);
-            assert_eq!(self.state(shard, 20 + id), JobState::Ready);
-            assert_eq!(self.state(shard, 30 + id), JobState::Scheduled);
-        }
-    }
-}
 
 fn hex(b: &[u8]) -> String {
     b.iter().map(|x| format!("{x:02x}")).collect()
@@ -249,7 +58,7 @@ fn an_activated_directory_keeps_its_old_jobs_and_every_new_partition() {
         highest += 1;
         assert_eq!(node.incarnations(), [highest; SHARDS]);
         node.check_old_jobs();
-        let partitions = node.lock.routes().unwrap().partitions;
+        let partitions = node.routes.as_ref().unwrap().partitions;
         for n in 0..60u128 {
             let key = (1000 * round + n).to_le_bytes();
             let owner = partitions.initial_owner(partitions.of(ChannelRef::legacy(7), &key));
@@ -278,7 +87,7 @@ fn an_activated_directory_keeps_its_old_jobs_and_every_new_partition() {
 
     // The copy is the way back: it still opens without partitions, with the jobs of the day it was made.
     let mut old = Node::start(&copy.0).unwrap();
-    assert!(old.lock.routes().is_none());
+    assert!(old.routes.is_none());
     old.check_old_jobs();
     assert!(old.shards[0].0.partition_of(20).is_none());
 }
@@ -329,7 +138,7 @@ fn a_crash_at_any_step_leaves_the_directory_usable_and_the_activation_can_be_rep
         assert!(lock_data_dir(&repeated.0, SHARDS).is_err(), "{point}");
         // A start neither finishes the activation nor repairs anything.
         let mut node = Node::start(&dir.0).unwrap();
-        assert_eq!(node.lock.routes().is_some(), activated, "{point}");
+        assert_eq!(node.routes.is_some(), activated, "{point}");
         node.check_old_jobs();
         node.push(0, None, 40, 0);
         drop(node);
@@ -341,7 +150,7 @@ fn a_crash_at_any_step_leaves_the_directory_usable_and_the_activation_can_be_rep
         }
         dir.activate(&dir.copy()).unwrap();
         let mut node = Node::start(&dir.0).unwrap();
-        assert!(node.lock.routes().is_some(), "{point}");
+        assert!(node.routes.is_some(), "{point}");
         node.check_old_jobs();
         assert_eq!(node.state(0, 40), JobState::Ready);
     }
@@ -494,10 +303,6 @@ fn a_missing_or_damaged_routes_file_closes_the_directory() {
         b[bit / 8] ^= 1 << (bit % 8);
         assert!(routes::decode(SHARDS, &b).is_err(), "bit {bit}");
     }
-    let mut longer = valid.clone();
-    longer.push(0);
-    dir.write("ROUTES", longer);
-    refused("partitions have moved");
     // Valid checksums, wrong values: version, shards, partitions.
     for (at, value, why) in [(8, 2, "version"), (12, 4, "4 shard(s)"), (16, 769, "769")] {
         let mut b = valid.clone();
@@ -523,7 +328,7 @@ fn exact_channels_and_partitions_can_be_required_in_any_order() {
     for exact_first in [true, false] {
         let dir = Dir::used();
         let create = || {
-            let lock = open_data_dir(&dir.0, SHARDS).unwrap();
+            let (lock, _) = open_data_dir(&dir.0, SHARDS).unwrap();
             let registry = ChannelRegistry::open(&lock, &dir.0, SHARDS, 10).unwrap();
             registry.resolve_or_create("exact").unwrap().channel()
         };
@@ -534,7 +339,7 @@ fn exact_channels_and_partitions_can_be_required_in_any_order() {
         let channel = create();
         assert_eq!(dir.content()[Path::new("META")], all.as_bytes());
         let mut node = Node::start(&dir.0).unwrap();
-        let partition = node.lock.routes().unwrap().partitions.get(5);
+        let partition = node.routes.as_ref().unwrap().partitions.get(5);
         let req = PushRequest {
             job_id: 50,
             channel_id: 0,
@@ -573,7 +378,7 @@ fn the_journal_never_receives_a_push_with_the_wrong_partitions() {
         partition_key: vec![],
         payload: vec![1],
     };
-    let partition = a.lock.routes().unwrap().partitions.get(0);
+    let partition = a.routes.as_ref().unwrap().partitions.get(0);
     let channel = ChannelRef::legacy(7);
     let push = a.shards[0]
         .0
@@ -604,7 +409,7 @@ fn a_record_cut_by_a_signal_is_removed_in_an_activated_directory_too() {
     let mut node = Node::start(&dir.0).unwrap();
     let before = node.shards[1].1.active_segment_bytes();
     let push = |node: &mut Node| {
-        let partition = node.lock.routes().unwrap().partitions.get(1);
+        let partition = node.routes.as_ref().unwrap().partitions.get(1);
         let req = PushRequest {
             job_id: 70,
             channel_id: 7,

@@ -148,7 +148,6 @@ fn diag_prepare_dir(dir: &Path) -> Result<(), StorageError> {
 /// Exclusive lock on the data directory + shard count verification.
 pub struct DataDirLock {
     auth: Arc<solid_engine_core::incarnation::DirAuthority>,
-    routes: Option<Arc<routes::Routes>>,
 }
 
 impl DataDirLock {
@@ -156,17 +155,12 @@ impl DataDirLock {
     pub fn authority(&self) -> Arc<solid_engine_core::incarnation::DirAuthority> {
         self.auth.clone()
     }
-
-    /// Partitions of an activated directory, `None` for the others.
-    pub fn routes(&self) -> Option<Arc<routes::Routes>> {
-        self.routes.clone()
-    }
 }
 
 /// Like `open_data_dir`, for a program that does not know the partitions: an activated directory is refused.
 pub fn lock_data_dir(dir: &Path, shard_count: usize) -> Result<DataDirLock, StorageError> {
-    let lock = open_data_dir(dir, shard_count)?;
-    if lock.routes.is_some() {
+    let (lock, routes) = read_data_dir(dir, shard_count)?;
+    if routes.is_some() {
         return Err(StorageError::ConfigIncompatible(format!(
             "{} is divided into partitions (requires={})",
             dir.display(),
@@ -176,8 +170,24 @@ pub fn lock_data_dir(dir: &Path, shard_count: usize) -> Result<DataDirLock, Stor
     Ok(lock)
 }
 
-/// Locks the data directory and checks what it requires: number of shards, exact channels, partitions.
-pub fn open_data_dir(dir: &Path, shard_count: usize) -> Result<DataDirLock, StorageError> {
+/// Locks the data directory and checks what it requires: number of shards, exact channels, partitions. Those of an activated directory come
+/// with the lock.
+pub fn open_data_dir(
+    dir: &Path,
+    shard_count: usize,
+) -> Result<(DataDirLock, Option<routes::Routes>), StorageError> {
+    let (lock, mut routes) = read_data_dir(dir, shard_count)?;
+    if let Some(routes) = &mut routes {
+        routes.settle()?;
+    }
+    Ok((lock, routes))
+}
+
+/// First part of `open_data_dir`: nothing may be written on the basis of these `Routes`.
+fn read_data_dir(
+    dir: &Path,
+    shard_count: usize,
+) -> Result<(DataDirLock, Option<routes::Routes>), StorageError> {
     if diag_mode() != 0 {
         diag_prepare_dir(dir)?;
     } else if dir.join(DIAG_MARKER).exists() {
@@ -186,7 +196,7 @@ pub fn open_data_dir(dir: &Path, shard_count: usize) -> Result<DataDirLock, Stor
             "data directory was produced by a diagnostic run (DIAG_NO_DURABILITY) and must not be reused",
         )));
     }
-    let auth = solid_engine_core::incarnation::DirAuthority::acquire(dir)?;
+    let auth = Arc::new(solid_engine_core::incarnation::DirAuthority::acquire(dir)?);
     let meta = dir.join("META");
     let expected = format!("format={FORMAT_VERSION}\nshards={shard_count}\n");
     let requirements = match fs::read_to_string(&meta) {
@@ -210,16 +220,15 @@ pub fn open_data_dir(dir: &Path, shard_count: usize) -> Result<DataDirLock, Stor
             // before any record that only an activated directory accepts.
             testfault::fault("open_dirsync")?;
             sync_dir(dir)?;
-            Some(Arc::new(routes::Routes::read(&auth, shard_count)?))
+            Some(routes::Routes::read(&auth, shard_count)?)
         }
         false => None,
     };
-    Ok(DataDirLock {
-        auth: Arc::new(auth),
-        routes,
-    })
+    Ok((DataDirLock { auth }, routes))
 }
 
+#[cfg(test)]
+mod testdir;
 #[cfg(test)]
 mod tests;
 #[cfg(test)]

@@ -1,38 +1,171 @@
 //! `ROUTES`: division of an activated directory into partitions, and the authority on the shard that owns each of them.
 //!
-//! Format v1, 24 bytes, little-endian:
+//! Format v1, little-endian. A head of 24 bytes:
 //! `magic "SERTE001"(8) | version u32 = 1 (4) | shards u32 (4) | partitions u32 (4) | crc32 of the first 20 bytes (4)`.
-//! Nothing after the header: no partition has ever moved, partition `p` belongs to the shard `p mod shards`. This engine moves none, and
-//! refuses a file that contains more.
+//! Partition `p` first belongs to the shard `p mod shards`. The journal of the migrations follows, empty as long as there is none:
+//! `length u32 (4) | crc32 of these 4 bytes (4) | content (length) | crc32 of everything before it in the record (4)`.
 //!
-//! The file is written once, by `activation`; `META` requires it only afterwards. It is never rebuilt: when `META` requires it, a missing or
-//! damaged file closes the directory.
+//! | Record | Content |
+//! |---|---|
+//! | `INTENT` | `1 (1) | migration u64 (8) | source u32 (4) | target u32 (4) | count u32 (4) | partitions u32, increasing (4 each)` |
+//! | `COMMIT` | `2 (1) | migration u64 (8)` |
+//!
+//! The migrations have the numbers 1, 2, 3... The `COMMIT` of a migration directly follows its `INTENT`: once it is on the disk, and not
+//! before, the target owns the partitions. A migration without `COMMIT` never took place, and its number does not serve again.
+//!
+//! An incomplete record at the end was never synchronized: it is ignored. Any other damage closes the directory, because it could hide a
+//! `COMMIT`. The file is never rebuilt from the shards: when `META` requires it, a missing one closes the directory too.
 
 use crate::testfault::fault;
 use crate::{corrupt, incarnation, sync_dir, StorageError};
 use solid_engine_core::incarnation::DirAuthority;
-use solid_engine_core::partition::Partitions;
-use std::fs::{self, File};
+use solid_engine_core::partition::{Partition, Partitions};
+use std::fs::{self, File, OpenOptions};
 use std::io::{self, Write};
 use std::path::Path;
+use std::sync::Arc;
 
 pub const FILE: &str = "ROUTES";
 pub const TMP: &str = "ROUTES.tmp";
 const MAGIC: &[u8; 8] = b"SERTE001";
 const VERSION: u32 = 1;
+/// Length of the head.
 pub const LEN: usize = 24;
+const INTENT: u8 = 1;
+const COMMIT: u8 = 2;
 
-/// What the shards of an activated directory need to start.
+/// Partitions that go from one shard to another.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Migration {
+    pub source: u16,
+    pub target: u16,
+    /// In increasing order, each of them once.
+    pub partitions: Vec<Partition>,
+    /// False if the migration was announced and never took place.
+    pub committed: bool,
+}
+
+/// Content of `ROUTES`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Table {
+    partitions: Partitions,
+    /// Shard that owns each partition now.
+    owners: Vec<u16>,
+    migrations: Vec<Migration>,
+}
+
+impl Table {
+    /// Nothing has moved.
+    pub fn new(partitions: Partitions) -> Self {
+        let all = (0..partitions.count()).filter_map(|number| partitions.get(number));
+        Self {
+            partitions,
+            owners: all.map(|p| partitions.initial_owner(p) as u16).collect(),
+            migrations: Vec::new(),
+        }
+    }
+
+    pub fn partitions(&self) -> Partitions {
+        self.partitions
+    }
+
+    /// Migration 1, then the others in their order.
+    pub fn migrations(&self) -> &[Migration] {
+        &self.migrations
+    }
+
+    /// Shard that owns a partition of this directory.
+    pub fn owner(&self, partition: Partition) -> usize {
+        self.owners[partition.number() as usize] as usize
+    }
+
+    /// Succeeds if `m` can be the next migration.
+    fn check(&self, m: &Migration) -> Result<(), String> {
+        let (source, target) = (m.source, m.target);
+        if source == target || source.max(target) as u32 >= self.partitions.shards() {
+            return Err(format!(
+                "nothing goes from shard {source} to shard {target}"
+            ));
+        }
+        if m.partitions.is_empty() || !m.partitions.is_sorted_by(|a, b| a < b) {
+            return Err("the partitions are not in increasing order".into());
+        }
+        let owned = |p: &&Partition| self.owners.get(p.number() as usize) == Some(&source);
+        match m.partitions.iter().find(|p| !owned(p)) {
+            Some(p) => Err(format!("{p:?} does not belong to shard {source}")),
+            None => Ok(()),
+        }
+    }
+
+    /// Number of the migration that waits for its `COMMIT`.
+    fn announced(&self) -> Result<u64, String> {
+        match self.migrations.last() {
+            Some(m) if !m.committed => Ok(self.migrations.len() as u64),
+            _ => Err("no migration waits for a COMMIT".into()),
+        }
+    }
+
+    /// The announced migration takes place.
+    fn commit(&mut self) {
+        if let Some(m) = self.migrations.last_mut() {
+            m.committed = true;
+            for p in &m.partitions {
+                self.owners[p.number() as usize] = m.target;
+            }
+        }
+    }
+
+    /// Reads the content of one record.
+    fn apply(&mut self, content: &[u8]) -> Result<(), String> {
+        let u32_at = |i: usize| u32::from_le_bytes(content[i..i + 4].try_into().unwrap());
+        let number = u64::from_le_bytes(content[1..9].try_into().unwrap());
+        let next = self.migrations.len() as u64 + 1;
+        match (content[0], content.len()) {
+            (COMMIT, 9) if self.announced()? == number => self.commit(),
+            (INTENT, 21..) if number == next && content.len() == 21 + 4 * u32_at(17) as usize => {
+                let shard =
+                    |i| u16::try_from(u32_at(i)).map_err(|_| format!("shard {}", u32_at(i)));
+                let partition = |n: &[u8]| {
+                    let n = u32::from_le_bytes(n.try_into().unwrap());
+                    self.partitions
+                        .get(n)
+                        .ok_or_else(|| format!("partition {n}"))
+                };
+                let partitions = content[21..].chunks_exact(4).map(partition);
+                let migration = Migration {
+                    source: shard(9)?,
+                    target: shard(13)?,
+                    partitions: partitions.collect::<Result<_, _>>()?,
+                    committed: false,
+                };
+                self.check(&migration)?;
+                self.migrations.push(migration);
+            }
+            (kind, len) => {
+                return Err(format!(
+                "{len} bytes of kind {kind} for migration {number}, where {next} is the next one"
+            ))
+            }
+        }
+        Ok(())
+    }
+}
+
+/// Partitions of an activated directory. The directory stays locked as long as this value exists: nobody else moves them.
 #[derive(Debug)]
 #[non_exhaustive]
 pub struct Routes {
     pub partitions: Partitions,
     pub floor: incarnation::Floor,
+    table: Table,
+    auth: Arc<DirAuthority>,
+    /// The file holds the records of `table`, all on the disk, and nothing else: another one can follow.
+    settled: bool,
 }
 
 impl Routes {
-    /// `auth` proves that no other process changes the directory in the meantime.
-    pub(crate) fn read(auth: &DirAuthority, shards: usize) -> Result<Self, StorageError> {
+    /// Changes nothing. Before anything relies on the migrations, `settle` must succeed.
+    pub(crate) fn read(auth: &Arc<DirAuthority>, shards: usize) -> Result<Self, StorageError> {
         let data = match fs::read(auth.root().join(FILE)) {
             Ok(data) => data,
             Err(e) if e.kind() == io::ErrorKind::NotFound => {
@@ -42,25 +175,127 @@ impl Routes {
             }
             Err(e) => return Err(e.into()),
         };
-        let partitions = decode(shards, &data)
+        let (table, _) = decode(shards, &data)
             .map_err(|e| StorageError::Corrupt(format!("{FILE}: {e}: opening refused")))?;
-        let floor = incarnation::Floor::read(auth, shards)?;
-        Ok(Self { partitions, floor })
+        Ok(Self {
+            partitions: table.partitions,
+            floor: incarnation::Floor::read(auth, shards)?,
+            table,
+            auth: auth.clone(),
+            settled: data.len() == LEN,
+        })
+    }
+
+    /// Writes the records again, without the incomplete one, in a new file. Those that were read may only be in the memory of the system: a
+    /// signal can end the process before their synchronization, and after a synchronization that failed, another one proves nothing.
+    pub(crate) fn settle(&mut self) -> Result<(), StorageError> {
+        if !self.settled {
+            replace(self.auth.root(), &encode(&self.table))?;
+            self.settled = true;
+        }
+        Ok(())
+    }
+
+    pub fn table(&self) -> &Table {
+        &self.table
+    }
+
+    /// Announces a migration and returns its number. Nothing moves before `commit`, and nothing will if another migration is announced or if
+    /// the process ends.
+    pub fn announce(
+        &mut self,
+        source: u16,
+        target: u16,
+        partitions: Vec<Partition>,
+    ) -> Result<u64, StorageError> {
+        let migration = Migration {
+            source,
+            target,
+            partitions,
+            committed: false,
+        };
+        self.table.check(&migration).map_err(io::Error::other)?;
+        let number = self.table.migrations.len() as u64 + 1;
+        let record = encode_intent(number, &migration);
+        self.append(&record, ["routes_intent_write", "routes_intent_sync"])?;
+        self.table.migrations.push(migration);
+        Ok(number)
+    }
+
+    /// Gives the partitions of the announced migration to their target, now and after any restart. An error does not tell whether this has
+    /// happened: only the next start knows, and this process must not use these partitions any more.
+    pub fn commit(&mut self) -> Result<(), StorageError> {
+        let number = self.table.announced().map_err(io::Error::other)?;
+        let record = encode_commit(number);
+        self.append(&record, ["routes_commit_write", "routes_commit_sync"])?;
+        self.table.commit();
+        Ok(())
+    }
+
+    /// After an error, the end of the file is unknown: it takes no other record before the next start.
+    fn append(&mut self, record: &[u8], points: [&str; 2]) -> Result<(), StorageError> {
+        if !std::mem::take(&mut self.settled) {
+            let e = format!("{FILE} takes no other migration before the next start");
+            return Err(io::Error::other(e).into());
+        }
+        let path = self.auth.root().join(FILE);
+        let mut f = OpenOptions::new().append(true).open(path)?;
+        fault(points[0])?;
+        f.write_all(record)?;
+        fault(points[1])?;
+        f.sync_all()?;
+        self.settled = true;
+        Ok(())
     }
 }
 
-pub fn encode(partitions: Partitions) -> [u8; LEN] {
-    let mut b = [0u8; LEN];
-    b[..8].copy_from_slice(MAGIC);
-    b[8..12].copy_from_slice(&VERSION.to_le_bytes());
-    b[12..16].copy_from_slice(&partitions.shards().to_le_bytes());
-    b[16..20].copy_from_slice(&partitions.count().to_le_bytes());
-    let crc = crc32fast::hash(&b[..20]);
-    b[20..].copy_from_slice(&crc.to_le_bytes());
+/// Content of the file.
+pub fn encode(table: &Table) -> Vec<u8> {
+    let mut b = MAGIC.to_vec();
+    let partitions = table.partitions;
+    for n in [VERSION, partitions.shards(), partitions.count()] {
+        b.extend_from_slice(&n.to_le_bytes());
+    }
+    b.extend_from_slice(&crc32fast::hash(&b).to_le_bytes());
+    for (number, m) in (1..).zip(&table.migrations) {
+        b.extend(encode_intent(number, m));
+        if m.committed {
+            b.extend(encode_commit(number));
+        }
+    }
     b
 }
 
-pub fn decode(shards: usize, data: &[u8]) -> Result<Partitions, String> {
+fn encode_intent(number: u64, m: &Migration) -> Vec<u8> {
+    let mut content = vec![INTENT];
+    content.extend_from_slice(&number.to_le_bytes());
+    let count = m.partitions.len() as u32;
+    let partitions = m.partitions.iter().map(|p| p.number());
+    for n in [m.source as u32, m.target as u32, count]
+        .into_iter()
+        .chain(partitions)
+    {
+        content.extend_from_slice(&n.to_le_bytes());
+    }
+    encode_record(&content)
+}
+
+fn encode_commit(number: u64) -> Vec<u8> {
+    let mut content = vec![COMMIT];
+    content.extend_from_slice(&number.to_le_bytes());
+    encode_record(&content)
+}
+
+fn encode_record(content: &[u8]) -> Vec<u8> {
+    let mut b = (content.len() as u32).to_le_bytes().to_vec();
+    b.extend_from_slice(&crc32fast::hash(&b).to_le_bytes());
+    b.extend_from_slice(content);
+    b.extend_from_slice(&crc32fast::hash(&b).to_le_bytes());
+    b
+}
+
+/// Content of the file of a directory of `shards` shards, and length of what was read: the rest is an incomplete record.
+pub fn decode(shards: usize, data: &[u8]) -> Result<(Table, usize), String> {
     let u32_at = |i: usize| u32::from_le_bytes(data[i..i + 4].try_into().unwrap());
     if data.len() < LEN || &data[..8] != MAGIC {
         return Err(format!("{} bytes, incomplete or foreign file", data.len()));
@@ -71,25 +306,39 @@ pub fn decode(shards: usize, data: &[u8]) -> Result<Partitions, String> {
     if u32_at(8) != VERSION {
         return Err(format!("unknown version {}", u32_at(8)));
     }
-    if data.len() > LEN {
-        return Err(format!(
-            "{} bytes after the header: partitions have moved, which this engine does not know",
-            data.len() - LEN
-        ));
-    }
     if u32_at(12) as usize != shards {
         return Err(format!(
             "written for {} shard(s), {shards} configured",
             u32_at(12)
         ));
     }
-    Partitions::new(u32_at(12), u32_at(16))
+    let mut table = Table::new(Partitions::new(u32_at(12), u32_at(16))?);
+    let longest = 21 + 4 * u32_at(16) as usize;
+    let mut at = LEN;
+    while data.len() - at >= 8 {
+        let length = u32_at(at) as usize;
+        if u32_at(at + 4) != crc32fast::hash(&data[at..at + 4]) || !(9..=longest).contains(&length)
+        {
+            return Err(format!("wrong length at offset {at}"));
+        }
+        let end = at + 8 + length;
+        if data.len() < end + 4 {
+            break;
+        }
+        if u32_at(end) != crc32fast::hash(&data[at..end]) {
+            return Err(format!("wrong checksum at offset {at}"));
+        }
+        let read = table.apply(&data[at + 8..end]);
+        read.map_err(|e| format!("record at offset {at}: {e}"))?;
+        at = end + 4;
+    }
+    Ok((table, at))
 }
 
 /// Succeeds if the file does not exist, or if an interrupted activation has already written this content.
 pub(crate) fn check_unused(dir: &Path, partitions: Partitions) -> Result<(), StorageError> {
     match fs::read(dir.join(FILE)) {
-        Ok(found) if found != encode(partitions) => corrupt(format!(
+        Ok(found) if found != encode(&Table::new(partitions)) => corrupt(format!(
             "{FILE} already exists with another content: it is kept, nothing is changed"
         )),
         Err(e) if e.kind() != io::ErrorKind::NotFound => Err(e.into()),
@@ -97,14 +346,19 @@ pub(crate) fn check_unused(dir: &Path, partitions: Partitions) -> Result<(), Sto
     }
 }
 
-/// Durably writes the file. An existing one is only replaced by itself: after a crash, it may be visible without being durable.
+/// Durably writes the file of a directory where nothing has moved. An existing one is only replaced by itself: after a crash, it may be
+/// visible without being durable.
 pub(crate) fn publish(dir: &Path, partitions: Partitions) -> Result<(), StorageError> {
     check_unused(dir, partitions)?;
+    replace(dir, &encode(&Table::new(partitions)))
+}
+
+fn replace(dir: &Path, content: &[u8]) -> Result<(), StorageError> {
     let tmp = dir.join(TMP);
     {
         let mut f = File::create(&tmp)?;
         fault("routes_write")?;
-        f.write_all(&encode(partitions))?;
+        f.write_all(content)?;
         fault("routes_sync")?;
         f.sync_all()?;
     }
@@ -114,3 +368,6 @@ pub(crate) fn publish(dir: &Path, partitions: Partitions) -> Result<(), StorageE
     sync_dir(dir)?;
     Ok(())
 }
+
+#[cfg(test)]
+mod tests;
