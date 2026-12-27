@@ -1,7 +1,7 @@
 use crate::channel_ref::ChannelRef;
 use crate::config::{BackoffStrategy, Config};
 use crate::done_table::DoneTable;
-use crate::partition::{Partition, Partitions};
+use crate::partition::{HeldPartitions, Partition, Partitions};
 use crate::record::{LogBatch, Rd, Record, Wr};
 use crate::*;
 use std::cmp::Reverse;
@@ -16,6 +16,8 @@ pub const SNAPSHOT_V4_SENTINEL: u64 = 0xFF00_0000_0000_0004;
 const STATES: usize = 6;
 const RETENTION_SLOT_SHIFT: u32 = 7;
 use crate::incarnation::{next_fence, RESERVATION_MASK};
+
+mod image;
 
 pub const AUTO_ID_ATTEMPTS: usize = 16;
 
@@ -270,8 +272,8 @@ type Deadline = Reverse<(u64, u128, u64)>;
 pub struct Shard {
     id: u16,
     cfg: Arc<Config>,
-    /// Division of an activated directory; `None` in every other one.
-    partitions: Option<Partitions>,
+    /// Activated directory only; `None` in every other one.
+    held: Option<HeldPartitions>,
     jobs: HashMap<u128, Job>,
     done: DoneTable,
     last_tick: u64,
@@ -374,7 +376,7 @@ impl Shard {
         Self {
             id,
             cfg,
-            partitions,
+            held: partitions.map(|all| HeldPartitions::initial(all, id as usize)),
             jobs: HashMap::new(),
             done: DoneTable::default(),
             last_tick: 0,
@@ -548,12 +550,16 @@ impl Shard {
 
     /// Division of an activated directory.
     pub fn partitions(&self) -> Option<Partitions> {
-        self.partitions
+        self.held.as_ref().map(HeldPartitions::partitions)
     }
 
-    fn owns(&self, partition: Partition) -> bool {
-        self.partitions
-            .is_some_and(|all| all.initial_owner(partition) == self.id as usize)
+    /// Partitions of an activated directory that this shard holds.
+    pub fn held_partitions(&self) -> Option<&HeldPartitions> {
+        self.held.as_ref()
+    }
+
+    fn holds(&self, partition: Partition) -> bool {
+        self.held.as_ref().is_some_and(|h| h.contains(partition))
     }
 
     /// Partition of a job or of its trace, when it is known.
@@ -779,7 +785,7 @@ impl Shard {
         partition: Option<Partition>,
         rec: &Record,
     ) -> std::result::Result<(), String> {
-        if let Some(p) = partition.filter(|p| !self.owns(*p)) {
+        if let Some(p) = partition.filter(|p| !self.holds(*p)) {
             return Err(format!("{p:?} does not belong to shard {}", self.id));
         }
         let push = match rec {
@@ -1100,16 +1106,7 @@ impl Shard {
             slot.remove();
         }
         if self.leases.len() > self.leases_compact_at {
-            let jobs = &self.jobs;
-            self.leases.retain(|Reverse((t, id, fence))| {
-                jobs.get(id).is_some_and(|j| {
-                    j.state == JobState::Claimed
-                        && j.lease_deadline == *t
-                        && j.fencing_token == *fence
-                })
-            });
-            self.leases.shrink_to_fit();
-            self.leases_compact_at = 2 * self.leases.len() + LEASES_COMPACT_MIN;
+            self.compact_leases();
         }
         // The table never shrinks by itself: it is reduced when the capacity gap becomes large
         // (rare, so the rehash cost is amortized).
@@ -1120,6 +1117,17 @@ impl Shard {
         self.shrink_pending = self.done.capacity() > 4 * self.done.len() + 1024
             && self.done.shrink_to(self.done.len() * 2 + 1024);
         self.shrink_finished |= was_pending && !self.shrink_pending;
+    }
+
+    fn compact_leases(&mut self) {
+        let jobs = &self.jobs;
+        self.leases.retain(|Reverse((t, id, fence))| {
+            jobs.get(id).is_some_and(|j| {
+                j.state == JobState::Claimed && j.lease_deadline == *t && j.fencing_token == *fence
+            })
+        });
+        self.leases.shrink_to_fit();
+        self.leases_compact_at = 2 * self.leases.len() + LEASES_COMPACT_MIN;
     }
 
     /// True (and reset) when the `done` table shrink has just finished: a good time to give free memory back to the OS.
@@ -1281,8 +1289,8 @@ impl Shard {
     ) -> Result<PushOutcome> {
         self.require_established()?;
         let routed = match partition {
-            Some(p) => self.owns(p),
-            None => self.partitions.is_none(),
+            Some(p) => self.holds(p),
+            None => self.held.is_none(),
         };
         if !routed {
             return Err(EngineError::not_executed(
@@ -1749,32 +1757,23 @@ impl Shard {
     /// (active or terminal trace), the blob is a distinct V3 format: it starts with `SNAPSHOT_V3_SENTINEL` (most significant byte 0xFF, impossible
     /// for a `next_reservation` <= 2^48) and each channel reference is written there in 4 bytes (`ChannelRef::to_wire`).
     ///
-    /// An activated directory always uses V4: `SNAPSHOT_V4_SENTINEL`, the number of partitions (u32) and the number of partitions that have
-    /// moved (u32, always 0: no migration exists yet), then V3 with the partition of each job after its channel (u32, `u32::MAX` when it is
-    /// not known).
+    /// An activated directory always uses V4: `SNAPSHOT_V4_SENTINEL`, the partitions that have moved (`HeldPartitions::write`), then V3 with
+    /// the partition of each job after its channel (u32, `u32::MAX` when it is not known).
     pub fn encode_snapshot(&self) -> Vec<u8> {
-        let form = match self.partitions {
-            Some(partitions) => Form::V4(partitions),
-            None if self.has_exact() => Form::V3,
-            None => Form::Legacy,
-        };
-        let header = match form {
-            Form::Legacy => 24,
-            Form::V3 => 32,
-            Form::V4(_) => 40,
+        let (form, header) = match &self.held {
+            Some(held) => (Form::V4(held.partitions()), 32 + held.len_encoded()),
+            None if self.has_exact() => (Form::V3, 32),
+            None => (Form::Legacy, 24),
         };
         let count = self.jobs.len() + self.done.len();
         let payloads: usize = self.jobs.values().map(|j| j.payload.len()).sum();
         let expected = header + form.entry_len() * count + payloads;
         let mut w = Wr(Vec::with_capacity(expected));
-        match form {
-            Form::Legacy => {}
-            Form::V3 => w.u64(SNAPSHOT_V3_SENTINEL),
-            Form::V4(partitions) => {
-                w.u64(SNAPSHOT_V4_SENTINEL);
-                w.u32(partitions.count());
-                w.u32(0);
-            }
+        if let Some(held) = &self.held {
+            w.u64(SNAPSHOT_V4_SENTINEL);
+            held.write(&mut w);
+        } else if matches!(form, Form::V3) {
+            w.u64(SNAPSHOT_V3_SENTINEL);
         }
         w.u64(self.next_reservation);
         w.u64(self.next_seq);
@@ -1874,16 +1873,10 @@ impl Shard {
             form = Form::V3;
         } else if Self::snapshot_starts_with(data, SNAPSHOT_V4_SENTINEL) {
             r.u64()?;
-            let expected =
-                partitions.ok_or("snapshot v4: this directory has no partitions".to_string())?;
-            let (count, moved) = (r.u32()?, r.u32()?);
-            if (count, moved) != (expected.count(), 0) {
-                return Err(format!(
-                    "snapshot v4: {count} partitions, {moved} of them moved; expected {} and none",
-                    expected.count()
-                ));
-            }
-            form = Form::V4(expected);
+            let all = partitions.ok_or("snapshot v4: this directory has no partitions")?;
+            let held = HeldPartitions::read(all, id as usize, &mut r);
+            shard.held = Some(held.map_err(|e| format!("snapshot v4: {e}"))?);
+            form = Form::V4(all);
         }
         shard.next_reservation = r.u64()?;
         shard.next_seq = r.u64()?;
@@ -1891,7 +1884,7 @@ impl Shard {
         let mut jobs = Vec::new();
         for _ in 0..n {
             let (j, purge_at) = form.read(&mut r)?;
-            if let Some(p) = j.partition.filter(|p| !shard.owns(*p)) {
+            if let Some(p) = j.partition.filter(|p| !shard.holds(*p)) {
                 return Err(format!("snapshot v4: {p:?} does not belong to shard {id}"));
             }
             jobs.push((j, purge_at));
@@ -1899,12 +1892,18 @@ impl Shard {
         r.finish()?;
         // FIFO order is restored thanks to the sequence number.
         jobs.sort_by_key(|(j, _)| j.seq);
+        shard.insert_entries(jobs)?;
+        Ok(shard)
+    }
+
+    /// Adds jobs and traces that the shard does not have, with their `purge_at`. The jobs are in the order of their `seq`.
+    fn insert_entries(&mut self, entries: Vec<(Job, u64)>) -> std::result::Result<(), String> {
         let mut expiring = Vec::new();
-        for (j, purge_at) in jobs {
+        for (mut j, purge_at) in entries {
             let (id, seq, ch, prio) = (j.id, j.seq, j.channel_id(), j.priority);
-            shard.bump(ch, j.state, 1);
+            self.bump(ch, j.state, 1);
             match j.state {
-                JobState::Ready => shard
+                JobState::Ready => self
                     .queues
                     .entry(ch)
                     .or_default()
@@ -1912,27 +1911,25 @@ impl Shard {
                     .entry(prio)
                     .or_default()
                     .push_back((id, seq)),
-                JobState::Scheduled => shard.scheduled.push(Reverse((j.scheduled_at, id, seq))),
+                JobState::Scheduled => self.scheduled.push(Reverse((j.scheduled_at, id, seq))),
                 JobState::Claimed => {
-                    shard
-                        .leases
+                    self.leases
                         .push(Reverse((j.lease_deadline, id, j.fencing_token)))
                 }
                 _ => {
-                    shard.insert_done(id, &j, purge_at);
+                    self.insert_done(id, &j, purge_at);
                     expiring.push((purge_at, id));
                     continue;
                 }
             }
-            let mut j = j;
-            j.birth = shard.alloc_birth()?;
-            shard.jobs.insert(id, j);
+            j.birth = self.alloc_birth()?;
+            self.jobs.insert(id, j);
         }
         expiring.sort_unstable();
         for (purge_at, id) in expiring {
-            shard.expire_at(id, purge_at);
+            self.expire_at(id, purge_at);
         }
-        Ok(shard)
+        Ok(())
     }
 
     fn validate(&self, r: &Reservation) -> Result<()> {
