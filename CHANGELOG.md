@@ -1,5 +1,13 @@
 # Changelog
 
+## 1.4.1 (2026-12-27)
+
+**Same engine as 1.4.0, line for line.** Nothing changes on disk, on the wire, in the configuration or in the public interface.
+
+### Corrected
+
+- A test of the repository, in none of the packages: the fuzzing target `migration_start` expected every directory that starts once to start again. A forged token can bring a shard to the last incarnation there is (4,294,967,295). The next start is then refused, as in 1.3.0, and the target now checks this refusal.
+
 ## 1.4.0 (2026-12-27)
 
 **Without the command below, nothing changes on disk, on the wire or in the configuration**: this version and 1.3.0 open the data directories of each other.

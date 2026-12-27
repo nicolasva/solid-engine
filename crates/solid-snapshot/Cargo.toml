@@ -9,7 +9,7 @@ repository.workspace = true
 readme = "README.md"
 
 [dependencies]
-solid-wal = { path = "../solid-wal", version = "1.4.0" }
+solid-wal = { path = "../solid-wal", version = "1.4.1" }
 crc32fast.workspace = true
 
 [features]
