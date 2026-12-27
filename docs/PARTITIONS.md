@@ -1,8 +1,8 @@
 # Partitions of a data directory
 
-A key always goes to the same shard, and nothing can change that today: a shard that receives too much work keeps it. A later version will be able to move part of the keys of one shard to another. The unit that will move is the **partition**.
+A key always goes to the same shard: a shard that receives too much work keeps it. To move part of its keys to another shard, the data directory must first be divided into **partitions**, the unit that moves.
 
-**This version moves nothing.** It only prepares a data directory, when you ask for it. Without the command of this page, it writes the same files as 1.3.0, byte for byte, and each version opens the directories of the other.
+**The server has no command that moves a partition yet.** It divides a directory, when you ask for it, and it opens a directory whose partitions have moved ([Moves](#moves)). Without the command of this page, it writes the same files as 1.3.0, byte for byte, and each version opens the directories of the other.
 
 > **There is no way back.** Once a directory is divided into partitions, 1.3.0 and every older version refuse it. The only return is a copy made before, and what happened after the copy is lost.
 
@@ -63,7 +63,7 @@ Nothing else divides a directory: no start of the server, no request of the prot
 
 | | |
 |---|---|
-| `ROUTES` | New file of 24 bytes: number of shards and of partitions. It never changes in this version |
+| `ROUTES` | New file of 24 bytes: number of shards and of partitions. It only grows when partitions [move](#moves) |
 | `META` | One more line: `requires=routes-1` |
 | Existing journal and snapshots | Nothing: no job is converted or moved |
 | New records and snapshots | Each job is written with its partition: 4 more bytes |
@@ -76,13 +76,45 @@ As before, the number of shards of a directory cannot change. The `memory` mode 
 
 ## Jobs created before the division
 
-The journal never contained their key, so their partition is not known. They are served like the others, and a push with the identifier of one of them is still a duplicate. But **as long as one of them remains in a shard, no partition will be able to leave this shard**. Each start says how many remain, traces of finished jobs included:
+The journal never contained their key, so their partition is not known. They are served like the others, and a push with the identifier of one of them is still a duplicate. But **as long as one of them remains in a shard, no partition can leave this shard**. Each start says how many remain, traces of finished jobs included:
 
 ```text
 shard 0: 124 job(s) and 0 trace(s) older than the activation, for 60 s at least
 ```
 
 The trace of a finished job stays for `jobs.completed_retention_ms` (1 minute by default), the one of a dead job for `jobs.dead_retention_ms` (7 days). A job scheduled in one month stays one month, then its retention. If you expect to need the moves one day, divide the directory early.
+
+## Moves
+
+A group of partitions goes from one shard to another **between two lives of the engine**, before any request. Today, only a program that uses the crates can do it, with `solid_engine_storage::migration::migrate`, on a directory that no server uses.
+
+Every job of the group arrives with its identifier, its key, its payload, its state, its attempts, its dates and its last token. So do the traces of the finished jobs: a push sent again is still a duplicate. The pushes that follow go to the new shard. The reservations end with the life that gave them, as at every restart.
+
+| Step | File | Owner of the partitions after a stop at this step |
+|---|---|---|
+| `INTENT`: source, target and partitions | `ROUTES` | the source: this move never takes place |
+| copy of the jobs and of the traces | journal of the target | the source: this copy is ignored |
+| **`COMMIT`** | `ROUTES` | **the target** |
+| `ACTIVATE`: the target takes the copy | journal of the target | the target |
+| `RELEASE`: the source removes the partitions | journal of the source | the target |
+| `DONE` | `ROUTES` | the target |
+
+Each step is forced to the disk before the next one, in `balanced` too. A stop of any kind therefore leaves the whole group in one shard, never in two and never in none. Before it opens a shard, the next start adds the steps that a stop has left out after a `COMMIT`:
+
+```text
+shard 2: a stop has interrupted a migration, Activate { migration: 7 } is added
+```
+
+A move is refused, and nothing is written, when:
+
+- the source still has jobs or traces from before the division;
+- the group has more than 100,000 jobs and traces, or more than 64 MiB: move fewer partitions at once;
+- the target has no room for them (`limits.max_jobs_per_shard`), or already has one of their identifiers: the same `job_id` was pushed with two keys;
+- one of the tokens is above the incarnation of the target: a start of the server makes them equal again.
+
+`ROUTES` keeps every move: 75 bytes, and 4 more for each partition. Each start reads them all and writes this file again: about 25 ms more after 10,000 moves of 32 partitions, 160 ms after 100,000, with files in memory.
+
+**One answer differs.** In a shard that has given partitions, a reservation of a previous life gets `StaleReservation` when its job is unknown there, because this job may be in another shard. If the job was finished and its trace has expired, the answer was `NotFound` before. Both mean the same for a worker: this reservation is over.
 
 ## Interrupted command, refused start
 
@@ -91,7 +123,12 @@ A signal or a power cut during the command leaves one of two states, never a thi
 - **not divided**: every version opens the directory. If no server has written in it since, give the same command again with the same copy; otherwise make a new copy. The next start says `the activation of the partitions did not finish, the directory is used without them`;
 - **divided**: the command answers `data is already divided into 1024 partitions.`
 
-When `META` requires `ROUTES` and this file is missing, damaged or written for another number of shards, the start is refused. Nothing rebuilds the file. Take it from any copy of the same directory made after the division.
+When `META` requires `ROUTES` and this file is missing, damaged or written for another number of shards, the start is refused. Nothing rebuilds the file. As long as no partition has moved, take it from any copy of the same directory made after the division. After a move, `ROUTES` and the shards must have the same age: restore all the files of one copy.
+
+| Start refused after a move | Meaning |
+|---|---|
+| `shard … does not hold the partitions that ROUTES gives to it: these files are not of the same age`, `migration … is unknown to ROUTES`, `migration … never took place in ROUTES` | `ROUTES` and this shard come from two copies: restore all the files of one copy |
+| `shard …: storage corruption: wal-…` | A doubtful end of a journal, as after any power cut: the procedure of [DURABILITY.md](DURABILITY.md#torn-or-doubtful-wal-tail-decision-q-c10) applies. If the copy of a move was being written there, this move never takes place |
 
 | Answer of the command | Meaning |
 |---|---|
@@ -126,7 +163,7 @@ What happened after the copy is lost: the jobs pushed since are missing, and the
 
 ### Back up and restore a divided directory
 
-Nothing special to do: server stopped or atomic snapshot of the volume, and the whole directory. `ROUTES` and `META` belong together, with the shards of the same copy: a backup that forgets `ROUTES` is refused at the start, and files of two copies must never be mixed.
+Nothing special to do: server stopped or atomic snapshot of the volume, and the whole directory. `ROUTES` and `META` belong together, with the shards of the same copy: a backup that forgets `ROUTES` is refused at the start, and files of two copies must never be mixed. After a move between these two copies, such a mix is refused too.
 
 To restore, follow the rules of the restored backups. For rule 4, the highest incarnation in the log of the lost server counts for all the shards. Only a version that knows the partitions opens the restored directory.
 

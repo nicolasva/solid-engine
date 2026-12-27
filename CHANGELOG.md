@@ -6,9 +6,10 @@
 
 ### Added
 
-- **A data directory can be divided into partitions** ([PARTITIONS.md](docs/PARTITIONS.md)), so that a later version can move part of a shard to another one. This version moves nothing. The division needs a stopped server, a complete copy that the command `solid-engine-server --activate-partitions --copy <directory>` compares with the directory and forces to the disk, and a confirmation that repeats the name of the directory (`--confirm-irreversible`). **There is no way back**: 1.3.0 and older refuse a divided directory, and only the copy opens with them. No start of the server and no request divides a directory.
+- **A data directory can be divided into partitions** ([PARTITIONS.md](docs/PARTITIONS.md)), so that a later version can move part of a shard to another one. The server has no command for these moves yet. The division needs a stopped server, a complete copy that the command `solid-engine-server --activate-partitions --copy <directory>` compares with the directory and forces to the disk, and a confirmation that repeats the name of the directory (`--confirm-irreversible`). **There is no way back**: 1.3.0 and older refuse a divided directory, and only the copy opens with them. No start of the server and no request divides a directory.
 - In a divided directory, `SOLID_ENGINE_SPSC`, `SOLID_ENGINE_REACTOR_DIRECT` and `SOLID_ENGINE_WAL_CAPACITY_BYTES` are refused at startup.
-- For programs that use the crates: `solid_engine_core::partition`, `solid_engine_core::record::LogBatch` and `solid_engine_storage::activation`. No public type has a new variant or a new field, and `lock_data_dir` refuses a divided directory: a program compiled against 1.3.0 cannot write in one by mistake.
+- **Partitions can move from one shard to another while the engine is stopped** ([PARTITIONS.md](docs/PARTITIONS.md#moves)), for now only with the function `solid_engine_storage::migration::migrate`. The jobs keep everything, the traces of the finished jobs included. A stop at any moment, even a power cut, leaves the whole group in one of the two shards: the next start of the server ends the move or forgets it.
+- For programs that use the crates: `solid_engine_core::partition`, `solid_engine_core::record::LogBatch`, `solid_engine_storage::activation`, `migration` and `routes`. No public type has a new variant or a new field, and `lock_data_dir` refuses a divided directory: a program compiled against 1.3.0 cannot write in one by mistake.
 
 ### Changed
 

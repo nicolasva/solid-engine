@@ -83,7 +83,7 @@ Use `strict` whenever an acknowledged operation must survive, in particular when
   4. durably records the new incarnation, then removes the `.tmp` files (interrupted snapshots, never visible) and the record that a signal cut, if there is one ([below](#torn-or-doubtful-wal-tail-decision-q-c10));
   5. durably invalidates the reservations (leases) of the previous incarnation before any answer: a job reserved before the crash becomes available again (at-least-once delivery). This synchronisation also covers the records that the previous process had written without synchronising them.
 
-A data directory can also be divided into **partitions**, by an explicit command and without any way back: its records and snapshots then have their own forms, that 1.3.0 and older refuse. The contracts of this page are the same ([PARTITIONS.md](PARTITIONS.md)).
+A data directory can also be divided into **partitions**, by an explicit command and without any way back: its records and snapshots then have their own forms, that 1.3.0 and older refuse. When a stop has interrupted a move of partitions from one shard to another, the next start ends it before it opens a shard. The contracts of this page are the same ([PARTITIONS.md](PARTITIONS.md)).
 
 Create the data directory **before** the first start, on the final file system: the engine synchronises everything it creates inside, but not the entry of the data directory in its parent.
 
