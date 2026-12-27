@@ -59,6 +59,13 @@ doc = false
 bench = false
 
 [[bin]]
+name = "migration_start"
+path = "fuzz_targets/migration_start.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
 name = "wal_replay"
 path = "fuzz_targets/wal_replay.rs"
 test = false

@@ -38,6 +38,7 @@ description of the machine (`machine.txt`).
 | Miri (nightly) | `./miri.sh` | undefined behaviour, data races and leaks in the queues and in the per-shard table |
 | Sanitizers (nightly, Linux) | `./sanitizer.sh thread`, `./sanitizer.sh address` | data races, invalid accesses and leaks in the tests of the queues, of the storage and of the server |
 | Performance | `./perf.py run --previous /tmp/previous --out runs.tsv`, then `./perf.py report runs.tsv` | throughput within −5 % and p99 within +10 % of the previous release |
+| Instructions (Linux, `valgrind`) | `./instructions.py --previous /tmp/previous` | what each operation costs in the program itself, within +10 % of the previous release; the count does not depend on the load of the machine |
 | Limits (Linux) | `./limits.py --work <directory on the disk>` | in `memory`, `balanced` and `strict`, whether the disk, the processor of a shard or the whole machine limits the throughput |
 
 ## Directories divided into partitions
@@ -50,11 +51,17 @@ divided by the command of [PARTITIONS.md](../docs/PARTITIONS.md).
 | Kills of the command | `./crash.py activation --previous /tmp/previous` | the command is killed at a random instant, 40 times per run, always from the same directory: every directory it leaves is opened by the new server with every job, and by the previous release as long as it is not divided; the same copy serves for the next attempt |
 | Crashes and stops | `./crash.py load --activated --previous /tmp/previous`, then `recovery` and `stop` | the same as above. `load` divides the directory between two kills, `recovery` after half of the jobs, `stop` before the load. After every start, all the shards have the same incarnation, and the jobs without a partition are exactly those that existed before the division |
 | Power cuts (Linux, `strace`) | `./powercut.py --activated`, and with `--controls` | the command is one more life of the server; the copy, the only way back, must be on the disk before the directory changes; the command is also killed at each synchronization of the directory; six barriers are removed one at a time, three of the copy and three of the division |
+| Kills during the moves | `./crash.py load --moves`, `./crash.py recovery --moves` | the directory is divided before its first job. Between two lives of the server, a program moves groups of partitions from shard to shard; it is killed at any moment two times out of three, and so are some of the starts that follow it. `recovery` moves up to all the jobs of a shard at once, out of 60,000. The same checks as above: no answered effect lost in `strict`, no job there twice, no lower token for a job, every reservation of a previous life refused |
+| Repeated moves | `target/release/e2e many-moves --servers <server> --dir <directory>` | 10,000 moves in the same directory, by slices, with lives of the server between them: every job stays as the first life has left it, then is delivered once; the output gives the size of the files and what the starts cost |
+| Power cuts during the moves (Linux, `strace`) | `./powercut.py --moves`, and with `--controls` | the program that moves the partitions is one more life, and it is also killed at each of the six synchronizations of a migration; the next start ends what it left, and can be cut too; eight barriers are removed one at a time |
 | Stress | `./stress.py --activated` | the same account of every job |
 | Refusal and copy | `./compat.py --previous /tmp/previous one-way` | part of the compatibility campaign: the previous release refuses a divided directory and changes nothing in it, also when it comes from a backup; the new version finds every job of this backup; the previous release opens the copy made before the division, with every job |
 | Performance | `./perf.py run --activated --previous /tmp/previous --out divided.tsv` | cost of the partitions: the previous release on an ordinary directory, the new one on a divided one |
 
 One shard cannot be divided, the mode `memory` has no directory, and the direct reactors and the SPSC lane refuse a divided one: these cases are left out.
+
+The server has no command that moves partitions yet. The campaigns use `target/release/migrate`, which calls the same code on a directory that no
+server uses.
 
 ## Reading the results
 

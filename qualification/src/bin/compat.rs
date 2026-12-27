@@ -1804,6 +1804,36 @@ fn frames() -> Vec<(String, Vec<u8>)> {
     out
 }
 
+/// Inputs of the target `migration_start` for a directory of two shards, if both journals are whole: as it is, then as if the last migration had
+/// been interrupted before each of its last steps.
+fn migrated(data: &Path) -> Option<Vec<Vec<u8>>> {
+    let whole = |shard: usize| fs::read(data.join(format!("shard-{shard}/wal-{:020}.log", 1)));
+    let routes = fs::read(data.join("ROUTES")).ok()?;
+    let (first, second) = (whole(0).ok()?, whole(1).ok()?);
+    // Records that follow the last `ACTIVATE` or `RELEASE`.
+    let later = |journal: &[u8]| {
+        let kinds = record_bounds(journal)
+            .into_iter()
+            .map(|(s, _)| journal[s + 5]);
+        u8::try_from(kinds.rev().position(|kind| kind >= 14)?).ok()
+    };
+    let (a, b) = (later(&first)?, later(&second)?);
+    let (records, first, second) = (&routes[24..], &first[8..], &second[8..]);
+    let length = |content: &[u8]| u16::try_from(content.len()).ok();
+    let lengths = [length(records)?, length(first)?].map(u16::to_le_bytes);
+    let cuts = [
+        [0, 0, 0],
+        [0, a, b],
+        [1, a, b],
+        [1, a + 1, b],
+        [1, a, b + 1],
+        [1, a + 1, b + 1],
+        [2, a + 1, b + 1],
+    ];
+    let input = |cut: [u8; 3]| [&cut, lengths.as_flattened(), records, first, second].concat();
+    Some(cuts.map(input).to_vec())
+}
+
 fn seeds(out: &Path, from: &Path) {
     let put = |t: &str, n: String, b: &[u8]| {
         fs::create_dir_all(out.join(t)).unwrap();
@@ -1812,6 +1842,10 @@ fn seeds(out: &Path, from: &Path) {
     let mut k = 0;
     let mut stack = vec![from.to_path_buf()];
     while let Some(d) = stack.pop() {
+        for b in migrated(&d).into_iter().flatten() {
+            k += 1;
+            put("migration_start", format!("directory{k}"), &b);
+        }
         for e in fs::read_dir(&d).unwrap() {
             let p = e.unwrap().path();
             let n = p.file_name().unwrap().to_string_lossy().into_owned();

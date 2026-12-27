@@ -3,14 +3,23 @@
 //!
 //!   crash        --servers A,B,.. --dir D --mode strict|balanced --shards N --phases N --seed N [--clients N] [--snapshot-every N]
 //!                [--activate-at N]        divides the directory into partitions before phase N, then uses the last server only
+//!                [--moves 1]              divides it before the first job, then `migrate` moves partitions between two lives. This program, and
+//!                                         some starts of the server after it, are killed at any moment
 //!   recover-kill --servers A,B,.. --dir D --mode M --shards N --jobs N --cycles N --seed N     SIGKILL during the recovery itself
 //!                [--activated 1]          the directory is divided into partitions after half of the jobs, by the last server
+//!                [--moves 1]              it is divided before the first job. SIGKILL ends `migrate`, which moves large groups of jobs, and
+//!                                         some starts of the server after it
+//!   many-moves   --servers A --dir D --shards N --jobs N --moves N --slices N --largest N     thousands of moves of partitions in a directory: exact
+//!                                          account of the jobs, cost of the starts
 //!   activate-kill --servers A,B --dir D --mode M --shards N --jobs N --cycles N --seed N       SIGKILL during the division by the last server
 //!   one-way      --servers A,B --dir D --mode M --shards N --seed N    A is an earlier release: it refuses the directory divided by B, and a
 //!                backup of it once restored, without changing them, and opens the copy made before the division
 //!   trace-run    --servers A --dir D --mode M --shards N --seed N --ops N --lives N            history for the power cut model
 //!                [--activated 1]          the directory is divided after the first life, which counts as one more life without answer
-//!                [--interrupted 1]        this command is expected to be killed: whatever it left is used as it is
+//!                [--moves MIGRATE]        the same after a first life without operations. Then this program moves partitions before each life of
+//!                                         the server: one more life without answer, too
+//!                [--interrupted 1]        the command that divides, or the first program that moves, is expected to be killed: whatever it left is
+//!                                         used as it is
 //!   check-states --servers A --list F --history F --mode M --shards N                          judges the survivors of the model
 //!   shared       --servers A --dir D       exclusivity of the data directory, copies and restored backups
 //!   purge        --servers A --dir D --reuse 0|1 --restart 0|1    retention of terminal traces after an identifier reuse
@@ -23,9 +32,11 @@ use solid_engine_protocol::client::Client;
 use solid_engine_protocol::{ProtocolError, Request, Response};
 use solid_engine_qualification::{
     activate, copy_tree, cut_unfinished_record, division, is_divided, partitions, reservation,
-    unequal_incarnations, Args, Rng, Server,
+    unequal_incarnations, usage, Args, Rng, Server,
 };
+use solid_engine_storage::routes::{self, Progress};
 use std::collections::BTreeMap;
+use std::io::{BufRead, BufReader, Read};
 use std::net::TcpStream;
 use std::ops::Range;
 use std::path::{Path, PathBuf};
@@ -54,6 +65,8 @@ struct Job {
     /// State and attempts already established when the last server started.
     base: Option<(JobState, u32)>,
     held: Option<(Reservation, u64)>,
+    /// Last fencing token received.
+    token: u64,
     /// Pushed before the division of the directory: it has no partition.
     old: bool,
 }
@@ -157,6 +170,7 @@ fn work(
                         ops: vec![(Op::Push, false)],
                         base: None,
                         held: None,
+                        token: 0,
                         old: false,
                     },
                 );
@@ -218,13 +232,13 @@ fn work(
                                 m.len
                             ));
                         }
+                        // Over all the lives of the server, whatever the shard of the job.
+                        if j.fencing_token <= m.token {
+                            w.faults
+                                .push(format!("fencing token not increasing for {:x}", j.job_id));
+                        }
+                        m.token = j.fencing_token;
                         if let Some((o, _)) = m.held.replace((reservation(&j), j.lease_deadline)) {
-                            if j.fencing_token <= o.fencing_token {
-                                w.faults.push(format!(
-                                    "fencing token not increasing for {:x}",
-                                    j.job_id
-                                ));
-                            }
                             w.old.push(o);
                         }
                     }
@@ -329,6 +343,16 @@ struct Tally {
     /// Starts refused because of a record cut by the signal, then repaired with the documented procedure.
     records_cut: u64,
     replay_ms: Vec<f64>,
+    moves: Moves,
+}
+
+/// Moves of partitions between the lives of the server.
+#[derive(Default)]
+struct Moves {
+    /// Duration of the last program that reached its end, once its shards are open.
+    ms: f64,
+    /// Starts that had to end a migration interrupted after its `COMMIT`, killed or not.
+    to_end: u64,
 }
 
 /// `Overloaded` announces a refusal without effect: the request is sent again. The number of refusals is reported.
@@ -438,9 +462,11 @@ fn verify(c: &mut Client<TcpStream>, ws: &mut [Worker], strict: bool, t: &mut Ta
         for g in gone {
             w.jobs.remove(&g);
         }
-        // Reservations of the previous incarnation: none may be honoured.
+        // Reservations of the previous incarnation: none may be honoured. As long as the engine knows the job, in any shard, it says that the
+        // reservation is over.
         let skip = w.old.len().saturating_sub(120);
         for r in w.old.drain(..).skip(skip) {
+            let known = w.jobs.contains_key(&r.job_id);
             for q in [
                 Request::AckJob(r),
                 Request::ExtendLease {
@@ -453,9 +479,11 @@ fn verify(c: &mut Client<TcpStream>, ws: &mut [Worker], strict: bool, t: &mut Ta
                 },
             ] {
                 match call_retry(c, &q) {
-                    Response::Error(_) => t.old_refused += 1,
+                    Response::Error(e) if !known || e.code == ErrorCode::StaleReservation => {
+                        t.old_refused += 1
+                    }
                     x => t.violations.push(format!(
-                        "phase {phase}: old reservation accepted: {q:?} -> {x:?}"
+                        "phase {phase}: answer to an old reservation: {q:?} -> {x:?}"
                     )),
                 }
             }
@@ -492,15 +520,21 @@ fn check_old(ws: &[Worker], bin: &str, cfg: &Path, violations: &mut Vec<String>)
     }
 }
 
-/// Claims and acknowledges everything, by batches (one durable barrier per batch). Stops when nothing has been delivered for 10 s: a fixed total
-/// time would confuse a slow disk with a lost job.
+/// Every job that is ready must be delivered, once, and nothing else. Claims and acknowledges by batches (one durable barrier per batch). Stops when
+/// nothing has been delivered for 10 s: a fixed total time would confuse a slow disk with a lost job. Returns the number of ready jobs.
 fn drain_all(
     c: &mut Client<TcpStream>,
     channels: u16,
-    left: &mut BTreeMap<u128, u32>,
+    ws: &[Worker],
     violations: &mut Vec<String>,
-) -> u64 {
-    let (mut last, mut n) = (Instant::now(), 0u64);
+) -> usize {
+    let mut left: BTreeMap<u128, u32> = ws
+        .iter()
+        .flat_map(|w| w.jobs.iter())
+        .filter(|(_, j)| j.base.is_some_and(|b| b.0 == JobState::Ready))
+        .map(|(i, j)| (*i, j.len))
+        .collect();
+    let (ready, mut last) = (left.len(), Instant::now());
     while !left.is_empty() && last.elapsed() < Duration::from_secs(10) {
         for ch in 0..channels {
             let Response::ClaimBatch(v) = call_retry(
@@ -519,7 +553,6 @@ fn drain_all(
             }
             last = Instant::now();
             for j in &v {
-                n += 1;
                 if left.remove(&j.job_id) != Some(j.payload.len() as u32) {
                     violations.push(format!("drain: unexpected delivery {:x}", j.job_id));
                 }
@@ -531,7 +564,10 @@ fn drain_all(
             }
         }
     }
-    n
+    if !left.is_empty() {
+        violations.push(format!("drain: {} jobs never delivered", left.len()));
+    }
+    ready
 }
 
 /// Restarts the engine on a directory left by `crash` and delivers every job that is still ready.
@@ -613,6 +649,103 @@ fn config(dir: &Path, a: &Args, retention: u64, limit: u64) -> PathBuf {
     p
 }
 
+/// Content of `ROUTES`, in a divided directory.
+fn table(data: &Path, shards: usize) -> routes::Table {
+    let file = std::fs::read(data.join(routes::FILE)).unwrap();
+    routes::decode(shards, &file).unwrap().0
+}
+
+/// True if the next start has a migration to end.
+fn unfinished(data: &Path, shards: usize) -> bool {
+    table(data, shards).unfinished().is_some()
+}
+
+/// Prints what the moves have left in the directory. An error if nothing has moved.
+fn moved(data: &Path, shards: usize, starts_that_end_a_move: u64) -> Option<String> {
+    let table = table(data, shards);
+    let all = table.migrations();
+    let never = |m: &&routes::Migration| m.progress == Progress::Announced;
+    let forgotten = all.iter().filter(never).count();
+    let moves = all.len() - forgotten;
+    println!("moves={moves} forgotten={forgotten} starts_that_end_a_move={starts_that_end_a_move}");
+    (moves == 0).then(|| "nothing has moved".into())
+}
+
+/// Program that moves partitions between two lives of the server.
+fn migrate(cfg: &Path, moves: u64, largest: u64, seed: u64) -> Command {
+    let program = std::env::current_exe().unwrap().with_file_name("migrate");
+    let mut command = Command::new(program);
+    command.arg("--config").arg(cfg);
+    for (option, value) in [("--moves", moves), ("--largest", largest), ("--seed", seed)] {
+        command.arg(option).arg(value.to_string());
+    }
+    command
+}
+
+/// Moves up to four groups of `largest` partitions between two lives of the server. One time out of three, the program reaches its end. Otherwise
+/// it is killed at any moment, and so are some starts of the server after it: each of them ends the interrupted migration, forgets it, or leaves it
+/// to the next one.
+fn move_partitions(
+    bin: &str,
+    cfg: &Path,
+    (shards, largest): (usize, u64),
+    r: &mut Rng,
+    t: &mut Tally,
+) -> std::result::Result<(), String> {
+    let data = cfg.with_file_name("data");
+    let (count, seed) = (1 + r.below(4), r.draw());
+    let complete = t.moves.ms == 0.0 || r.below(3) == 0;
+    let killed = |mut child: std::process::Child, after_ms: f64| {
+        std::thread::sleep(Duration::from_secs_f64(after_ms / 1e3));
+        let _ = child.kill();
+        child.wait().unwrap();
+    };
+    loop {
+        let mut child = migrate(cfg, count, largest, seed)
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .map_err(|e| format!("migrate: {e}"))?;
+        let mut lines = BufReader::new(child.stdout.take().unwrap()).lines();
+        if !matches!(lines.next(), Some(Ok(line)) if line == "open") {
+            let mut refusal = String::new();
+            let mut errors = child.stderr.take().unwrap();
+            errors.read_to_string(&mut refusal).unwrap();
+            child.wait().unwrap();
+            if cut_unfinished_record(&data, &refusal) {
+                t.records_cut += 1;
+                continue;
+            }
+            return Err(refusal);
+        }
+        let opened = Instant::now();
+        if complete {
+            let status = child.wait().unwrap();
+            if !status.success() {
+                return Err(format!("migrate: {status}"));
+            }
+            t.moves.ms = opened.elapsed().as_secs_f64() * 1e3;
+        } else {
+            killed(child, t.moves.ms * r.below(1_000) as f64 / 1e3);
+        }
+        break;
+    }
+    t.moves.to_end += unfinished(&data, shards) as u64;
+    while !complete && r.below(2) == 0 {
+        let start = Command::new(bin)
+            .arg("--config")
+            .arg(cfg)
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn();
+        let longest = t.replay_ms.last().copied().unwrap_or(100.0);
+        killed(start.unwrap(), longest * r.below(1_000) as f64 / 1e3);
+        t.moves.to_end += unfinished(&data, shards) as u64;
+    }
+    Ok(())
+}
+
 fn crash(a: &Args) -> i32 {
     let dir = PathBuf::from(a.required("dir"));
     let _ = std::fs::remove_dir_all(&dir);
@@ -620,7 +753,18 @@ fn crash(a: &Args) -> i32 {
     let servers: Vec<&str> = a.required("servers").split(',').collect();
     let strict = a.get("mode").unwrap_or("strict") == "strict";
     let (seed, clients, phases) = (a.num("seed", 1), a.num("clients", 6), a.num("phases", 12));
-    let division = a.num("activate-at", u64::MAX);
+    let (moves, shards) = (a.num("moves", 0) == 1, a.num("shards", 2) as usize);
+    let division = if moves {
+        0
+    } else {
+        a.num("activate-at", u64::MAX)
+    };
+    if moves {
+        // The command divides the directory of an engine that has already started.
+        Server::start(servers[servers.len() - 1], &cfg)
+            .unwrap()
+            .kill();
+    }
     let mut r = Rng(seed);
     let mut ws: Vec<Worker> = (0..clients).map(|_| Worker::default()).collect();
     let mut t = Tally::default();
@@ -635,6 +779,12 @@ fn crash(a: &Args) -> i32 {
                 return 1;
             }
             mark_old(&mut ws);
+        }
+        if moves && ph > 0 {
+            if let Err(e) = move_partitions(bin, &cfg, (shards, 64), &mut r, &mut t) {
+                println!("phase {ph}: MOVE REFUSED: {e}");
+                return 1;
+            }
         }
         let t0 = Instant::now();
         let before = t.records_cut;
@@ -658,18 +808,7 @@ fn crash(a: &Args) -> i32 {
                 .extend(wrong.map(|w| format!("phase {ph}: {w}")));
         }
         if ph == phases {
-            // Drain: every remaining job is still deliverable, once, then nothing is left.
-            let mut left: BTreeMap<u128, u32> = ws
-                .iter()
-                .flat_map(|w| w.jobs.iter())
-                .filter(|(_, j)| j.base.is_some_and(|b| b.0 == JobState::Ready))
-                .map(|(i, j)| (*i, j.len))
-                .collect();
-            drain_all(&mut c, clients as u16, &mut left, &mut t.violations);
-            if !left.is_empty() {
-                t.violations
-                    .push(format!("drain: {} jobs never delivered", left.len()));
-            }
+            drain_all(&mut c, clients as u16, &ws, &mut t.violations);
             s.kill();
             if ph >= division {
                 check_old(&ws, bin, &cfg, &mut t.violations);
@@ -692,6 +831,9 @@ fn crash(a: &Args) -> i32 {
     }
     t.ops = ws.iter().map(|w| w.ops).sum();
     t.replay_ms.sort_by(f64::total_cmp);
+    if moves {
+        t.violations.extend(moved(&data, shards, t.moves.to_end));
+    }
     println!(
         "mode={} seed={seed} shards={} kills={} operations={} job_checks={} violations={} \
          lost_acked_unclaimed={} rolled_back_acked={} unknown_applied={} overloaded_retries={} \
@@ -883,6 +1025,7 @@ fn push_batches(c: &mut Client<TcpStream>, r: &mut Rng, w: &mut Worker, batches:
                     ops: vec![(Op::Push, true)],
                     base: None,
                     held: None,
+                    token: 0,
                     old: false,
                 },
             );
@@ -935,11 +1078,13 @@ fn recover_kill(a: &Args) -> i32 {
     let (cfg, data) = (config(&dir, a, 3_600_000, 1_000_000), dir.join("data"));
     let mut servers: Vec<&str> = a.required("servers").split(',').collect();
     let (seed, jobs, cycles) = (a.num("seed", 1), a.num("jobs", 60_000), a.num("cycles", 40));
-    let divided = a.num("activated", 0) == 1;
+    let (moves, shards) = (a.num("moves", 0) == 1, a.num("shards", 2) as usize);
+    let divided = moves || a.num("activated", 0) == 1;
     let mut r = Rng(seed);
     let mut s = Server::start(servers[0], &cfg).unwrap();
     let mut w = Worker::default();
-    let half = jobs / 500;
+    // The jobs of before the division have no partition, and their shard could not give anything.
+    let half = if moves { 0 } else { jobs / 500 };
     push_batches(&mut s.client(), &mut r, &mut w, 0..half);
     if divided {
         std::thread::sleep(Duration::from_millis(500));
@@ -959,9 +1104,18 @@ fn recover_kill(a: &Args) -> i32 {
     s.kill();
     let before = tree(&data);
     let mut t = Tally::default();
+    t.replay_ms.push(start as f64);
     let (mut early, mut late) = (0, 0);
     for i in 0..cycles {
         let bin = servers[i as usize % servers.len()];
+        if moves {
+            // Up to all the partitions of a shard, which had 256 of them.
+            if let Err(e) = move_partitions(bin, &cfg, (shards, 256), &mut r, &mut t) {
+                println!("cycle {i}: MOVE REFUSED: {e}");
+                return 1;
+            }
+            continue;
+        }
         let mut ch = Command::new(bin)
             .arg("--config")
             .arg(&cfg)
@@ -995,21 +1149,13 @@ fn recover_kill(a: &Args) -> i32 {
         let wrong = unequal_incarnations(&data, a.num("shards", 2));
         t.violations.extend(wrong);
     }
-    let mut left: BTreeMap<u128, u32> = ws[0]
-        .jobs
-        .iter()
-        .filter(|(_, j)| j.base.is_some_and(|b| b.0 == JobState::Ready))
-        .map(|(i, j)| (*i, j.len))
-        .collect();
-    let ready = left.len();
-    drain_all(&mut c, 1, &mut left, &mut t.violations);
-    if !left.is_empty() {
-        t.violations
-            .push(format!("drain: {} jobs never delivered", left.len()));
-    }
+    let ready = drain_all(&mut c, 1, &ws, &mut t.violations);
     s.kill();
     if divided {
         check_old(&ws, servers[0], &cfg, &mut t.violations);
+    }
+    if moves {
+        t.violations.extend(moved(&data, shards, t.moves.to_end));
     }
     println!(
         "recover-kill mode={} seed={seed} shards={} jobs={jobs} snapshot_every={} \
@@ -1032,6 +1178,82 @@ fn recover_kill(a: &Args) -> i32 {
         .iter()
         .take(8)
         .for_each(|v| println!("  VIOLATION {v}"));
+    if t.violations.is_empty() {
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+    !t.violations.is_empty() as i32
+}
+
+/// Thousands of moves in the same directory, by slices, with lives of the server between them: every job stays in the state in which the first life
+/// has left it. Prints, after each slice, what the starts cost: the first one reads the images in the journals, then the shards take a snapshot.
+fn many_moves(a: &Args) -> i32 {
+    let dir = PathBuf::from(a.required("dir"));
+    let _ = std::fs::remove_dir_all(&dir);
+    let (cfg, data) = (config(&dir, a, 3_600_000, 1_000_000), dir.join("data"));
+    let (bin, jobs, slices) = (
+        a.required("servers"),
+        a.num("jobs", 1000),
+        a.num("slices", 5),
+    );
+    let (moves, largest) = (a.num("moves", 10_000) / slices, a.num("largest", 64));
+    let start = || {
+        let t0 = Instant::now();
+        let s = Server::start(bin, &cfg).unwrap();
+        (t0.elapsed().as_millis(), s)
+    };
+    let (mut r, mut w, mut t) = (Rng(a.num("seed", 1)), Worker::default(), Tally::default());
+    start().1.kill();
+    activate(bin, &cfg, &data, &mut 0).unwrap();
+    let (_, s) = start();
+    push_batches(&mut s.client(), &mut r, &mut w, 0..jobs / 250);
+    claim_rounds(&mut s.client(), &mut w, jobs / 1000);
+    s.kill();
+    let mut ws = [w];
+    for slice in 0..=slices {
+        let t0 = Instant::now();
+        if slice > 0 {
+            let out = migrate(&cfg, moves, largest, r.draw()).output().unwrap();
+            if !out.status.success() {
+                println!("slice {slice}: {}", String::from_utf8_lossy(&out.stderr));
+                return 1;
+            }
+        }
+        let moving = t0.elapsed().as_millis();
+        let (first, s) = start();
+        verify(&mut s.client(), &mut ws, true, &mut t, slice);
+        s.kill();
+        let mut next = [0; 5].map(|_| {
+            let (ms, s) = start();
+            let memory = usage(s.child.id()).memory;
+            s.kill();
+            (ms, memory)
+        });
+        next.sort_unstable();
+        let history = std::fs::metadata(data.join(routes::FILE)).unwrap().len();
+        println!(
+            "{} moves asked, the last {} in {moving} ms; ROUTES {history} bytes, shards {:?} files and bytes; first start {first} ms, \
+             next ones {} ms (median of 5), {:.1} MiB",
+            slice * moves,
+            if slice > 0 { moves } else { 0 },
+            tree(&data),
+            next[2].0,
+            next[2].1 as f64 / 1_048_576.0
+        );
+    }
+    let s = Server::start(bin, &cfg).unwrap();
+    let ready = drain_all(&mut s.client(), 1, &ws, &mut t.violations);
+    s.kill();
+    t.violations
+        .extend(moved(&data, a.num("shards", 2) as usize, 0));
+    println!(
+        "many-moves shards={} jobs={jobs} job_checks={} ready_delivered={ready} old_reservations_refused={} violations={}",
+        a.num("shards", 2),
+        t.jobs,
+        t.old_refused,
+        t.violations.len()
+    );
+    let first = t.violations.iter().take(8);
+    first.for_each(|v| println!("  VIOLATION {v}"));
     if t.violations.is_empty() {
         let _ = std::fs::remove_dir_all(&dir);
     }
@@ -1401,11 +1623,21 @@ struct Line {
     k: u64,
     op: Op,
     id: u128,
+    /// Owner of the job during that life.
     shard: usize,
     max: u32,
     len: u32,
     token: u64,
     reservation: u64,
+}
+
+/// Job of the traced lives, as the client knows it.
+struct Traced {
+    state: JobState,
+    attempts: u32,
+    channel: u16,
+    key: Vec<u8>,
+    line: Line,
 }
 
 /// One sequential client against servers run under `strace`. Each answer with an effect gives one line of `history.txt` per job.
@@ -1422,36 +1654,62 @@ fn trace_run(a: &Args) -> i32 {
     );
     std::fs::write(&cfg, t).unwrap();
     let (shards, mut r) = (a.num("shards", 2) as usize, Rng(a.num("seed", 1)));
+    let (data, traced) = (dir.join("data"), a.required("servers"));
     let mut out = String::new();
-    let mut model: BTreeMap<u128, (JobState, u32, Line)> = BTreeMap::new();
+    let mut model: BTreeMap<u128, Traced> = BTreeMap::new();
     let mut held: Vec<Reservation> = vec![];
-    let divided = a.num("activated", 0) == 1;
-    for mut life in 0..a.num("lives", 3) {
-        if divided && life == 1 {
-            let done = activate(a.required("servers"), &cfg, &dir.join("data"), &mut 0);
-            let interrupted = a.num("interrupted", 0) == 1;
-            assert_eq!(done.is_err(), interrupted, "{done:?}");
+    let moves = a.get("moves");
+    let divided = moves.is_some() || a.num("activated", 0) == 1;
+    let interrupted = a.num("interrupted", 0) == 1;
+    let mut life = 0;
+    for turn in 0..a.num("lives", 3) {
+        if divided && turn == 1 {
+            let done = activate(traced, &cfg, &data, &mut 0);
+            assert_eq!(done.is_err(), interrupted && moves.is_none(), "{done:?}");
+            life += 1;
         }
-        life += (divided && life > 0) as u64;
-        for (st, n, l) in model.values_mut().filter(|v| v.0 == JobState::Claimed) {
-            *st = if *n >= l.max {
-                JobState::Dead
-            } else {
-                JobState::Ready
-            };
+        if let Some(program) = moves.filter(|_| turn > 1) {
+            let mut migrate = Command::new(traced);
+            migrate.env("SERVER", program).arg("--config").arg(&cfg);
+            migrate.args(["--moves", "2", "--largest", "256"]);
+            migrate.args(["--seed", &r.draw().to_string()]);
+            if turn > 2 {
+                migrate.env_remove("KILL_AT");
+            }
+            let done = migrate.output().unwrap();
+            let killed = interrupted && turn == 2;
+            assert_eq!(done.status.success(), !killed, "{done:?}");
+            life += 1;
+        }
+        let s = Server::start(traced, &cfg).unwrap();
+        let owners = is_divided(&data).then(|| table(&data, shards).owners().clone());
+        let owner = |channel: u16, key: &[u8]| match &owners {
+            Some(owners) => owners.of(owners.partitions().of(channel.into(), key)),
+            None => shard_for(channel, key, shards),
+        };
+        for j in model.values_mut() {
+            j.line.shard = owner(j.channel, &j.key);
+            if j.state == JobState::Claimed {
+                j.state = if j.attempts >= j.line.max {
+                    JobState::Dead
+                } else {
+                    JobState::Ready
+                };
+            }
         }
         held.clear();
-        let s = Server::start(a.required("servers"), &cfg).unwrap();
-        let written = |shard: usize| last_position(&dir.join(format!("data/shard-{shard}")));
+        let written = |shard: usize| last_position(&data.join(format!("shard-{shard}")));
         // One record for each effect.
         let mut expected: Vec<u64> = (0..shards).map(written).collect();
         let mut c = s.client();
         let mut k = 0;
-        for _ in 0..a.num("ops", 220) {
+        // The jobs of the first life have no partition, and their shard could not give anything.
+        let empty = moves.is_some() && turn == 0;
+        for _ in 0..if empty { 0 } else { a.num("ops", 220) } {
             let dice = r.below(100);
             let waiting: Vec<u128> = model
                 .iter()
-                .filter(|(_, v)| v.0 == JobState::Ready)
+                .filter(|(_, j)| j.state == JobState::Ready)
                 .map(|(i, _)| *i)
                 .collect();
             let mut say = |l: &Line| {
@@ -1491,14 +1749,21 @@ fn trace_run(a: &Args) -> i32 {
                         k,
                         op: Op::Push,
                         id: q.job_id,
-                        shard: shard_for(q.channel_id, &q.partition_key, shards),
+                        shard: owner(q.channel_id, &q.partition_key),
                         max: q.max_attempts,
                         len: q.payload.len() as u32,
                         token: 0,
                         reservation: 0,
                     };
                     say(&l);
-                    model.insert(l.id, (JobState::Ready, 0, l));
+                    let job = Traced {
+                        state: JobState::Ready,
+                        attempts: 0,
+                        channel: q.channel_id,
+                        key: q.partition_key,
+                        line: l,
+                    };
+                    model.insert(q.job_id, job);
                 }
             } else if dice < 70 || held.is_empty() && dice < 90 {
                 k += 1;
@@ -1511,14 +1776,15 @@ fn trace_run(a: &Args) -> i32 {
                     .unwrap()
                 {
                     let m = model.get_mut(&j.job_id).unwrap();
-                    (m.0, m.1) = (JobState::Claimed, m.1 + 1);
+                    m.state = JobState::Claimed;
+                    m.attempts += 1;
                     say(&Line {
                         life,
                         k,
                         op: Op::Claim,
                         token: j.fencing_token,
                         reservation: j.reservation_id,
-                        ..m.2.clone()
+                        ..m.line.clone()
                     });
                     held.push(reservation(&j));
                 }
@@ -1534,12 +1800,12 @@ fn trace_run(a: &Args) -> i32 {
                     Response::Cancel
                 );
                 let m = model.get_mut(&id).unwrap();
-                m.0 = JobState::Cancelled;
+                m.state = JobState::Cancelled;
                 say(&Line {
                     life,
                     k,
                     op: Op::Cancel,
-                    ..m.2.clone()
+                    ..m.line.clone()
                 });
             } else {
                 let i = r.below(held.len() as u64) as usize;
@@ -1571,10 +1837,10 @@ fn trace_run(a: &Args) -> i32 {
                 k += 1;
                 assert!(!matches!(c.call(&q).unwrap(), Response::Error(_)));
                 let m = model.get_mut(&res.job_id).unwrap();
-                m.0 = match op {
+                m.state = match op {
                     Op::Ack => JobState::Completed,
                     Op::Fail => JobState::Dead,
-                    Op::Retry if m.1 >= m.2.max => JobState::Dead,
+                    Op::Retry if m.attempts >= m.line.max => JobState::Dead,
                     Op::Retry => JobState::Ready,
                     _ => JobState::Claimed,
                 };
@@ -1585,7 +1851,7 @@ fn trace_run(a: &Args) -> i32 {
                     life,
                     k,
                     op,
-                    ..m.2.clone()
+                    ..m.line.clone()
                 });
             }
         }
@@ -1596,6 +1862,7 @@ fn trace_run(a: &Args) -> i32 {
             std::thread::sleep(Duration::from_millis(5));
         }
         kill_traced(s);
+        life += 1;
     }
     std::fs::write(dir.join("history.txt"), &out).unwrap();
     println!(
@@ -1608,7 +1875,7 @@ fn trace_run(a: &Args) -> i32 {
 
 type View = BTreeMap<u128, (JobState, u32)>;
 
-/// State of the jobs of one shard after its first `n` effects and a restart.
+/// State of these jobs after their first `n` effects and a restart.
 fn replayed(lines: &[&Line], n: usize) -> View {
     let mut v: BTreeMap<u128, (JobState, u32, u32)> = BTreeMap::new();
     let restart = |v: &mut BTreeMap<u128, (JobState, u32, u32)>| {
@@ -1710,6 +1977,56 @@ struct Judgement {
     checks: u64,
 }
 
+/// Number of answered effects that `view` does not have, if the life `last` is the only one that can be incomplete: every effect of the lives before
+/// it is there, and the first ones that each shard has received during it. Otherwise, what does not fit.
+fn missing(
+    history: &[Line],
+    state: &Survivor,
+    last: u64,
+    strict: bool,
+    shards: usize,
+    view: &View,
+) -> std::result::Result<u64, String> {
+    let touched = history.iter().filter(|l| l.life == last);
+    let touched: BTreeMap<u128, usize> = touched.map(|l| (l.id, l.shard)).collect();
+    let mut lost = 0;
+    // The jobs of each shard that this life has touched, then all the others.
+    for shard in (0..shards).map(Some).chain([None]) {
+        let mine = |id: &u128| touched.get(id).copied() == shard;
+        let mut found = view.clone();
+        found.retain(|id, _| mine(id));
+        let lines = history.iter().filter(|l| l.life <= last && mine(&l.id));
+        let lines: Vec<&Line> = lines.collect();
+        let count = |upto| lines.iter().filter(|l| (l.life, l.k) <= upto).count();
+        // The request that follows the last answer may have been written too.
+        let (acked, sent) = (
+            count((state.life, state.answers)),
+            count((state.life, state.answers + 1)),
+        );
+        // Strict: every answered effect. Balanced: up to the last answered claim.
+        let claim = lines[..acked].iter().rposition(|l| l.op == Op::Claim);
+        let inherited = lines.iter().filter(|l| l.life < last).count();
+        let required = if strict {
+            acked
+        } else {
+            claim.map_or(0, |i| i + 1).max(inherited)
+        };
+        let durable = |n: &usize| replayed(&lines, *n) == found;
+        match (required..=sent).rev().find(durable) {
+            Some(n) => lost += acked.saturating_sub(n) as u64,
+            None => {
+                let any = (0..=lines.len()).rev().find(durable);
+                return Err(format!(
+                    "shard {shard:?} after the life {last}: {} jobs; {acked} effects answered ({sent} sent, {required} required); \
+                     durable state = first {any:?} effects",
+                    found.len()
+                ));
+            }
+        }
+    }
+    Ok(lost)
+}
+
 /// Compares every job of a server started on `state` with the history of the answers.
 fn judge(
     c: &mut Client<TcpStream>,
@@ -1717,62 +2034,43 @@ fn judge(
     state: &Survivor,
     strict: bool,
     shards: usize,
+    divided: bool,
 ) -> Judgement {
     let mut j = Judgement::default();
-    let answered = (state.life, state.answers);
-    // The request that follows the last answer may have been written too.
-    let possible = (state.life, state.answers + 1);
-    let mut total = 0;
-    let mut greatest_token = vec![0u64; shards];
-    for (shard, greatest) in greatest_token.iter_mut().enumerate() {
-        let lines: Vec<&Line> = history.iter().filter(|l| l.shard == shard).collect();
-        let count = |upto| lines.iter().filter(|l| (l.life, l.k) <= upto).count();
-        let (acked, sent) = (count(answered), count(possible));
-        *greatest = lines[..acked].iter().map(|l| l.token).max().unwrap_or(0);
-        // Strict: every answered effect. Balanced: up to the last answered claim, and everything that a previous life had
-        // written, once this one has answered.
-        let required = if strict {
-            acked
-        } else {
-            let claim = lines[..acked].iter().rposition(|l| l.op == Op::Claim);
-            let inherited = lines.iter().filter(|l| l.life < state.life).count();
-            claim
-                .map_or(0, |i| i + 1)
-                .max(if state.answers > 0 { inherited } else { 0 })
-        };
-        let mut view = View::new();
-        for l in lines.iter().filter(|l| l.op == Op::Push) {
-            j.checks += 1;
-            match call_retry(c, &Request::GetJob { job_id: l.id }) {
-                Response::Job(v) => {
-                    if v.payload_length != l.len || v.max_attempts != l.max {
-                        j.violations
-                            .push(format!("job {:x}: attributes changed", l.id));
-                    }
-                    let seen = match v.state {
-                        JobState::Scheduled => JobState::Ready,
-                        other => other,
-                    };
-                    view.insert(l.id, (seen, v.attempts));
+    let mut view = View::new();
+    for l in history.iter().filter(|l| l.op == Op::Push) {
+        j.checks += 1;
+        match call_retry(c, &Request::GetJob { job_id: l.id }) {
+            Response::Job(v) => {
+                if v.payload_length != l.len || v.max_attempts != l.max {
+                    j.violations
+                        .push(format!("job {:x}: attributes changed", l.id));
                 }
-                Response::Error(e) if e.code == ErrorCode::NotFound => {}
-                x => j.violations.push(format!("get {:x}: {x:?}", l.id)),
+                let seen = match v.state {
+                    JobState::Scheduled => JobState::Ready,
+                    other => other,
+                };
+                view.insert(l.id, (seen, v.attempts));
             }
-        }
-        total += view.len() as u64;
-        let durable = |n: &usize| replayed(&lines, *n) == view;
-        match (required..=sent).rev().find(durable) {
-            Some(n) => j.lost += acked.saturating_sub(n) as u64,
-            None => {
-                let any = (0..=lines.len()).rev().find(durable);
-                j.violations.push(format!(
-                    "shard {shard}: {} jobs; {acked} effects answered ({sent} sent, {required} required); \
-                     durable state = first {any:?} effects",
-                    view.len()
-                ));
-            }
+            Response::Error(e) if e.code == ErrorCode::NotFound => {}
+            x => j.violations.push(format!("get {:x}: {x:?}", l.id)),
         }
     }
+    // Before it accepts a connection, a start has synchronized everything that the previous lives had written, in every shard. So only one life can
+    // be incomplete: this one or, as long as it has not answered, the last one that wrote something.
+    let earlier = history.iter().map(|l| l.life).filter(|l| *l < state.life);
+    let before = earlier.max().filter(|_| state.answers == 0);
+    let lives = [state.life].into_iter().chain(before);
+    let fits: Vec<_> = lives
+        .map(|last| missing(history, state, last, strict, shards, &view))
+        .collect();
+    match fits.iter().find_map(|fit| fit.as_ref().ok()) {
+        Some(lost) => j.lost = *lost,
+        None => j
+            .violations
+            .extend(fits.into_iter().filter_map(|f| f.err())),
+    }
+    let total = view.len() as u64;
     if let Response::Stats(q) = call_retry(c, &Request::GetQueueStats { channel_id: None }) {
         let n = q.ready + q.scheduled + q.claimed + q.completed + q.dead + q.cancelled;
         if n != total || q.claimed != 0 {
@@ -1783,7 +2081,7 @@ fn judge(
     // Reservations issued before the cut stay refused.
     let claims = history
         .iter()
-        .filter(|l| l.op == Op::Claim && (l.life, l.k) <= possible);
+        .filter(|l| l.op == Op::Claim && (l.life, l.k) <= (state.life, state.answers + 1));
     for l in claims.rev().take(6) {
         let old = Reservation {
             job_id: l.id,
@@ -1795,7 +2093,7 @@ fn judge(
                 .push(format!("old reservation of {:x} accepted", l.id));
         }
     }
-    // New tokens are greater than every token given to a client before the cut.
+    // New tokens are greater than every token given to a client before the cut: by the shard of the job, or by any shard of a divided directory.
     for channel_id in 0..3 {
         let claim = Request::ClaimNextJob {
             channel_id,
@@ -1804,11 +2102,14 @@ fn judge(
         };
         if let Response::Claim(Some(job)) = call_retry(c, &claim) {
             let l = history.iter().find(|l| l.id == job.job_id).unwrap();
-            let before = greatest_token[l.shard];
+            let given = history.iter().filter(|x| {
+                (x.life, x.k) <= (state.life, state.answers) && (divided || x.shard == l.shard)
+            });
+            let before = given.map(|x| x.token).max().unwrap_or(0);
             if job.fencing_token <= before {
                 j.violations.push(format!(
-                    "shard {}: token {} issued again (previous maximum {before})",
-                    l.shard, job.fencing_token
+                    "job {:x}: token {} issued again (previous maximum {before})",
+                    l.id, job.fencing_token
                 ));
             }
         }
@@ -1824,6 +2125,7 @@ fn check_states(a: &Args) -> i32 {
     let next = std::sync::atomic::AtomicUsize::new(0);
     let divided = std::sync::atomic::AtomicUsize::new(0);
     let refused = std::sync::Mutex::new(BTreeMap::<String, u64>::new());
+    let unjudged = std::sync::Mutex::new(vec![]);
     let all = std::sync::Mutex::new(Judgement::default());
     std::thread::scope(|scope| {
         for _ in 0..a.num("jobs", 4) {
@@ -1835,7 +2137,10 @@ fn check_states(a: &Args) -> i32 {
                     divided.fetch_add(is_divided as usize, Ordering::Relaxed);
                     match Server::start(a.required("servers"), &config) {
                         Err(e) => {
-                            let why = e.split("failed to start: ").nth(1).unwrap_or(&e);
+                            let Some((_, why)) = e.split_once("failed to start: ") else {
+                                unjudged.lock().unwrap().push(e);
+                                continue;
+                            };
                             let why = why.replace(&*state.dir.to_string_lossy(), "");
                             let when = if state.answers == 0 { "no" } else { "one" };
                             let key = format!(
@@ -1847,7 +2152,8 @@ fn check_states(a: &Args) -> i32 {
                             *refused.lock().unwrap().entry(key).or_default() += 1;
                         }
                         Ok(s) => {
-                            let mut one = judge(&mut s.client(), &history, state, strict, shards);
+                            let mut one =
+                                judge(&mut s.client(), &history, state, strict, shards, is_divided);
                             s.kill();
                             if is_divided {
                                 one.violations
@@ -1871,6 +2177,11 @@ fn check_states(a: &Args) -> i32 {
         }
     });
     let (all, refused) = (all.into_inner().unwrap(), refused.into_inner().unwrap());
+    // Killed by something else, or no answer in time: the engine has not refused these files.
+    let unjudged = unjudged.into_inner().unwrap();
+    for e in unjudged.iter().take(3) {
+        println!("NOT JUDGED: {e}");
+    }
     println!(
         "states={} divided={divided:?} job_checks={} refused_starts={} max_answered_effects_lost={} violations={}",
         states.len(),
@@ -1885,17 +2196,23 @@ fn check_states(a: &Args) -> i32 {
     for v in all.violations.iter().take(12) {
         println!("  VIOLATION {v}");
     }
-    !all.violations.is_empty() as i32
+    if unjudged.is_empty() {
+        !all.violations.is_empty() as i32
+    } else {
+        2
+    }
 }
 
-/// Batches of 250 pushes on a server already running, every answer checked.
+/// Batches of at most 250 pushes on a server already running, every answer checked.
 fn push_all(a: &Args) -> i32 {
     let mut c = Client::connect_tcp(a.required("addr")).unwrap();
     let first = a.num("first", 1) as u128;
-    for b in 0..a.num("count", 250) as u128 / 250 {
-        let v = (0..250)
-            .map(|i| PushRequest {
-                job_id: first + b * 250 + i,
+    let jobs: Vec<u128> = (first..first + a.num("count", 250) as u128).collect();
+    for batch in jobs.chunks(250) {
+        let v = batch
+            .iter()
+            .map(|&job_id| PushRequest {
+                job_id,
                 channel_id: 1,
                 priority: 0,
                 max_attempts: 3,
@@ -2075,6 +2392,7 @@ fn main() {
     std::process::exit(match command.as_str() {
         "crash" => crash(&a),
         "recover-kill" => recover_kill(&a),
+        "many-moves" => many_moves(&a),
         "activate-kill" => activate_kill(&a),
         "one-way" => one_way(&a),
         "trace-run" => trace_run(&a),

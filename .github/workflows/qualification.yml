@@ -74,10 +74,17 @@ jobs:
               ./crash.py load --activated --previous /tmp/previous --seed ${RUN}000 --out /tmp/results/crash-load.tsv
               ./crash.py recovery --activated --previous /tmp/previous --seed ${RUN}000 --out /tmp/results/crash-recovery.tsv
               ./crash.py stop --activated --seed ${RUN}700 --out /tmp/results/stop.tsv
+              ./crash.py load --moves --seed ${RUN}300 --out /tmp/results/crash-load-moves.tsv
+              ./crash.py recovery --moves --seed ${RUN}300 --out /tmp/results/crash-recovery-moves.tsv
+              target/release/e2e many-moves --servers ../target/release/solid-engine-server --dir /tmp/many-moves --shards 4 --seed ${RUN}
           - name: répertoire divisé, coupures de courant
             run: |
               ./powercut.py --activated --seed ${RUN}100 --out /tmp/results/power-cut.tsv
               ./powercut.py --activated --controls
+          - name: partitions déplacées, coupures de courant
+            run: |
+              ./powercut.py --moves --seed ${RUN}200 --out /tmp/results/power-cut.tsv
+              ./powercut.py --moves --controls
           - name: répertoire divisé, stress
             run: ./stress.py --activated --seeds ${RUN}1,${RUN}2 --out /tmp/results/stress.tsv
           - name: tests longs
@@ -117,6 +124,9 @@ jobs:
           - name: fuzzing 31 min (routes_file)
             nightly: true
             fuzz: routes_file
+          - name: fuzzing 31 min (migration_start)
+            nightly: true
+            fuzz: migration_start
           # A shared virtual machine: "not conclusive" results stay open (see README.md). Fails only beyond a threshold.
           - name: performance 1 sur 3 (cycles, admission)
             previous: true
@@ -147,6 +157,11 @@ jobs:
             options: --activated
             blocks: 15
             work: /dev/shm/qualification
+          - name: instructions par opération
+            previous: true
+            run: |
+              sudo apt-get update -q && sudo apt-get install -y -q valgrind
+              ./instructions.py --previous /tmp/previous | tee /tmp/results/instructions.txt
           - name: limites du processeur et du disque
             run: |
               ./limits.py --out /tmp/results/limits.tsv > /tmp/results/limits.md
@@ -170,6 +185,8 @@ jobs:
             run: |
               ./crash.py activation --previous /tmp/previous --cycles 20 --seed ${RUN}500 --out /tmp/results/crash-activation.tsv
               ./crash.py load --activated --previous /tmp/previous --phases 6 --seed ${RUN}500 --out /tmp/results/crash-load.tsv
+              ./crash.py load --moves --phases 6 --seed ${RUN}600 --out /tmp/results/crash-load-moves.tsv
+              ./crash.py recovery --moves --cycles 10 --seed ${RUN}600 --out /tmp/results/crash-recovery-moves.tsv
               ./stress.py --activated --seeds ${RUN}3 --out /tmp/results/stress.tsv
           - name: macOS, tests longs
             os: macos-latest

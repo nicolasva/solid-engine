@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
-# build_previous.sh <tag> <directory>: builds an earlier release and these same campaign tools against it, for the comparisons
-# with that release (option --previous <directory> of the drivers). The directory must not exist, or come from this script.
+# build_previous.sh <tag> <directory>: builds an earlier release and, against its crates, the three campaign tools that call them, for the
+# comparisons with that release (option --previous <directory> of the drivers). The directory must not exist, or come from this script.
 set -euo pipefail
 
 tag=$1
@@ -21,4 +21,4 @@ cp -R qualification/Cargo.toml qualification/Cargo.lock qualification/src "$dire
 unset CARGO_TARGET_DIR
 (cd "$directory" && cargo build --release --locked --workspace --bins --examples)
 # The release has its own crates: the lock file is completed for them, the external versions stay those of the current one.
-(cd "$directory/qualification" && cargo build --release)
+(cd "$directory/qualification" && cargo build --release --bin compat --bin micro --bin cost)

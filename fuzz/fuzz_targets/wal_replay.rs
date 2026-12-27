@@ -7,6 +7,7 @@ use solid_engine_core::config::{Config, MAX_CLAIM_RESPONSE_MAX_BYTES};
 use solid_engine_core::partition::Partitions;
 use solid_engine_core::record::Record;
 use solid_engine_core::shard::Shard;
+use solid_engine_fuzz::fix_journal;
 use std::sync::Arc;
 
 /// Bound applied by recovery to a record payload.
@@ -15,16 +16,7 @@ const NOW: u64 = 1_760_000_100_000;
 
 fuzz_target!(|data: &[u8]| {
     let mut f = data.to_vec();
-    let mut off = 8;
-    while off + 36 <= f.len() {
-        let len = u32::from_le_bytes(f[off..off + 4].try_into().unwrap()) as usize;
-        let Some(end) = off.checked_add(36 + len).filter(|e| *e <= f.len()) else {
-            break;
-        };
-        let c = crc32fast::hash(&f[off..end - 4]).to_le_bytes();
-        f[end - 4..end].copy_from_slice(&c);
-        off = end;
-    }
+    fix_journal(&mut f, None);
     let _ = solid_wal::reader::walk_segment_bounds(&f, 0, MAX_PAYLOAD);
     replay(&f, None);
     replay(&f, Some(Partitions::for_shards(2).unwrap()));

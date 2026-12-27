@@ -18,6 +18,8 @@ assumed to be honoured by the disk.
   powercut.py --activated   the directory is divided into partitions between the first two lives: the command is one more life. The copy, the
                             only way back, must be on the disk before the division. The command is also killed at each synchronization of the
                             directory, and the next life goes on with what it left
+  powercut.py --moves       the directory is divided before its first job. Then two migrations come before each life of the server: the program
+                            that moves the partitions is one more life. It is also killed at each synchronization of a migration
   powercut.py --controls    removes one barrier at a time from a copy of the sources: each removal must be detected
 """
 import argparse
@@ -60,14 +62,24 @@ BARRIERS = {
 # `fsync` of the command in the `default` configuration of DIVIDED. The files of the copy use `fdatasync`.
 SYNCS_OF_THE_COPY = 4  # its directory, two shards, its name
 SYNCS_OF_THE_DIVISION = 4  # ROUTES, its name, META, its name
+# Synchronizations of a migration: INTENT, image, COMMIT, ACTIVATE, RELEASE, DONE. ROUTES uses `fsync`, the journals of the shards `fdatasync`.
+SYNCS_OF_A_MOVE = ["fsync", "fdatasync", "fsync", "fdatasync", "fdatasync", "fsync"]
+# Those of the start of the first program that moves partitions, in the `default` configuration of DIVIDED.
+SYNCS_BEFORE_THE_MOVES = {"fsync": 7, "fdatasync": 2}
+# The same calls as strace counts them: the call number N of its kind, for each synchronization of the first migration.
+KILLS_OF_A_MOVE = [f"{call}:{SYNCS_BEFORE_THE_MOVES[call] + SYNCS_OF_A_MOVE[:i + 1].count(call)}" for i, call in enumerate(SYNCS_OF_A_MOVE)]
+_, _, COMMIT, ACTIVATE, _, _ = KILLS_OF_A_MOVE
+ROUTES = "crates/solid-engine-storage/src/routes.rs"
 ACTIVATION = "crates/solid-engine-storage/src/activation.rs"
 # The same for the division into partitions, in the `default` configuration of DIVIDED.
 BARRIERS_OF_THE_DIVISION = {
     "sync of the files of the copy": (ACTIVATION, "File::open(copy.join(file))?.sync_data()?;", ""),
     "directory sync of the copy": (ACTIVATION, "sync_dir(&copy.join(directory))?;", ""),
     "directory sync of the name of the copy": (ACTIVATION, "fs::canonicalize(copy)?.parent().map_or(Ok(()), sync_dir)", "Ok(())"),
-    "sync of ROUTES": ("crates/solid-engine-storage/src/routes.rs", "f.sync_all()?;", ""),
-    "directory sync of ROUTES": ("crates/solid-engine-storage/src/routes.rs", "    sync_dir(dir)?;\n", ""),
+    "sync of ROUTES": (ROUTES, """        fault("routes_sync")?;
+        f.sync_all()?;
+""", ""),
+    "directory sync of ROUTES": (ROUTES, "    sync_dir(dir)?;\n", ""),
     "ROUTES before META": (
         ACTIVATION,
         """        routes::publish(dir, report.partitions).map_err(|e| e.to_string())?;
@@ -75,6 +87,50 @@ BARRIERS_OF_THE_DIVISION = {
 """, """        meta::install_routes_marker(dir, shards).map_err(|e| e.to_string())?;
         routes::publish(dir, report.partitions).map_err(|e| e.to_string())?;
 """),
+}
+MIGRATION = "crates/solid-engine-storage/src/migration.rs"
+NEW_FILE = "            replace(self.auth.root(), &encode(&self.table))?;\n"  # of ROUTES, when a start finds migrations in it
+# The same for a migration, with the synchronization at which its program is killed, if the barrier only serves after that.
+BARRIERS_OF_A_MOVE = {
+    "sync of a record of ROUTES": (ROUTES, """        fault(points[1])?;
+        f.sync_all()?;
+""", "", None),
+    "sync of a step in a journal": (MIGRATION, """    fault(points[1])?;
+    wal.sync()
+""", """    let _ = points;
+    Ok(())
+""", None),
+    "image before COMMIT": (MIGRATION, """    record(target_wal, steps, ["image_write", "image_sync"])?;
+    routes.commit()?;
+""", """    routes.commit()?;
+    record(target_wal, steps, ["image_write", "image_sync"])?;
+""", None),
+    "RELEASE before DONE": (MIGRATION, """    record(source_wal, [step], RELEASE_POINTS)?;
+    source
+        .release(migration, partitions)
+        .map_err(StorageError::Corrupt)?;
+    routes.done()?;
+""", """    routes.done()?;
+    record(source_wal, [step], RELEASE_POINTS)?;
+    source
+        .release(migration, partitions)
+        .map_err(StorageError::Corrupt)?;
+""", None),
+    "new file for the records that a start finds in ROUTES": (ROUTES, NEW_FILE, "", COMMIT),
+    "sync of this new file": (ROUTES, NEW_FILE, """            let tmp = self.auth.root().join(TMP);
+            fs::write(&tmp, encode(&self.table))?;
+            fs::rename(&tmp, self.auth.root().join(FILE))?;
+            sync_dir(self.auth.root())?;
+""", None),
+    "directory sync of this new file": (ROUTES, NEW_FILE, """            let tmp = self.auth.root().join(TMP);
+            let mut f = File::create(&tmp)?;
+            f.write_all(&encode(&self.table))?;
+            f.sync_all()?;
+            fs::rename(&tmp, self.auth.root().join(FILE))?;
+""", COMMIT),  # otherwise, the start of each shard synchronizes this directory again before the next record
+    "sync of a step that a start finds in a journal": (
+        "crates/solid-engine-storage/src/recovery.rs", "    record(&mut wal, step, points)?;\n",
+        "    if step.is_some() {\n        record(&mut wal, step, points)?;\n    }\n", ACTIVATE),
 }
 
 
@@ -311,32 +367,34 @@ def strings(text):
     return [bytes.fromhex(m.replace("\\x", "")) for m in re.findall(r'"((?:\\x[0-9a-f]{2})*)"', text)]
 
 
-def simulate(server, checker, work, mode, configuration, seed, operations, lives, parallel, divided=False, killed_at=0):
-    """One run: (exit code, report). The survivors are judged with `checker`, a sound server."""
+def simulate(server, checker, work, mode, configuration, seed, operations, lives, parallel, divided=False, migrate=None, kill=None):
+    """One run: (exit code, report). The survivors are judged with `checker`, a sound server. `migrate`: the program that moves partitions between
+    two lives of the server. `kill`: the synchronization that ends the first of these programs or, without them, the command that divides."""
     shards, extra = (DIVIDED if divided else CONFIGURATIONS)[configuration]
-    interruption = {"KILL_AT_SYNC": str(killed_at)} if killed_at else {}
+    interruption = {"KILLED": "--moves" if migrate else "--activate-partitions", "KILL_AT": kill} if kill else {}
     client, environment = common.tool("e2e"), common.environment({**extra, **interruption, "SERVER": server})
     shared = ["--mode", mode, "--shards", str(shards), "--snapshot-every", "60"]
-    division = (["--activated", "1"] if divided else []) + (["--interrupted", "1"] if killed_at else [])
+    options = (["--moves", migrate] if migrate else ["--activated", "1"] if divided else []) + (["--interrupted", "1"] if kill else [])
     p = subprocess.run([client, "trace-run", "--servers", f"{common.HERE}/straced.sh", "--dir", work, *shared, "--seed", str(seed),
-                        "--ops", str(operations), "--lives", str(lives), *division],
+                        "--ops", str(operations), "--lives", str(lives), *options],
                        env=environment, capture_output=True, text=True)
     if p.returncode:
         return 2, f"trace-run failed: {p.stdout} {p.stderr[-1500:]}"
     disk = Disk(work)
-    for life in range(lives + divided):
+    for life in range(sum(name.startswith("trace.") for name in os.listdir(work))):
         disk.replay(life, f"{work}/trace.{life}")
     wrong = disk.differences()
     if wrong:
         return 2, f"the model is not the disk: {'; '.join(wrong)}"
     if disk.unprotected:
         return 1, f"divided before its copy was on the disk: {disk.unprotected}"
-    if divided and not killed_at:
+    if divided and not kill:
         if disk.unprotected is None:
             return 2, "no division in the traces"
-        syncs = len(re.findall(r" fsync\(", open(f"{work}/trace.1").read()))
-        if server == checker and configuration == "default" and syncs != SYNCS_OF_THE_COPY + SYNCS_OF_THE_DIVISION:
-            return 2, f"{syncs} fsync in the command: SYNCS_OF_THE_COPY and SYNCS_OF_THE_DIVISION are wrong"
+        if server == checker and configuration == "default":
+            wrong = wrong_syncs(work, migrate)
+            if wrong:
+                return 2, wrong
     with open(f"{work}/list.txt", "w") as f:
         f.writelines(disk.write(f"{work}/states"))
     report = p.stdout.strip()
@@ -347,54 +405,84 @@ def simulate(server, checker, work, mode, configuration, seed, operations, lives
     return p.returncode, f"{report}; {dict(disk.count)} | {p.stdout.strip()} {p.stderr[-800:]}".replace("\n", " | ")
 
 
+def wrong_syncs(work, migrate):
+    """Where the commands would be killed, if they no longer have the synchronizations that this file counts."""
+    def syncs(life):
+        return re.findall(r" (fsync|fdatasync)\(", open(f"{work}/trace.{life}").read())
+
+    division = syncs(1).count("fsync")
+    if division != SYNCS_OF_THE_COPY + SYNCS_OF_THE_DIVISION:
+        return f"{division} fsync in the command: SYNCS_OF_THE_COPY and SYNCS_OF_THE_DIVISION are wrong"
+    if migrate:
+        both = 2 * len(SYNCS_OF_A_MOVE)
+        before, moves = collections.Counter(syncs(3)[:-both]), syncs(3)[-both:]
+        if before != SYNCS_BEFORE_THE_MOVES or moves != 2 * SYNCS_OF_A_MOVE:
+            return f"{dict(before)}, then {moves}: SYNCS_BEFORE_THE_MOVES and SYNCS_OF_A_MOVE are wrong"
+
+
 def refused_after_an_answer(report):
-    return re.search(r"REFUSED x\d+: life (?:\d+, one answer|[1-9])", report)
+    refused = re.search(r"REFUSED x\d+: life (?:\d+, one answer|[1-9])[^|]*", report)
+    return refused and refused[0]
 
 
 def main():
     parser = common.options(argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawTextHelpFormatter), previous=False)
+    parser.add_argument("--moves", action="store_true", help="partitions change shards between two lives")
     parser.add_argument("--controls", action="store_true")
     parser.add_argument("--seed", type=int, default=100)
     parser.add_argument("--operations", type=int, default=160)
     parser.add_argument("--lives", type=int, default=3)
     a = parser.parse_args()
+    divided = a.activated or a.moves
     parallel = max(1, (os.cpu_count() or 4) // a.jobs) + 1
 
     if not a.controls:
+        migrate = common.tool("migrate") if a.moves else None
+
         def one(numbered):
-            i, (mode, configuration, killed_at) = numbered
-            label = f"{mode} {configuration}{f' killed at sync {killed_at}' if killed_at else ''} seed={a.seed + i}"
+            i, (mode, configuration, kill) = numbered
+            label = f"{mode} {configuration}{f' killed at {kill}' if kill else ''} seed={a.seed + i}"
             code, report = simulate(a.new, a.new, f"{a.work}/powercut-{i}", mode, configuration, a.seed + i, a.operations,
-                                    a.lives, parallel, a.activated, killed_at)
+                                    a.lives + a.moves, parallel, divided, migrate, kill)
             # Before the first answer of the first life, INCARNATION.md accepts a refusal that needs an operator; never after.
             return label, code or (3 if refused_after_an_answer(report) else 0), report, 0
 
         modes = ("strict", "balanced")
-        cases = [(mode, configuration, 0) for configuration in (DIVIDED if a.activated else CONFIGURATIONS) for mode in modes]
-        if a.activated:
-            cases += [(mode, "default", SYNCS_OF_THE_COPY + n) for n in range(SYNCS_OF_THE_DIVISION + 1) for mode in modes]
+        cases = [(mode, configuration, None) for configuration in (DIVIDED if divided else CONFIGURATIONS) for mode in modes]
+        division = [f"fsync:{SYNCS_OF_THE_COPY + n}" for n in range(SYNCS_OF_THE_DIVISION + 1)]
+        kills = KILLS_OF_A_MOVE if a.moves else division if divided else []
+        cases += [(mode, "default", kill) for kill in kills for mode in modes]
         return common.campaign("power cut", list(enumerate(cases)), one, a)
 
     failed = 0
-    divided = [(name, (*barrier, "default")) for name, barrier in BARRIERS_OF_THE_DIVISION.items()]
-    controls = divided if a.activated else BARRIERS.items()
+    controls = [(name, *barrier, None) for name, barrier in BARRIERS.items()]
+    if a.moves:
+        controls = [(name, *barrier, "default", kill) for name, (*barrier, kill) in BARRIERS_OF_A_MOVE.items()]
+    elif divided:
+        controls = [(name, *barrier, "default", None) for name, barrier in BARRIERS_OF_THE_DIVISION.items()]
     with tempfile.TemporaryDirectory() as copy:
-        shutil.copytree(common.REPOSITORY, copy, dirs_exist_ok=True, ignore=shutil.ignore_patterns(".git", "target"))
-        for i, (barrier, (file, line, replacement, configuration)) in enumerate([("none", ("", "", "", "default")), *controls]):
+        # `shutil.copy` gives new dates: with the old ones, cargo takes the last executable of an earlier campaign, without a barrier, for this one.
+        ignored = shutil.ignore_patterns(".git", "target")
+        shutil.copytree(common.REPOSITORY, copy, dirs_exist_ok=True, ignore=ignored, copy_function=shutil.copy)
+        for i, (barrier, file, line, replacement, configuration, kill) in enumerate([("none", "", "", "", "default", None), *controls]):
             pristine = open(f"{copy}/{file}").read() if file else ""
             if file:
                 if pristine.count(line) != 1:
                     sys.exit(f"{file}: `{line}` found {pristine.count(line)} times")
                 open(f"{copy}/{file}", "w").write(pristine.replace(line, replacement, 1))
-            subprocess.run(["cargo", "build", "--release", "--locked", "-p", "solid-engine-server", "--target-dir", f"{a.work}/mutant"],
-                           cwd=copy, check=True, capture_output=True)
-            code, report = simulate(f"{a.work}/mutant/release/solid-engine-server", a.new, f"{a.work}/control-{i}", "strict",
-                                    configuration, a.seed + 200, 120, 2, os.cpu_count() or 4, a.activated)
-            detected = code == 1 or bool(refused_after_an_answer(report))
+            build = ["cargo", "build", "--release", "--locked", "--target-dir", f"{a.work}/mutant"]
+            subprocess.run([*build, "-p", "solid-engine-server"], cwd=copy, check=True, capture_output=True)
+            if a.moves:
+                subprocess.run([*build, "--bin", "migrate"], cwd=f"{copy}/qualification", check=True, capture_output=True)
+            programs = f"{a.work}/mutant/release"
+            code, report = simulate(f"{programs}/solid-engine-server", a.new, f"{a.work}/control-{i}", "strict", configuration, a.seed + 200,
+                                    120, 4 if a.moves else 2, os.cpu_count() or 4, divided, f"{programs}/migrate" if a.moves else None, kill)
+            refused = refused_after_an_answer(report)
+            detected = code == 1 or bool(refused)
             expected = bool(file)
             failed += detected != expected or code == 2
             print(f"{'ok' if detected == expected and code != 2 else 'FAILED'}\tbarrier removed: {barrier}: "
-                  f"{'detected' if detected else 'nothing detected'} | {report[:700]}", flush=True)
+                  f"{'detected' if detected else 'nothing detected'} | {refused or ''} | {report[:700]}", flush=True)
             if file:
                 open(f"{copy}/{file}", "w").write(pristine)
     return 1 if failed else 0
