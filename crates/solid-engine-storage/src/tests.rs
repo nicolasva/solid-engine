@@ -2179,7 +2179,7 @@ mod c1_selection {
             let data = fs::read(path).unwrap();
             let parsed =
                 parse_segment(&data, None, 0, max_payload, &name).map_err(|e| format!("{e:?}"))?;
-            for (seq, entry) in &parsed {
+            for (seq, _, entry) in &parsed {
                 if *seq < expected {
                     continue;
                 }
@@ -2189,7 +2189,7 @@ mod c1_selection {
                     ));
                 }
                 match entry {
-                    Entry::Job(rec, _) => shard.apply(rec).unwrap(),
+                    Entry::Job(rec) => shard.apply(rec).unwrap(),
                     Entry::Migration(step) => panic!("{step:?} in an ordinary directory"),
                 }
                 expected += 1;

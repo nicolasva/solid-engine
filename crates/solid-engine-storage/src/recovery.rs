@@ -75,39 +75,21 @@ const MAX_RECORD_PAYLOAD: usize = solid_engine_core::config::MAX_CLAIM_RESPONSE_
 
 /// Content of a record of the WAL.
 pub(crate) enum Entry<'a> {
-    /// In an activated directory, a push has its partition.
-    Job(Record, Option<Partition>),
+    Job(Record),
     /// Activated directory only.
     Migration(MigrationStep<'a>),
 }
 
-impl<'a> Entry<'a> {
-    fn decode(
-        partitions: Option<Partitions>,
-        kind: u8,
-        id: u128,
-        payload: &'a [u8],
-    ) -> Result<Self, String> {
-        let Some(partitions) = partitions else {
-            return Ok(Self::Job(Record::decode(kind, id, payload)?, None));
-        };
-        if let Some(step) = MigrationStep::decode(kind, id, payload)? {
-            return Ok(Self::Migration(step));
-        }
-        let (rec, partition) = Record::decode_in(partitions, kind, id, payload)?;
-        Ok(Self::Job(rec, partition))
-    }
-}
-
 /// Strict parsing of a WAL segment: each record is checked structurally (`solid_wal::reader::frames`), then its
-/// version, its shard and its decoding, before the next one is read. Returns the records with their sequence.
+/// version, its shard and its decoding, before the next one is read. Returns the records with their sequence, and with the partition of
+/// each push of an activated directory.
 pub(crate) fn parse_segment<'a>(
     data: &'a [u8],
     partitions: Option<Partitions>,
     shard_id: u16,
     max_payload: usize,
     name: &str,
-) -> Result<Vec<(u64, Entry<'a>)>, StorageError> {
+) -> Result<Vec<(u64, Option<Partition>, Entry<'a>)>, StorageError> {
     let anomaly = |e| StorageError::Corrupt(format!("{name}: {e}"));
     let mut records = Vec::new();
     for frame in frames(data, max_payload).map_err(anomaly)? {
@@ -124,9 +106,19 @@ pub(crate) fn parse_segment<'a>(
                 frame.shard_id
             ));
         }
-        let entry = Entry::decode(partitions, frame.record_type, frame.job_id, frame.payload)
-            .map_err(|e| StorageError::Corrupt(format!("{name}: {e}")))?;
-        records.push((frame.seq, entry));
+        let (seq, kind, id, payload) = (frame.seq, frame.record_type, frame.job_id, frame.payload);
+        let refusal = |e| StorageError::Corrupt(format!("{name}: {e}"));
+        let Some(partitions) = partitions else {
+            let rec = Record::decode(kind, id, payload).map_err(refusal)?;
+            records.push((seq, None, Entry::Job(rec)));
+            continue;
+        };
+        if let Some(step) = MigrationStep::decode(kind, id, payload).map_err(refusal)? {
+            records.push((seq, None, Entry::Migration(step)));
+            continue;
+        }
+        let (rec, partition) = Record::decode_in(partitions, kind, id, payload).map_err(refusal)?;
+        records.push((seq, partition, Entry::Job(rec)));
     }
     Ok(records)
 }
@@ -452,7 +444,7 @@ fn load(
                 (records, Some((cut.seq, refusal)))
             }
         };
-        for (seq, entry) in &records {
+        for (seq, partition, entry) in &records {
             if *seq < expected {
                 continue; // already included in the snapshot
             }
@@ -461,7 +453,7 @@ fn load(
                     "{name}: sequence gap (expected {expected}, found {seq}){skipped}"
                 ));
             }
-            if let Entry::Job(Record::PushExact { channel, .. }, _) = entry {
+            if let Entry::Job(Record::PushExact { channel, .. }) = entry {
                 if !exact_validator.as_ref().is_some_and(|v| v(*channel)) {
                     return corrupt(format!(
                         "{name}: sequence {seq}: {}",
@@ -470,7 +462,7 @@ fn load(
                 }
             }
             let applied = match entry {
-                Entry::Job(rec, partition) => shard.apply_in(*partition, rec),
+                Entry::Job(rec) => shard.apply_in(*partition, rec),
                 Entry::Migration(step) => migrations.apply(&mut shard, *step),
             };
             // Necessary inconsistency: open refused, WAL and snapshot intact (no destructive repair).

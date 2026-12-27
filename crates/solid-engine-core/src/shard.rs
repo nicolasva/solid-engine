@@ -163,6 +163,8 @@ impl Form {
     }
 
     /// `purge_at` is 0 for an active job.
+    // `write` and `read` serve for each job and each trace of a snapshot: as calls, they cost 10 to 30 % more instructions.
+    #[inline(always)]
     fn write(self, w: &mut Wr, j: &Job, purge_at: u64) {
         w.u128(j.id);
         match self {
@@ -189,6 +191,7 @@ impl Form {
     }
 
     /// The job, and `purge_at`.
+    #[inline(always)]
     fn read(self, r: &mut Rd) -> std::result::Result<(Job, u64), String> {
         let id = r.u128()?;
         let channel = match self {
