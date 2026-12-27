@@ -1,4 +1,4 @@
-//! Parts shared by the campaigns: reproducible random numbers, command line, server process and its resources.
+//! Parts shared by the campaigns: reproducible random numbers, command line, clock, server process and its resources.
 use solid_engine_core::{ClaimedJob, ErrorCode, Reservation, Stats};
 use solid_engine_protocol::client::Client;
 use solid_engine_protocol::{Request, Response};
@@ -53,6 +53,55 @@ impl Args {
     }
     pub fn num(&self, key: &str, default: u64) -> u64 {
         self.get(key).map_or(default, |v| v.parse().unwrap())
+    }
+}
+
+/// The wall clock, compared with the monotonic one.
+///
+/// The server and the tools read the same wall clock, but the system can set it back: the host of a virtual machine corrects it by several
+/// milliseconds at once. A deadline that the server has seen pass can then be in the future for the tool that reads the clock after it.
+pub mod clock {
+    use std::sync::atomic::{AtomicI64, Ordering::Relaxed};
+    use std::sync::OnceLock;
+    use std::time::{Duration, Instant, SystemTime};
+
+    static ORIGIN: OnceLock<Instant> = OnceLock::new();
+    /// Largest difference seen between the two clocks, then its largest decrease, in microseconds.
+    static LARGEST: AtomicI64 = AtomicI64::new(i64::MIN);
+    static BACK: AtomicI64 = AtomicI64::new(0);
+
+    /// `false` when the thread has waited for a processor between the two clocks: this comparison says nothing.
+    fn compare() -> bool {
+        let origin = ORIGIN.get_or_init(Instant::now);
+        let monotonic = origin.elapsed();
+        let wall = SystemTime::now().duration_since(SystemTime::UNIX_EPOCH);
+        let precise = origin.elapsed() - monotonic < Duration::from_micros(100);
+        if precise {
+            let difference = wall.unwrap().as_micros() as i64 - monotonic.as_micros() as i64;
+            let largest = LARGEST.fetch_max(difference, Relaxed).max(difference);
+            BACK.fetch_max(largest - difference, Relaxed);
+        }
+        precise
+    }
+
+    /// Compares the clocks every millisecond, until the end of the program.
+    pub fn watch() {
+        std::thread::spawn(|| loop {
+            compare();
+            std::thread::sleep(Duration::from_millis(1));
+        });
+    }
+
+    /// How far the wall clock has been set back since `watch`, in milliseconds. 0 on a machine that does not do it.
+    pub fn back_ms() -> u64 {
+        while !compare() {}
+        let back = BACK.load(Relaxed) as u64;
+        // Up to 100 microseconds come from the comparison itself.
+        if back < 200 {
+            0
+        } else {
+            back.div_ceil(1000)
+        }
     }
 }
 

@@ -70,6 +70,12 @@ to start, and so does every version when macOS leaves a last page that holds onl
 cases only, the crash campaigns do what the documentation asks the operator to do. All the checks follow. `records_cut` counts these repairs,
 and the last line of the campaign gives their number. Any other refused start is a failure.
 
+**A clock that goes back.** The end of a reservation is a date of the wall clock, and the host of a virtual machine can set this clock back: up
+to 38 ms, twelve times in 15 minutes, in a container of Docker Desktop on a loaded computer. A reservation that the server has just seen expire
+is then still valid for the client that reads the clock after it. So `crash.py load` and `stress.py` compare the wall clock with the monotonic
+one every millisecond, and accept an end of reservation before its date only by as much as the clock has gone back. `clock_back_ms` gives this
+duration: with 0, the check was exact.
+
 The sanitizers and Miri use the toolchain named by `NIGHTLY` (default `nightly`).
 
 ## Performance needs an isolated machine

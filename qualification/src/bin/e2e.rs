@@ -31,8 +31,8 @@ use solid_engine_core::*;
 use solid_engine_protocol::client::Client;
 use solid_engine_protocol::{ProtocolError, Request, Response};
 use solid_engine_qualification::{
-    activate, copy_tree, cut_unfinished_record, division, is_divided, partitions, reservation,
-    unequal_incarnations, usage, Args, Rng, Server,
+    activate, clock, copy_tree, cut_unfinished_record, division, is_divided, partitions,
+    reservation, unequal_incarnations, usage, Args, Rng, Server,
 };
 use solid_engine_storage::routes::{self, Progress};
 use std::collections::BTreeMap;
@@ -317,10 +317,10 @@ fn work(
                     m.ops.pop();
                     m.held = None;
                     w.old.push(res);
-                    if now_ms() < deadline {
+                    let left = deadline.saturating_sub(now_ms() + clock::back_ms());
+                    if left > 0 {
                         w.faults.push(format!(
-                            "{op:?} refused {} ms before the lease deadline: {e:?}",
-                            deadline - now_ms()
+                            "{op:?} refused {left} ms before the lease deadline: {e:?}"
                         ));
                     }
                 }
@@ -747,6 +747,7 @@ fn move_partitions(
 }
 
 fn crash(a: &Args) -> i32 {
+    clock::watch();
     let dir = PathBuf::from(a.required("dir"));
     let _ = std::fs::remove_dir_all(&dir);
     let (cfg, data) = (config(&dir, a, 3_600_000, 1_000_000), dir.join("data"));
@@ -837,7 +838,7 @@ fn crash(a: &Args) -> i32 {
     println!(
         "mode={} seed={seed} shards={} kills={} operations={} job_checks={} violations={} \
          lost_acked_unclaimed={} rolled_back_acked={} unknown_applied={} overloaded_retries={} \
-         old_reservations_refused={} records_cut={} start_ms_median={:.0} max={:.0}",
+         old_reservations_refused={} records_cut={} start_ms_median={:.0} max={:.0} clock_back_ms={}",
         a.get("mode").unwrap_or("strict"),
         a.num("shards", 2),
         phases + 1,
@@ -851,7 +852,8 @@ fn crash(a: &Args) -> i32 {
         t.old_refused,
         t.records_cut,
         t.replay_ms[t.replay_ms.len() / 2],
-        t.replay_ms[t.replay_ms.len() - 1]
+        t.replay_ms[t.replay_ms.len() - 1],
+        clock::back_ms()
     );
     t.violations
         .iter()

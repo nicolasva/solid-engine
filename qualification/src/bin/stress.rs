@@ -18,7 +18,7 @@
 use solid_engine_core::*;
 use solid_engine_protocol::client::Client;
 use solid_engine_protocol::{Request, Response};
-use solid_engine_qualification::{activate, reservation, usage, Args, Rng, Server, Usage};
+use solid_engine_qualification::{activate, clock, reservation, usage, Args, Rng, Server, Usage};
 use std::net::{Shutdown, TcpStream};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicU8, Ordering::*};
@@ -151,10 +151,10 @@ impl Sh {
             self.violation(format!("job {job} delivered after its acknowledgement"));
         }
         let (one, next) = if late { (new, last) } else { (last, new) };
-        if !one.released && next.at < one.deadline {
+        let left = one.deadline.saturating_sub(next.at);
+        if !one.released && left > 0 && left > clock::back_ms() {
             self.violation(format!(
-                "job {job} reserved {} ms before the end of a valid reservation",
-                one.deadline - next.at
+                "job {job} reserved {left} ms before the end of a valid reservation"
             ));
         }
         if one.id != 0 && next.token <= one.token {
@@ -250,7 +250,7 @@ impl Sh {
     /// A reservation was refused: its lease must have expired.
     fn refused_lease(&self, what: &str, (r, deadline): Lease) {
         self.stale.fetch_add(1, Relaxed);
-        let left = deadline.saturating_sub(now_ms());
+        let left = deadline.saturating_sub(now_ms() + clock::back_ms());
         if left > 0 {
             self.violation(format!(
                 "{what} of job {} refused {left} ms before the end of its reservation",
@@ -738,6 +738,7 @@ fn config(a: &Args, dir: &Path, mode: &str) -> PathBuf {
 }
 
 fn stress(a: &Args) {
+    clock::watch();
     let (dir, bin, mode) = (
         PathBuf::from(a.required("dir")),
         a.required("server").to_string(),
@@ -928,7 +929,7 @@ fn stress(a: &Args) {
         "mode={mode} shards={} seed={seed} jobs={n} secs={secs:.1} violations={} ordered_pairs={ordered} claims={} \
          nacks={} held={} extended={} stale={} overloaded={} slow_answers={} expirations={} \
          push_p50_us={:.0} push_p99_us={:.0} push_p999_us={:.0} push_max_us={:.0} \
-         memory_mb_idle={:.1} memory_mb_after={} threads={}->{} descriptors={}->{}{restart}",
+         memory_mb_idle={:.1} memory_mb_after={} threads={}->{} descriptors={}->{} clock_back_ms={}{restart}",
         a.num("shards", 4),
         bad.len(),
         sh.claims.load(Relaxed),
@@ -952,7 +953,8 @@ fn stress(a: &Args) {
         idle.threads,
         end.threads,
         idle.descriptors,
-        end.descriptors
+        end.descriptors,
+        clock::back_ms()
     );
     bad.iter().take(5).for_each(|b| println!("  VIOLATION {b}"));
     let ok = bad.is_empty();
