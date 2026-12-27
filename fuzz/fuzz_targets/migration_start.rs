@@ -9,12 +9,14 @@
 use libfuzzer_sys::fuzz_target;
 use solid_engine_core::config::Config;
 use solid_engine_core::partition::{Partition, Partitions};
-use solid_engine_core::record::Record;
-use solid_engine_fuzz::{fix_journal, fix_routes, impossible_date};
+use solid_engine_core::record::{MigrationStep, Record};
+use solid_engine_fuzz::{fix_journal, fix_routes, impossible_attempts, impossible_date};
 use solid_engine_storage::migration::finish;
 use solid_engine_storage::routes::{self, Table};
 use solid_engine_storage::{incarnation, meta, open_data_dir, recover_shard_durable_in};
 use solid_engine_storage::{ExactValidator, StorageError};
+use solid_wal::reader::frames;
+use solid_wal::record::Frame;
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, LazyLock};
@@ -65,11 +67,16 @@ fn write(dir: &Path, data: &[u8]) -> Option<()> {
         let mut journal = [HEAD_OF_A_JOURNAL, records].concat();
         let ends = fix_journal(&mut journal, Some(shard));
         keep(&mut journal, 8, ends, cut[1 + shard as usize]);
-        let frames = solid_wal::reader::frames(&journal, journal.len()).ok()?;
-        let mut records = frames
-            .map_while(Result::ok)
-            .filter_map(|f| Record::decode_in(partitions, f.record_type, f.job_id, f.payload).ok());
-        if records.any(|(rec, _)| impossible_date(&rec)) {
+        let frames = frames(&journal, journal.len()).ok()?;
+        let impossible = |f: Frame| {
+            let (kind, job, payload) = (f.record_type, f.job_id, f.payload);
+            match MigrationStep::decode(kind, job, payload) {
+                Ok(Some(MigrationStep::ImageEntry { entry, .. })) => impossible_attempts(entry),
+                _ => Record::decode_in(partitions, kind, job, payload)
+                    .is_ok_and(|(rec, _)| impossible_date(&rec)),
+            }
+        };
+        if frames.map_while(Result::ok).any(impossible) {
             return None;
         }
         fs::write(own.join("wal-00000000000000000001.log"), journal).unwrap();

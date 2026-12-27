@@ -9,6 +9,11 @@ pub fn impossible_date(rec: &Record) -> bool {
     matches!(rec, Record::Ack { at, .. } | Record::Dead { at, .. } | Record::Cancel { at, .. } if *at > 1 << 62)
 }
 
+/// True if the next claim of this job of an image overflows its number of attempts. The engine counts them one by one from 0.
+pub fn impossible_attempts(entry: &[u8]) -> bool {
+    entry.get(26..30) == Some(&[0xFF; 4])
+}
+
 /// `ROUTES`: the checksum of the head, then both checksums of each record. Returns the end of each record.
 pub fn fix_routes(b: &mut [u8]) -> Vec<usize> {
     let mut ends = Vec::new();
