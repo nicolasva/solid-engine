@@ -22,6 +22,7 @@ struct Shared {
     acked: AtomicU64,
     refused: AtomicU64,
     refused_claims: AtomicU64,
+    refused_acks: AtomicU64,
     ids: AtomicU64,
 }
 
@@ -106,6 +107,7 @@ fn producer(
     l
 }
 
+/// A request refused as `Overloaded` is not executed: it is sent again, and its latency includes the refusals. No other error is expected.
 fn consumer(mut c: Client<TcpStream>, sh: &Shared, batch: u32) -> (Vec<u32>, Vec<u32>) {
     let (mut lc, mut la) = (vec![], vec![]);
     while !sh.stop.load(Relaxed) {
@@ -121,7 +123,7 @@ fn consumer(mut c: Client<TcpStream>, sh: &Shared, batch: u32) -> (Vec<u32>, Vec
                 .unwrap()
             {
                 Response::ClaimBatch(v) => break v,
-                // Not executed: the place of a finished wait is given back a little later (docs/PROTOCOL.md). The latency includes it.
+                // The place of a finished wait is given back a little later (docs/PROTOCOL.md).
                 Response::Error(e) if e.code == ErrorCode::Overloaded => {
                     sh.refused_claims.fetch_add(1, Relaxed);
                     std::thread::sleep(Duration::from_micros(300));
@@ -133,18 +135,33 @@ fn consumer(mut c: Client<TcpStream>, sh: &Shared, batch: u32) -> (Vec<u32>, Vec
             continue;
         }
         let (on, d) = (sh.on.load(Relaxed), lat(t));
-        let n = v.len() as u64;
-        let mut rs: Vec<_> = v.iter().map(reservation).collect();
+        let (n, mut left) = (v.len() as u64, v);
         let t = Instant::now();
-        let r = if n == 1 {
-            Request::AckJob(rs.pop().unwrap())
-        } else {
-            Request::AckBatch(rs)
-        };
-        match c.call(&r).unwrap() {
-            Response::Ack => {}
-            Response::AckBatch(v) => assert!(v.iter().all(|x| x.is_none())),
-            x => panic!("{x:?}"),
+        loop {
+            let mut rs: Vec<_> = left.iter().map(reservation).collect();
+            let r = if rs.len() == 1 {
+                Request::AckJob(rs.pop().unwrap())
+            } else {
+                Request::AckBatch(rs)
+            };
+            match c.call(&r).unwrap() {
+                Response::Ack => break,
+                Response::AckBatch(answers) => {
+                    let mut answers = answers.into_iter();
+                    left.retain(|_| match answers.next().unwrap() {
+                        None => false,
+                        Some(e) if e.code == ErrorCode::Overloaded => true,
+                        Some(e) => panic!("{e:?}"),
+                    });
+                }
+                Response::Error(e) if e.code == ErrorCode::Overloaded => {}
+                x => panic!("{x:?}"),
+            }
+            if left.is_empty() {
+                break;
+            }
+            sh.refused_acks.fetch_add(left.len() as u64, Relaxed);
+            std::thread::sleep(Duration::from_micros(300));
         }
         sh.acked.fetch_add(n, Relaxed);
         if on {
@@ -228,6 +245,7 @@ fn main() {
         acked: 0.into(),
         refused: 0.into(),
         refused_claims: 0.into(),
+        refused_acks: 0.into(),
         ids: 1.into(),
     });
     if a.num("activated", 0) == 1 {
@@ -359,13 +377,14 @@ fn main() {
     let jobs = if sc == "admission" { pushed } else { acked }.max(1) as f64;
     out += &format!(
         " producers={prod} consumers={cons} window={window} secs={dt:.2} jobs_per_s={:.0} \
-         pushed_per_s={:.0} refused={} refused_claims={} cpu_us_per_job={:.3} sys_us_per_job={:.3} \
+         pushed_per_s={:.0} refused={} refused_claims={} refused_acks={} cpu_us_per_job={:.3} sys_us_per_job={:.3} \
          instr_per_job={:.0} cycles_per_job={:.0} cpu_cores={:.2} footprint_mb={:.1} \
          rss_mb={:.1} max_footprint_mb={:.1} written_b_per_job={:.1} {} {} {}",
         jobs / dt,
         pushed as f64 / dt,
         sh.refused.load(Relaxed),
         sh.refused_claims.load(Relaxed),
+        sh.refused_acks.load(Relaxed),
         (u1.cpu_ns - u0.cpu_ns) as f64 / 1e3 / jobs,
         (u1.system_ns - u0.system_ns) as f64 / 1e3 / jobs,
         (u1.instructions - u0.instructions) as f64 / jobs,
