@@ -9,7 +9,8 @@
 use libfuzzer_sys::fuzz_target;
 use solid_engine_core::config::Config;
 use solid_engine_core::partition::{Partition, Partitions};
-use solid_engine_fuzz::{fix_journal, fix_routes};
+use solid_engine_core::record::Record;
+use solid_engine_fuzz::{fix_journal, fix_routes, impossible_date};
 use solid_engine_storage::migration::finish;
 use solid_engine_storage::routes::{self, Table};
 use solid_engine_storage::{incarnation, meta, open_data_dir, recover_shard_durable_in};
@@ -52,7 +53,8 @@ fn write(dir: &Path, data: &[u8]) -> Option<()> {
     };
 
     let _ = fs::remove_dir_all(dir);
-    let mut content = routes::encode(&Table::new(Partitions::for_shards(2).unwrap()));
+    let partitions = Partitions::for_shards(2).unwrap();
+    let mut content = routes::encode(&Table::new(partitions));
     let head = content.len();
     content.extend_from_slice(records);
     let ends = fix_routes(&mut content);
@@ -63,6 +65,13 @@ fn write(dir: &Path, data: &[u8]) -> Option<()> {
         let mut journal = [HEAD_OF_A_JOURNAL, records].concat();
         let ends = fix_journal(&mut journal, Some(shard));
         keep(&mut journal, 8, ends, cut[1 + shard as usize]);
+        let frames = solid_wal::reader::frames(&journal, journal.len()).ok()?;
+        let mut records = frames
+            .map_while(Result::ok)
+            .filter_map(|f| Record::decode_in(partitions, f.record_type, f.job_id, f.payload).ok());
+        if records.any(|(rec, _)| impossible_date(&rec)) {
+            return None;
+        }
         fs::write(own.join("wal-00000000000000000001.log"), journal).unwrap();
         let incarnation = incarnation::encode(shard, INCARNATION);
         fs::write(own.join(incarnation::FILE), incarnation).unwrap();

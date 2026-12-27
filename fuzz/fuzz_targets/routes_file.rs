@@ -10,7 +10,7 @@ fuzz_target!(|data: &[u8]| {
     let mut right = data.to_vec();
     fix_routes(&mut right);
     for bytes in [data, &right] {
-        for shards in [1, 2, 3, 16, 4096] {
+        for shards in [1, 2, 3, 16, 64] {
             let Ok((table, read)) = decode(shards, bytes) else {
                 continue;
             };

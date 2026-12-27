@@ -7,7 +7,7 @@ use solid_engine_core::config::{Config, MAX_CLAIM_RESPONSE_MAX_BYTES};
 use solid_engine_core::partition::Partitions;
 use solid_engine_core::record::Record;
 use solid_engine_core::shard::Shard;
-use solid_engine_fuzz::fix_journal;
+use solid_engine_fuzz::{fix_journal, impossible_date};
 use std::sync::Arc;
 
 /// Bound applied by recovery to a record payload.
@@ -40,15 +40,7 @@ fn replay(f: &[u8], partitions: Option<Partitions>) {
         let Ok((rec, partition)) = decoded else {
             return;
         };
-        let late = match &rec {
-            Record::Ack { at, .. } | Record::Dead { at, .. } | Record::Cancel { at, .. } => *at,
-            _ => 0,
-        };
-        // Such a date overflows `at + retention`; only a forged checksum can carry it.
-        if late > 1 << 62 {
-            return;
-        }
-        if s.apply_in(partition, &rec).is_err() {
+        if impossible_date(&rec) || s.apply_in(partition, &rec).is_err() {
             return;
         }
         n += 1;

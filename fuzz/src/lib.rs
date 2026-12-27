@@ -1,6 +1,13 @@
 //! Shared by the targets. Makes the checksums right again: blind mutation rarely passes them.
 
+use solid_engine_core::record::Record;
 use solid_engine_storage::routes::LEN;
+
+/// True if this record ends a job so late that its date plus the retention overflows. The engine writes the dates of its clock: only a forged
+/// checksum can carry another one.
+pub fn impossible_date(rec: &Record) -> bool {
+    matches!(rec, Record::Ack { at, .. } | Record::Dead { at, .. } | Record::Cancel { at, .. } if *at > 1 << 62)
+}
 
 /// `ROUTES`: the checksum of the head, then both checksums of each record. Returns the end of each record.
 pub fn fix_routes(b: &mut [u8]) -> Vec<usize> {
