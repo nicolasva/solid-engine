@@ -74,7 +74,7 @@ fn read(dir: &Dir) -> Result<Jobs, String> {
     let (_lock, routes) = read_data_dir(&dir.0, SHARDS).map_err(|e| e.to_string())?;
     let read = |n: usize| {
         let (dir, any) = (dir.0.join(format!("shard-{n}")), Arc::new(|_| true));
-        inspect_shard(routes.as_ref(), &dir, n as u16, config(), now_ms(), any)
+        inspect_shard(routes.as_ref(), &dir, n as u16, config(), now_ms(), any).map(|r| r.0)
     };
     let shards = (0..SHARDS).map(read).collect::<Result<Vec<_>, _>>();
     Ok(jobs(&mut shards.map_err(|e| e.to_string())?))
@@ -833,7 +833,7 @@ fn the_channels_of_an_image_must_exist() {
     let (_lock, routes) = read_data_dir(&dir.0, SHARDS).unwrap();
     let open = |known: bool| {
         let (dir, registry) = (dir.0.join("shard-2"), Arc::new(move |_| known));
-        inspect_shard(routes.as_ref(), &dir, 2, config(), now_ms(), registry)
+        inspect_shard(routes.as_ref(), &dir, 2, config(), now_ms(), registry).map(|r| r.0)
     };
     let job = open(true).unwrap().get_ref(1, now_ms()).unwrap();
     assert_eq!(job.channel, channel);

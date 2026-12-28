@@ -15,6 +15,8 @@ case $target in # seeds, longest input, other options
   snapshot_file | snapshot_crc) seeds=snapshot_file length=65536 ;;
   protocol_frame) seeds=protocol_frame length=16384 ;;
   routes_file) seeds=routes_file length=1024 ;;
+  # No seeds: the target starts from a file that it asks the engine for.
+  outbox_file) seeds=none length=512 ;;
   # Without the messages of the engine for each start; a failing input gives them again, with the reason.
   migration_start) seeds=migration_start length=32768 options=-close_fd_mask=2 ;;
   *) echo "unknown target: $target" >&2 && exit 1 ;;

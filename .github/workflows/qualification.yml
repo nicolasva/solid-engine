@@ -127,6 +127,9 @@ jobs:
           - name: fuzzing 31 min (migration_start)
             nightly: true
             fuzz: migration_start
+          - name: fuzzing 31 min (outbox_file)
+            nightly: true
+            fuzz: outbox_file
           # A shared virtual machine: "not conclusive" results stay open (see README.md). Fails only beyond a threshold.
           - name: performance 1 sur 3 (cycles, admission)
             previous: true

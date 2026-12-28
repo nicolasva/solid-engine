@@ -15,6 +15,7 @@
 //! - `migration`: partitions that go from one shard to another, in an activated directory;
 //! - `capacity`: bridge with the disk-capacity registry (segment events, `sync_dir` proofs, reclaim bounds);
 //! - `channels`, `engine_gen`, `incarnation`, `meta`, `routes`: registries of the data directory;
+//! - `outbox`: files of the sources that an engine reads, beside the shards;
 //! - `activation`: offline and irreversible change of a directory, which divides it into partitions.
 
 use solid_snapshot::publication::diag_mode;
@@ -33,6 +34,8 @@ pub mod engine_gen;
 pub mod incarnation;
 pub mod meta;
 pub mod migration;
+#[doc(hidden)]
+pub mod outbox;
 mod recovery;
 pub mod routes;
 pub(crate) mod testfault;
@@ -40,6 +43,8 @@ pub(crate) mod testfault;
 #[cfg(feature = "wal-diagnostics")]
 pub use coordinator::{diag_encode_ns, diag_epoch, diag_write_ns, DIAG_ON, DIAG_SNAP};
 pub use coordinator::{ExactValidator, Wal};
+#[doc(hidden)]
+pub use recovery::recover_shard_with_sources;
 pub use recovery::{
     recover_shard, recover_shard_at, recover_shard_durable, recover_shard_durable_exact,
     recover_shard_durable_in, recover_shard_exact_at,
@@ -150,6 +155,8 @@ fn diag_prepare_dir(dir: &Path) -> Result<(), StorageError> {
 /// Exclusive lock on the data directory + shard count verification.
 pub struct DataDirLock {
     auth: Arc<solid_engine_core::incarnation::DirAuthority>,
+    /// The directory has the marker of the sources (see `outbox`).
+    has_sources: bool,
 }
 
 impl DataDirLock {
@@ -157,11 +164,24 @@ impl DataDirLock {
     pub fn authority(&self) -> Arc<solid_engine_core::incarnation::DirAuthority> {
         self.auth.clone()
     }
+
+    /// For a program that does not know the sources.
+    fn refuse_sources(&self) -> Result<(), StorageError> {
+        if self.has_sources {
+            return Err(StorageError::ConfigIncompatible(format!(
+                "{} has sources (requires={})",
+                self.auth.root().display(),
+                meta::REQUIRES_OUTBOX
+            )));
+        }
+        Ok(())
+    }
 }
 
 /// Like `open_data_dir`, for a program that does not know the partitions: an activated directory is refused.
 pub fn lock_data_dir(dir: &Path, shard_count: usize) -> Result<DataDirLock, StorageError> {
     let (lock, routes) = read_data_dir(dir, shard_count)?;
+    lock.refuse_sources()?;
     if routes.is_some() {
         return Err(StorageError::ConfigIncompatible(format!(
             "{} is divided into partitions (requires={})",
@@ -179,6 +199,7 @@ pub fn open_data_dir(
     shard_count: usize,
 ) -> Result<(DataDirLock, Option<routes::Routes>), StorageError> {
     let (lock, mut routes) = read_data_dir(dir, shard_count)?;
+    lock.refuse_sources()?;
     if let Some(routes) = &mut routes {
         routes.settle()?;
     }
@@ -216,17 +237,18 @@ fn read_data_dir(
         }
         Err(e) => return Err(e.into()),
     };
+    if requirements.routes || requirements.outbox {
+        // A signal may have ended the command that wrote `META` before it synchronized its name, and the one of `ROUTES`. They must be on the
+        // disk before anything that relies on them: a record that only an activated directory accepts, a source that belongs to this engine.
+        testfault::fault("open_dirsync")?;
+        sync_dir(dir)?;
+    }
     let routes = match requirements.routes {
-        true => {
-            // A signal may have ended the activation before it synchronized the names of `META` and `ROUTES`. They must be on the disk
-            // before any record that only an activated directory accepts.
-            testfault::fault("open_dirsync")?;
-            sync_dir(dir)?;
-            Some(routes::Routes::read(&auth, shard_count)?)
-        }
+        true => Some(routes::Routes::read(&auth, shard_count)?),
         false => None,
     };
-    Ok((DataDirLock { auth }, routes))
+    let has_sources = requirements.outbox;
+    Ok((DataDirLock { auth, has_sources }, routes))
 }
 
 #[cfg(test)]

@@ -9,6 +9,7 @@
 
 use crate::coordinator::{exact_refused, ExactValidator, Wal};
 use crate::migration::{record, Replay};
+use crate::outbox::Sources;
 use crate::routes::Routes;
 use crate::{corrupt, incarnation, StorageError};
 use solid_engine_core::config::Config;
@@ -200,6 +201,7 @@ pub(crate) fn recover_shard_with(
             authority: None,
             exact_validator: None,
             routes: None,
+            sources: None,
         },
     )
 }
@@ -224,6 +226,7 @@ pub fn recover_shard_exact_at(
             authority: None,
             exact_validator: Some(validator),
             routes: None,
+            sources: None,
         },
     )
 }
@@ -248,6 +251,20 @@ pub fn recover_shard_durable_in(
     cfg: Arc<Config>,
     validator: ExactValidator,
 ) -> Result<(Shard, Wal), StorageError> {
+    recover_shard_with_sources(auth, routes, None, dir, shard_id, cfg, validator)
+}
+
+/// Like `recover_shard_durable_in`, for a directory that has sources (`outbox::open`). The journal is first compared with their files.
+#[doc(hidden)]
+pub fn recover_shard_with_sources(
+    auth: &solid_engine_core::incarnation::DirAuthority,
+    routes: Option<&Routes>,
+    sources: Option<&Sources>,
+    dir: &Path,
+    shard_id: u16,
+    cfg: Arc<Config>,
+    validator: ExactValidator,
+) -> Result<(Shard, Wal), StorageError> {
     let two_generations = retain_generations_from_env()? >= 2;
     recover_shard_impl(
         dir,
@@ -260,6 +277,7 @@ pub fn recover_shard_durable_in(
             authority: Some(auth),
             exact_validator: Some(validator),
             routes,
+            sources,
         },
     )
 }
@@ -285,6 +303,7 @@ pub fn recover_shard_durable(
             authority: Some(auth),
             exact_validator: None,
             routes: None,
+            sources: None,
         },
     )
 }
@@ -296,6 +315,7 @@ struct RecoverOpts<'a> {
     authority: Option<&'a solid_engine_core::incarnation::DirAuthority>,
     exact_validator: Option<ExactValidator>,
     routes: Option<&'a Routes>,
+    sources: Option<&'a Sources>,
 }
 
 /// State of a shard as its files give it.
@@ -314,7 +334,8 @@ struct Loaded {
     missing_step: Option<MigrationStep<'static>>,
 }
 
-/// Reads a shard as the next start will do, and changes nothing. The traces that have expired are left out.
+/// Reads a shard as the next start will do, and changes nothing. The traces that have expired are left out. Gives also the last sequence of the
+/// journal.
 pub(crate) fn inspect_shard(
     routes: Option<&Routes>,
     dir: &Path,
@@ -322,7 +343,7 @@ pub(crate) fn inspect_shard(
     cfg: Arc<Config>,
     now: u64,
     validator: ExactValidator,
-) -> Result<Shard, StorageError> {
+) -> Result<(Shard, u64), StorageError> {
     let two_generations = retain_generations_from_env()? >= 2;
     let opts = RecoverOpts {
         now,
@@ -331,10 +352,11 @@ pub(crate) fn inspect_shard(
         authority: None,
         exact_validator: Some(validator),
         routes,
+        sources: None,
     };
-    let mut shard = load(dir, shard_id, &cfg, &opts)?.shard;
-    shard.tick(now);
-    Ok(shard)
+    let mut loaded = load(dir, shard_id, &cfg, &opts)?;
+    loaded.shard.tick(now);
+    Ok((loaded.shard, loaded.next_seq - 1))
 }
 
 /// First part of the recovery: reads and validates everything, writes nothing.
@@ -556,6 +578,7 @@ pub(crate) fn add_missing_step(
         authority: None,
         exact_validator: Some(validator.clone()),
         routes: Some(routes),
+        sources: None,
     };
     let loaded = load(&dir, shard_id, cfg, &opts)?;
     let step = loaded.missing_step;
@@ -583,6 +606,9 @@ fn recover_shard_impl(
     }
     fs::create_dir_all(dir)?;
     let mut loaded = load(dir, shard_id, &cfg, &opts)?;
+    if let Some(sources) = opts.sources {
+        sources.compare(shard_id, loaded.next_seq - 1)?;
+    }
     let shard = &mut loaded.shard;
 
     // AD-5 / E.3: the state is read and validated; the incarnation is durably established before any recovery
@@ -600,10 +626,14 @@ fn recover_shard_impl(
         shard.mark_recovered_only();
     }
     let (now, covered) = (opts.now, loaded.snapshot_errors.is_empty());
+    let sources = opts.sources;
     let (mut shard, mut wal) = open_wal(dir, shard_id, loaded, opts)?;
 
     // Durable invalidation of the previous incarnation's reservations before any assignment.
     shard.set_logging(true);
+    if let Some(sources) = sources {
+        shard.set_sources(&sources.shared());
+    }
     shard.finish_recovery(now);
     wal.append_batch(&shard.take_batch())?;
     wal.sync()?;

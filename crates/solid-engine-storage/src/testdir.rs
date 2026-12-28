@@ -2,11 +2,9 @@
 //! nothing cleans them up.
 use crate::channels::{self, ChannelRegistry};
 use crate::migration::{finish, migrate, MigrationError};
+use crate::outbox::{self, Sources};
 use crate::routes::Routes;
-use crate::{
-    activation, engine_gen, open_data_dir, recover_shard_durable_in, DataDirLock, ExactValidator,
-    Wal,
-};
+use crate::{activation, engine_gen, recover_shard_with_sources, DataDirLock, ExactValidator, Wal};
 use solid_engine_core::channel_ref::ChannelRef;
 use solid_engine_core::config::{Config, Durability};
 use solid_engine_core::partition::Partition;
@@ -138,6 +136,7 @@ pub(crate) fn config() -> Arc<Config> {
 pub(crate) struct Node {
     _lock: DataDirLock,
     pub(crate) routes: Option<Routes>,
+    pub(crate) sources: Option<Sources>,
     pub(crate) shards: Vec<(Shard, Wal)>,
 }
 
@@ -147,8 +146,15 @@ impl Node {
     }
 
     pub(crate) fn start_with(dir: &Path, cfg: &Arc<Config>) -> Result<Self, String> {
+        Self::serve(dir, cfg, &[])
+    }
+
+    /// Engine that serves these sources.
+    pub(crate) fn serve(dir: &Path, cfg: &Arc<Config>, served: &[u128]) -> Result<Self, String> {
         let text = |e: crate::StorageError| e.to_string();
-        let (lock, mut routes) = open_data_dir(dir, SHARDS).map_err(text)?;
+        let (lock, mut routes, directory) = outbox::open(dir, SHARDS).map_err(text)?;
+        let sources = directory.map(|d| d.serve(served)).transpose();
+        let sources = sources.map_err(text)?;
         let first = engine_gen::precheck(dir, SHARDS).map_err(text)?;
         let registry = ChannelRegistry::open(&lock, dir, SHARDS, channels::DEFAULT_QUOTA)
             .map_err(|e| e.to_string())?;
@@ -161,9 +167,10 @@ impl Node {
         for i in 0..SHARDS {
             let validator = validator.clone();
             let dir = dir.join(format!("shard-{i}"));
-            let opened = recover_shard_durable_in(
+            let opened = recover_shard_with_sources(
                 &auth,
                 routes.as_ref(),
+                sources.as_ref(),
                 &dir,
                 i as u16,
                 cfg.clone(),
@@ -177,6 +184,7 @@ impl Node {
         Ok(Self {
             _lock: lock,
             routes,
+            sources,
             shards,
         })
     }
