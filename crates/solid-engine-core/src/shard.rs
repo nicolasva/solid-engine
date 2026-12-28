@@ -1,6 +1,7 @@
 use crate::channel_ref::ChannelRef;
 use crate::config::{BackoffStrategy, Config};
 use crate::done_table::DoneTable;
+use crate::outbox::HELD;
 use crate::partition::{HeldPartitions, Partition, Partitions};
 use crate::record::{LogBatch, Rd, Record, Wr};
 use crate::*;
@@ -18,6 +19,7 @@ const RETENTION_SLOT_SHIFT: u32 = 7;
 use crate::incarnation::{next_fence, RESERVATION_MASK};
 
 mod image;
+mod outbox;
 
 pub const AUTO_ID_ATTEMPTS: usize = 16;
 
@@ -322,6 +324,8 @@ pub struct Shard {
     capacity: Option<Arc<crate::capacity::CapacityController>>,
     pressure: Option<Arc<crate::capacity::ShardPressure>>,
     tickets: Tickets,
+    /// Jobs of the sources; `None` in an engine without any source.
+    outbox: Option<Box<outbox::Outbox>>,
 }
 
 /// Pushes admitted in the current batch, not yet transferred to a `Credit`. If they are dropped before `take_credit`, the abandoned
@@ -360,6 +364,32 @@ struct PushedJob {
     created_at: u64,
     scheduled_at: u64,
     payload: Vec<u8>,
+}
+
+impl PushedJob {
+    /// The partition is not in the record: it goes beside it.
+    fn into_record(self) -> Record {
+        match self.channel.legacy_id() {
+            Some(channel_id) => Record::Push {
+                job_id: self.job_id,
+                channel_id,
+                priority: self.priority,
+                max_attempts: self.max_attempts,
+                created_at: self.created_at,
+                scheduled_at: self.scheduled_at,
+                payload: self.payload,
+            },
+            None => Record::PushExact {
+                job_id: self.job_id,
+                channel: self.channel,
+                priority: self.priority,
+                max_attempts: self.max_attempts,
+                created_at: self.created_at,
+                scheduled_at: self.scheduled_at,
+                payload: self.payload,
+            },
+        }
+    }
 }
 
 impl Shard {
@@ -414,6 +444,7 @@ impl Shard {
                 bytes: 0,
                 ctl: None,
             },
+            outbox: None,
         }
     }
 
@@ -1032,8 +1063,8 @@ impl Shard {
         std::mem::take(&mut self.became_ready)
     }
 
-    /// True (and reset) if a push has been answered `duplicate: true` since the last call. This is the only success that writes nothing: it
-    /// confirms a push of an earlier turn, whose record may still be on its way to the disk.
+    /// True (and reset) if a push has been answered `duplicate: true` since the last call, or if a relay has been answered. These are the only
+    /// answers that write nothing and confirm something: a push of an earlier turn, for example, whose record may still be on its way to the disk.
     pub fn take_duplicate_answered(&mut self) -> bool {
         std::mem::take(&mut self.duplicate_answered)
     }
@@ -1081,7 +1112,7 @@ impl Shard {
                 }
                 q.pop_front();
                 self.retention_len -= 1;
-                if replaced {
+                if replaced || self.outbox.as_mut().is_some_and(|o| o.postpone(id)) {
                     continue;
                 }
                 if let Some(d) = self.done.remove(&Id::new(id)) {
@@ -1111,6 +1142,14 @@ impl Shard {
         self.shrink_pending = self.done.capacity() > 4 * self.done.len() + 1024
             && self.done.shrink_to(self.done.len() * 2 + 1024);
         self.shrink_finished |= was_pending && !self.shrink_pending;
+    }
+
+    /// Forgets a trace whose retention is over.
+    fn purge(&mut self, id: u128) {
+        if let Some(d) = self.done.get(&Id::new(id)) {
+            self.purge_hw = self.purge_hw.max(d.purge_at);
+            self.drop_done(id);
+        }
     }
 
     fn compact_leases(&mut self) {
@@ -1151,13 +1190,7 @@ impl Shard {
         req: PushRequest,
         now: u64,
     ) -> Result<PushOutcome> {
-        self.tick(now);
-        if req.payload.len() > self.cfg.limits.max_payload_bytes {
-            return Err(EngineError::new(
-                ErrorCode::PayloadTooLarge,
-                "payload exceeds max_payload_bytes",
-            ));
-        }
+        self.start_push(channel, &req, now)?;
         let id = if req.job_id == 0 {
             self.generate_id(now)
         } else {
@@ -1187,18 +1220,13 @@ impl Shard {
         if !auto {
             return self.push(req, now).map(AutoPush::Done);
         }
-        self.tick(now);
-        if req.payload.len() > self.cfg.limits.max_payload_bytes {
-            return Err(EngineError::new(
-                ErrorCode::PayloadTooLarge,
-                "payload exceeds max_payload_bytes",
-            ));
-        }
+        let channel = ChannelRef::legacy(req.channel_id);
+        self.start_push(channel, &req, now)?;
         let id = req.job_id;
         if id == 0 || self.jobs.contains_key(&id) || self.done.contains_key(&Id::new(id)) {
             return Ok(AutoPush::Collision(req));
         }
-        self.admit_push(None, ChannelRef::legacy(req.channel_id), req, id, now)
+        self.admit_push(None, channel, req, id, now)
             .map(AutoPush::Done)
     }
 
@@ -1228,13 +1256,7 @@ impl Shard {
                 .push_ref_in(partition, channel, req, now)
                 .map(AutoPush::Done);
         }
-        self.tick(now);
-        if req.payload.len() > self.cfg.limits.max_payload_bytes {
-            return Err(EngineError::new(
-                ErrorCode::PayloadTooLarge,
-                "payload exceeds max_payload_bytes",
-            ));
-        }
+        self.start_push(channel, &req, now)?;
         let id = req.job_id;
         if id == 0 || self.jobs.contains_key(&id) || self.done.contains_key(&Id::new(id)) {
             return Ok(AutoPush::Collision(req));
@@ -1251,13 +1273,8 @@ impl Shard {
         now: u64,
         mut next: impl FnMut() -> Option<u128>,
     ) -> Result<PushOutcome> {
-        self.tick(now);
-        if req.payload.len() > self.cfg.limits.max_payload_bytes {
-            return Err(EngineError::new(
-                ErrorCode::PayloadTooLarge,
-                "payload exceeds max_payload_bytes",
-            ));
-        }
+        let channel = ChannelRef::legacy(req.channel_id);
+        self.start_push(channel, &req, now)?;
         for _ in 0..AUTO_ID_ATTEMPTS {
             let Some(id) = next() else {
                 return Err(EngineError::new(
@@ -1268,9 +1285,59 @@ impl Shard {
             if id == 0 || self.jobs.contains_key(&id) || self.done.contains_key(&Id::new(id)) {
                 continue;
             }
-            return self.admit_push(None, ChannelRef::legacy(req.channel_id), req, id, now);
+            return self.admit_push(None, channel, req, id, now);
         }
         Err(EngineError::new(ErrorCode::Internal, "auto_id_collisions"))
+    }
+
+    /// What every push of a client begins with.
+    // This and `check_creation` serve for each push: as calls, they cost it 50 more instructions, 2 %.
+    #[inline(always)]
+    fn start_push(&mut self, channel: ChannelRef, req: &PushRequest, now: u64) -> Result<()> {
+        self.tick(now);
+        if self.outbox.as_ref().is_some_and(|o| o.has(channel)) {
+            return Err(EngineError::not_executed(
+                ErrorCode::BadRequest,
+                "channel_of_a_source: its jobs only come from its outbox",
+            ));
+        }
+        if req.payload.len() > self.cfg.limits.max_payload_bytes {
+            return Err(EngineError::new(
+                ErrorCode::PayloadTooLarge,
+                "payload exceeds max_payload_bytes",
+            ));
+        }
+        Ok(())
+    }
+
+    /// Refuses a job that this shard cannot create.
+    #[inline]
+    fn check_creation(&self, partition: Option<Partition>) -> Result<()> {
+        let routed = match partition {
+            Some(p) => self.holds(p),
+            None => self.held.is_none(),
+        };
+        if !routed {
+            return Err(EngineError::not_executed(
+                ErrorCode::Internal,
+                "partition_not_owned",
+            ));
+        }
+        if !self.can_alloc_birth() {
+            return Err(EngineError::new(
+                ErrorCode::Internal,
+                "birth_counter_exhausted",
+            ));
+        }
+        Ok(())
+    }
+
+    fn attempts_or_default(&self, max_attempts: u32) -> u32 {
+        if max_attempts == 0 {
+            self.cfg.jobs.default_max_attempts
+        } else {
+            max_attempts
+        }
     }
 
     fn admit_push(
@@ -1282,24 +1349,9 @@ impl Shard {
         now: u64,
     ) -> Result<PushOutcome> {
         self.require_established()?;
-        let routed = match partition {
-            Some(p) => self.holds(p),
-            None => self.held.is_none(),
-        };
-        if !routed {
-            return Err(EngineError::not_executed(
-                ErrorCode::Internal,
-                "partition_not_owned",
-            ));
-        }
+        self.check_creation(partition)?;
         // The Exact record (type 8) is 2 bytes longer and a partition takes 4 bytes: the capacity reservation stays exact.
         let extra = 2 * channel.is_exact() as usize + 4 * partition.is_some() as usize;
-        if !self.can_alloc_birth() {
-            return Err(EngineError::new(
-                ErrorCode::Internal,
-                "birth_counter_exhausted",
-            ));
-        }
         if self.jobs.len() + self.done.len() >= self.cfg.limits.max_jobs_per_shard {
             return Err(EngineError::new(
                 ErrorCode::Overloaded,
@@ -1321,11 +1373,6 @@ impl Shard {
                     crate::capacity::PUSH_FIXED + (req.payload.len() + extra) as u64;
             }
         }
-        let max_attempts = if req.max_attempts == 0 {
-            self.cfg.jobs.default_max_attempts
-        } else {
-            req.max_attempts
-        };
         self.counters.pushed += 1;
         // F-R2: only the creation date is bounded (never the clock, nor leases, retries or retentions). Without a clock step back
         // (`created_at == now`) the record is identical to the old one. Otherwise the intended deadline is kept, except for a delay > 0 which must
@@ -1337,28 +1384,17 @@ impl Shard {
         } else {
             due.max(created_at.saturating_add(1))
         };
-        let priority = req.priority;
-        let push = match channel.legacy_id() {
-            Some(channel_id) => Record::Push {
-                job_id: id,
-                channel_id,
-                priority,
-                max_attempts,
-                created_at,
-                scheduled_at,
-                payload: req.payload,
-            },
-            None => Record::PushExact {
-                job_id: id,
-                channel,
-                priority,
-                max_attempts,
-                created_at,
-                scheduled_at,
-                payload: req.payload,
-            },
+        let pushed = PushedJob {
+            job_id: id,
+            channel,
+            partition,
+            priority: req.priority,
+            max_attempts: self.attempts_or_default(req.max_attempts),
+            created_at,
+            scheduled_at,
+            payload: req.payload,
         };
-        self.commit_in(partition, push);
+        self.commit_in(partition, pushed.into_record());
         Ok(PushOutcome {
             job_id: id,
             duplicate: false,
@@ -1453,6 +1489,9 @@ impl Shard {
     ) -> Result<ClaimStep<R>> {
         self.require_operational()?;
         self.tick(now);
+        if self.outbox.as_ref().is_some_and(|o| !o.is_open(channel)) {
+            return Ok(ClaimStep::Empty);
+        }
         let lease_ms = if lease_ms == 0 {
             self.cfg.jobs.default_lease_ms
         } else {
@@ -1499,6 +1538,9 @@ impl Shard {
         };
         let out = f(&meta, &job.payload);
         self.counters.claims += 1;
+        if let Some(outbox) = &mut self.outbox {
+            outbox.given(channel);
+        }
         Ok(ClaimStep::Claimed(out))
     }
 
@@ -1589,7 +1631,7 @@ impl Shard {
                 payload_length: d.payload_len,
             });
         }
-        let j = self.jobs.get(&job_id).ok_or_else(not_found)?;
+        let j = self.visible(job_id).ok_or_else(not_found)?;
         Ok(JobViewRef {
             job_id: j.id,
             channel: j.channel_id(),
@@ -1608,7 +1650,7 @@ impl Shard {
     pub fn cancel(&mut self, job_id: u128, now: u64) -> Result<()> {
         self.require_established()?;
         self.tick(now);
-        let state = match self.jobs.get(&job_id) {
+        let state = match self.visible(job_id) {
             Some(j) => j.state,
             None => self.done.get(&Id::new(job_id)).ok_or_else(not_found)?.state,
         };
@@ -1696,7 +1738,7 @@ impl Shard {
         if incarnation != self.incarnation {
             return Err(changed("shard incarnation differs from the observation"));
         }
-        let state = match self.jobs.get(&job_id) {
+        let state = match self.visible(job_id) {
             Some(j) => {
                 if birth == 0 || j.birth != birth || j.channel_id() != channel {
                     return Err(changed(
@@ -1740,6 +1782,9 @@ impl Shard {
         match channel_id {
             Some(ch) => self.counts.get(&ch).into_iter().for_each(&mut add),
             None => self.counts.values().for_each(&mut add),
+        }
+        if let Some(outbox) = &self.outbox {
+            s.scheduled -= outbox.held_in(channel_id);
         }
         s
     }
@@ -1905,7 +1950,7 @@ impl Shard {
                     .entry(prio)
                     .or_default()
                     .push_back((id, seq)),
-                JobState::Scheduled => self.scheduled.push(Reverse((j.scheduled_at, id, seq))),
+                JobState::Scheduled => self.wake_at(j.scheduled_at, id, seq),
                 JobState::Claimed => {
                     self.leases
                         .push(Reverse((j.lease_deadline, id, j.fencing_token)))
@@ -1945,19 +1990,24 @@ impl Shard {
     }
 
     fn retry_or_die(&mut self, id: u128, delay_ms: Option<u64>, now: u64) {
-        let (attempts, max) = {
+        let (attempts, max, channel) = {
             let j = &self.jobs[&id];
-            (j.attempts, j.max_attempts)
+            (j.attempts, j.max_attempts, j.channel)
         };
         if attempts >= max {
             self.kill(id, now);
             return;
         }
         let delay = delay_ms.unwrap_or_else(|| self.backoff(attempts));
+        let mut scheduled_at = now.saturating_add(delay);
+        if self.outbox.as_ref().is_some_and(|o| o.has(channel)) {
+            // The worker chooses the delay: the job must not look like a held one.
+            scheduled_at = scheduled_at.min(HELD - 1);
+        }
         self.commit(Record::Retry {
             job_id: id,
             at: now,
-            scheduled_at: now.saturating_add(delay),
+            scheduled_at,
         });
     }
 
@@ -1999,6 +2049,9 @@ impl Shard {
         let j = self.jobs.remove(&id).unwrap();
         self.insert_done(id, &j, purge_at);
         self.expire_at(id, purge_at);
+        if let Some(outbox) = &mut self.outbox {
+            outbox.ended(id, j.channel, j.state);
+        }
     }
 
     /// `attempt` = number of attempts already made (>= 1).
@@ -2021,7 +2074,14 @@ impl Shard {
         let seq = self.bump_seq();
         self.set_state(id, JobState::Scheduled);
         self.jobs.get_mut(&id).unwrap().seq = seq;
-        self.scheduled.push(Reverse((at, id, seq)));
+        self.wake_at(at, id, seq);
+    }
+
+    /// A held job is never due: it must not leave an entry for ever in the heap when it is released.
+    fn wake_at(&mut self, at: u64, id: u128, seq: u64) {
+        if at < HELD {
+            self.scheduled.push(Reverse((at, id, seq)));
+        }
     }
 
     fn make_ready(&mut self, id: u128) {

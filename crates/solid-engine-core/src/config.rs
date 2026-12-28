@@ -170,9 +170,20 @@ impl Default for ServerConfig {
 pub const DEFAULT_CLAIM_RESPONSE_MAX_BYTES: usize = 8 << 20;
 pub const MAX_CLAIM_RESPONSE_MAX_BYTES: usize = 32 << 20;
 
+/// Sections that exist, and that this server cannot serve.
+#[derive(Deserialize)]
+struct Unserved {
+    outbox: Option<serde::de::IgnoredAny>,
+}
+
 impl Config {
     pub fn from_toml(s: &str) -> Result<Self, String> {
         let cfg: Config = toml::from_str(s).map_err(|e| e.to_string())?;
+        let unserved: Unserved = toml::from_str(s).map_err(|e| e.to_string())?;
+        // Any other unknown section is ignored. This one must not be: the jobs of its sources would wait, and nobody would know why.
+        if unserved.outbox.is_some() {
+            return Err("[outbox]: this server cannot read any source".into());
+        }
         cfg.validate()?;
         Ok(cfg)
     }

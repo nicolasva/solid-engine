@@ -9,6 +9,8 @@ pub mod channel_ref;
 pub mod config;
 mod done_table;
 pub mod incarnation;
+#[doc(hidden)]
+pub mod outbox;
 pub mod partition;
 pub mod record;
 pub mod shard;

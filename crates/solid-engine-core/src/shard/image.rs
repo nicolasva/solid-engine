@@ -185,7 +185,7 @@ impl Shard {
     }
 
     /// Removes traces before their date, with their entries in `retention`: moves back and forth would pile these up.
-    fn remove_traces(&mut self, ids: Vec<u128>) {
+    pub(super) fn remove_traces(&mut self, ids: Vec<u128>) {
         let mut slices = BTreeSet::new();
         for id in ids {
             if let Some(d) = self.done.get(&Id::new(id)) {
