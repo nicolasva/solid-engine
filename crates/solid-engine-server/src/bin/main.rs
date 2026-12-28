@@ -1,17 +1,19 @@
 use solid_engine_core::config::Config;
 use solid_engine_server::Server;
-use solid_engine_storage::activation;
+use solid_engine_storage::{activation, outbox};
 use std::path::Path;
 use std::sync::Arc;
 
 const USAGE: &str = "usage: solid-engine-server [--config solid-engine.toml]
        solid-engine-server --config solid-engine.toml --activate-partitions
-         [--copy <directory> [--confirm-irreversible <storage.data_dir>]]";
+         [--copy <directory> [--confirm-irreversible <storage.data_dir>]]
+       solid-engine-server --config solid-engine.toml --outbox --remove-marker [--confirm <storage.data_dir>]";
 
 fn main() {
     let mut args = std::env::args().skip(1);
     let mut cfg = Config::default();
     let (mut activate, mut copy, mut confirmation) = (false, None, None);
+    let (mut sources, mut remove_marker, mut confirmed) = (false, false, None);
     while let Some(a) = args.next() {
         match a.as_str() {
             "--config" => {
@@ -34,6 +36,15 @@ fn main() {
                     die("--confirm-irreversible requires the value of storage.data_dir")
                 }));
             }
+            "--outbox" => sources = true,
+            "--remove-marker" => remove_marker = true,
+            "--confirm" => {
+                let dir = args.next();
+                confirmed =
+                    Some(dir.unwrap_or_else(|| {
+                        die("--confirm requires the value of storage.data_dir")
+                    }));
+            }
             "--help" | "-h" => {
                 println!("{USAGE}");
                 return;
@@ -41,11 +52,17 @@ fn main() {
             other => die(&format!("unknown argument: {other}")),
         }
     }
+    if sources != remove_marker || (confirmed.is_some() && !sources) || (sources && activate) {
+        die("--outbox, --remove-marker and --confirm go together, without --activate-partitions");
+    }
     if activate {
         return activate_partitions(cfg, copy.as_deref(), confirmation.as_deref());
     }
     if copy.is_some() || confirmation.is_some() {
         die("--copy and --confirm-irreversible are only for --activate-partitions");
+    }
+    if remove_marker {
+        return remove_outbox_marker(cfg, confirmed.as_deref());
     }
     stop::watch();
     let server = Server::start(cfg).unwrap_or_else(|e| die(&format!("failed to start: {e}")));
@@ -130,6 +147,36 @@ Leave the engine stopped, copy the whole directory, then add: --copy <directory 
                 old.jobs, old.traces
             );
         }
+    }
+}
+
+/// Makes an ordinary directory again of one that had sources, without starting the engine. Changes nothing without a confirmation that repeats its
+/// name: until then, says what would change.
+fn remove_outbox_marker(cfg: Config, confirmation: Option<&str>) {
+    let Some(dir) = cfg.storage.data_dir.clone() else {
+        die("--remove-marker requires storage.data_dir")
+    };
+    if let Some(other) = confirmation.filter(|c| *c != dir) {
+        die(&format!(
+            "--confirm {other}: the data directory of this configuration is {dir}. Nothing has been changed."
+        ));
+    }
+    let (path, cfg) = (Path::new(&dir), Arc::new(cfg));
+    let sources = match confirmation {
+        Some(_) => outbox::remove_marker(path, &cfg),
+        None => outbox::check_removal(path, &cfg),
+    }
+    .unwrap_or_else(|e| die(&format!("--remove-marker: {e}")));
+    for source in sources {
+        println!("source {}: released", outbox::name(source));
+    }
+    if confirmation.is_some() {
+        println!("{dir} has no marker of a source any more: it is an ordinary directory again.");
+    } else {
+        println!(
+            "The marker of the sources can be removed from {dir}. Nothing has been changed.
+Without it, solid-engine 1.4.1 and older can use this directory again. To remove it, add: --confirm {dir}"
+        );
     }
 }
 

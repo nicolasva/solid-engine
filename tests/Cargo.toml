@@ -18,6 +18,10 @@ solid-wal = { path = "../crates/solid-wal" }
 crc32fast.workspace = true
 
 [[test]]
+name = "outbox_kill"
+path = "outbox_kill.rs"
+
+[[test]]
 name = "persistent_formats"
 path = "persistent_formats.rs"
 

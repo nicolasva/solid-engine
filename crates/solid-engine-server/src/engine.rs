@@ -9,7 +9,7 @@ use solid_engine_core::partition::Partition;
 use solid_engine_core::record::LogBatch;
 use solid_engine_core::shard::{AutoPush, Shard, AUTO_ID_ATTEMPTS};
 use solid_engine_core::*;
-use solid_engine_storage::{migration, open_data_dir, routes, DataDirLock, ExactValidator, Wal};
+use solid_engine_storage::{migration, routes, DataDirLock, ExactValidator, Wal};
 use std::path::Path;
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::mpsc::{sync_channel, Receiver, RecvTimeoutError, SyncSender, TrySendError};
@@ -263,6 +263,8 @@ pub(crate) enum Cmd {
         epoch: u64,
         frontier: u64,
     },
+    /// Work of a relay (`outbox`).
+    Work(outbox::Work),
     /// Validation only: blocks the shard thread until the gate is released.
     #[cfg(feature = "snapshot-fault-injection")]
     TestStall(Arc<StallGate>),
@@ -736,6 +738,7 @@ pub(crate) fn apply_mailbox(
     stop
 }
 
+mod outbox;
 mod spsc;
 #[cfg(feature = "spsc-stats")]
 pub use spsc::stats as spsc_stats;
@@ -867,11 +870,19 @@ pub struct Engine {
     /// Shard of each partition in an activated data directory (`solid_engine_storage::activation`); `None` in every other case. No partition
     /// moves while the engine runs.
     owners: Option<routes::Owners>,
+    /// Directory that has the marker of the sources (`solid_engine_storage::outbox`); `None` in every other case.
+    served: Option<Arc<outbox::Served>>,
 }
 
 /// Direct mode (shards entrusted to reactors): Linux only (and tests).
 pub(crate) fn direct_enabled() -> bool {
     cfg!(any(test, target_os = "linux")) && std::env::var("SOLID_ENGINE_REACTOR_DIRECT").is_ok()
+}
+
+/// Limit of the experimental control of Push admission, if it is asked.
+fn capacity_from_env() -> Option<u64> {
+    let limit = std::env::var("SOLID_ENGINE_WAL_CAPACITY_BYTES").ok()?;
+    limit.parse().ok()
 }
 
 /// SPSC activation from the environment (startup only). Default: disabled. Outside Linux: MPSC kept.
@@ -1176,10 +1187,7 @@ impl Engine {
     }
 
     pub fn start(cfg: Config) -> std::result::Result<Arc<Self>, String> {
-        let cap = std::env::var("SOLID_ENGINE_WAL_CAPACITY_BYTES")
-            .ok()
-            .and_then(|v| v.parse::<u64>().ok());
-        Self::start_with_capacity(cfg, cap)
+        Self::start_with_capacity(cfg, capacity_from_env())
     }
 
     /// Like `start`, with the limit supplied by the caller. No effect in Memory mode (no WAL).
@@ -1188,7 +1196,7 @@ impl Engine {
         capacity: Option<u64>,
     ) -> std::result::Result<Arc<Self>, String> {
         let spsc = spsc_opts_from_env()?;
-        Self::start_inner(cfg, capacity, spsc)
+        Self::start_inner(cfg, capacity, spsc, &[])
     }
 
     /// Explicit experimental activation of SPSC lanes (G3-b2), fixed for the whole life of the engine. Reserved for
@@ -1201,7 +1209,7 @@ impl Engine {
         if direct_enabled() {
             return Err("SPSC: incompatible avec SOLID_ENGINE_REACTOR_DIRECT".into());
         }
-        Self::start_inner(cfg, None, Some(opts))
+        Self::start_inner(cfg, None, Some(opts), &[])
     }
 
     /// Installs the lanes of producer `index` (reactor) on the current thread. Only once per producer.
@@ -1269,11 +1277,22 @@ impl Engine {
         cfg: Config,
         capacity: Option<u64>,
         spsc_opts: Option<SpscOpts>,
+        served: &[u128],
     ) -> std::result::Result<Arc<Self>, String> {
         if spsc_opts.is_some() && direct_enabled() {
             return Err("SPSC: incompatible avec SOLID_ENGINE_REACTOR_DIRECT".into());
         }
         cfg.validate()?;
+        if !served.is_empty() {
+            refuse_modes(
+                spsc_opts.is_some(),
+                capacity.is_some(),
+                "the engine serves sources",
+            )?;
+            if cfg.storage.durability != Durability::Strict {
+                return Err("durability must be strict: the engine serves sources".into());
+            }
+        }
         let capacity = capacity
             .filter(|_| cfg.storage.durability != Durability::Memory)
             .map(CapacityController::new);
@@ -1302,6 +1321,7 @@ impl Engine {
         let mut publish_gen = false;
         let mut opened: Option<OpenedDir> = None;
         let mut owners = None;
+        let mut relayed = None;
         let registry: Option<Arc<solid_engine_storage::channels::ChannelRegistry>>;
         let lock = match (&cfg.storage.durability, &cfg.storage.data_dir) {
             // D176: volatile registry (bijection, quota, non-reuse during the session), no META/CHANNELS file.
@@ -1314,10 +1334,12 @@ impl Engine {
                 None
             }
             (_, Some(dir)) => {
-                let (l, mut routes) =
-                    open_data_dir(Path::new(dir), cfg.engine.shards).map_err(|e| e.to_string())?;
+                let (l, mut routes, directory) =
+                    solid_engine_storage::outbox::open(Path::new(dir), cfg.engine.shards)
+                        .map_err(|e| e.to_string())?;
                 if let Some(routes) = &routes {
-                    refuse_with_partitions(spsc_opts.is_some(), capacity.is_some())?;
+                    let why = "the data directory is divided into partitions";
+                    refuse_modes(spsc_opts.is_some(), capacity.is_some(), why)?;
                     eprintln!("{dir}: {} partitions", routes.partitions.count());
                 } else if Path::new(dir).join(routes::FILE).exists() {
                     eprintln!("{dir}: the activation of the partitions did not finish, the directory is used without them");
@@ -1342,10 +1364,18 @@ impl Engine {
                     migration::finish(routes, &cfg, &validator)?;
                     owners = Some(routes.table().owners().clone());
                 }
+                if let Some(directory) = directory {
+                    let sources = directory.serve(served).map_err(|e| e.to_string())?;
+                    let shards = cfg.engine.shards;
+                    relayed = Some(Arc::new(outbox::Served::new(sources, shards)));
+                } else if !served.is_empty() {
+                    return Err(format!("{dir}: no source is attached to this directory"));
+                }
                 opened = Some(OpenedDir {
                     authority: l.authority(),
                     validator,
                     routes: routes.map(Arc::new),
+                    served: relayed.clone(),
                 });
                 registry = Some(reg);
                 Some(l)
@@ -1477,6 +1507,7 @@ impl Engine {
             lock: Mutex::new(lock),
             registry,
             owners,
+            served: relayed,
             #[cfg(any(test, target_os = "linux"))]
             direct: Mutex::new(direct),
             lane_prods: Mutex::new(lane_prods),
@@ -1728,20 +1759,22 @@ impl Engine {
         if auto {
             req.job_id = self.generate_id();
         }
-        let id_bytes = req.job_id.to_le_bytes();
-        let key: &[u8] = if req.partition_key.is_empty() {
-            &id_bytes
-        } else {
-            &req.partition_key
-        };
-        let (shard, partition) = match &self.owners {
+        let (shard, partition) = self.place(channel, &req.partition_key, req.job_id);
+        (shard, PushMark { auto, partition })
+    }
+
+    /// Shard of a new job and its partition, if the data directory is divided. Without a key, the identifier takes its place.
+    #[doc(hidden)]
+    pub fn place(&self, channel: ChannelRef, key: &[u8], id: u128) -> (usize, Option<Partition>) {
+        let id_bytes = id.to_le_bytes();
+        let key = if key.is_empty() { &id_bytes } else { key };
+        match &self.owners {
             None => (shard_for_ref(channel, key, self.shards.len()), None),
             Some(owners) => {
                 let partition = owners.partitions().of(channel, key);
                 (owners.of(partition), Some(partition))
             }
-        };
-        (shard, PushMark { auto, partition })
+        }
     }
 
     /// Exact equivalent of `push_attempt`: same resend rule (automatic identifier collision only, 16 attempts).
@@ -4620,6 +4653,7 @@ impl WalWriter {
         mut wal: Wal,
         sync_interval: Duration,
         mut ledger: Option<solid_engine_core::capacity::Ledger>,
+        synced: Option<Arc<AtomicU64>>,
     ) -> Self {
         // Bounded queue: if the disk lags, the shard is slowed down rather than memory saturated.
         let (tx, rx) = std::sync::mpsc::sync_channel::<WalMsg>(wal_channel_cap());
@@ -4661,6 +4695,9 @@ impl WalWriter {
             LAG_WRITTEN[shard_id].store(wal.last_seq(), l);
             LAG_SYNCED[shard_id].store(wal.last_seq(), l);
             start_lag_printer(16);
+        }
+        if let Some(synced) = &synced {
+            synced.store(wal.last_seq(), Ordering::Release);
         }
         let handle = std::thread::Builder::new()
             .name(format!("solid-engine-wal-{shard_id}"))
@@ -5117,6 +5154,9 @@ impl WalWriter {
                                         wal_observer::synced(shard_id as u16);
                                     }
                                     LAG_SYNCED[shard_id].store(wal.last_seq(), std::sync::atomic::Ordering::Relaxed);
+                                    if let Some(synced) = &synced {
+                                        synced.store(wal.last_seq(), Ordering::Release);
+                                    }
                                 }
                                 if let Some(td) = td {
                                     let ns = td.elapsed().as_nanos() as u64;
@@ -5589,11 +5629,13 @@ struct OpenedDir {
     validator: ExactValidator,
     /// `Some` if the directory is activated.
     routes: Option<Arc<routes::Routes>>,
+    /// `Some` if the directory has the marker of the sources.
+    served: Option<Arc<outbox::Served>>,
 }
 
-/// These modes give a push another way to its shard, or its bytes to a shared account: the transfer of a partition does not cover them. They
-/// are refused as soon as the directory is activated, and not later when a partition must move.
-fn refuse_with_partitions(spsc: bool, capacity: bool) -> std::result::Result<(), String> {
+/// These modes give a push another way to its shard, or its bytes to a shared account: neither the transfer of a partition nor the admission of a
+/// held job covers them. They are refused as soon as the directory is activated, and not later when a partition must move.
+fn refuse_modes(spsc: bool, capacity: bool, why: &str) -> std::result::Result<(), String> {
     let modes = [
         (spsc, "SOLID_ENGINE_SPSC"),
         (direct_enabled(), "SOLID_ENGINE_REACTOR_DIRECT"),
@@ -5601,9 +5643,7 @@ fn refuse_with_partitions(spsc: bool, capacity: bool) -> std::result::Result<(),
     ];
     match modes.iter().find(|(on, _)| *on) {
         None => Ok(()),
-        Some((_, name)) => Err(format!(
-            "{name} is refused: the data directory is divided into partitions"
-        )),
+        Some((_, name)) => Err(format!("{name} is refused: {why}")),
     }
 }
 
@@ -5634,9 +5674,11 @@ fn open_shard(
             "shard {id}: autorité d'exclusivité du stockage absente (établissement durable refusé)"
         ));
     };
-    let (mut shard, mut wal) = solid_engine_storage::recover_shard_durable_in(
+    let served = opened.served.as_deref();
+    let (mut shard, mut wal) = solid_engine_storage::recover_shard_with_sources(
         &opened.authority,
         opened.routes.as_deref(),
+        served.map(|s| &s.sources),
         &dir,
         id as u16,
         cfg.clone(),
@@ -5694,6 +5736,7 @@ fn open_shard(
                 wal,
                 Duration::from_millis(storage.sync_interval_ms),
                 ledger,
+                served.map(|s| s.synced[id].clone()),
             )),
         )
     } else {
@@ -5841,6 +5884,11 @@ pub(crate) fn flush(
     let records = shard.take_batch();
     let credit = shard.take_credit();
     let duplicate = shard.take_duplicate_answered();
+    if let Some(news) = shard.take_news() {
+        // Before the answers of this turn: the relay that receives one of them knows what came before it.
+        let tell = move |failure: Option<&EngineError>| news.tell(failure.is_none());
+        pending.insert(0, Box::new(tell));
+    }
     let obs_bytes = if wal_observer::on() && durable.as_ref().is_some_and(|d| d.writer.is_some()) {
         records.wire_len()
     } else {
@@ -6156,6 +6204,7 @@ pub(crate) fn flush(
         if let Some(c) = shard.capacity_ctl() {
             c.mark_shard_terminal(shard.id());
         }
+        shard.lose_sources();
     }
     let t_reply = shard_phase::on().then(Instant::now);
     if let Some(t) = t_log {
@@ -6399,6 +6448,11 @@ fn apply_cmd(
         }
         // SPSC integration tokens: no effect on the shard. `Barrier` is handled by the shard loop before `apply_cmd`.
         Cmd::LaneWake | Cmd::Barrier { .. } => {}
+        Cmd::Work(work) => work(Ok(outbox::Turn {
+            shard,
+            pending,
+            now,
+        })),
         #[cfg(feature = "snapshot-fault-injection")]
         Cmd::TestStall(gate) => gate.hold(),
         Cmd::Shutdown => return true,
@@ -6435,6 +6489,7 @@ fn refuse_cmd(cmd: Cmd, e: &EngineError) -> bool {
         Cmd::CancelIf(_, tx) => no(tx, e),
         Cmd::Stats(_, tx) => no(tx, e),
         Cmd::PressureWake(_) | Cmd::LaneWake | Cmd::Barrier { .. } => {}
+        Cmd::Work(work) => work(Err(e.clone().into_not_executed())),
         #[cfg(feature = "snapshot-fault-injection")]
         Cmd::TestStall(gate) => gate.release(),
         Cmd::Shutdown => return true,
@@ -6585,6 +6640,7 @@ fn shard_thread(params: ShardParams) {
         note_failed_journal(&failed_journals, id, failure);
     }
     if panicked {
+        shard.lose_sources();
         SHARD_RECOVERED.fetch_add(1, Ordering::SeqCst);
     }
     #[cfg(feature = "snapshot-fault-injection")]
@@ -7841,7 +7897,7 @@ mod c23_tests {
         std::fs::create_dir_all(&dir).unwrap();
         let (_shard, wal) =
             solid_engine_storage::recover_shard(&dir, 0, Arc::new(Config::default())).unwrap();
-        let w = WalWriter::spawn(0, wal, Duration::from_millis(5), None);
+        let w = WalWriter::spawn(0, wal, Duration::from_millis(5), None, None);
         let before = fault::WRITER_FINALIZED.load(Ordering::SeqCst);
         fault::PANIC_AT_APPEND.store(0, Ordering::SeqCst);
         w.tx.as_ref()

@@ -1,5 +1,8 @@
 //! Data directory divided into partitions: the partition that each push carries to the journal, the moves between two lives of the engine, the
 //! refused modes, the command that activates a directory, and the starts killed at any moment.
+mod program_common;
+
+use program_common::{finish, serve, stop, Running};
 use solid_engine_core::channel_ref::ChannelRef;
 use solid_engine_core::config::{Config, Durability};
 use solid_engine_core::partition::Partition;
@@ -14,23 +17,14 @@ use solid_engine_storage::{
     activation, incarnation, migration, open_data_dir, recover_shard_durable_in, DataDirLock, Wal,
 };
 use std::collections::BTreeMap;
-use std::io::{BufRead, BufReader};
 use std::net::TcpStream;
 use std::path::{Path, PathBuf};
-use std::process::{Child, Command, Output, Stdio};
-use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
-use std::time::{Duration, Instant};
+use std::process::{Command, Stdio};
+use std::sync::Arc;
+use std::time::Duration;
 
 const SHARDS: usize = 4;
 const THIRTY_DAYS_S: u64 = 30 * 86_400;
-
-/// One test at a time, until this is dropped. A process that starts has a copy of every open file of this program until it runs its own one, the
-/// locks of the directories included: beside a test that starts one, a directory that was just closed could not be opened again.
-fn alone() -> MutexGuard<'static, ()> {
-    static ALONE: Mutex<()> = Mutex::new(());
-    // A test that has failed lets the other ones run.
-    ALONE.lock().unwrap_or_else(PoisonError::into_inner)
-}
 
 /// `data` is the directory of the engine, `copy` the one made before the activation.
 struct Site(PathBuf);
@@ -88,23 +82,8 @@ impl Site {
         program
     }
 
-    /// Starts the program and waits until it accepts connections. Returns its address and what it printed before.
     fn serve(&self) -> (Running, String, Vec<String>) {
-        let child = self.program().stderr(Stdio::piped()).spawn();
-        let mut child = Running(child.unwrap());
-        let lines = BufReader::new(child.0.stderr.take().unwrap()).lines();
-        let mut lines = lines.map_while(std::io::Result::ok);
-        let mut printed = Vec::new();
-        let addr = lines.find_map(|line| {
-            let addr = line.strip_prefix("solid-engine listening on tcp://");
-            let addr = addr.map(String::from);
-            printed.push(line);
-            addr
-        });
-        let addr = addr.unwrap_or_else(|| panic!("start refused: {printed:?}"));
-        // The pipe stays read: the server prints during its stop.
-        std::thread::spawn(move || lines.for_each(drop));
-        (child, addr, printed)
+        serve(&mut self.program())
     }
 
     /// Opens the activated directory like a start of the engine.
@@ -134,16 +113,6 @@ impl Site {
             incarnation::decode(shard as u16, &std::fs::read(file).unwrap()).unwrap()
         };
         (0..SHARDS).map(read).collect()
-    }
-}
-
-/// The program: a test that fails does not leave it behind.
-struct Running(Child);
-
-impl Drop for Running {
-    fn drop(&mut self) {
-        let _ = self.0.kill();
-        let _ = self.0.wait();
     }
 }
 
@@ -193,34 +162,6 @@ fn request(id: u128, key: &[u8]) -> PushRequest {
     }
 }
 
-/// Exit code and texts of a program that must end by itself. Without the refusal that a test expects, a server starts and never ends: it is
-/// killed after a minute, and has no exit code.
-fn finish(program: &mut Command) -> (Option<i32>, String) {
-    let program = program.stdout(Stdio::piped()).stderr(Stdio::piped());
-    let mut child = program.spawn().unwrap();
-    let end = Instant::now() + Duration::from_secs(60);
-    while child.try_wait().unwrap().is_none() {
-        if Instant::now() > end {
-            child.kill().unwrap();
-        }
-        std::thread::sleep(Duration::from_millis(2));
-    }
-    let Output {
-        status,
-        stdout,
-        stderr,
-    } = child.wait_with_output().unwrap();
-    let text = String::from_utf8([stdout, stderr].concat()).unwrap();
-    (status.code(), text)
-}
-
-fn stop(mut child: Running) {
-    let pid = child.0.id().to_string();
-    let signal = Command::new("kill").args(["-TERM", &pid]).status();
-    assert!(signal.unwrap().success());
-    assert!(child.0.wait().unwrap().success());
-}
-
 /// With and without a key, with an identifier given by the client or left to the engine.
 fn mixed_requests() -> impl Iterator<Item = PushRequest> {
     (1000u128..).map(|n| {
@@ -235,7 +176,6 @@ fn mixed_requests() -> impl Iterator<Item = PushRequest> {
 /// long as the partition has not moved.
 #[test]
 fn every_push_reaches_the_shard_that_owns_the_partition_of_its_key() {
-    let _alone = alone();
     let (balanced, strict) = (Durability::Balanced, Durability::Strict);
     for (mode, moves) in [(balanced, false), (strict, false), (strict, true)] {
         let site = Site::activated("push");
@@ -388,7 +328,6 @@ fn answers_after_a_restart(moves: bool) -> Vec<String> {
 
 #[test]
 fn a_client_sees_no_difference_after_a_move() {
-    let _alone = alone();
     let seen = answers_after_a_restart(false);
     assert_eq!(answers_after_a_restart(true), seen);
     // What is compared is not empty: refused reservations and pushes, two jobs claimed again and one new.
@@ -401,7 +340,6 @@ fn a_client_sees_no_difference_after_a_move() {
 /// The program ends a migration that a stop has interrupted just after its `COMMIT`, before it opens its shards.
 #[test]
 fn the_server_ends_an_interrupted_migration() {
-    let _alone = alone();
     let site = Site::activated("interrupted");
     let (key, source, target) = moving_key();
     let engine = Engine::start(site.config(Durability::Strict)).unwrap();
@@ -468,7 +406,6 @@ fn the_server_ends_an_interrupted_migration() {
 
 #[test]
 fn the_modes_that_a_transfer_would_not_cover_are_refused() {
-    let _alone = alone();
     let site = Site::activated("modes");
     let before = content(&site.data());
     let cfg = || site.config(Durability::Strict);
@@ -505,7 +442,6 @@ fn the_modes_that_a_transfer_would_not_cover_are_refused() {
 
 #[test]
 fn the_command_needs_a_copy_and_a_confirmation_and_the_copy_is_the_way_back() {
-    let _alone = alone();
     let site = Site::new("command");
     let (data, copy) = (site.data(), site.copy());
     let run = |arguments: &[&str]| finish(site.program().args(arguments));
@@ -646,7 +582,6 @@ fn start_after_a_partial_one(site: &Site, delay: &mut Duration) -> Vec<u32> {
 
 #[test]
 fn starts_killed_at_any_moment_leave_equal_incarnations_once_activated() {
-    let _alone = alone();
     let site = Site::activated("starts");
     let (mut last, mut delay) = (0, Duration::from_millis(1));
     for _ in 0..4 {

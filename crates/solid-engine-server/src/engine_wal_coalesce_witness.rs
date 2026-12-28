@@ -69,7 +69,7 @@ impl H {
             wal.set_rotation(r, r * 4);
         }
         let base_seq = wal.last_seq();
-        let w = WalWriter::spawn(shard, wal, Duration::from_secs(600), None);
+        let w = WalWriter::spawn(shard, wal, Duration::from_secs(600), None, None);
         H {
             dir,
             w: Some(w),

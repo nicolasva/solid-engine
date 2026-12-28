@@ -113,6 +113,10 @@ libc = "0.2"
 solid-engine-core = { path = "../solid-engine-core", default-features = false, features = ["test-support"] }
 
 [[test]]
+name = "outbox_faults"
+required-features = ["wal-fault-injection"]
+
+[[test]]
 name = "levelc_smoke"
 required-features = ["snapshot-fault-injection", "wal-fault-injection"]
 
