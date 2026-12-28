@@ -53,13 +53,13 @@ impl Shard {
 
     /// Date to write with an image that this shard receives: a trace whose `purge_at` is not later does not exist any more.
     ///
-    /// The purges are not journaled. If the clock has gone back since the last one, the replay still finds a trace that this shard had
-    /// already removed when it accepted the image: the present time alone would not say that it had expired.
+    /// It is never before the last purge of this shard, even if the clock has gone back: the replay of the servers up to 1.4.1 compares it with the
+    /// traces that it finds.
     pub fn image_date(&self, now: u64) -> u64 {
         now.max(self.purge_hw)
     }
 
-    /// Succeeds if the shard can take this image now: `receive` then accepts it, at once and in any replay.
+    /// Succeeds if the shard can take this image now: `receive` then accepts it, with the same date at once and with `u64::MAX` in a replay.
     pub fn check_image(
         &self,
         group: &[Partition],
@@ -88,7 +88,8 @@ impl Shard {
         }
     }
 
-    /// Takes `group`, given by `migration`, with the content of its image. A refused image changes nothing.
+    /// Takes `group`, given by `migration`, with the content of its image. A trace that is over at `date` gives its identifier back. A refused image
+    /// changes nothing.
     pub fn receive(
         &mut self,
         migration: u64,

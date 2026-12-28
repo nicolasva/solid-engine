@@ -1,5 +1,11 @@
 # Changelog
 
+## Unreleased
+
+### Corrected
+
+- **A longer retention could prevent the server from starting** (every version up to 1.4.1). When the identifier of a finished job had been used again after its trace had expired, a start with a longer `jobs.completed_retention_ms` or `jobs.dead_retention_ms` was refused: `replay refused … replay_conflict … is retained until`. Nothing was lost, and the same files opened with the former retention. Two rarer cases had the same cause: a clock that had gone back before a start, once the last snapshot was damaged, and the move of a partition. A start now follows the order of the journal, not the dates. The files do not change, and the directories that were refused open with this version.
+
 ## 1.4.1 (2026-12-27)
 
 **Same engine as 1.4.0, line for line.** Nothing changes on disk, on the wire, in the configuration or in the public interface.

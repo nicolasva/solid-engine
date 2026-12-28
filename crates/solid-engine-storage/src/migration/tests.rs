@@ -7,6 +7,7 @@ use crate::testdir::{config, Dir, Node, SHARDS};
 use crate::testfault::arm;
 use crate::{open_data_dir, read_data_dir, recover_shard_durable_in, routes};
 use solid_engine_core::channel_ref::ChannelRef;
+use solid_engine_core::config::Config;
 use solid_engine_core::{now_ms, ClaimedJob, NackKind, PushRequest, Reservation};
 use std::collections::BTreeMap;
 use std::fs::{self, File};
@@ -709,6 +710,111 @@ fn a_clock_that_goes_back_does_not_close_the_directory() {
     assert_eq!(read(&dir).unwrap()[&1].0, 2);
     let line = Node::start(&dir.0).unwrap().drain();
     assert_eq!(line, [vec![], vec![], vec![1]]);
+}
+
+/// SE-REPLAY-01: a retention is a setting of each start. The target takes the identifier of a purged trace again, by an image and then by a push. A
+/// start with a longer retention finds these traces again: it must neither refuse the directory nor lose a job, also when it has to end the
+/// migration itself.
+#[test]
+fn a_longer_retention_does_not_close_the_directory() {
+    const DAY: u64 = 24 * HOUR;
+    let each_retention = |ms: u64| {
+        let mut cfg = Config::clone(&config());
+        cfg.jobs.completed_retention_ms = ms;
+        cfg.jobs.dead_retention_ms = ms;
+        Arc::new(cfg)
+    };
+    let written = each_retention(HOUR);
+    for (dead, interrupted) in [(false, false), (false, true), (true, false), (true, true)] {
+        let dir = Dir::divided();
+        let mut node = Node::start_with(&dir.0, &written).unwrap();
+        // The job 1 ends in a partition of the shard 2, and its trace is purged.
+        let end = |node: &mut Node, job: Reservation| {
+            let (shard, now) = (&mut node.shards[2].0, now_ms());
+            if dead {
+                shard.nack(job, NackKind::Fail, now).unwrap();
+            } else {
+                shard.ack(job, now).unwrap();
+            }
+            shard.tick(now + 2 * HOUR);
+            node.write(2);
+            assert_eq!(node.jobs(), Jobs::new());
+        };
+        let first = reservation(&node.claimed(2, 1));
+        end(&mut node, first);
+        // The same identifier in a partition of the shard 0, which then moves to the shard 2.
+        node.push_to(0, ChannelRef::legacy(LINE), 1, 0);
+        node.write(0);
+        if interrupted {
+            node.stop_at("routes_commit_sync");
+        } else {
+            node.migrate(0, 2, &GROUP).unwrap();
+            drop(node);
+        }
+        // Read with each retention, before anything else is written.
+        for ms in [0, HOUR, DAY, 365 * DAY] {
+            let copy = dir.copy();
+            let mut node = Node::start_with(&copy.0, &each_retention(ms)).unwrap();
+            assert_eq!(node.jobs()[&1].0, 2, "retention of {ms} ms");
+            assert_eq!(node.table().unfinished(), None);
+            assert_eq!(node.drain(), [vec![], vec![], vec![1]]);
+        }
+        // The identifier is used a third time, by a push to the shard that received it.
+        let mut node = Node::start_with(&dir.0, &written).unwrap();
+        let second = node.shards[2].0.claim(LINE, 60_000, now_ms());
+        let second = reservation(&second.unwrap().unwrap());
+        end(&mut node, second);
+        node.push_to(5, ChannelRef::legacy(LINE), 1, 0);
+        node.write(2);
+        drop(node);
+        for ms in [365 * DAY, 0, HOUR, DAY] {
+            let mut node = Node::start_with(&dir.0, &each_retention(ms)).unwrap();
+            assert_eq!(node.jobs()[&1].0, 2, "retention of {ms} ms");
+            node.snapshot();
+        }
+        let line = Node::start_with(&dir.0, &written).unwrap().drain();
+        assert_eq!(line, [vec![], vec![], vec![1]]);
+    }
+}
+
+/// SE-REPLAY-01: the clock goes back before a start from a snapshot, which no longer has the trace of the job 1. The target takes this identifier
+/// again, by a push or by an image, dated before the end of the first job. The snapshot is then damaged, and the previous one brings the trace back.
+#[test]
+fn a_clock_that_goes_back_before_a_start_does_not_close_the_directory() {
+    TEST_RETAIN.with(|c| c.set(Some(2)));
+    for by_an_image in [false, true] {
+        let dir = Dir::divided();
+        let mut node = Node::start(&dir.0).unwrap();
+        let job = reservation(&node.claimed(2, 1));
+        let snapshot = |node: &mut Node| {
+            node.write(2);
+            let (shard, wal) = &mut node.shards[2];
+            wal.snapshot(&shard.encode_snapshot()).unwrap();
+        };
+        snapshot(&mut node);
+        let (shard, later) = (&mut node.shards[2].0, now_ms() + 50_000);
+        shard.ack(job, later).unwrap();
+        shard.tick(later + 48 * HOUR);
+        snapshot(&mut node);
+        assert_eq!(node.jobs(), Jobs::new());
+        drop(node);
+
+        let mut node = Node::start(&dir.0).unwrap();
+        let (number, owner) = if by_an_image { (0, 0) } else { (2, 2) };
+        node.push_to(number, ChannelRef::legacy(LINE), 1, 0);
+        node.write(owner);
+        if by_an_image {
+            node.migrate(0, 2, &GROUP).unwrap();
+        }
+        let jobs = node.jobs();
+        drop(node);
+        let snapshots = solid_snapshot::format::list(&dir.0.join("shard-2")).unwrap();
+        assert_eq!(snapshots.len(), 2);
+        fs::write(&snapshots[1].1, b"damaged").unwrap();
+        assert_eq!(read(&dir), Ok(jobs), "by an image: {by_an_image}");
+        let line = Node::start(&dir.0).unwrap().drain();
+        assert_eq!(line, [vec![], vec![], vec![1]]);
+    }
 }
 
 /// An image can bring the first job of an exact channel to a shard: `CHANNELS` must know this channel, as for any other job.

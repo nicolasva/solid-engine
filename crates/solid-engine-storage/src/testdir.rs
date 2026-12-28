@@ -143,6 +143,10 @@ pub(crate) struct Node {
 
 impl Node {
     pub(crate) fn start(dir: &Path) -> Result<Self, String> {
+        Self::start_with(dir, &config())
+    }
+
+    pub(crate) fn start_with(dir: &Path, cfg: &Arc<Config>) -> Result<Self, String> {
         let text = |e: crate::StorageError| e.to_string();
         let (lock, mut routes) = open_data_dir(dir, SHARDS).map_err(text)?;
         let first = engine_gen::precheck(dir, SHARDS).map_err(text)?;
@@ -150,7 +154,7 @@ impl Node {
             .map_err(|e| e.to_string())?;
         let validator: ExactValidator = Arc::new(move |c| registry.is_published(c));
         if let Some(routes) = &mut routes {
-            finish(routes, &config(), &validator)?;
+            finish(routes, cfg, &validator)?;
         }
         let auth = lock.authority();
         let mut shards = Vec::new();
@@ -162,7 +166,7 @@ impl Node {
                 routes.as_ref(),
                 &dir,
                 i as u16,
-                config(),
+                cfg.clone(),
                 validator,
             );
             shards.push(opened.map_err(text)?);

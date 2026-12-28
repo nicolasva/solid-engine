@@ -26,7 +26,10 @@ Environment variables are read once at process startup. Durability campaigns wer
 | `engine.shards` / `engine.mailbox_capacity` | 4 / 4096 | |
 | `limits.max_payload_bytes` | 1 MiB | |
 | `limits.max_jobs_per_shard` | 1,000,000 | |
-| `jobs.completed_retention_ms` | 60,000 | also the `PushBatch` deduplication window for completed jobs |
+| `jobs.completed_retention_ms` | 60,000 | also the `PushBatch` deduplication window for completed jobs, and the one of cancelled jobs |
+| `jobs.dead_retention_ms` | 604,800,000 | the same for dead jobs (7 days) |
+
+A new retention can be given at each start, longer or shorter. It applies to the jobs that finish afterwards and to the finished ones that this start reads in the journal; those of the last snapshot keep the end of their retention.
 
 **Shard sizing:** `memory`, `balanced` and `strict` modes were tested with 16, 17 and 32 shards. WAL counters are now sized to support shard identifiers up to the configuration limit of 65,535 shards. Functional, recovery and performance tests were not extended to that limit. The performance measurements shown are not a capacity guarantee at that scale.
 

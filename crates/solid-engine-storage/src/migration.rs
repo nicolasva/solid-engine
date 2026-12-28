@@ -221,10 +221,11 @@ impl<'a> Replay<'a> {
             MigrationStep::Activate { migration } => {
                 let m = self.committed(migration)?;
                 let image = self.image.take().filter(|i| i.migration == migration);
-                let complete = image.and_then(|image| Some((image.entries, image.date?)));
-                let (entries, date) = complete
+                let image = image
+                    .filter(|image| image.date.is_some())
                     .ok_or_else(|| format!("no complete image of migration {migration}"))?;
-                shard.receive(migration, &m.partitions, &entries, date)?;
+                // The shard had accepted this image: a trace found here was purged before, whatever its date is now, as for a push.
+                shard.receive(migration, &m.partitions, &image.entries, u64::MAX)?;
             }
             MigrationStep::Release { migration } => {
                 let m = self.committed(migration)?;

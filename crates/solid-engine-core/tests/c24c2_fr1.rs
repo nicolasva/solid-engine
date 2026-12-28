@@ -223,29 +223,56 @@ fn fr1_reuse_after_purge_other_channel() {
     check(1, 2);
 }
 
-/// ARTIFICIAL (not reachable: the live engine never produces this record). A Push of B dated BEFORE the deadline of A's trace must be refused
-/// on replay with no mutation (no merge, no overwrite of A).
+/// SE-REPLAY-01: no date makes a Push of B wrong after the trace of A. The live engine writes both of these journals, which begin like the one of
+/// `scenario`. B is dated before the deadline of A's trace: the retention was shorter. B is dated before the end of A: the clock has gone back before
+/// a start from a snapshot written after the purge. The replay gives B alone, with nothing of A.
 #[test]
-fn fr1_artificial_push_before_retention_is_refused_without_mutation() {
-    let r = scenario(1, 2);
-    let c = cfg();
-    let mut s = Shard::new(0, c);
-    for rec in &r.log[..3] {
-        s.apply(rec).unwrap(); // Push A, Claim A, Ack A
-    }
-    let before = s.get(X, 1002).unwrap();
-    let forged = Record::Push {
-        job_id: X,
-        channel_id: 2,
-        priority: 0,
-        max_attempts: 2,
-        created_at: 1050,
-        scheduled_at: 1050,
-        payload: vec![0xB; 5],
+fn fr1_push_dated_before_the_purge_or_the_end_is_replayed() {
+    let finished = || {
+        let mut c = Config::clone(&cfg());
+        c.jobs.completed_retention_ms = 40;
+        let mut s = Shard::new(0, Arc::new(c));
+        s.set_logging(true);
+        s.set_incarnation(1);
+        s.push(req(1, 0xA), 1000).unwrap();
+        let a = s.claim(1, 150, 1001).unwrap().expect("A réservé");
+        let tok_a = Reservation {
+            job_id: a.job_id,
+            reservation_id: a.reservation_id,
+            fencing_token: a.fencing_token,
+        };
+        s.ack(tok_a, 1002).unwrap();
+        s.tick(1050);
+        s
     };
-    let e = s.apply(&forged).unwrap_err();
-    assert!(e.contains("replay_conflict"), "{e}");
-    assert_eq!(s.get(X, 1002).unwrap(), before, "A inchangé");
+    let mut shorter = finished();
+    assert!(!shorter.push(req(2, 0xB), 1050).unwrap().duplicate);
+    let log = shorter.take_log();
+    let mut journals = vec![(shorter, log, 1050)];
+
+    let mut before = finished();
+    let mut log = before.take_log();
+    let blob = before.encode_snapshot();
+    let mut restarted = Shard::from_snapshot(0, cfg(), &blob).unwrap();
+    restarted.set_logging(true);
+    restarted.set_incarnation(2);
+    restarted.finish_recovery(1001);
+    assert!(!restarted.push(req(2, 0xB), 1001).unwrap().duplicate);
+    log.extend(restarted.take_log());
+    journals.push((restarted, log, 1001));
+
+    let expected = scenario(1, 2).log;
+    for (mut live, log, date) in journals {
+        assert_eq!(log[..3], expected[..3], "the same records of A");
+        let mut s = Shard::new(0, cfg());
+        for rec in &log {
+            s.apply(rec).unwrap();
+        }
+        let b = s.get(X, date).unwrap();
+        assert_eq!(b, live.get(X, date).unwrap());
+        assert_eq!((b.channel_id, b.created_at, b.attempts), (2, date, 0));
+        assert_eq!(s.sizes()[0], 1);
+    }
 }
 
 /// ARTIFICIAL. A record 2 to 7 from an earlier incarnation replayed after B targets B (the record only carries job_id): the WAL order is a

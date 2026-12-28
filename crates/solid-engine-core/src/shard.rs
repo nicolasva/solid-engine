@@ -279,8 +279,8 @@ pub struct Shard {
     done: DoneTable,
     last_tick: u64,
     /// F-R2: greatest `purge_at` deadline of a terminal trace purged BY THIS PROCESS (the purge is not journaled). A Push created after
-    /// a purge must carry `created_at >= purge_hw`, otherwise replay (which keeps the trace until that Push) would refuse it. Local memory of the
-    /// shard owner, never persisted: a fresh process has purged no trace, so the initial value 0 is exact.
+    /// a purge carries `created_at >= purge_hw`: the replay of the servers up to 1.4.1, which keep the trace until that Push, would refuse an
+    /// earlier date. Local memory of the shard owner, never persisted.
     purge_hw: u64,
     shrink_pending: bool,
     shrink_finished: bool,
@@ -773,9 +773,8 @@ impl Shard {
         }
     }
 
-    /// Replays a record (recovery). A Push incompatible with the already reconstructed state is refused without
-    /// any mutation (never a silent overwrite); a legitimate reuse after the terminal trace is purged
-    /// and the identical repetition of a Push remain accepted.
+    /// Replays a record (recovery). A Push whose identifier is the one of an active job is refused without any mutation (never a silent
+    /// overwrite), except the identical repetition of a Push, which is ignored. The trace of a finished job gives its identifier back.
     pub fn apply(&mut self, rec: &Record) -> std::result::Result<(), String> {
         self.apply_in(None, rec)
     }
@@ -826,18 +825,12 @@ impl Shard {
                     j.channel_id().kind()
                 ));
             }
-            if let Some(d) = self.done.get(&Id::new(job_id)) {
-                if d.purge_at > created_at {
-                    return Err(format!(
-                        "replay_conflict: Push job_id={job_id:#x} while its terminal trace (channel {:?}) is retained until {} > {created_at}",
-                        d.channel_id().kind(), d.purge_at
-                    ));
-                }
-                self.drop_done(job_id);
-            }
             if !self.can_alloc_birth() {
                 return Err("birth_counter_exhausted".into());
             }
+            // The engine writes a push only when its identifier is free. A trace found here was therefore purged before this record, and only the
+            // order of the journal says so: a purge is not journaled, the retention can change at each start, and the clock can go back.
+            self.drop_done(job_id);
         }
         self.apply_unchecked(partition, rec);
         Ok(())
