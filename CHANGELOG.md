@@ -1,6 +1,8 @@
 # Changelog
 
-## Unreleased
+## 1.4.2 (2026-12-28)
+
+**One correction in the start of the server.** Nothing changes on disk, on the wire, in the configuration or in the public interface.
 
 ### Corrected
 
