@@ -18,11 +18,19 @@ use std::io::{BufRead, BufReader};
 use std::net::TcpStream;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Output, Stdio};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::{Duration, Instant};
 
 const SHARDS: usize = 4;
 const THIRTY_DAYS_S: u64 = 30 * 86_400;
+
+/// One test at a time, until this is dropped. A process that starts has a copy of every open file of this program until it runs its own one, the
+/// locks of the directories included: beside a test that starts one, a directory that was just closed could not be opened again.
+fn alone() -> MutexGuard<'static, ()> {
+    static ALONE: Mutex<()> = Mutex::new(());
+    // A test that has failed lets the other ones run.
+    ALONE.lock().unwrap_or_else(PoisonError::into_inner)
+}
 
 /// `data` is the directory of the engine, `copy` the one made before the activation.
 struct Site(PathBuf);
@@ -227,6 +235,7 @@ fn mixed_requests() -> impl Iterator<Item = PushRequest> {
 /// long as the partition has not moved.
 #[test]
 fn every_push_reaches_the_shard_that_owns_the_partition_of_its_key() {
+    let _alone = alone();
     let (balanced, strict) = (Durability::Balanced, Durability::Strict);
     for (mode, moves) in [(balanced, false), (strict, false), (strict, true)] {
         let site = Site::activated("push");
@@ -379,6 +388,7 @@ fn answers_after_a_restart(moves: bool) -> Vec<String> {
 
 #[test]
 fn a_client_sees_no_difference_after_a_move() {
+    let _alone = alone();
     let seen = answers_after_a_restart(false);
     assert_eq!(answers_after_a_restart(true), seen);
     // What is compared is not empty: refused reservations and pushes, two jobs claimed again and one new.
@@ -391,6 +401,7 @@ fn a_client_sees_no_difference_after_a_move() {
 /// The program ends a migration that a stop has interrupted just after its `COMMIT`, before it opens its shards.
 #[test]
 fn the_server_ends_an_interrupted_migration() {
+    let _alone = alone();
     let site = Site::activated("interrupted");
     let (key, source, target) = moving_key();
     let engine = Engine::start(site.config(Durability::Strict)).unwrap();
@@ -457,6 +468,7 @@ fn the_server_ends_an_interrupted_migration() {
 
 #[test]
 fn the_modes_that_a_transfer_would_not_cover_are_refused() {
+    let _alone = alone();
     let site = Site::activated("modes");
     let before = content(&site.data());
     let cfg = || site.config(Durability::Strict);
@@ -493,6 +505,7 @@ fn the_modes_that_a_transfer_would_not_cover_are_refused() {
 
 #[test]
 fn the_command_needs_a_copy_and_a_confirmation_and_the_copy_is_the_way_back() {
+    let _alone = alone();
     let site = Site::new("command");
     let (data, copy) = (site.data(), site.copy());
     let run = |arguments: &[&str]| finish(site.program().args(arguments));
@@ -633,6 +646,7 @@ fn start_after_a_partial_one(site: &Site, delay: &mut Duration) -> Vec<u32> {
 
 #[test]
 fn starts_killed_at_any_moment_leave_equal_incarnations_once_activated() {
+    let _alone = alone();
     let site = Site::activated("starts");
     let (mut last, mut delay) = (0, Duration::from_millis(1));
     for _ in 0..4 {
