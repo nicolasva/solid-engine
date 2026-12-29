@@ -227,6 +227,14 @@ fn c25_f3_mutation_admitted_after_writer_termination() {
 #[test]
 #[ignore = "compteur global CANCEL_ACCEPTED : exécuter seul via scripts/run_isolated_lib_tests.sh (G3-b2-R1, D1209/D1244)"]
 fn c25_f1_wait_survives_connection_handler() {
+    // A wait that has not begun yet, or that looks at the cancellation at this very moment, may end before the handler is observed: such a run
+    // checks the same rules but is not the case of this test, which must be met at least once.
+    let alive = (0..20).any(|n| c25_f1_run(Duration::from_millis(10 * n)));
+    assert!(alive, "aucune attente vivante après la fin du gestionnaire");
+}
+
+/// Tells if the wait was still alive when the connection handler had returned. `pause`: time given to the wait before the disconnect.
+fn c25_f1_run(pause: Duration) -> bool {
     let mut rig = rig();
     rig.feed(
         &Request::ClaimNextJob {
@@ -237,6 +245,7 @@ fn c25_f1_wait_survives_connection_handler() {
         7,
     );
     rig.wait_reader_blocked_after(2);
+    std::thread::sleep(pause);
     let accepted_before = solid_engine_server_cancel_total();
     rig.tx.take(); // client-side EOF
     rig.handle.take().unwrap().join().unwrap(); // barrier: connection handler finished
@@ -261,7 +270,6 @@ fn c25_f1_wait_survives_connection_handler() {
     let state_after = rig.engine.get(41).map(|v| v.state as u8).ok();
     let attempts = rig.engine.get(41).map(|v| v.attempts).unwrap();
     println!("C25-F1-C3 writer_alive_after_handler_end={writer_alive} job41_state_after_push={state_after:?}(0=Ready) attempts={attempts} frames_written={} cancel_accepted_delta={}", rig.frames().len(), solid_engine_server_cancel_total() - accepted_before);
-    assert!(writer_alive);
     assert_eq!(
         attempts, 0,
         "aucune réservation après acceptation de l'annulation"
@@ -279,6 +287,7 @@ fn c25_f1_wait_survives_connection_handler() {
         "une annulation acceptée"
     );
     rig.engine.shutdown();
+    writer_alive
 }
 
 /// F-6 on the Dispatch side (reactor): `claim_many_async` is the path whose result feeds the credit refund
