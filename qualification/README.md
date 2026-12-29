@@ -40,6 +40,7 @@ description of the machine (`machine.txt`).
 | Performance | `./perf.py run --previous /tmp/previous --out runs.tsv`, then `./perf.py report runs.tsv` | throughput within −5 % and p99 within +10 % of the previous release |
 | Instructions (Linux, `valgrind`) | `./instructions.py --previous /tmp/previous` | what each operation costs in the program itself, within +10 % of the previous release; the count does not depend on the load of the machine |
 | Limits (Linux) | `./limits.py --work <directory on the disk>` | in `memory`, `balanced` and `strict`, whether the disk, the processor of a shard or the whole machine limits the throughput |
+| Outbox in PostgreSQL | `./outbox_perf.py --bin <programs of PostgreSQL>` | costs of a source (`crates/solid-engine-outbox`): backlog, delay, contention with an application, many delivered rows, cleaning, partitions by day. Measures without a limit; fails if a row is missing or received twice. The server needs the option `outbox-postgres`; workflow `outbox-performance.yml`, by hand |
 
 ## Directories divided into partitions
 

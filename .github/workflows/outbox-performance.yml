@@ -1,0 +1,58 @@
+name: Performance de l'outbox
+
+# Costs of a source in PostgreSQL, measured by qualification/outbox_perf.py. By hand only: a measure, not a check of each push.
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: always
+  RUST_TOOLCHAIN: "1.97.1"
+
+jobs:
+  measure:
+    name: PostgreSQL ${{ matrix.postgres }}, ${{ matrix.only }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 120
+    strategy:
+      fail-fast: false
+      matrix:
+        postgres: [15, 17, 19]
+        only: [drain|latency|idle, contention, growth, cleaning|partitions]
+    env:
+      OUTBOX_POSTGRES_BIN: /usr/lib/postgresql/${{ matrix.postgres }}/bin
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: ${{ env.RUST_TOOLCHAIN }}
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: outbox-performance
+          workspaces: |
+            .
+            qualification
+      - name: programmes de PostgreSQL
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends postgresql-common
+          sudo /usr/share/postgresql-common/pgdg/apt.postgresql.org.sh -y
+          sudo apt-get install -y --no-install-recommends postgresql-${{ matrix.postgres }}
+      - name: serveur et programme de mesure
+        run: |
+          cargo build --release --locked -p solid-engine-server --features outbox-postgres
+          cd qualification && cargo build --release --locked --bin outbox_worker
+      - name: mesures
+        working-directory: qualification
+        run: |
+          mkdir -p /tmp/results
+          { uname -srm; nproc; grep -m1 'model name' /proc/cpuinfo; free -h; df -hT /tmp; git log -1 --format='commit %H'; } | tee /tmp/results/machine.txt
+          ./outbox_perf.py --bin "$OUTBOX_POSTGRES_BIN" --only '${{ matrix.only }}' --out /tmp/results/runs.tsv --summary /tmp/results/summary.md
+          cat /tmp/results/summary.md >> "$GITHUB_STEP_SUMMARY"
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: postgres-${{ matrix.postgres }}-${{ strategy.job-index }}
+          path: /tmp/results
