@@ -1,6 +1,8 @@
 //! Network server: Unix and TCP sockets, persistent connections, multiple in-flight requests.
 
 use crate::engine::Engine;
+#[cfg(feature = "outbox-postgres")]
+use crate::relays::{self, Relays};
 use solid_engine_core::config::Config;
 use solid_engine_core::*;
 use solid_engine_protocol::{msg, read_frame, Frame, ProtocolError, Request, Response};
@@ -56,15 +58,57 @@ pub struct Server {
     tcp_addr: Option<SocketAddr>,
     unix_path: Option<PathBuf>,
     accept_threads: Vec<JoinHandle<()>>,
+    #[cfg(feature = "outbox-postgres")]
+    relays: Relays,
 }
 
 impl Server {
     pub fn start(cfg: Config) -> std::io::Result<Self> {
+        Self::start_with(cfg, Engine::start)
+    }
+
+    /// Like `start`, with the sources of the configuration.
+    #[cfg(feature = "outbox-postgres")]
+    #[doc(hidden)]
+    pub fn start_with_sources(
+        cfg: Config,
+        settings: Vec<solid_engine_outbox::settings::Settings>,
+    ) -> std::io::Result<Self> {
+        if settings.is_empty() {
+            return Self::start(cfg);
+        }
+        let mut described = Vec::new();
+        for settings in settings {
+            let address = solid_engine_outbox::postgres::Address::of(&settings);
+            let address = address.map_err(std::io::Error::other)?;
+            described.push((settings, address));
+        }
+        let mut sources = Vec::new();
+        let mut server = Self::start_with(cfg, |cfg| {
+            Engine::start_with_sources(cfg, |directory| {
+                sources = relays::find(&described, directory)?;
+                Ok(sources.clone())
+            })
+        })?;
+        match Relays::start(&server.engine, described, &sources) {
+            Ok(relays) => server.relays = relays,
+            Err(e) => {
+                server.shutdown();
+                return Err(e);
+            }
+        }
+        Ok(server)
+    }
+
+    fn start_with(
+        cfg: Config,
+        start: impl FnOnce(Config) -> std::result::Result<Arc<Engine>, String>,
+    ) -> std::io::Result<Self> {
         let server_cfg = cfg.server.clone();
         let token = resolve_token(&server_cfg)?;
         let direct_shards = crate::engine::direct_enabled().then_some(cfg.engine.shards);
         validate_out_budget(&cfg).map_err(std::io::Error::other)?;
-        let engine = Engine::start(cfg).map_err(std::io::Error::other)?;
+        let engine = start(cfg).map_err(std::io::Error::other)?;
         let conns = Arc::new(AtomicUsize::new(0));
         let mut accept_threads = Vec::new();
         let (mut tcp_addr, mut unix_path) = (None, None);
@@ -177,6 +221,8 @@ impl Server {
                     tcp_addr,
                     unix_path,
                     accept_threads,
+                    #[cfg(feature = "outbox-postgres")]
+                    relays: Relays::default(),
                 });
             }
             accept_threads.push(std::thread::spawn(move || {
@@ -197,6 +243,8 @@ impl Server {
             tcp_addr,
             unix_path,
             accept_threads,
+            #[cfg(feature = "outbox-postgres")]
+            relays: Relays::default(),
         })
     }
 
@@ -209,6 +257,8 @@ impl Server {
     }
 
     pub fn shutdown(mut self) {
+        #[cfg(feature = "outbox-postgres")]
+        std::mem::take(&mut self.relays).stop();
         self.engine.shutdown();
         for t in self.accept_threads.drain(..) {
             let _ = t.join();

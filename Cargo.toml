@@ -2,6 +2,7 @@
 resolver = "2"
 members = [
     "crates/solid-engine-core",
+    "crates/solid-engine-outbox",
     "crates/solid-engine-protocol",
     "crates/solid-engine-storage",
     "crates/solid-engine-server",

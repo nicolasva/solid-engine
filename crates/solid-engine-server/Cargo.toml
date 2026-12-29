@@ -24,9 +24,14 @@ solid-engine-protocol = { path = "../solid-engine-protocol", version = "1.4.2" }
 solid-engine-storage = { path = "../solid-engine-storage", version = "1.4.2" }
 solid-mpsc = { path = "../solid-mpsc", version = "1.4.2" }
 solid-spsc = { path = "../solid-spsc", version = "1.4.2" }
+futures-util = { version = "0.3", default-features = false, features = ["std"], optional = true }
+solid-engine-outbox = { path = "../solid-engine-outbox", version = "1.4.2", optional = true }
+tokio = { version = "1", features = ["rt", "sync", "time"], optional = true }
 
 [features]
 default = ["split-done"]
+# Relays of the sources in PostgreSQL databases (section `[outbox]` of the settings). Without it, the server has no driver and refuses the section.
+outbox-postgres = ["dep:futures-util", "dep:solid-engine-outbox", "dep:tokio", "solid-engine-outbox/postgres"]
 dense-done = ["solid-engine-core/dense-done"]
 slot64 = ["solid-engine-core/slot64"]
 split-done = ["solid-engine-core/split-done"]
@@ -55,6 +60,10 @@ mut_spsc_no_barrier = ["spsc-stats"]
 mut_spsc_late_snapshot = ["spsc-stats"]
 mut_spsc_producer_returns_pending = ["spsc-stats", "solid-spsc/mut_producer_returns_pending"]
 mut_spsc_no_fence = ["spsc-stats", "solid-spsc/mut_no_fence"]
+
+[[test]]
+name = "outbox_postgres"
+required-features = ["outbox-postgres"]
 
 [[test]]
 name = "snapshot_worker_faults"

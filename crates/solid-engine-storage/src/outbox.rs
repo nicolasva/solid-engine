@@ -21,7 +21,7 @@ use crate::testfault::fault;
 use crate::{channels, corrupt, meta, read_data_dir, sync_dir, DataDirLock, StorageError};
 use solid_engine_core::channel_ref::{ChannelKind, ChannelRef};
 use solid_engine_core::config::{Config, Durability};
-use solid_engine_core::outbox::Source;
+use solid_engine_core::outbox::{Reports, Source};
 use std::collections::BTreeMap;
 use std::fs::{self, File, OpenOptions};
 use std::io::{self, Read, Write};
@@ -361,7 +361,8 @@ impl Directory {
         Ok(directory)
     }
 
-    fn check(&self, source: u128, state: &State) -> Result<(), String> {
+    /// Fails for a state that cannot be the one of a file of this directory, or that has a channel of another source.
+    pub fn check(&self, source: u128, state: &State) -> Result<(), String> {
         if state.source != source {
             return Err(format!("file of the source {}", name(state.source)));
         }
@@ -372,7 +373,8 @@ impl Directory {
             return Err(format!("{} shards", state.synced.len()));
         }
         let mut seen = state.channels.clone();
-        let in_use = self.states().filter(|s| s.phase != Phase::Released);
+        let others = self.states().filter(|s| s.source != source);
+        let in_use = others.filter(|s| s.phase != Phase::Released);
         if state.phase != Phase::Released {
             seen.extend(in_use.flat_map(|s| &s.channels));
         }
@@ -412,6 +414,10 @@ impl Directory {
     /// States of the files, in the order of their sources.
     pub fn states(&self) -> impl Iterator<Item = &State> {
         self.files.values().map(SourceFile::state)
+    }
+
+    pub fn file(&mut self, source: u128) -> Option<&mut SourceFile> {
+        self.files.get_mut(&source)
     }
 
     /// Creates the file of a new source.
@@ -557,16 +563,131 @@ pub fn open(
     Ok((lock, routes, directory))
 }
 
-/// Gives an identity to the engine of `dir`, then the marker to the directory. Both stay if they are already there.
-pub fn install(dir: &Path, shard_count: usize) -> Result<(), StorageError> {
-    let (lock, routes) = read_data_dir(dir, shard_count)?;
-    if lock.has_sources {
-        return Directory::read(dir, shard_count).map(|_| ());
+/// Directory of a stopped engine. It stays locked until the end of the command that reads it.
+pub struct Stopped {
+    dir: PathBuf,
+    cfg: Arc<Config>,
+    routes: Option<Routes>,
+    directory: Option<Directory>,
+    _lock: DataDirLock,
+}
+
+/// What the journals have in some channels. The held jobs come with their shard.
+#[derive(Debug, Default)]
+pub struct Jobs {
+    pub held: Vec<(usize, u128)>,
+    /// Number of jobs that are neither held nor ended.
+    pub unfinished: usize,
+    /// Dead jobs whose trace is still there.
+    pub dead: Vec<u128>,
+}
+
+impl Stopped {
+    /// Changes nothing.
+    pub fn open(dir: &Path, cfg: &Arc<Config>) -> Result<Self, String> {
+        let shards = cfg.engine.shards;
+        if cfg.storage.durability == Durability::Memory {
+            return Err("durability = memory: there is no directory".into());
+        }
+        if !dir.join(meta::FILE).exists() {
+            return Err(format!("{}: no engine has used it", dir.display()));
+        }
+        let (lock, routes) = read_data_dir(dir, shards).map_err(|e| e.to_string())?;
+        if routes
+            .as_ref()
+            .is_some_and(|r| r.table().unfinished().is_some())
+        {
+            return Err(
+                "a migration is not finished: start the engine once, then try again".into(),
+            );
+        }
+        let directory = lock.has_sources.then(|| Directory::read(dir, shards));
+        Ok(Self {
+            dir: dir.into(),
+            cfg: cfg.clone(),
+            routes,
+            directory: directory.transpose().map_err(|e| e.to_string())?,
+            _lock: lock,
+        })
     }
-    if routes.is_some_and(|r| r.table().unfinished().is_some()) {
-        let e = "a migration is not finished: start the engine once, then try again";
-        return Err(io::Error::other(e).into());
+
+    /// Files of the sources, if the directory has their marker.
+    pub fn directory(&mut self) -> Option<&mut Directory> {
+        self.directory.as_mut()
     }
+
+    /// Reads every journal as the next start will do, and gives the jobs of each of these lists of channels. A journal that is older than the file of
+    /// a source is an error.
+    pub fn jobs(&self, lists: &[Vec<ChannelRef>]) -> Result<Vec<Jobs>, String> {
+        let shards = self.cfg.engine.shards;
+        let published = channels::published(&self.dir, shards).map_err(|e| e.to_string())?;
+        let now = solid_engine_core::now_ms();
+        let mut found: Vec<Jobs> = lists.iter().map(|_| Jobs::default()).collect();
+        for i in 0..shards {
+            let refused = |e: String| format!("shard {i}: {e}");
+            let path = self.dir.join(format!("shard-{i}"));
+            let validator = Arc::new(
+                move |c: ChannelRef| matches!(c.kind(), ChannelKind::Exact(id) if id <= published),
+            );
+            let (routes, cfg) = (self.routes.as_ref(), self.cfg.clone());
+            let shard = inspect_shard(routes, &path, i as u16, cfg, now, validator);
+            let (mut shard, last_seq) = shard.map_err(|e| refused(e.to_string()))?;
+            for state in self.directory.iter().flat_map(Directory::states) {
+                state.compare(i, last_seq)?;
+            }
+            for (channels, found) in lists.iter().zip(&mut found) {
+                let source = Arc::new(Source::new(channels.clone(), shards));
+                shard.set_sources(std::slice::from_ref(&source));
+                let all = shard.held_jobs(&source, 0, usize::MAX).and_then(|held| {
+                    let Reports { unmarked, dead } = shard.reports(&source, usize::MAX)?;
+                    Ok((held, unmarked.len(), dead))
+                });
+                let (held, unfinished, dead) = all.map_err(|e| refused(e.to_string()))?;
+                found.held.extend(held.into_iter().map(|(id, _)| (i, id)));
+                found.unfinished += unfinished;
+                found.dead.extend(dead);
+            }
+        }
+        Ok(found)
+    }
+
+    /// Gives an identity to the engine, then the marker to its directory. Both stay if they are already there.
+    pub fn install(&mut self) -> Result<&mut Directory, StorageError> {
+        if self.directory.is_none() {
+            self.directory = Some(install(&self.dir, self.cfg.engine.shards)?);
+        }
+        Ok(self.directory.as_mut().expect("read or installed"))
+    }
+
+    /// Fails unless nothing of a source is left. Returns the released ones.
+    fn check_released(&self) -> Result<Vec<u128>, String> {
+        let Some(directory) = &self.directory else {
+            let dir = self.dir.display();
+            return Err(format!("{dir}: META has no marker to remove"));
+        };
+        if directory.is_copy().map_err(|e| e.to_string())? {
+            return Err(format!(
+                "{} exists: this directory is a copy, or its backup is not over",
+                directory.path.join(COPY).display()
+            ));
+        }
+        directory.check_served(&[])?;
+        let channels: Vec<_> = directory.states().map(|s| s.channels.clone()).collect();
+        let jobs = self.jobs(&channels)?;
+        for (source, jobs) in directory.files.keys().zip(jobs) {
+            if let Some((shard, id)) = jobs.held.first() {
+                let source = name(*source);
+                return Err(format!(
+                    "shard {shard}: the job {id:#x} of the source {source} is held"
+                ));
+            }
+        }
+        Ok(directory.files.keys().copied().collect())
+    }
+}
+
+/// The caller has the lock of `dir`, which has no marker.
+fn install(dir: &Path, shard_count: usize) -> Result<Directory, StorageError> {
     let path = dir.join(DIR);
     fault("outbox_mkdir")?;
     fs::create_dir_all(&path)?;
@@ -585,79 +706,28 @@ pub fn install(dir: &Path, shard_count: usize) -> Result<(), StorageError> {
     // The marker was removed by its command: every source was released before.
     let directory = Directory::read(dir, shard_count)?;
     directory.check_served(&[]).map_err(StorageError::Corrupt)?;
-    meta::set_outbox_marker(dir, shard_count, true)
+    meta::set_outbox_marker(dir, shard_count, true)?;
+    Ok(directory)
 }
 
 /// Checks that the marker of `dir` can be removed. Changes nothing. Returns the released sources.
 pub fn check_removal(dir: &Path, cfg: &Arc<Config>) -> Result<Vec<u128>, String> {
-    let (_lock, directory) = inspect(dir, cfg)?;
-    Ok(directory.files.into_keys().collect())
+    Stopped::open(dir, cfg)?.check_released()
 }
 
 /// Removes the marker: the directory is an ordinary one again. The identity of the engine and the files of the sources stay. Returns the released
 /// sources.
 pub fn remove_marker(dir: &Path, cfg: &Arc<Config>) -> Result<Vec<u128>, String> {
-    let (_lock, mut directory) = inspect(dir, cfg)?;
+    let mut stopped = Stopped::open(dir, cfg)?;
+    let released = stopped.check_released()?;
     let text = |e: StorageError| e.to_string();
     // Without the marker, nothing reads these files any more: what they say must be on the disk first.
-    for file in directory.files.values_mut() {
+    let files = stopped.directory.iter_mut().flat_map(|d| &mut d.files);
+    for (_, file) in files {
         file.confirm().map_err(text)?;
     }
     meta::set_outbox_marker(dir, cfg.engine.shards, false).map_err(text)?;
-    Ok(directory.files.into_keys().collect())
-}
-
-fn inspect(dir: &Path, cfg: &Arc<Config>) -> Result<(DataDirLock, Directory), String> {
-    let shards = cfg.engine.shards;
-    if cfg.storage.durability == Durability::Memory {
-        return Err("durability = memory: there is no directory".into());
-    }
-    if !dir.join(meta::FILE).exists() {
-        return Err(format!("{}: no engine has used it", dir.display()));
-    }
-    let (lock, routes) = read_data_dir(dir, shards).map_err(|e| e.to_string())?;
-    if !lock.has_sources {
-        return Err(format!("{}: META has no marker to remove", dir.display()));
-    }
-    let directory = Directory::read(dir, shards).map_err(|e| e.to_string())?;
-    if directory.is_copy().map_err(|e| e.to_string())? {
-        return Err(format!(
-            "{} exists: this directory is a copy, or its backup is not over",
-            directory.path.join(COPY).display()
-        ));
-    }
-    directory.check_served(&[])?;
-    let published = channels::published(dir, shards).map_err(|e| e.to_string())?;
-    let now = solid_engine_core::now_ms();
-    for i in 0..shards {
-        let refused = |e: String| format!("shard {i}: {e}");
-        let path = dir.join(format!("shard-{i}"));
-        let validator = Arc::new(
-            move |c: ChannelRef| matches!(c.kind(), ChannelKind::Exact(id) if id <= published),
-        );
-        let shard = inspect_shard(
-            routes.as_ref(),
-            &path,
-            i as u16,
-            cfg.clone(),
-            now,
-            validator,
-        );
-        let (mut shard, last_seq) = shard.map_err(|e| refused(e.to_string()))?;
-        for state in directory.states() {
-            state.compare(i, last_seq)?;
-            let source = Arc::new(Source::new(state.channels.clone(), shards));
-            shard.set_sources(std::slice::from_ref(&source));
-            let held = shard.held_jobs(&source, 0, 1);
-            if let Some((id, _)) = held.map_err(|e| refused(e.to_string()))?.first() {
-                let source = name(state.source);
-                return Err(refused(format!(
-                    "the job {id:#x} of the source {source} is held"
-                )));
-            }
-        }
-    }
-    Ok((lock, directory))
+    Ok(released)
 }
 
 const ENGINE_POINTS: [&str; 4] = [

@@ -1196,7 +1196,7 @@ impl Engine {
         capacity: Option<u64>,
     ) -> std::result::Result<Arc<Self>, String> {
         let spsc = spsc_opts_from_env()?;
-        Self::start_inner(cfg, capacity, spsc, &[])
+        Self::start_inner(cfg, capacity, spsc, None)
     }
 
     /// Explicit experimental activation of SPSC lanes (G3-b2), fixed for the whole life of the engine. Reserved for
@@ -1209,7 +1209,7 @@ impl Engine {
         if direct_enabled() {
             return Err("SPSC: incompatible avec SOLID_ENGINE_REACTOR_DIRECT".into());
         }
-        Self::start_inner(cfg, None, Some(opts), &[])
+        Self::start_inner(cfg, None, Some(opts), None)
     }
 
     /// Installs the lanes of producer `index` (reactor) on the current thread. Only once per producer.
@@ -1277,13 +1277,13 @@ impl Engine {
         cfg: Config,
         capacity: Option<u64>,
         spsc_opts: Option<SpscOpts>,
-        served: &[u128],
+        serve: Option<outbox::Serve<'_>>,
     ) -> std::result::Result<Arc<Self>, String> {
         if spsc_opts.is_some() && direct_enabled() {
             return Err("SPSC: incompatible avec SOLID_ENGINE_REACTOR_DIRECT".into());
         }
         cfg.validate()?;
-        if !served.is_empty() {
+        if serve.is_some() {
             refuse_modes(
                 spsc_opts.is_some(),
                 capacity.is_some(),
@@ -1364,12 +1364,17 @@ impl Engine {
                     migration::finish(routes, &cfg, &validator)?;
                     owners = Some(routes.table().owners().clone());
                 }
-                if let Some(directory) = directory {
-                    let sources = directory.serve(served).map_err(|e| e.to_string())?;
-                    let shards = cfg.engine.shards;
-                    relayed = Some(Arc::new(outbox::Served::new(sources, shards)));
-                } else if !served.is_empty() {
-                    return Err(format!("{dir}: no source is attached to this directory"));
+                match (directory, serve) {
+                    (Some(directory), serve) => {
+                        let served = serve.map_or(Ok(Vec::new()), |serve| serve(&directory))?;
+                        let sources = directory.serve(&served).map_err(|e| e.to_string())?;
+                        let shards = cfg.engine.shards;
+                        relayed = Some(Arc::new(outbox::Served::new(sources, shards)));
+                    }
+                    (None, Some(_)) => {
+                        return Err(format!("{dir}: no source is attached to this directory, see --outbox <name> --attach"));
+                    }
+                    (None, None) => {}
                 }
                 opened = Some(OpenedDir {
                     authority: l.authority(),

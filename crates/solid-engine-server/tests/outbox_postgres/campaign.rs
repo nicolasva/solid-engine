@@ -1,0 +1,374 @@
+//! The server, PostgreSQL and the connection between them stop at any moment, while an application, an operator and workers go on. Then every row
+//! is accounted for: what the database has committed says what had to run.
+use crate::proxy::{Fault, Proxy};
+use crate::random::Random;
+use crate::site::*;
+use solid_engine_core::channel_ref::ChannelRef;
+use solid_engine_core::{now_ms, ClaimedJob, NackKind};
+use solid_engine_protocol::client::Client;
+use solid_engine_protocol::{ProtocolError, Request, Response};
+use solid_engine_storage::outbox::name;
+use std::collections::BTreeMap;
+use std::os::unix::net::UnixStream;
+use std::path::PathBuf;
+use std::process::Stdio;
+use std::sync::atomic::{AtomicBool, Ordering::SeqCst};
+use std::sync::Mutex;
+use std::thread::sleep;
+use std::time::Duration;
+
+/// What the workers did with a job.
+#[derive(Debug, Default)]
+struct Job {
+    runs: usize,
+    /// The order to end it was given, with a success or a permanent failure.
+    acked: bool,
+    failed: bool,
+    /// The engine has confirmed that it is over.
+    over: bool,
+}
+
+struct World<'a> {
+    site: &'a Site,
+    socket: PathBuf,
+    jobs: Mutex<BTreeMap<u128, Job>>,
+    /// Nobody writes in the source any more.
+    closing: AtomicBool,
+    over: AtomicBool,
+}
+
+/// Everybody stops after an error.
+struct Stop<'a>(&'a World<'a>);
+
+impl Drop for Stop<'_> {
+    fn drop(&mut self) {
+        if std::thread::panicking() {
+            self.0.closing.store(true, SeqCst);
+            self.0.over.store(true, SeqCst);
+        }
+    }
+}
+
+fn milliseconds(random: &mut Random, limit: usize) -> Duration {
+    Duration::from_millis(random.below(limit) as u64)
+}
+
+impl World<'_> {
+    /// A transaction that lasts for `pause` seconds. The database does not count them, since its clock can jump. It may be away: its tables say what it
+    /// has committed.
+    fn transaction(&self, work: &str, pause: &str, end: &str) {
+        let (work, pause) = (format!("BEGIN; {work}"), format!("\\! sleep {pause}"));
+        let parts = ["-c", &work, "-c", &pause, "-c", end];
+        let _ = self.site.0.psql(&parts);
+    }
+
+    /// Commits business data and rows together, or neither.
+    fn application(&self, mut random: Random) {
+        let _stop = Stop(self);
+        while !self.closing.load(SeqCst) {
+            // Some transactions last: their rows appear after more recent ones.
+            let pause = random.pick(&["0", "0", "0", "0.05"]).unwrap();
+            let end = random.pick(&["COMMIT", "COMMIT", "COMMIT", "ROLLBACK"]);
+            let work = format!(
+                "WITH o AS (
+                   INSERT INTO app.orders SELECT gen_random_uuid(), random(), now() + interval '250 ms' * (random() * 1.2)::integer
+                   FROM generate_series(1, {}) RETURNING *
+                 )
+                 INSERT INTO app.solid_engine_outbox (id, channel, partition_key, payload, max_attempts, run_at)
+                 SELECT id, CASE WHEN kind < 0.02 THEN 'letters' WHEN kind < 0.5 THEN 'mails' ELSE 'bills' END,
+                   CASE WHEN kind < 0.7 THEN ''::bytea ELSE substr(uuid_send(id), 1, 1) END,
+                   convert_to(id || ' ' || ceil(extract(epoch FROM run_at) * 1000) || CASE WHEN kind > 0.98 THEN repeat(' ', 1000) ELSE '' END, 'UTF8'),
+                   1000, run_at
+                 FROM o",
+                1 + random.below(30)
+            );
+            self.transaction(&work, pause, end.unwrap());
+            sleep(milliseconds(&mut random, 40));
+        }
+    }
+
+    /// Does not want some of the pending rows any more, and sometimes changes its mind. Nobody else has them meanwhile.
+    fn operator(&self, mut random: Random) {
+        let _stop = Stop(self);
+        while !self.closing.load(SeqCst) {
+            let table = "app.solid_engine_outbox";
+            let some = format!("SELECT id FROM {table} WHERE state = 0 ORDER BY random() LIMIT 2");
+            let end = random.pick(&["COMMIT", "ROLLBACK"]).unwrap();
+            let work = format!("UPDATE {table} SET state = 4 WHERE state = 0 AND id IN ({some})");
+            self.transaction(&work, "0.03", end);
+            sleep(milliseconds(&mut random, 60));
+        }
+    }
+
+    fn runs(&self) -> usize {
+        self.jobs.lock().unwrap().values().map(|j| j.runs).sum()
+    }
+
+    fn worker(&self, mut random: Random) {
+        let _stop = Stop(self);
+        let connect = || {
+            let stream = UnixStream::connect(&self.socket)?;
+            // macOS can forget to end a connection that comes while its server stops. Once it has ended it, it refuses this limit.
+            stream.set_read_timeout(Some(Duration::from_secs(10)))?;
+            std::io::Result::Ok(Client::new(stream))
+        };
+        while !self.over.load(SeqCst) {
+            match connect() {
+                Ok(mut client) => while self.work(&mut client, &mut random).is_ok() {},
+                Err(_) => sleep(Duration::from_millis(5)),
+            }
+        }
+    }
+
+    /// Runs a job, or fails to. An error is the end of the server, or of the campaign.
+    fn work(
+        &self,
+        client: &mut Client<UnixStream>,
+        random: &mut Random,
+    ) -> Result<(), ProtocolError> {
+        if self.over.load(SeqCst) {
+            return Err(ProtocolError::Malformed("the end"));
+        }
+        let claim = Request::ClaimNextJob {
+            channel_id: random.pick(&[MAILS, BILLS]).unwrap(),
+            lease_ms: 400,
+            wait_ms: 20,
+        };
+        let Response::Claim(Some(job)) = client.call(&claim)? else {
+            return Ok(());
+        };
+        let Some(order) = self.given(&job, random) else {
+            return Ok(());
+        };
+        let done = client.call(&order)?;
+        let ends = !matches!(
+            order,
+            Request::NackJob {
+                kind: NackKind::Retry { .. },
+                ..
+            }
+        );
+        if ends && matches!(done, Response::Ack | Response::Nack) {
+            let mut jobs = self.jobs.lock().unwrap();
+            jobs.get_mut(&job.job_id).unwrap().over = true;
+        }
+        Ok(())
+    }
+
+    /// A worker has received a job. Returns what it says, or nothing: its lease will expire.
+    fn given(&self, job: &ClaimedJob, random: &mut Random) -> Option<Request> {
+        let payload = String::from_utf8(job.payload.clone()).unwrap();
+        let (id, date) = payload.split_once(' ').unwrap();
+        assert_eq!(id, name(job.job_id));
+        let now = now_ms();
+        // A tool can make the clocks of the server and of the database jump: a job that was ready stays ready.
+        let clocks_jump = std::env::var_os("OUTBOX_CLOCKS").is_some();
+        assert!(
+            clocks_jump || now >= date.parse().unwrap(),
+            "{payload} runs at {now}"
+        );
+        // The disk can take longer than the lease to confirm a reservation. The job may be over since, and not by this worker.
+        if now >= job.lease_deadline {
+            return None;
+        }
+        let mut jobs = self.jobs.lock().unwrap();
+        let known = jobs.entry(job.job_id).or_default();
+        assert!(!known.over, "{id} runs after its end: {known:?}");
+        known.runs += 1;
+        let reservation = reservation(job);
+        let kind = match random.below(20) {
+            0 => {
+                known.failed = true;
+                NackKind::Fail
+            }
+            1 | 2 => NackKind::Retry {
+                delay_ms: Some(random.below(100) as u64),
+            },
+            3 => return None,
+            _ => {
+                known.acked = true;
+                return Some(Request::AckJob(reservation));
+            }
+        };
+        Some(Request::NackJob { reservation, kind })
+    }
+
+    /// The jobs that end before the mark `finished` of the source have all ended. `known`: the ones that were already verified.
+    fn verify_finished(&self, known: &mut u64) {
+        let text = "SELECT finished, coalesce(string_agg(r.id::text, ' '), '') FROM app.solid_engine_outbox_source
+            LEFT JOIN app.solid_engine_outbox r ON mark <= finished AND mark >";
+        let found = self.site.0.sql(&format!("{text} {known} GROUP BY 1"));
+        let (finished, ids) = found.split_once('|').unwrap();
+        let jobs = self.jobs.lock().unwrap();
+        for id in ids.split_whitespace() {
+            let job = jobs.get(&number(id));
+            let ended = job.is_some_and(|j| j.acked || j.failed);
+            assert!(ended, "{finished} is finished, {id}: {job:?}");
+        }
+        *known = finished.parse().unwrap();
+    }
+
+    /// Every row that was committed has run, unless it could not or an operator did not want it, and nothing else has.
+    fn account(self) {
+        let mut jobs = self.jobs.into_inner().unwrap();
+        let rows = self.site.0.sql(
+            "SELECT id, CASE WHEN kind < 0.02 THEN 4 WHEN kind > 0.98 THEN 2 ELSE 0 END, state, coalesce(refusal, 0)
+             FROM app.orders FULL JOIN app.solid_engine_outbox USING (id)",
+        );
+        let (mut states, mut runs) = (BTreeMap::new(), 0);
+        for row in rows.lines() {
+            let columns: Vec<&str> = row.split('|').collect();
+            let job = jobs.remove(&number(columns[0]));
+            let said = format!("{row}: {job:?}");
+            let runs_as_expected = match (columns[2], &job) {
+                ("1", Some(job)) => job.acked && columns[1] == "0",
+                ("6", Some(job)) => job.failed && columns[1] == "0",
+                ("4", None) => true,
+                ("2", None) => columns[1] == columns[3] && columns[1] != "0",
+                _ => false,
+            };
+            assert!(runs_as_expected, "{said}");
+            *states.entry(columns[2].to_owned()).or_insert(0) += 1;
+            runs += job.map_or(0, |j| j.runs);
+        }
+        assert!(jobs.is_empty(), "jobs without any row: {jobs:?}");
+        println!("rows by state: {states:?}, executions: {runs}");
+        assert!(["1", "2", "4", "6"].iter().all(|s| states.contains_key(*s)));
+    }
+}
+
+/// What the last end of the engine has left. The link of the source is always one of those that its file has.
+fn left(site: &Site, ends: &mut BTreeMap<&'static str, usize>) {
+    let channels = [MAILS, BILLS].map(ChannelRef::legacy).to_vec();
+    let jobs = site.stopped().jobs(&[channels]).unwrap();
+    if !jobs[0].held.is_empty() {
+        *ends.entry("with held jobs").or_default() += 1;
+    }
+    let (file, link) = (site.file(), number(&site.control("link")));
+    let what = match link {
+        _ if link == file.link => "after the last write in the file",
+        _ if link == file.next_mark => "between a mark and its file",
+        _ if link == file.next_opening => "between an opening and its file",
+        _ => panic!("the link of the source is lost: {file:?}"),
+    };
+    *ends.entry(what).or_default() += 1;
+}
+
+fn environment(name: &str, default: usize) -> usize {
+    std::env::var(name).map_or(default, |v| v.parse().unwrap())
+}
+
+pub fn run() {
+    let (seed, lives) = (
+        environment("OUTBOX_SEED", 1),
+        environment("OUTBOX_LIVES", 15),
+    );
+    let site = Site::attached("lives");
+    let orders = "CREATE TABLE app.orders (id uuid PRIMARY KEY, kind float8, run_at timestamptz)";
+    site.0.sql(orders);
+    let proxy = Proxy::start(&site);
+    // The traces of the jobs go away at once: nothing but the marks prevents a second admission. A job whose lease expires does not wait longer
+    // each time: the last ones would hold back the end of the campaign.
+    let section = format!(
+        "[jobs]\ncompleted_retention_ms = 100\ndead_retention_ms = 100\n[jobs.retry]\nmax_delay_ms = 100\n[limits]\nmax_payload_bytes = 500\n{ORDERS}"
+    );
+    let world = World {
+        site: &site,
+        socket: site.data("engine.sock"),
+        jobs: Mutex::default(),
+        closing: AtomicBool::new(false),
+        over: AtomicBool::new(false),
+    };
+    let mut random = Random(seed as u64);
+    let (mut ends, mut finished) = (BTreeMap::new(), 0);
+    std::thread::scope(|s| {
+        let _stop = Stop(&world);
+        let mut someone = || Random(random.next());
+        let (application, operator) = (someone(), someone());
+        let writers = [
+            s.spawn(|| world.application(application)),
+            s.spawn(|| world.operator(operator)),
+        ];
+        for worker in [(); 6].map(|()| someone()) {
+            let world = &world;
+            s.spawn(move || world.worker(worker));
+        }
+        for _ in 0..lives {
+            let mut program = site.program(ENGINE, &section);
+            let message = 1 + random.below(100);
+            let end = match random.below(10) {
+                0 => {
+                    let mut child = program.stderr(Stdio::null()).spawn().unwrap();
+                    sleep(milliseconds(&mut random, 80));
+                    child.kill().unwrap();
+                    child.wait().unwrap();
+                    "killed during its start"
+                }
+                1..=4 => {
+                    proxy.between(&mut program, Fault::Kill, message);
+                    let mut server = site.start(&mut program);
+                    proxy.watch(server.running.0.id());
+                    wait("the death of the server", || {
+                        server.running.0.try_wait().unwrap().is_some()
+                    });
+                    "killed at a message"
+                }
+                5 | 6 => {
+                    proxy.between(&mut program, Fault::Cut, message);
+                    let server = site.start(&mut program);
+                    sleep(milliseconds(&mut random, 600));
+                    drop(server);
+                    "killed after a cut"
+                }
+                7 => {
+                    let server = site.start(&mut program);
+                    sleep(milliseconds(&mut random, 200));
+                    site.0.crash();
+                    let survives = random.one_in(2);
+                    let server = survives.then_some(server);
+                    site.0.up("");
+                    sleep(milliseconds(&mut random, 400));
+                    drop(server);
+                    "killed around a crash of the database"
+                }
+                8 => {
+                    let server = site.start(&mut program);
+                    sleep(milliseconds(&mut random, 400));
+                    server.stop();
+                    "stopped"
+                }
+                _ => {
+                    let server = site.start(&mut program);
+                    sleep(milliseconds(&mut random, 400));
+                    drop(server);
+                    "killed at a moment"
+                }
+            };
+            *ends.entry(end).or_default() += 1;
+            left(&site, &mut ends);
+            world.verify_finished(&mut finished);
+        }
+        world.closing.store(true, SeqCst);
+        let server = site.start(&mut site.program(ENGINE, &section));
+        for writer in writers {
+            writer.join().unwrap();
+        }
+        wait_for_all(
+            "the end of every row",
+            || world.runs(),
+            || site.is_settled(),
+        );
+        world.verify_finished(&mut finished);
+        world.over.store(true, SeqCst);
+        server.stop();
+    });
+    println!("seed {seed}, {lives} lives: {ends:?}");
+    let shown = site.says(&[]);
+    assert!(shown.contains("jobs held: 0, not ended: 0,"), "{shown}");
+    assert!(
+        shown.contains("both sides have the same history"),
+        "{shown}"
+    );
+    world.account();
+    site.confirmed("--release");
+}

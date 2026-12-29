@@ -1,4 +1,5 @@
-//! Engine that serves a source, seen by the workers, by the clients and by a relay. This server has no relay: here, the test is one.
+//! Engine that serves a source, seen by the workers, by the clients and by a relay. This server has no relay: here, the test is one. No test of this
+//! program starts a process: it would have a copy of the locks of the other tests until it runs, and they could not open their directories again.
 mod outbox_common;
 
 use outbox_common::{ask, Site, ORDERS, SHARDS, SOURCE};
@@ -10,8 +11,7 @@ use solid_engine_server::Engine;
 use solid_engine_storage::outbox::{Obstacle, Phase};
 use solid_engine_storage::{activation, outbox};
 use std::collections::HashMap;
-use std::path::Path;
-use std::process::Command;
+use std::path::{Path, PathBuf};
 use std::sync::{mpsc, Arc};
 use std::time::{Duration, Instant};
 
@@ -70,7 +70,16 @@ fn request(channel: ChannelRef, id: u128) -> PushRequest {
 
 fn claim(engine: &Engine, channel: ChannelRef, wait_ms: u32) -> Option<ClaimedJob> {
     let channel = channel.legacy_id().unwrap();
-    engine.claim(channel, LEASE, wait_ms).unwrap()
+    let end = Instant::now() + Duration::from_secs(60);
+    loop {
+        match engine.claim(channel, LEASE, wait_ms) {
+            // A shard that writes for more than 100 ms is not asked: it may have a job.
+            Err(e) if e.code == ErrorCode::Overloaded && Instant::now() < end => {
+                std::thread::sleep(Duration::from_millis(5));
+            }
+            answer => return answer.unwrap(),
+        }
+    }
 }
 
 fn reservation(job: &ClaimedJob) -> Reservation {
@@ -83,7 +92,7 @@ fn reservation(job: &ClaimedJob) -> Reservation {
 
 /// First identifiers whose jobs go to this shard.
 fn ids_of(engine: &Engine, shard: usize) -> impl Iterator<Item = u128> + '_ {
-    (1..).filter(move |id| engine.place(ORDERS, b"", *id).0 == shard)
+    (1..1000).filter(move |id| engine.place(ORDERS, b"", *id).0 == shard)
 }
 
 fn eventually(what: &str, mut done: impl FnMut() -> bool) {
@@ -190,18 +199,27 @@ fn a_channel_of_a_source_takes_no_direct_push() {
 }
 
 /// Every file with its content, `LOCK` excepted: a start creates it.
-fn content(dir: &Path) -> Vec<(String, Vec<u8>)> {
-    let files = Command::new("find").arg(dir).args(["-type", "f"]).output();
-    let files = String::from_utf8(files.unwrap().stdout).unwrap();
-    let mut files: Vec<_> = files.lines().filter(|f| !f.ends_with("/LOCK")).collect();
-    files.sort_unstable();
-    let read = |f: &str| (f.to_string(), std::fs::read(f).unwrap());
-    files.into_iter().map(read).collect()
+fn content(dir: &Path) -> Vec<(PathBuf, Vec<u8>)> {
+    let mut found = Vec::new();
+    for entry in std::fs::read_dir(dir).unwrap() {
+        let path = entry.unwrap().path();
+        if path.is_dir() {
+            found.extend(content(&path));
+        } else if !path.ends_with("LOCK") {
+            let bytes = std::fs::read(&path).unwrap();
+            found.push((path, bytes));
+        }
+    }
+    found.sort_unstable();
+    found
 }
 
 fn copy_tree(from: &Path, to: &Path) {
-    let copied = Command::new("cp").arg("-R").args([from, to]).status();
-    assert!(copied.unwrap().success());
+    for (path, bytes) in content(from) {
+        let copy = to.join(path.strip_prefix(from).unwrap());
+        std::fs::create_dir_all(copy.parent().unwrap()).unwrap();
+        std::fs::write(copy, bytes).unwrap();
+    }
 }
 
 /// Puts the files of a shard back as an older copy of the directory has them.
@@ -228,7 +246,10 @@ fn an_engine_that_would_not_verify_a_source_does_not_start() {
         cfg
     };
     let ordinary = |cfg| Engine::start(cfg).err().unwrap();
-    let serving = |cfg, served: &[u128]| Engine::start_with_sources(cfg, served).err().unwrap();
+    let serving = |cfg, served: &[u128]| {
+        let started = Engine::start_with_sources(cfg, |_| Ok(served.to_vec()));
+        started.err().unwrap()
+    };
     let mut errors = vec![
         (ordinary(with(Durability::Strict)), "is not released"),
         (ordinary(with(Durability::Balanced)), "is not released"),
@@ -247,46 +268,6 @@ fn an_engine_that_would_not_verify_a_source_does_not_start() {
     }
     assert!(content(&site.0) == before, "a refusal changes nothing");
     site.start(|_| {}).shutdown();
-}
-
-/// The modes come from the environment, so this test starts its own program again with each of them.
-#[test]
-fn the_modes_that_an_admission_would_not_cover_are_refused() {
-    const DIRECTORY: &str = "OUTBOX_MODES_DIRECTORY";
-    if let Some(dir) = std::env::var_os(DIRECTORY) {
-        let site = std::mem::ManuallyDrop::new(Site(dir.into()));
-        let start = Engine::start_with_sources(site.config(), &[SOURCE]);
-        println!("answer: {:?}", start.map(|e| e.shutdown()));
-        return;
-    }
-    let site = Site::attached("modes");
-    let answer = |mode: &[(&str, &str)]| {
-        let mut again = Command::new(std::env::current_exe().unwrap());
-        again.args(["--exact", "--nocapture"]);
-        again.arg("the_modes_that_an_admission_would_not_cover_are_refused");
-        again.env(DIRECTORY, &site.0).envs(mode.iter().copied());
-        let text = String::from_utf8(again.output().unwrap().stdout).unwrap();
-        let (_, answer) = text.split_once("answer: ").expect(&text);
-        answer.lines().next().unwrap().to_string()
-    };
-    assert_eq!(answer(&[]), "Ok(())");
-    let reactors = ("SOLID_ENGINE_REACTORS", "1");
-    let mut modes = vec![vec![("SOLID_ENGINE_WAL_CAPACITY_BYTES", "1073741824")]];
-    // The two others exist on Linux only, with reactors; elsewhere, the variables have no effect.
-    if cfg!(target_os = "linux") {
-        assert_eq!(answer(&[reactors]), "Ok(())");
-        modes.extend([
-            vec![("SOLID_ENGINE_SPSC", "1"), reactors],
-            vec![("SOLID_ENGINE_REACTOR_DIRECT", "1"), reactors],
-        ]);
-    }
-    for mode in modes {
-        let refused = format!(
-            "Err(\"{} is refused: the engine serves sources\")",
-            mode[0].0
-        );
-        assert_eq!(answer(&mode), refused);
-    }
 }
 
 #[test]
@@ -317,7 +298,7 @@ fn a_full_shard_refuses_the_rows_and_loses_nothing() {
     let small = |cfg: &mut Config| cfg.limits.max_jobs_per_shard = 4;
     let engine = site.start(small);
     let ids: Vec<u128> = ids_of(&engine, 0).take(5).collect();
-    let direct = (1000u128..).filter(|id| engine.place(DIRECT, b"", *id).0 == 0);
+    let direct = (1000..2000).filter(|id| engine.place(DIRECT, b"", *id).0 == 0);
     let direct: Vec<u128> = direct.take(3).collect();
     engine.push(request(DIRECT, direct[0])).unwrap();
     engine.push(request(DIRECT, direct[1])).unwrap();

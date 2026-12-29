@@ -1,17 +1,16 @@
 //! The program and a directory that has a source, or had one. It has no relay: it only starts once the source is released. `--outbox --remove-marker`
-//! then makes an ordinary directory again.
+//! then makes an ordinary directory again. An engine also refuses some modes of its process, as long as it serves sources.
 mod outbox_common;
 mod program_common;
 
 use outbox_common::{ask, Site, ORDERS, SHARDS, SOURCE};
-use program_common::{finish, serve, stop};
+use program_common::{alone, content, finish, serve, stop};
 use solid_engine_core::outbox::{Admission, Intent};
 use solid_engine_core::*;
 use solid_engine_protocol::client::Client;
 use solid_engine_protocol::{Request, Response};
 use solid_engine_server::Engine;
 use solid_engine_storage::outbox::{self, Phase};
-use std::path::Path;
 use std::process::Command;
 
 /// The program with the configuration of this directory, and these lines more.
@@ -65,22 +64,6 @@ fn release_after(site: &Site, id: u128, end: impl FnOnce(&Engine, usize)) {
     engine.shutdown();
 }
 
-/// Every file with its content, `LOCK` excepted.
-fn content(dir: &Path) -> Vec<(String, Vec<u8>)> {
-    let mut found = Vec::new();
-    for entry in std::fs::read_dir(dir).unwrap() {
-        let path = entry.unwrap().path();
-        if path.is_dir() {
-            found.extend(content(&path));
-        } else if !path.ends_with("LOCK") {
-            let bytes = std::fs::read(&path).unwrap();
-            found.push((path.to_string_lossy().into(), bytes));
-        }
-    }
-    found.sort_unstable();
-    found
-}
-
 /// Runs the program with these arguments: it says why it refuses, and changes nothing.
 fn refused(site: &Site, arguments: &[&str], more: &str, why: &str) {
     let before = content(&site.0);
@@ -98,6 +81,7 @@ fn confirmed(dir: &str) -> [&str; 4] {
 
 #[test]
 fn an_attached_source_keeps_its_directory_closed_until_the_end_of_its_marker() {
+    let _alone = alone();
     let site = Site::new("command");
     let engine = Engine::start(site.config()).unwrap();
     engine.push(push(1)).unwrap();
@@ -162,6 +146,7 @@ fn an_attached_source_keeps_its_directory_closed_until_the_end_of_its_marker() {
 /// No command leaves such a directory: without the marker, the job would be an ordinary one whose date never comes.
 #[test]
 fn a_held_job_keeps_the_marker() {
+    let _alone = alone();
     let site = Site::attached("command-held");
     release_after(&site, 2, |_, _| {});
     let source = outbox::name(SOURCE);
@@ -172,6 +157,7 @@ fn a_held_job_keeps_the_marker() {
 
 #[test]
 fn the_other_command_lines_are_refused() {
+    let _alone = alone();
     let site = Site::attached("command-line");
     let together = "--outbox, --remove-marker and --confirm go together";
     refused(&site, &["--outbox"], "", together);
@@ -184,6 +170,56 @@ fn the_other_command_lines_are_refused() {
     refused(&site, &[REMOVE[0], REMOVE[1], "--confirm"], "", missing);
     let copy = [REMOVE[0], REMOVE[1], "--copy", "x"];
     refused(&site, &copy, "", "only for --activate-partitions");
+    std::fs::remove_file(site.0.with_extension("toml")).unwrap();
+}
+
+/// The modes come from the environment, so this test starts its own program again with each of them.
+#[test]
+fn the_modes_that_an_admission_would_not_cover_are_refused() {
+    let _alone = alone();
+    const DIRECTORY: &str = "OUTBOX_MODES_DIRECTORY";
+    if let Some(dir) = std::env::var_os(DIRECTORY) {
+        let site = std::mem::ManuallyDrop::new(Site(dir.into()));
+        let start = Engine::start_with_sources(site.config(), |_| Ok(vec![SOURCE]));
+        println!("answer: {:?}", start.map(|e| e.shutdown()));
+        return;
+    }
+    let site = Site::attached("modes");
+    let answer = |mode: &[(&str, &str)]| {
+        let mut again = Command::new(std::env::current_exe().unwrap());
+        again.args(["--exact", "--nocapture"]);
+        again.arg("the_modes_that_an_admission_would_not_cover_are_refused");
+        again.env(DIRECTORY, &site.0).envs(mode.iter().copied());
+        let text = String::from_utf8(again.output().unwrap().stdout).unwrap();
+        let (_, answer) = text.split_once("answer: ").expect(&text);
+        answer.lines().next().unwrap().to_string()
+    };
+    assert_eq!(answer(&[]), "Ok(())");
+    let reactors = ("SOLID_ENGINE_REACTORS", "1");
+    let mut modes = vec![vec![("SOLID_ENGINE_WAL_CAPACITY_BYTES", "1073741824")]];
+    // The two others exist on Linux only, with reactors; elsewhere, the variables have no effect.
+    if cfg!(target_os = "linux") {
+        assert_eq!(answer(&[reactors]), "Ok(())");
+        modes.extend([
+            vec![("SOLID_ENGINE_SPSC", "1"), reactors],
+            vec![("SOLID_ENGINE_REACTOR_DIRECT", "1"), reactors],
+        ]);
+    }
+    for mode in modes {
+        let refused = format!(
+            "Err(\"{} is refused: the engine serves sources\")",
+            mode[0].0
+        );
+        assert_eq!(answer(&mode), refused);
+    }
+}
+
+/// Without any relay, the program does not start with a section that it would ignore.
+#[cfg(not(feature = "outbox-postgres"))]
+#[test]
+fn a_section_that_needs_a_relay_is_refused() {
+    let _alone = alone();
+    let site = Site::attached("command-section");
     let section = "[outbox]\ncheckpoint_ms = 1000\n";
     refused(&site, &[], section, "this server cannot read any source");
     std::fs::remove_file(site.0.with_extension("toml")).unwrap();

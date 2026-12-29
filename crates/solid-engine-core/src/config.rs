@@ -178,12 +178,18 @@ struct Unserved {
 
 impl Config {
     pub fn from_toml(s: &str) -> Result<Self, String> {
-        let cfg: Config = toml::from_str(s).map_err(|e| e.to_string())?;
         let unserved: Unserved = toml::from_str(s).map_err(|e| e.to_string())?;
         // Any other unknown section is ignored. This one must not be: the jobs of its sources would wait, and nobody would know why.
         if unserved.outbox.is_some() {
             return Err("[outbox]: this server cannot read any source".into());
         }
+        Self::from_toml_with_sources(s)
+    }
+
+    /// Like `from_toml`, for a server that reads the section `[outbox]` itself.
+    #[doc(hidden)]
+    pub fn from_toml_with_sources(s: &str) -> Result<Self, String> {
+        let cfg: Config = toml::from_str(s).map_err(|e| e.to_string())?;
         cfg.validate()?;
         Ok(cfg)
     }

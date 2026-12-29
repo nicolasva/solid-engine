@@ -4,7 +4,7 @@ use solid_engine_core::config::{Config, Durability};
 use solid_engine_core::shard::Shard;
 use solid_engine_core::Result;
 use solid_engine_server::Engine;
-use solid_engine_storage::outbox::{self, Phase, State};
+use solid_engine_storage::outbox::{Phase, State, Stopped};
 use std::path::PathBuf;
 use std::sync::{mpsc, Arc};
 use std::time::Duration;
@@ -34,9 +34,8 @@ impl Site {
     }
 
     pub fn attach(&self) {
-        outbox::install(&self.0, SHARDS).unwrap();
-        let (_lock, _, directory) = outbox::open(&self.0, SHARDS).unwrap();
-        let mut directory = directory.unwrap();
+        let mut stopped = Stopped::open(&self.0, &Arc::new(self.config())).unwrap();
+        let directory = stopped.install().unwrap();
         let state = State {
             source: SOURCE,
             engine: directory.engine(),
@@ -66,7 +65,7 @@ impl Site {
     pub fn start(&self, settings: impl FnOnce(&mut Config)) -> Arc<Engine> {
         let mut cfg = self.config();
         settings(&mut cfg);
-        Engine::start_with_sources(cfg, &[SOURCE]).unwrap()
+        Engine::start_with_sources(cfg, |_| Ok(vec![SOURCE])).unwrap()
     }
 }
 

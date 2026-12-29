@@ -1,0 +1,30 @@
+[package]
+name = "solid-engine-outbox"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+description.workspace = true
+repository.workspace = true
+keywords.workspace = true
+categories.workspace = true
+readme = "README.md"
+# Prototype: nothing here is qualified for a release yet.
+publish = false
+
+[dependencies]
+solid-engine-core = { path = "../solid-engine-core", version = "1.4.2", default-features = false }
+solid-engine-storage = { path = "../solid-engine-storage", version = "1.4.2" }
+serde.workspace = true
+toml.workspace = true
+bytes = { version = "1", optional = true }
+futures-util = { version = "0.3", default-features = false, optional = true }
+tokio = { version = "1", features = ["net", "rt", "time"], optional = true }
+tokio-postgres = { version = "0.7.19", optional = true }
+
+[features]
+# Each database is an option: without any of them, this crate has no driver.
+postgres = ["dep:bytes", "dep:futures-util", "dep:tokio", "dep:tokio-postgres"]
+
+[dev-dependencies]
+solid-engine-core = { path = "../solid-engine-core", default-features = false, features = ["test-support"] }

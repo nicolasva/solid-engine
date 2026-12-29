@@ -3,13 +3,16 @@
 //! verifies the rules of the outbox.
 //!
 //! `OUTBOX_SEEDS=<first>:<count>` runs other seeds. The tables of a shard have an order of their own at each run: a failure can need several ones.
+mod outbox_reference;
+
+use outbox_reference::{Fate, Random, Reference};
 use solid_engine_core::channel_ref::ChannelRef;
 use solid_engine_core::config::{BackoffStrategy, Config, Durability};
 use solid_engine_core::outbox::{Admission, Intent, News, Reports, Source};
 use solid_engine_core::record::Record;
 use solid_engine_core::shard::Shard;
 use solid_engine_core::*;
-use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
+use std::collections::{BTreeMap, BTreeSet, HashSet, VecDeque};
 use std::sync::Arc;
 
 const SHARDS: usize = 2;
@@ -27,30 +30,6 @@ fn channels(source: usize) -> Vec<ChannelRef> {
 
 fn shard_of(id: u128) -> usize {
     (id % SHARDS as u128) as usize
-}
-
-struct Random(u64);
-
-impl Random {
-    fn next(&mut self) -> u64 {
-        self.0 = self.0.wrapping_add(0x9E37_79B9_7F4A_7C15);
-        let mut z = self.0;
-        z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
-        z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
-        z ^ (z >> 31)
-    }
-
-    fn below(&mut self, n: usize) -> usize {
-        (self.next() % n as u64) as usize
-    }
-
-    fn one_in(&mut self, n: usize) -> bool {
-        self.below(n) == 0
-    }
-
-    fn pick<T: Copy>(&mut self, all: &[T]) -> Option<T> {
-        (!all.is_empty()).then(|| all[self.below(all.len())])
-    }
 }
 
 // ---------------------------------------------------------------------------------------------------------------------------- the database
@@ -160,49 +139,6 @@ enum Answer {
 type From = Option<(usize, u64)>;
 
 // ------------------------------------------------------------------------------------------------------------------------------ the shards
-
-/// A job as the records of a journal say it, without any code of the engine.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum Fate {
-    Held,
-    Live,
-    Ended,
-    Dead,
-}
-
-#[derive(Clone, Default)]
-struct Reference {
-    jobs: HashMap<u128, Fate>,
-    pushes: HashMap<u128, usize>,
-    /// Jobs of the direct clients, which can ask for any date.
-    direct: HashSet<u128>,
-}
-
-impl Reference {
-    fn apply(&mut self, record: &Record) {
-        let id = record.job_id();
-        if record.is_push() {
-            *self.pushes.entry(id).or_default() += 1;
-            self.direct.remove(&id);
-        }
-        if matches!(record, Record::Push { channel_id: 1, .. }) {
-            self.direct.insert(id);
-        }
-        let fate = match record {
-            Record::Push { scheduled_at, .. }
-            | Record::PushExact { scheduled_at, .. }
-            | Record::Retry { scheduled_at, .. }
-                if *scheduled_at >= 1 << 63 && !self.direct.contains(&id) =>
-            {
-                Fate::Held
-            }
-            Record::Ack { .. } | Record::Cancel { .. } => Fate::Ended,
-            Record::Dead { .. } => Fate::Dead,
-            _ => Fate::Live,
-        };
-        self.jobs.insert(id, fate);
-    }
-}
 
 struct Turn {
     /// Length of the journal with the records of this turn.
@@ -889,7 +825,7 @@ impl World {
         };
     }
 
-    /// A worker receives a job: its row was delivered before (G3).
+    /// A worker receives a job: its row was delivered before.
     fn given(&mut self, n: usize, job: ClaimedJob) {
         let id = job.job_id;
         if let Some(s) = self.source_of(id) {
@@ -973,7 +909,7 @@ impl World {
         self.check();
     }
 
-    /// G2: one admission for each decision, on the disks. One shard for each identifier.
+    /// One admission for each decision, on the disks. One shard for each identifier.
     fn check(&self) {
         for (n, node) in self.nodes.iter().enumerate() {
             for (id, pushes) in &node.disk.pushes {

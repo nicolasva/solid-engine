@@ -1,0 +1,136 @@
+//! Section `[outbox]` of the configuration.
+
+use solid_engine_core::channel_ref::ChannelRef;
+use solid_engine_outbox::settings::Settings;
+use std::collections::BTreeMap;
+
+const ORDERS: &str = r#"
+[[outbox.sources]]
+name = "orders"
+kind = "postgresql"
+url_env = "ORDERS_URL"
+channels = { mails = 7, bills = 8 }
+"#;
+
+#[test]
+fn a_source_has_reasonable_values_unless_the_file_has_others() {
+    let channels = |all: &[(&str, u16)]| -> BTreeMap<String, ChannelRef> {
+        let channel = |(name, id): &(&str, u16)| (name.to_string(), ChannelRef::legacy(*id));
+        all.iter().map(channel).collect()
+    };
+    let orders = Settings {
+        name: "orders".into(),
+        url_env: "ORDERS_URL".into(),
+        schema: "public".into(),
+        channels: channels(&[("mails", 7), ("bills", 8)]),
+        batch: 200,
+        poll_ms: 100,
+        checkpoint_ms: 10_000,
+        look_ahead_ms: 60_000,
+    };
+    assert_eq!(Settings::read(ORDERS), Ok(vec![orders.clone()]));
+    // In the order of their numbers, not of their names.
+    assert_eq!(orders.channels(), [7, 8].map(ChannelRef::legacy));
+
+    let two = format!(
+        r#"
+        [engine]
+        shards = 2
+        [outbox]
+        checkpoint_ms = 100
+        look_ahead_ms = 0
+        {ORDERS}
+        [[outbox.sources]]
+        name = "2_stock-FR"
+        kind = "postgresql"
+        url_env = "STOCK_URL"
+        schema = "Stock é"
+        channels = {{ "" = 0 }}
+        batch = 1000
+        poll_ms = 1
+        "#
+    );
+    let both = |settings| Settings {
+        checkpoint_ms: 100,
+        look_ahead_ms: 0,
+        ..settings
+    };
+    let stock = Settings {
+        name: "2_stock-FR".into(),
+        url_env: "STOCK_URL".into(),
+        schema: "Stock é".into(),
+        channels: channels(&[("", 0)]),
+        batch: 1000,
+        poll_ms: 1,
+        ..orders.clone()
+    };
+    assert_eq!(Settings::read(&two), Ok(vec![both(orders), both(stock)]));
+}
+
+#[test]
+fn no_section_means_no_source() {
+    assert_eq!(Settings::read(""), Ok(vec![]));
+    assert_eq!(Settings::read("[engine]\nshards = 2"), Ok(vec![]));
+}
+
+/// A setting that nobody understands would otherwise be ignored in silence.
+#[test]
+fn what_is_not_understood_is_refused() {
+    let with = |line: &str| format!("{ORDERS}{line}\n");
+    let without = |line: &str| ORDERS.replace(line, "");
+    let before = |lines: &str| format!("[outbox]\n{lines}\n{ORDERS}");
+    let again = |change: &str, with: &str| format!("{ORDERS}{}", ORDERS.replace(change, with));
+    let refused = [
+        ("[outbox]".into(), "missing field `sources`"),
+        ("[outbox]\nsources = []".into(), "no source"),
+        ("[outbox".into(), "TOML parse error"),
+        (
+            before("checkpoint_ms = 99"),
+            "checkpoint_ms must be in 100..=3600000",
+        ),
+        (
+            before("checkpoint_ms = 3600001"),
+            "checkpoint_ms must be in",
+        ),
+        (
+            before("look_ahead_ms = 86400001"),
+            "look_ahead_ms must be in 0..=86400000",
+        ),
+        (before("look_ahead = 5"), "unknown field `look_ahead`"),
+        (with("batch = 0"), r#""orders": batch must be in 1..=1000"#),
+        (with("batch = 1001"), "batch must be in"),
+        (with("poll_ms = 0"), "poll_ms must be in 1..=10000"),
+        (with("poll_ms = 10001"), "poll_ms must be in"),
+        (with("poll_ms = -1"), "invalid value"),
+        (with("url = \"postgres://secret\""), "unknown field `url`"),
+        (
+            with("keep_delivered = \"7d\""),
+            "unknown field `keep_delivered`",
+        ),
+        (
+            without("url_env = \"ORDERS_URL\""),
+            "missing field `url_env`",
+        ),
+        (without("name = \"orders\""), "missing field `name`"),
+        (without("kind = \"postgresql\""), "missing field `kind`"),
+        (
+            ORDERS.replace("postgresql", "mysql"),
+            "unknown variant `mysql`",
+        ),
+        (ORDERS.replace("mails = 7, bills = 8", ""), "no channel"),
+        (ORDERS.replace("= 8", "= 65536"), "invalid value"),
+        (ORDERS.replace("= 8", "= 7"), "the channel 7 is given twice"),
+        (again("orders", "stock"), "the channel 8 is given twice"),
+        (again("= 7, bills = 8", "= 9"), "two sources have this name"),
+    ];
+    for (text, why) in refused {
+        let e = Settings::read(&text).expect_err(&text);
+        assert!(e.contains(why), "{why}: {e}");
+    }
+    // The names are arguments of the commands.
+    for name in ["", "a b", "--attach", "-", "é", "a/b", "a\\n"] {
+        let e = Settings::read(&ORDERS.replace("\"orders\"", &format!("\"{name}\"")));
+        let e = e.expect_err(name);
+        assert!(e.contains("a name has letters, digits, - and _"), "{e}");
+    }
+}

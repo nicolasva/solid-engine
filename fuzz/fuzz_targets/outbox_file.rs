@@ -7,11 +7,12 @@
 
 use libfuzzer_sys::fuzz_target;
 use solid_engine_core::channel_ref::ChannelRef;
-use solid_engine_storage::outbox::{self, Phase, State};
-use solid_engine_storage::StorageError;
+use solid_engine_core::config::{Config, Durability};
+use solid_engine_storage::outbox::{self, Phase, State, Stopped};
+use solid_engine_storage::{open_data_dir, StorageError};
 use std::fs;
 use std::path::PathBuf;
-use std::sync::LazyLock;
+use std::sync::{Arc, LazyLock};
 
 const SOURCE: u128 = 1;
 const SHARDS: usize = 2;
@@ -30,9 +31,12 @@ static SITE: LazyLock<Site> = LazyLock::new(|| {
     let dir = std::env::temp_dir().join(name);
     let _ = fs::remove_dir_all(&dir);
     fs::create_dir_all(&dir).unwrap();
-    outbox::install(&dir, SHARDS).unwrap();
-    let (_lock, _, directory) = outbox::open(&dir, SHARDS).unwrap();
-    let mut directory = directory.unwrap();
+    drop(open_data_dir(&dir, SHARDS).unwrap());
+    let mut cfg = Config::default();
+    cfg.engine.shards = SHARDS;
+    cfg.storage.durability = Durability::Strict;
+    let mut stopped = Stopped::open(&dir, &Arc::new(cfg)).unwrap();
+    let directory = stopped.install().unwrap();
     let state = State {
         source: SOURCE,
         engine: directory.engine(),

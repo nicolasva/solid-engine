@@ -6,7 +6,7 @@ use crate::testfault::arm;
 use crate::{lock_data_dir, open_data_dir};
 use solid_engine_core::outbox::{Admission, Intent};
 use solid_engine_core::shard::Shard;
-use solid_engine_core::{now_ms, JobState, PushRequest};
+use solid_engine_core::{now_ms, JobState, NackKind, PushRequest, Reservation};
 
 const ORDERS: u128 = 0x1111_1111_2222_3333_4444_5555_5555_5555;
 const BILLS: u128 = 7;
@@ -77,13 +77,19 @@ fn path(source: u128) -> String {
     format!("outbox/{}", name(source))
 }
 
+/// First part of the command that attaches a source.
+fn install(dir: &Dir) -> Result<(), String> {
+    let mut stopped = Stopped::open(&dir.0, &config())?;
+    stopped.install().map(|_| ()).map_err(|e| e.to_string())
+}
+
 /// Directory used by an engine that has just attached these sources.
 fn attached(sources: &[(u128, ChannelRef)]) -> Dir {
     attach(Dir::used(), sources)
 }
 
 fn attach(dir: Dir, sources: &[(u128, ChannelRef)]) -> Dir {
-    install(&dir.0, SHARDS).unwrap();
+    install(&dir).unwrap();
     let (_lock, _, directory) = open(&dir.0, SHARDS).unwrap();
     let mut directory = directory.unwrap();
     for (source, channel) in sources {
@@ -175,18 +181,18 @@ fn the_files_have_a_fixed_form() {
 fn a_directory_gets_its_identity_and_its_marker_once() {
     let dir = Dir::used();
     let mut expected = dir.content();
-    install(&dir.0, SHARDS).unwrap();
+    install(&dir).unwrap();
     let found = dir.content();
     let meta = b"format=1\nshards=3\nrequires=outbox-1\n".to_vec();
     expected.insert("META".into(), meta);
     let engine = Path::new("outbox/ENGINE");
     expected.insert(engine.into(), found[engine].clone());
     assert_eq!(found, expected);
-    install(&dir.0, SHARDS).unwrap();
+    install(&dir).unwrap();
     assert_eq!(dir.content(), expected, "a second call changes nothing");
     assert_ne!(read(&dir).engine(), 0);
     let other = Dir::used();
-    install(&other.0, SHARDS).unwrap();
+    install(&other).unwrap();
     assert_ne!(read(&dir).engine(), read(&other).engine());
 
     // The engine starts, its jobs are there. A program that does not know the sources is refused, before it writes anything.
@@ -240,7 +246,7 @@ fn meta_has_eight_forms() {
     // Each marker keeps the other ones. Only the one of the sources goes away.
     let dir = Dir::used();
     dir.activate(&dir.copy()).unwrap();
-    install(&dir.0, SHARDS).unwrap();
+    install(&dir).unwrap();
     let (lock, ..) = open(&dir.0, SHARDS).unwrap();
     let registry = ChannelRegistry::open(&lock, &dir.0, SHARDS, 10).unwrap();
     registry.resolve_or_create("exact").unwrap();
@@ -429,6 +435,8 @@ fn files_of_another_origin_are_refused() {
     }
     let new = state(engine, 9, ChannelRef::legacy(9));
     directory.create(new.clone()).unwrap();
+    // Its next state can keep its channels.
+    directory.check(9, &new).unwrap();
     assert_eq!(directory.states().nth(1), Some(&new));
     assert_eq!(read(&dir).states().nth(1), Some(&new));
 }
@@ -542,7 +550,7 @@ fn a_crash_at_any_step_of_an_attachment_is_harmless() {
     for point in points {
         let dir = used.copy();
         arm(Some(point));
-        let e = install(&dir.0, SHARDS).unwrap_err().to_string();
+        let e = install(&dir).unwrap_err();
         arm(None);
         assert!(e.contains(point), "{e}");
         let marked = point == "meta_dirsync";
@@ -557,11 +565,11 @@ fn a_crash_at_any_step_of_an_attachment_is_harmless() {
         let mut node = start(&dir, &[]).unwrap();
         node.check_old_jobs();
         drop(node);
-        install(&dir.0, SHARDS).unwrap();
+        install(&dir).unwrap();
         let engine = read(&dir).engine();
         assert_eq!(identity.unwrap_or(engine), engine, "{point}");
     }
-    install(&used.0, SHARDS).unwrap();
+    install(&used).unwrap();
     for point in SOURCE_POINTS {
         let dir = used.copy();
         let create = || {
@@ -986,12 +994,12 @@ fn the_marker_only_goes_away_when_nothing_of_a_source_is_left() {
 
     // The way back: the same identity, and the files of the released sources.
     let engine = read(&dir).engine();
-    install(&dir.0, SHARDS).unwrap();
+    install(&dir).unwrap();
     assert_eq!(read(&dir).engine(), engine);
     assert_eq!(read(&dir).states().count(), 2);
     remove_marker(&dir.0, &cfg).unwrap();
     change(&dir, BILLS, |s| s.phase = Phase::Attached);
-    let e = install(&dir.0, SHARDS).unwrap_err().to_string();
+    let e = install(&dir).unwrap_err();
     assert!(e.contains("is not released"), "{e}");
     lock_data_dir(&dir.0, SHARDS).unwrap();
 }
@@ -1028,6 +1036,61 @@ fn a_crash_at_any_step_of_the_removal_leaves_the_former_marker_or_none() {
     }
 }
 
+/// The commands ask the journals of a stopped engine for the jobs of some channels: they get what the next start would find, and nothing changes.
+#[test]
+fn the_jobs_of_a_stopped_engine_are_counted() {
+    let dir = attached(&[(ORDERS, EMAILS)]);
+    let mut node = start(&dir, &[ORDERS]).unwrap();
+    // In each shard: a job that stays held, one that waits for a worker, one that a worker has, one that is over, one that is dead.
+    for shard in 0..SHARDS {
+        let id = |n: u128| n * 10 + shard as u128;
+        for n in 5..10 {
+            node.admit(shard, id(n));
+        }
+        let now = now_ms();
+        for n in 6..10 {
+            assert!(node.shard(shard).release_held(id(n), 0, 1, now).unwrap());
+        }
+        node.source(0).source.set_open(true);
+        let mut claim = || {
+            let job = node.shard(shard).claim_ref(EMAILS, 60_000, now);
+            let job = job.unwrap().unwrap();
+            Reservation {
+                job_id: job.job_id,
+                reservation_id: job.reservation_id,
+                fencing_token: job.fencing_token,
+            }
+        };
+        let [over, dead, _] = [claim(), claim(), claim()];
+        node.shard(shard).ack(over, now).unwrap();
+        node.shard(shard).nack(dead, NackKind::Fail, now).unwrap();
+        node.write(shard);
+    }
+    let synced = node.synced();
+    drop(node);
+    change(&dir, ORDERS, |s| s.synced = synced);
+
+    let before = dir.content();
+    let stopped = Stopped::open(&dir.0, &config()).unwrap();
+    // The jobs of `Dir::used` are in the last list: a job that is over does not count.
+    let direct = ChannelRef::legacy(7);
+    let lists = [vec![EMAILS, INVOICES], vec![INVOICES], vec![direct]];
+    let [orders, bills, others] = &stopped.jobs(&lists).unwrap()[..] else {
+        panic!()
+    };
+    assert_eq!(orders.held, [(0, 50), (1, 51), (2, 52)]);
+    assert_eq!((orders.unfinished, orders.dead.len()), (2 * SHARDS, SHARDS));
+    assert_eq!((&bills.held[..], bills.unfinished), (&[][..], 0));
+    assert_eq!(others.unfinished, 2 * SHARDS);
+    drop(stopped);
+    assert_eq!(dir.content(), before);
+
+    change(&dir, ORDERS, |s| s.synced[1] += 1);
+    let stopped = Stopped::open(&dir.0, &config()).unwrap();
+    let e = stopped.jobs(&[]).unwrap_err();
+    assert!(e.contains("the journal of shard 1 ends at"), "{e}");
+}
+
 /// The end of a migration writes in the journals before their comparison with the files: the two exclude each other.
 #[test]
 fn a_directory_that_has_sources_never_has_an_unfinished_migration() {
@@ -1039,14 +1102,14 @@ fn a_directory_that_has_sources_never_has_an_unfinished_migration() {
     arm(None);
     drop(node);
     let before = dir.content();
-    let e = install(&dir.0, SHARDS).unwrap_err().to_string();
+    let e = install(&dir).unwrap_err();
     assert!(e.contains("migration is not finished"), "{e}");
     assert_eq!(dir.content(), before);
 
     // As if the marker had been written by hand.
     let marked = dir.copy();
     drop(Node::start(&dir.0).unwrap());
-    install(&dir.0, SHARDS).unwrap();
+    install(&dir).unwrap();
     marked.write("META", &dir.content()[Path::new("META")]);
     fs::create_dir(marked.0.join(DIR)).unwrap();
     marked.write("outbox/ENGINE", &dir.content()[Path::new("outbox/ENGINE")]);

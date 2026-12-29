@@ -1,11 +1,15 @@
 //! What the relay of a source needs from a running engine (see `solid_engine_core::outbox`).
 //!
-//! Internal: these functions are not a public interface and can change at any version. This server has no relay: `Engine::start` refuses a directory
-//! whose sources are not all released.
+//! Internal: these functions are not a public interface and can change at any version. `Engine::start` refuses a directory whose sources are not all
+//! released: nobody would verify their jobs.
 
 use super::*;
 use solid_engine_core::outbox::Source;
-use solid_engine_storage::outbox::{Attached, Sources};
+use solid_engine_storage::outbox::{Attached, Directory, Sources};
+
+/// Says which sources of the directory have a relay.
+pub(super) type Serve<'a> =
+    Box<dyn FnOnce(&Directory) -> std::result::Result<Vec<u128>, String> + 'a>;
 
 /// Sources of an engine, and how far its disks are.
 pub(super) struct Served {
@@ -32,12 +36,13 @@ pub(crate) struct Turn<'a> {
 
 #[doc(hidden)]
 impl Engine {
-    /// Like `start`, for an engine that serves these sources. Their relays are the work of the caller.
+    /// Like `start`, for an engine that serves sources: `serve` chooses them among those of its directory. Their relays are the work of the caller.
     pub fn start_with_sources(
         cfg: Config,
-        served: &[u128],
+        serve: impl FnOnce(&Directory) -> std::result::Result<Vec<u128>, String>,
     ) -> std::result::Result<Arc<Self>, String> {
-        Self::start_inner(cfg, capacity_from_env(), spsc_opts_from_env()?, served)
+        let serve: Option<Serve> = Some(Box::new(serve));
+        Self::start_inner(cfg, capacity_from_env(), spsc_opts_from_env()?, serve)
     }
 
     /// Sources that this engine serves.

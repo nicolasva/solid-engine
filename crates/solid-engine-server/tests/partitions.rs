@@ -2,7 +2,7 @@
 //! refused modes, the command that activates a directory, and the starts killed at any moment.
 mod program_common;
 
-use program_common::{finish, serve, stop, Running};
+use program_common::{alone, content, finish, serve, stop, Served};
 use solid_engine_core::channel_ref::ChannelRef;
 use solid_engine_core::config::{Config, Durability};
 use solid_engine_core::partition::Partition;
@@ -16,7 +16,6 @@ use solid_engine_storage::routes::Routes;
 use solid_engine_storage::{
     activation, incarnation, migration, open_data_dir, recover_shard_durable_in, DataDirLock, Wal,
 };
-use std::collections::BTreeMap;
 use std::net::TcpStream;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
@@ -82,7 +81,7 @@ impl Site {
         program
     }
 
-    fn serve(&self) -> (Running, String, Vec<String>) {
+    fn serve(&self) -> Served {
         serve(&mut self.program())
     }
 
@@ -135,21 +134,6 @@ fn copy_tree(from: &Path, to: &Path) {
     }
 }
 
-/// Every file under `dir` with its content, `LOCK` excepted.
-fn content(dir: &Path) -> BTreeMap<PathBuf, Vec<u8>> {
-    let mut found = BTreeMap::new();
-    for entry in std::fs::read_dir(dir).unwrap() {
-        let path = entry.unwrap().path();
-        if path.is_dir() {
-            found.extend(content(&path));
-        } else if !path.ends_with("LOCK") {
-            let bytes = std::fs::read(&path).unwrap();
-            found.insert(path, bytes);
-        }
-    }
-    found
-}
-
 fn request(id: u128, key: &[u8]) -> PushRequest {
     PushRequest {
         job_id: id,
@@ -176,6 +160,7 @@ fn mixed_requests() -> impl Iterator<Item = PushRequest> {
 /// long as the partition has not moved.
 #[test]
 fn every_push_reaches_the_shard_that_owns_the_partition_of_its_key() {
+    let _alone = alone();
     let (balanced, strict) = (Durability::Balanced, Durability::Strict);
     for (mode, moves) in [(balanced, false), (strict, false), (strict, true)] {
         let site = Site::activated("push");
@@ -328,6 +313,7 @@ fn answers_after_a_restart(moves: bool) -> Vec<String> {
 
 #[test]
 fn a_client_sees_no_difference_after_a_move() {
+    let _alone = alone();
     let seen = answers_after_a_restart(false);
     assert_eq!(answers_after_a_restart(true), seen);
     // What is compared is not empty: refused reservations and pushes, two jobs claimed again and one new.
@@ -340,6 +326,7 @@ fn a_client_sees_no_difference_after_a_move() {
 /// The program ends a migration that a stop has interrupted just after its `COMMIT`, before it opens its shards.
 #[test]
 fn the_server_ends_an_interrupted_migration() {
+    let _alone = alone();
     let site = Site::activated("interrupted");
     let (key, source, target) = moving_key();
     let engine = Engine::start(site.config(Durability::Strict)).unwrap();
@@ -379,12 +366,13 @@ fn the_server_ends_an_interrupted_migration() {
     std::fs::write(&file, good).unwrap();
 
     let (server, addr, printed) = site.serve();
-    let added = printed.iter().filter(|line| line.contains("is added"));
+    let printed = printed.lock().unwrap().clone();
+    let added = printed.lines().filter(|line| line.contains("is added"));
     let added: Vec<&str> = added.map(|line| line.split(':').next().unwrap()).collect();
     assert_eq!(
         added,
         [format!("shard {target}"), format!("shard {source}")],
-        "{printed:?}"
+        "{printed}"
     );
     let mut client = Client::new(TcpStream::connect(&addr).unwrap());
     for id in 10..16 {
@@ -406,6 +394,7 @@ fn the_server_ends_an_interrupted_migration() {
 
 #[test]
 fn the_modes_that_a_transfer_would_not_cover_are_refused() {
+    let _alone = alone();
     let site = Site::activated("modes");
     let before = content(&site.data());
     let cfg = || site.config(Durability::Strict);
@@ -442,6 +431,7 @@ fn the_modes_that_a_transfer_would_not_cover_are_refused() {
 
 #[test]
 fn the_command_needs_a_copy_and_a_confirmation_and_the_copy_is_the_way_back() {
+    let _alone = alone();
     let site = Site::new("command");
     let (data, copy) = (site.data(), site.copy());
     let run = |arguments: &[&str]| finish(site.program().args(arguments));
@@ -529,7 +519,7 @@ fn the_command_needs_a_copy_and_a_confirmation_and_the_copy_is_the_way_back() {
     // The same configuration serves the directory with its partitions, then the copy without them.
     for divided in [true, false] {
         let (server, addr, printed) = site.serve();
-        let printed = printed.join("\n");
+        let printed = printed.lock().unwrap().clone();
         assert_eq!(printed.contains("1024 partitions"), divided, "{printed}");
         // The program says how long the old jobs will stay: here, until the end of the planned one.
         let left = printed.split("older than the activation, for ").skip(1);
@@ -582,6 +572,7 @@ fn start_after_a_partial_one(site: &Site, delay: &mut Duration) -> Vec<u32> {
 
 #[test]
 fn starts_killed_at_any_moment_leave_equal_incarnations_once_activated() {
+    let _alone = alone();
     let site = Site::activated("starts");
     let (mut last, mut delay) = (0, Duration::from_millis(1));
     for _ in 0..4 {
