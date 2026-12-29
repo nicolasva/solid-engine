@@ -1040,6 +1040,31 @@ mod tests {
         assert_eq!(Request::decode(f.msg_type, &f.body).unwrap(), req);
     }
 
+    /// The bytes come one by one, and a signal interrupts the wait for each of them.
+    #[test]
+    fn a_frame_survives_interrupted_reads() {
+        struct Interrupted<'a>(&'a [u8], bool);
+        impl std::io::Read for Interrupted<'_> {
+            fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+                self.1 = !self.1;
+                if self.1 {
+                    return Err(std::io::ErrorKind::Interrupted.into());
+                }
+                std::io::Read::read(&mut self.0, &mut buf[..1])
+            }
+        }
+        let frame = Request::GetJob { job_id: 1 }.to_frame(9);
+        let mut wire = Vec::new();
+        write_frame(&mut wire, &frame).unwrap();
+        let mut reader = Interrupted(&wire, false);
+        let read = read_frame(&mut reader, 1024).unwrap();
+        assert_eq!((read.request_id, read.body), (9, frame.body));
+        assert!(matches!(
+            read_frame(&mut reader, 1024),
+            Err(ProtocolError::Eof)
+        ));
+    }
+
     #[test]
     fn corrupted_frame_and_oversize_are_rejected() {
         let mut wire = Vec::new();

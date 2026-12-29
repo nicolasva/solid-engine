@@ -1,4 +1,4 @@
-//! Orderly stop: every acknowledged operation is on the disk, the next start is accepted, and the stop always ends.
+//! Orderly stop: every acknowledged operation is on the disk, the next start is accepted, and the stop always ends. A suspension is not a stop.
 use solid_engine_core::config::{Config, Durability};
 use solid_engine_core::*;
 use solid_engine_protocol::client::Client;
@@ -273,6 +273,28 @@ fn a_signal_during_the_start_is_an_orderly_stop() {
     let mut c = Client::new(TcpStream::connect(&addr).unwrap());
     let stats = c.call(&Request::GetQueueStats { channel_id: None });
     assert!(matches!(stats.unwrap(), Response::Stats(s) if s.ready == 100_000));
+    assert!(stop(server).success());
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// On Linux, a process that was suspended and goes on finds the reads that waited for its clients interrupted.
+#[test]
+fn a_suspended_server_keeps_its_clients() {
+    let dir = temp_dir("suspended");
+    let (server, addr) = start(&dir, "balanced");
+    let mut c = Client::new(TcpStream::connect(&addr).unwrap());
+    for _ in 0..3 {
+        assert_eq!(c.call(&Request::Ping).unwrap(), Response::Pong);
+        send("-STOP", &server);
+        let pid = server.id().to_string();
+        let mut state = Command::new("ps");
+        state.args(["-o", "state=", "-p", &pid]);
+        while !state.output().unwrap().stdout.starts_with(b"T") {
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        send("-CONT", &server);
+    }
+    assert_eq!(c.call(&Request::Ping).unwrap(), Response::Pong);
     assert!(stop(server).success());
     let _ = std::fs::remove_dir_all(&dir);
 }
