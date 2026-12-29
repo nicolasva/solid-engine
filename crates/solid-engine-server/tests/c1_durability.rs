@@ -266,7 +266,8 @@ fn s2_sync_dir_failure_then_next_publication() {
     let next = {
         let server = Server::start(config(&dir)).unwrap();
         let mut c = Client::connect_tcp(server.tcp_addr().unwrap()).unwrap();
-        let base = acked + 100_000;
+        // Near: `views` asks for every identifier up to the last one, and the trace of a finished job lives one minute.
+        let base = acked + 1_000;
         workload(&mut c, base, base + 120);
         std::thread::sleep(Duration::from_millis(300));
         let st = views(&mut c, base + 120);

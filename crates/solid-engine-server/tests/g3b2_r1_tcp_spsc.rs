@@ -340,6 +340,18 @@ fn pipelined(c: &mut Conn, reqs: Vec<(u64, Request)>) -> Vec<(u64, Response, u64
     out
 }
 
+/// Whether a request was refused with `Overloaded`: it was not executed (see `Conn::admitted`), and its group says nothing about the order. The
+/// caller goes on with other jobs, after a short wait.
+fn refused(answers: &[(u64, Response, u64)]) -> bool {
+    let refused = answers
+        .iter()
+        .any(|(_, r, _)| matches!(r, Response::Error(e) if e.code == ErrorCode::Overloaded));
+    if refused {
+        std::thread::sleep(Duration::from_millis(1));
+    }
+    refused
+}
+
 fn app_seq(kind: u8, id: u128, t0: u64, t1: u64) -> u64 {
     let a = stage(&window(kind, id, t0, t1), STAGE_APPLY);
     assert_eq!(a.len(), 1, "application unique de ({kind},{id})");
@@ -363,7 +375,9 @@ fn d1385_word_pipelined_dependencies() {
         mut inv_pipelined,
         mut incoherent,
     ) = (0, 0, 0, 0, 0, 0, 0);
-    for i in 0..n {
+    let (mut turns, mut complete) = (0..20_000u64, 0);
+    while complete < n {
+        let i = turns.next().expect("toujours refusée");
         let ch = 100 + i as u16;
         let t0 = h::tick();
         let base = 10_000 + (i as u128) * 10;
@@ -375,6 +389,9 @@ fn d1385_word_pipelined_dependencies() {
                 (2, Request::GetJob { job_id: base }),
             ],
         );
+        if refused(&r) {
+            continue;
+        }
         v_get += !matches!(r[1].1, Response::Job(_)) as u32;
         let r = pipelined(
             &mut c,
@@ -383,6 +400,9 @@ fn d1385_word_pipelined_dependencies() {
                 (4, Request::CancelJob { job_id: base + 1 }),
             ],
         );
+        if refused(&r) {
+            continue;
+        }
         v_cancel += (r[1].1 != Response::Cancel) as u32;
         let r = pipelined(
             &mut c,
@@ -424,6 +444,9 @@ fn d1385_word_pipelined_dependencies() {
                 (9, Request::GetJob { job_id: id3 }),
             ],
         );
+        if refused(&r) {
+            continue;
+        }
         let tb = h::tick();
         let (ac, ap3) = (app_seq(K_CANCEL, id3, ta, tb), app_seq(K_PUSH, id3, ta, tb));
         let push_first = ap3 < ac;
@@ -436,14 +459,15 @@ fn d1385_word_pipelined_dependencies() {
 
         // MPSC -> SPSC sent AFTER the Cancel response: the order is then imposed by client causality.
         let id4 = base + 4;
-        let (r, ..) = c.call(10, &Request::CancelJob { job_id: id4 });
+        let (r, ..) = c.admitted(10, &Request::CancelJob { job_id: id4 });
         v_rev += (!matches!(r, Response::Error(ref e) if e.code == ErrorCode::NotFound)) as u32;
         let (r, ..) = c.call(11, &Request::PushJob(pr(id4, ch, b"")));
         v_rev += (!matches!(r, Response::Push(_))) as u32;
         let (r, ..) = c.admitted(12, &Request::GetJob { job_id: id4 });
         v_rev += (!matches!(r, Response::Job(ref v) if v.state == JobState::Ready)) as u32;
+        complete += 1;
     }
-    println!("D1385 mode={} n={n} push->get={v_get} push->cancel={v_cancel} push->claimbatch={v_batch} mpsc->spsc(après réponse)={v_rev} ordre_application={v_order} pipeline_cancel_puis_push_inversés(base, non garanti)={inv_pipelined} incohérences={incoherent} stats={:?}", if on { "ON" } else { "OFF" }, spsc_stats::snapshot());
+    println!("D1385 mode={} n={n} suivant={turns:?} push->get={v_get} push->cancel={v_cancel} push->claimbatch={v_batch} mpsc->spsc(après réponse)={v_rev} ordre_application={v_order} pipeline_cancel_puis_push_inversés(base, non garanti)={inv_pipelined} incohérences={incoherent} stats={:?}", if on { "ON" } else { "OFF" }, spsc_stats::snapshot());
     assert_eq!(
         (v_get, v_cancel, v_batch, v_rev, v_order, incoherent),
         (0, 0, 0, 0, 0, 0)
@@ -465,22 +489,21 @@ fn d1408_r_g3b2_reactor_order_1_characterization() {
     let mut c = Conn::new(&server);
     let n = 200u64;
     let (mut sub_inv, mut app_inv, mut resp_inv, mut incoherent) = (0, 0, 0, 0);
-    for i in 0..n {
+    let (mut turns, mut complete) = (0..20_000u64, 0);
+    while complete < n {
+        let i = turns.next().expect("toujours refusée");
         let ch = 400 + i as u16;
         let id = 70_000 + i as u128;
         let t0 = h::tick();
         c.send(1, &Request::CancelJob { job_id: id });
         c.send(2, &Request::PushJob(pr(id, ch, b"")));
-        let (mut arrival, mut cancel_r, mut push_r) = (Vec::new(), None, None);
-        for _ in 0..2 {
-            let (rid, r, _) = c.recv(Duration::from_secs(10)).expect("réponse");
-            arrival.push(rid);
-            if rid == 1 {
-                cancel_r = Some(r)
-            } else {
-                push_r = Some(r)
-            }
+        let mut answers = [(); 2].map(|()| c.recv(Duration::from_secs(10)).expect("réponse"));
+        if refused(&answers) {
+            continue;
         }
+        let push_answered_first = answers[0].0 == 2;
+        answers.sort_by_key(|(rid, ..)| *rid);
+        let [(_, cancel_r, _), (_, push_r, _)] = &answers;
         let t1 = h::tick();
         let evs = window(K_CANCEL, id, t0, t1)
             .into_iter()
@@ -506,13 +529,13 @@ fn d1408_r_g3b2_reactor_order_1_characterization() {
             (sub(K_PUSH) < sub(K_CANCEL), app(K_PUSH) < app(K_CANCEL));
         sub_inv += push_sub_first as u32;
         app_inv += push_app_first as u32;
-        resp_inv += (arrival[0] == 2) as u32;
-        let cancel_ok = cancel_r == Some(Response::Cancel);
-        let cancel_nf =
-            matches!(cancel_r, Some(Response::Error(ref e)) if e.code == ErrorCode::NotFound);
-        incoherent += (!(matches!(push_r, Some(Response::Push(_)))
+        resp_inv += push_answered_first as u32;
+        let cancel_ok = *cancel_r == Response::Cancel;
+        let cancel_nf = matches!(cancel_r, Response::Error(e) if e.code == ErrorCode::NotFound);
+        incoherent += (!(matches!(push_r, Response::Push(_))
             && ((push_app_first && cancel_ok) || (!push_app_first && cancel_nf))))
             as u32;
+        complete += 1;
     }
     println!(
         "D1408 R-G3B2-REACTOR-ORDER-1 mode={} n={n} émission_client=Cancel→Push soumission_inversée(Push avant Cancel)={sub_inv} application_inversée={app_inv} réponses_Push_avant_Cancel={resp_inv} incohérences_réponse_vs_application={incoherent}",
