@@ -2,8 +2,8 @@
 use super::*;
 use crate::channels::ChannelRegistry;
 use crate::testdir::{config, Dir, Node, SHARDS};
-use crate::testfault::arm;
-use crate::{lock_data_dir, open_data_dir};
+use crate::testfault::{arm, arm_after};
+use crate::{lock_data_dir, open_data_dir, recover_shard};
 use solid_engine_core::outbox::{Admission, Intent};
 use solid_engine_core::shard::Shard;
 use solid_engine_core::{now_ms, JobState, NackKind, PushRequest, Reservation};
@@ -639,6 +639,37 @@ fn an_older_journal_requires_a_reconciliation() {
     }
 }
 
+/// A command that reads the journals of a stopped engine asks for the same change.
+#[test]
+fn an_older_journal_puts_every_mark_in_doubt() {
+    let read = State {
+        required: false,
+        command: 0xA4,
+        ..described()
+    };
+    // Marks of the file and doubtful ones, then what is in doubt.
+    for (marks, doubtful, expected) in [
+        (0, (0, 0), (0, 0)),
+        (9, (0, 0), (1, 9)),
+        (9, (4, 8), (1, 9)),
+        (9, (4, 12), (1, 12)),
+    ] {
+        let mut state = State {
+            marks,
+            doubtful,
+            ..read.clone()
+        };
+        let expected = State {
+            required: true,
+            command: 0,
+            doubtful: expected,
+            ..state.clone()
+        };
+        state.suspect();
+        assert_eq!(state, expected);
+    }
+}
+
 fn later_state(dir: &Dir) -> State {
     let directory = read(dir);
     let state = directory.states().next().unwrap();
@@ -658,16 +689,15 @@ fn an_older_journal_is_seen_after_another_restore() {
     assert_eq!(node.state_of(0).doubtful, (1, 2));
     drop(node);
 
-    // The marks that a former restore made doubtful stay, even above the number of the file.
-    let mut directory = read(&dir);
-    let file = directory.files.get_mut(&ORDERS).unwrap();
-    let synced = file.state.synced.clone();
-    let written = file.write(synced, |s| (s.required, s.doubtful) = (false, (1, 9)));
-    written.unwrap();
-    drop(directory);
+    // The marks that a former restore made doubtful stay, even above the number of the file. A command that was not finished starts again: what it had
+    // changed in this journal is lost.
+    change(&dir, ORDERS, |s| {
+        (s.required, s.doubtful, s.command) = (false, (1, 9), 0xA4);
+    });
     dir.take("shard-2", &earlier);
     let node = start(&dir, &[ORDERS]).unwrap();
-    assert_eq!(node.state_of(0).doubtful, (1, 9));
+    let state = node.state_of(0);
+    assert_eq!((state.doubtful, state.command), ((1, 9), 0));
     drop(node);
 
     // Without any mark, there is nothing to doubt: the rows are all pending.
@@ -821,22 +851,32 @@ fn held_jobs_survive_a_start() {
     }
 }
 
-/// The marker of a copy stops the openings. It goes away when every file, whatever its phase, requires a reconciliation.
+/// The marker of a copy stops the openings. It goes away when every file requires a reconciliation, unless its source is released.
 #[test]
 fn a_copy_opens_no_source_before_a_reconciliation() {
-    let dir = attached(&[(ORDERS, EMAILS), (BILLS, INVOICES)]);
-    change(&dir, BILLS, |s| s.phase = Phase::Released);
-    let node = start(&dir, &[ORDERS]).unwrap();
-    assert_eq!(node.source(0).obstacle().unwrap(), None);
+    let dir = attached(&[
+        (ORDERS, EMAILS),
+        (BILLS, INVOICES),
+        (9, ChannelRef::legacy(8)),
+    ]);
+    change(&dir, BILLS, |s| s.phase = Phase::GivenUp);
+    change(&dir, 9, |s| s.phase = Phase::Released);
+    // The files are in the order of the sources.
+    let served = [BILLS, ORDERS];
+    let node = start(&dir, &served).unwrap();
+    assert_eq!(node.source(1).obstacle().unwrap(), None);
     dir.write("outbox/COPY", "");
     assert_eq!(node.source(0).obstacle().unwrap(), Some(Obstacle::Copy));
-    node.mark(0, 1);
+    assert_eq!(node.source(1).obstacle().unwrap(), Some(Obstacle::Copy));
+    node.mark(1, 1);
     drop(node);
     let copy = dir.copy();
+    // In the middle of a command, which has to start again.
+    change(&copy, ORDERS, |s| s.command = 5);
     // The original only waits for the end of its backup.
     fs::remove_file(dir.0.join("outbox/COPY")).unwrap();
-    let node = start(&dir, &[ORDERS]).unwrap();
-    assert_eq!(node.source(0).obstacle().unwrap(), None);
+    let node = start(&dir, &served).unwrap();
+    assert_eq!(node.source(1).obstacle().unwrap(), None);
     drop(node);
 
     let required = |dir: &Dir| {
@@ -847,10 +887,12 @@ fn a_copy_opens_no_source_before_a_reconciliation() {
     // A crash between two files.
     let half = copy.copy();
     change(&half, BILLS, |s| s.required = true);
-    let e = start(&half, &[ORDERS]).err().unwrap();
-    assert!(e.contains(REQUIRED), "{e}");
+    let node = start(&half, &served).unwrap();
+    assert_eq!(node.source(1).obstacle().unwrap(), Some(Obstacle::Copy));
+    drop(node);
     read(&half).take_copy().unwrap();
-    assert_eq!(required(&half), [true; 2]);
+    let all = [true, false, true];
+    assert_eq!(required(&half), all);
 
     let points = [
         ("required", true),
@@ -867,7 +909,7 @@ fn a_copy_opens_no_source_before_a_reconciliation() {
         assert!(e.contains(point), "{e}");
         assert_eq!(read(&copy).is_copy().unwrap(), still, "{point}");
         if !still || point == "copy_remove" {
-            assert_eq!(required(&copy), [true; 2], "{point}");
+            assert_eq!(required(&copy), all, "{point}");
         }
         for _ in 0..2 {
             let mut directory = read(&copy);
@@ -875,25 +917,28 @@ fn a_copy_opens_no_source_before_a_reconciliation() {
             let before = counters(&directory);
             directory.take_copy().unwrap();
             assert!(!directory.is_copy().unwrap());
-            assert_eq!(required(&copy), [true; 2], "{point}");
+            assert_eq!(required(&copy), all, "{point}");
+            assert!(directory.states().all(|s| s.command == 0));
             // Written even when the file already said it: the disk may not have it yet.
-            let after = counters(&directory);
-            assert_eq!(after, before.iter().map(|c| c + 1).collect::<Vec<_>>());
+            let written = before
+                .iter()
+                .zip(all)
+                .map(|(c, required)| c + required as u64);
+            assert_eq!(counters(&directory), written.collect::<Vec<_>>());
         }
-        let e = start(&copy, &[ORDERS]).err().unwrap();
-        assert!(e.contains(REQUIRED), "{e}");
-        change(&copy, BILLS, |s| s.required = false);
-        let node = start(&copy, &[ORDERS]).unwrap();
-        let obstacle = node.source(0).obstacle().unwrap();
-        assert_eq!(obstacle, Some(Obstacle::Reconciliation));
+        let node = start(&copy, &served).unwrap();
+        for n in 0..2 {
+            let obstacle = node.source(n).obstacle().unwrap();
+            assert_eq!(obstacle, Some(Obstacle::Reconciliation));
+        }
         // The marker of a copy is the first obstacle, a reconciliation the second one.
         change(&copy, ORDERS, |s| s.phase = Phase::Releasing);
         drop(node);
         copy.write("outbox/COPY", "");
-        let node = start(&copy, &[ORDERS]).unwrap();
-        assert_eq!(node.source(0).obstacle().unwrap(), Some(Obstacle::Copy));
+        let node = start(&copy, &served).unwrap();
+        assert_eq!(node.source(1).obstacle().unwrap(), Some(Obstacle::Copy));
         fs::remove_file(copy.0.join("outbox/COPY")).unwrap();
-        let obstacle = node.source(0).obstacle().unwrap();
+        let obstacle = node.source(1).obstacle().unwrap();
         assert_eq!(obstacle, Some(Obstacle::Reconciliation));
     }
 }
@@ -1075,20 +1120,319 @@ fn the_jobs_of_a_stopped_engine_are_counted() {
     // The jobs of `Dir::used` are in the last list: a job that is over does not count.
     let direct = ChannelRef::legacy(7);
     let lists = [vec![EMAILS, INVOICES], vec![INVOICES], vec![direct]];
-    let [orders, bills, others] = &stopped.jobs(&lists).unwrap()[..] else {
+    let (jobs, older) = stopped.jobs(&lists).unwrap();
+    assert!(older.is_empty());
+    let [orders, bills, others] = &jobs[..] else {
         panic!()
     };
-    assert_eq!(orders.held, [(0, 50), (1, 51), (2, 52)]);
-    assert_eq!((orders.unfinished, orders.dead.len()), (2 * SHARDS, SHARDS));
-    assert_eq!((&bills.held[..], bills.unfinished), (&[][..], 0));
-    assert_eq!(others.unfinished, 2 * SHARDS);
+    assert_eq!(
+        orders.held,
+        [(0, 50, false), (1, 51, false), (2, 52, false)]
+    );
+    let of_shard = |jobs: &Jobs, i| jobs.released.iter().filter(|(s, _)| *s == i).count();
+    assert!((0..SHARDS).all(|i| of_shard(orders, i) == 2 && of_shard(others, i) == 2));
+    assert_eq!(orders.dead.len(), SHARDS);
+    assert_eq!((bills.held.len(), bills.released.len()), (0, 0));
     drop(stopped);
     assert_eq!(dir.content(), before);
 
+    // The same jobs, with a file that knows more than a journal.
     change(&dir, ORDERS, |s| s.synced[1] += 1);
     let stopped = Stopped::open(&dir.0, &config()).unwrap();
-    let e = stopped.jobs(&[]).unwrap_err();
-    assert!(e.contains("the journal of shard 1 ends at"), "{e}");
+    let (jobs, older) = stopped.jobs(&lists).unwrap();
+    assert_eq!(jobs[0].held.len(), SHARDS);
+    let why = &older[&ORDERS];
+    assert!(why.contains("the journal of shard 1 ends at"), "{why}");
+}
+
+/// In each shard, one job of `ORDERS` in each state that a stopped engine can leave, and a held one of `BILLS`. The identifiers of a shard are its
+/// number plus these ones.
+const HELD: u128 = 100;
+const IN_DOUBT: u128 = 200;
+const SCHEDULED: u128 = 300;
+const READY: u128 = 400;
+const CLAIMED: u128 = 500;
+const LAST_ATTEMPT: u128 = 600;
+const OF_BILLS: u128 = 700;
+
+fn every_job() -> Dir {
+    let dir = attached(&[(ORDERS, EMAILS), (BILLS, INVOICES)]);
+    let mut node = start(&dir, &[BILLS, ORDERS]).unwrap();
+    let now = now_ms();
+    for shard in 0..SHARDS {
+        node.admit(shard, OF_BILLS + shard as u128);
+        let source = node.source(1).source.clone();
+        source.set_open(true);
+        let batch = source.next_batch();
+        let state = node.shard(shard);
+        for id in [HELD, IN_DOUBT, SCHEDULED, READY, CLAIMED, LAST_ATTEMPT] {
+            let id = id + shard as u128;
+            let intent = Intent {
+                batch,
+                job_id: id,
+                channel: EMAILS,
+                partition: None,
+                priority: 0,
+                max_attempts: (id / 100 == LAST_ATTEMPT / 100) as u32,
+                payload: vec![1],
+                again: false,
+            };
+            assert_eq!(state.admit_held(intent, now), Ok(Admission::Held));
+        }
+        let id = |id| id + shard as u128;
+        assert!(state.hold_again(id(IN_DOUBT), now).unwrap());
+        for claimed in [CLAIMED, LAST_ATTEMPT] {
+            assert!(state.release_held(id(claimed), 0, 1, now).unwrap());
+            let job = state.claim_ref(EMAILS, 60_000, now).unwrap().unwrap();
+            assert_eq!(job.job_id, id(claimed));
+        }
+        assert!(state.release_held(id(READY), 0, 1, now).unwrap());
+        let later = now + 3_600_000;
+        assert!(state.release_held(id(SCHEDULED), later, 1, now).unwrap());
+        node.write(shard);
+    }
+    let synced = node.synced();
+    drop(node);
+    for source in [ORDERS, BILLS] {
+        change(&dir, source, |s| s.synced = synced.clone());
+    }
+    dir
+}
+
+/// Jobs of `ORDERS`, each one with its state: held, held in doubt, not held, or dead. Those of `BILLS` never change.
+fn jobs_of(dir: &Dir) -> BTreeMap<u128, &'static str> {
+    let stopped = Stopped::open(&dir.0, &config()).unwrap();
+    let (jobs, _) = stopped.jobs(&[vec![EMAILS], vec![INVOICES]]).unwrap();
+    let bills = jobs[1].held.iter().map(|(shard, id, in_doubt)| {
+        assert_eq!((*shard as u128, *in_doubt), (id % 100, false));
+        *id
+    });
+    let of_shards = (0..SHARDS as u128).map(|shard| OF_BILLS + shard);
+    assert!(bills.eq(of_shards));
+    let held = jobs[0].held.iter().map(|(_, id, in_doubt)| {
+        let state = if *in_doubt { "in doubt" } else { "held" };
+        (*id, state)
+    });
+    let released = jobs[0].released.iter().map(|(_, id)| (*id, "released"));
+    let dead = jobs[0].dead.iter().map(|id| (*id, "dead"));
+    held.chain(released).chain(dead).collect()
+}
+
+/// Every change of every job, and of one that does not exist.
+fn edits_of(edit: Edit) -> Vec<(usize, u128, Edit)> {
+    let all = [
+        HELD,
+        IN_DOUBT,
+        SCHEDULED,
+        READY,
+        CLAIMED,
+        LAST_ATTEMPT,
+        9000,
+    ];
+    let shards = 0..SHARDS;
+    let edits = shards.flat_map(|s| all.map(|id| (s, id + s as u128, edit)));
+    edits.collect()
+}
+
+fn edit(dir: &Dir, edits: &[(usize, u128, Edit)]) -> Result<Vec<u64>, String> {
+    let mut stopped = Stopped::open(&dir.0, &config())?;
+    stopped.edit(edits).map_err(|e| e.to_string())
+}
+
+/// What a reconciliation does with the jobs. A start would end the same way: the reservations are over, a job without any attempt left is dead.
+#[test]
+fn a_stopped_engine_changes_its_jobs() {
+    let of_shards = |all: &[(u128, &'static str)]| {
+        let shards = 0..SHARDS as u128;
+        let jobs = shards.flat_map(|s| all.iter().map(move |(id, state)| (id + s, *state)));
+        jobs.collect::<BTreeMap<_, _>>()
+    };
+    let used = every_job();
+    let before = of_shards(&[
+        (HELD, "held"),
+        (IN_DOUBT, "in doubt"),
+        (SCHEDULED, "released"),
+        (READY, "released"),
+        (CLAIMED, "released"),
+        (LAST_ATTEMPT, "released"),
+    ]);
+    assert_eq!(jobs_of(&used), before);
+    let all = |state| {
+        let ids = [HELD, IN_DOUBT, SCHEDULED, READY, CLAIMED];
+        let mut jobs = of_shards(&ids.map(|id| (id, state)));
+        jobs.extend(of_shards(&[(LAST_ATTEMPT, "dead")]));
+        jobs
+    };
+    let expected = [
+        (Edit::Hold, all("in doubt")),
+        (Edit::Drop, of_shards(&[(LAST_ATTEMPT, "dead")])),
+        (Edit::Release, all("released")),
+    ];
+    for (kind, expected) in expected {
+        let edits = edits_of(kind);
+        let dir = used.copy();
+        for round in 0..2 {
+            let ends = edit(&dir, &edits).unwrap();
+            assert_eq!(jobs_of(&dir), expected, "{kind:?}, {round}");
+            // These are the last sequences: the next start does not take these journals for older ones, and one more would not be there.
+            for (one_more, required) in [(0, false), (1, true)] {
+                let dir = dir.copy();
+                change(&dir, ORDERS, |s| {
+                    s.synced = ends.clone();
+                    s.synced[SHARDS - 1] += one_more;
+                });
+                let mut node = start(&dir, &[BILLS, ORDERS]).unwrap();
+                assert_eq!(node.state_of(1).required, required, "{kind:?}");
+                assert!(!node.state_of(0).required);
+                node.check_old_jobs();
+            }
+        }
+
+        // A crash at each step, then the same command again. Meanwhile, each job has its former state or the new one.
+        for point in ["edit_append", "edit_sync"] {
+            for n in 0..SHARDS as u32 {
+                let dir = used.copy();
+                arm_after(n, Some(point));
+                let e = edit(&dir, &edits).unwrap_err();
+                arm(None);
+                assert!(e.contains(point), "{e}");
+                let found = jobs_of(&dir);
+                for id in before.keys() {
+                    let state = found.get(id);
+                    let known = [before.get(id), expected.get(id)];
+                    assert!(known.contains(&state), "{point} {n}: {id} {state:?}");
+                }
+                edit(&dir, &edits).unwrap();
+                assert_eq!(jobs_of(&dir), expected, "{point} {n}");
+            }
+        }
+    }
+    // Only the job of a source can be held.
+    let dir = used.copy();
+    let e = edit(&dir, &[(0, 20, Edit::Hold)]).unwrap_err();
+    assert!(e.contains("shard 0"), "{e}");
+    // Another shard does not have this job.
+    edit(&dir, &[(1, HELD, Edit::Drop)]).unwrap();
+    assert_eq!(jobs_of(&dir)[&HELD], "held");
+}
+
+/// Many jobs go in several batches.
+#[test]
+fn a_stopped_engine_changes_many_jobs() {
+    let dir = attached(&[(ORDERS, EMAILS)]);
+    let mut node = start(&dir, &[ORDERS]).unwrap();
+    let batches = 3;
+    let count = (EDITS * (batches - 1) + 1) as u128;
+    let source = node.source(0).source.clone();
+    let batch = source.next_batch();
+    let ids = 1000..1000 + count;
+    for id in ids.clone() {
+        let intent = Intent {
+            batch,
+            job_id: id,
+            channel: EMAILS,
+            partition: None,
+            priority: 0,
+            max_attempts: 0,
+            payload: vec![],
+            again: false,
+        };
+        node.shard(1).admit_held(intent, now_ms()).unwrap();
+    }
+    node.write(1);
+    drop(node);
+    let edits: Vec<_> = ids.map(|id| (1, id, Edit::Drop)).collect();
+    let held = |dir: &Dir| {
+        let stopped = Stopped::open(&dir.0, &config()).unwrap();
+        stopped.jobs(&[vec![EMAILS]]).unwrap().0[0].held.len()
+    };
+    for n in 0..batches {
+        let dir = dir.copy();
+        arm_after(n as u32, Some("edit_append"));
+        edit(&dir, &edits).unwrap_err();
+        arm(None);
+        assert_eq!(held(&dir), count as usize - n * EDITS);
+    }
+    arm_after(batches as u32, Some("edit_append"));
+    edit(&dir, &edits).unwrap();
+    arm(None);
+    assert_eq!(held(&dir), 0);
+}
+
+/// A command that changes the jobs compares the journals first, like a start.
+#[test]
+fn an_older_journal_is_seen_before_any_change() {
+    let (earlier, later) = two_moments();
+    let dir = later.copy();
+    dir.take("shard-1", &earlier);
+    arm(Some("edit_append"));
+    edit(&dir, &[(0, HELD, Edit::Drop)]).unwrap_err();
+    arm(None);
+    let state = later_state(&dir);
+    assert!(!state.required, "the shard 1 comes after");
+    let mut stopped = Stopped::open(&dir.0, &config()).unwrap();
+    stopped.edit(&[(0, HELD, Edit::Drop)]).unwrap();
+    // The rest of the command sees it too.
+    let file = stopped.directory().unwrap().file(ORDERS).unwrap();
+    let state = file.state().clone();
+    assert_eq!((state.required, state.doubtful), (true, (1, 2)));
+    drop(stopped);
+    assert_eq!(later_state(&dir), state);
+
+    // A released source has ordinary channels: its jobs came back, and the directory is refused for good.
+    let dir = later.copy();
+    dir.take("shard-1", &earlier);
+    change(&dir, ORDERS, |s| s.phase = Phase::Released);
+    for _ in 0..2 {
+        let e = edit(&dir, &[]).unwrap_err();
+        assert!(e.contains(REQUIRED), "{e}");
+    }
+    assert!(later_state(&dir).required);
+}
+
+/// A command can be the first program to open the journals of an engine that knew no incarnation: it leaves everything that the next start needs.
+#[test]
+fn a_command_opens_an_old_directory_first() {
+    let dir = Dir::new();
+    for shard in 0..SHARDS {
+        let journal = dir.0.join(format!("shard-{shard}"));
+        drop(recover_shard(&journal, shard as u16, config()).unwrap());
+    }
+    dir.write("META", format!("format=1\nshards={SHARDS}\n"));
+    let dir = attach(dir, &[(ORDERS, EMAILS)]);
+    let has_incarnations = || {
+        let incarnation = |shard| dir.0.join(format!("shard-{shard}/INCARNATION"));
+        let of_shards: Vec<_> = (0..SHARDS).map(|s| incarnation(s).exists()).collect();
+        (dir.0.join("ENGINE_GEN").exists(), of_shards)
+    };
+    assert_eq!(has_incarnations(), (false, vec![false; SHARDS]));
+    edit(&dir, &[]).unwrap();
+    assert_eq!(has_incarnations(), (true, vec![true; SHARDS]));
+    let node = start(&dir, &[ORDERS]).unwrap();
+    assert!(!node.state_of(0).required);
+}
+
+/// The number of shards of another directory comes from its own `META`.
+#[test]
+fn the_directory_of_another_engine_has_its_own_shards() {
+    let dir = attached(&[(ORDERS, EMAILS)]);
+    let mut other = (*config()).clone();
+    other.engine.shards = SHARDS + 1;
+    assert!(Stopped::open(&dir.0, &Arc::new(other.clone())).is_err());
+    let mut stopped = Stopped::of_another(&dir.0, &other).unwrap();
+    let directory = stopped.directory().unwrap();
+    assert_eq!(directory.file(ORDERS).unwrap().state().synced.len(), SHARDS);
+    drop(stopped);
+    for content in [
+        "",
+        "format=1\n",
+        "format=1\nshards=\n",
+        "format=1\nshards=x\n",
+    ] {
+        dir.write("META", content);
+        let e = Stopped::of_another(&dir.0, &other).err().unwrap();
+        assert!(e.contains("META mismatch"), "{e}");
+    }
 }
 
 /// The end of a migration writes in the journals before their comparison with the files: the two exclude each other.

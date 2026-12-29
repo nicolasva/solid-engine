@@ -1,15 +1,16 @@
 //! A PostgreSQL server with a source, the program that serves it, and those who use both.
 use crate::cluster::Cluster;
 use crate::program_common::{content, finish, serve, stop, Running, Served};
+use solid_engine_core::channel_ref::ChannelRef;
 use solid_engine_core::config::{Config, Durability};
 use solid_engine_core::*;
 use solid_engine_protocol::client::Client;
 use solid_engine_protocol::{Request, Response};
-use solid_engine_storage::outbox::{State, Stopped};
+use solid_engine_storage::outbox::{Jobs, State, Stopped};
 use std::collections::BTreeMap;
 use std::io::{Read, Write};
 use std::net::TcpStream;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
@@ -68,7 +69,7 @@ impl Site {
     /// The source is new, and there is no engine.
     pub fn empty(name: &str) -> Self {
         let site = Self(Cluster::start(name));
-        site.0.source("app");
+        site.0.source("app", false);
         site
     }
 
@@ -195,18 +196,18 @@ impl Site {
 
     /// No row is pending, and the source knows that all the jobs have ended.
     pub fn is_settled(&self) -> bool {
-        let pending = "SELECT FROM app.solid_engine_outbox WHERE state = 0";
+        let pending = "SELECT FROM app.solid_engine_outbox WHERE state IN (0, 5)";
         self.control(&format!("finished >= last_mark AND NOT EXISTS ({pending})")) == "t"
     }
 
-    /// The directory of the engine, which is stopped. A program that another thread starts can have the lock of a former call until it runs.
-    pub fn stopped(&self) -> Stopped {
+    /// The directory of an engine that is stopped. A program that another thread starts can have the lock of a former call until it runs.
+    pub fn stopped(&self, directory: &str) -> Stopped {
         let mut cfg = Config::default();
         cfg.engine.shards = 2;
         cfg.storage.durability = Durability::Strict;
         let (cfg, end) = (Arc::new(cfg), Instant::now() + Duration::from_secs(10));
         loop {
-            match Stopped::open(&self.data(ENGINE), &cfg) {
+            match Stopped::open(&self.data(directory), &cfg) {
                 Err(why) if why.contains("is locked") && Instant::now() < end => {
                     std::thread::sleep(Duration::from_millis(5));
                 }
@@ -215,10 +216,23 @@ impl Site {
         }
     }
 
+    /// Its jobs in this directory.
+    pub fn jobs(&self, directory: &str) -> Jobs {
+        let channels = [MAILS, BILLS].map(ChannelRef::legacy).to_vec();
+        let (mut jobs, older) = self.stopped(directory).jobs(&[channels]).unwrap();
+        assert!(older.is_empty(), "{older:?}");
+        jobs.remove(0)
+    }
+
+    /// Copies the directory of an engine.
+    pub fn copy(&self, from: &str, to: &str) {
+        copy(&self.data(from), &self.data(to));
+    }
+
     /// What the file of the source says.
     pub fn file(&self) -> State {
         let source = number(&self.control("source_id"));
-        let mut stopped = self.stopped();
+        let mut stopped = self.stopped(ENGINE);
         let file = stopped.directory().unwrap().file(source);
         file.unwrap().state().clone()
     }
@@ -230,17 +244,11 @@ impl Site {
         announced == [0; 3] && file.link == number(&self.control("link"))
     }
 
-    /// Another transaction has the control row, and the relay waits for it: the jobs of the last rows are held. It had nothing else to write.
-    pub fn keep_a_mark(&self, rows: &str) -> Psql {
-        let mut other = Psql::open(self);
-        other.run("BEGIN; SELECT FROM app.solid_engine_outbox_source FOR UPDATE");
-        self.0.sql(rows);
-        wait("a mark that waits", || {
-            let waits = "usename = 'relay' AND wait_event_type = 'Lock'";
-            let waits = format!("SELECT count(*) FROM pg_stat_activity WHERE {waits}");
-            self.0.sql(&waits) == "1"
-        });
-        other
+    /// Waits until the relay waits for a lock of another session, in a statement that begins so.
+    pub fn waits_in(&self, statement: &str) {
+        let waiting = "usename = 'relay' AND wait_event_type = 'Lock'";
+        let waiting = format!("SELECT query FROM pg_stat_activity WHERE {waiting}");
+        wait(statement, || self.0.sql(&waiting).starts_with(statement));
     }
 
     /// Process of the session that has the lock of the source.
@@ -299,6 +307,26 @@ impl Server {
         signal(self.running.0.id(), name);
     }
 
+    /// Runs what a source that has just opened still has to run, to its end. Returns the payloads, in order.
+    pub fn runs(&self, site: &Site) -> Vec<String> {
+        self.opens();
+        let (mut client, mut payloads) = (self.client(), Vec::new());
+        loop {
+            // Asked first: a job that comes later has a row that is not settled yet.
+            let is_over = site.is_settled();
+            match claim(&mut client, MAILS, 0) {
+                Some(job) => {
+                    ack(&mut client, &job);
+                    payloads.push(String::from_utf8(job.payload).unwrap());
+                }
+                None if is_over => break,
+                None => std::thread::sleep(Duration::from_millis(5)),
+            }
+        }
+        payloads.sort_unstable();
+        payloads
+    }
+
     /// Orderly stop. Returns all that it has printed.
     pub fn stop(self) -> String {
         stop(self.running);
@@ -308,6 +336,11 @@ impl Server {
         discreet(&text);
         text
     }
+}
+
+pub fn copy(from: &Path, to: &Path) {
+    let copied = Command::new("cp").arg("-R").args([from, to]).status();
+    assert!(copied.unwrap().success());
 }
 
 /// An identity, as the database writes it.

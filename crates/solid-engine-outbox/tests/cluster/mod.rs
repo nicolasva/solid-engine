@@ -1,6 +1,8 @@
 //! A PostgreSQL server of its own for a test: a temporary directory, a Unix socket in it, no network. `OUTBOX_POSTGRES_BIN` is the directory of its
 //! programs: `initdb`, `pg_ctl`, `psql`.
 
+mod certificates;
+
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
@@ -99,8 +101,9 @@ impl Cluster {
         Ok(String::from_utf8(done.stdout).unwrap().trim_end().into())
     }
 
-    /// The tables of a source, with the script that is given to the users, its command and the rights that it documents.
-    pub fn source(&self, schema: &str) {
+    /// The tables of a source, with the scripts that are given to the users, their commands and the rights that they document. `by_day`: with one
+    /// partition for each of these last days, and of the next ones.
+    pub fn source(&self, schema: &str, by_day: bool) {
         let mut text = format!("CREATE SCHEMA {schema};");
         for role in ["application", "relay"] {
             text += &format!(
@@ -109,17 +112,25 @@ impl Cluster {
         }
         self.sql(&text);
         let crates = Path::new(env!("CARGO_MANIFEST_DIR")).parent().unwrap();
-        let script = crates.join("solid-engine-outbox/sql/postgresql.sql");
+        let script = |name: &str| crates.join("solid-engine-outbox/sql").join(name);
         let path = format!("SET search_path = {schema}");
-        let done = self.psql(&[
-            "--single-transaction",
-            "--command",
-            &path,
-            "--file",
-            script.to_str().unwrap(),
-        ]);
-        done.unwrap();
-        let script = std::fs::read_to_string(script).unwrap();
+        let scripts = ["postgresql.sql", "postgresql-partitions.sql"];
+        for name in &scripts[..1 + by_day as usize] {
+            let script = script(name);
+            let done = self.psql(&[
+                "--single-transaction",
+                "--command",
+                &path,
+                "--file",
+                script.to_str().unwrap(),
+            ]);
+            done.unwrap();
+        }
+        if by_day {
+            let days = "SELECT solid_engine_outbox_add_days(current_date - 2, 5)";
+            self.sql(&format!("{path}; {days}"));
+        }
+        let script = std::fs::read_to_string(script(scripts[0])).unwrap();
         let grants = script.lines().filter_map(|l| l.strip_prefix("--   GRANT "));
         let names = [
             ("<schema>", schema),

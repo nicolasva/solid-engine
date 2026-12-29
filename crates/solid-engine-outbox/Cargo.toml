@@ -21,10 +21,11 @@ bytes = { version = "1", optional = true }
 futures-util = { version = "0.3", default-features = false, optional = true }
 tokio = { version = "1", features = ["net", "rt", "time"], optional = true }
 tokio-postgres = { version = "0.7.19", optional = true }
+tokio-rustls = { version = "0.26.6", default-features = false, features = ["aws_lc_rs", "tls12"], optional = true }
 
 [features]
 # Each database is an option: without any of them, this crate has no driver.
-postgres = ["dep:bytes", "dep:futures-util", "dep:tokio", "dep:tokio-postgres"]
+postgres = ["dep:bytes", "dep:futures-util", "dep:tokio", "dep:tokio-postgres", "dep:tokio-rustls"]
 
 [dev-dependencies]
 solid-engine-core = { path = "../solid-engine-core", default-features = false, features = ["test-support"] }

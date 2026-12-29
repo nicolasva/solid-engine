@@ -10,6 +10,7 @@ use solid_engine_core::partition::Partition;
 use solid_engine_core::shard::Shard;
 use solid_engine_core::{now_ms, EngineError, ErrorCode, Result as EngineResult};
 use solid_engine_outbox::postgres::{Address, Session};
+use solid_engine_outbox::reconcile::GIVEN_UP;
 use solid_engine_outbox::relay::{serve, Done, End, Host, Orders};
 use solid_engine_outbox::settings::Settings;
 use solid_engine_storage::outbox::{random, Attached, Directory, Obstacle, Phase, State};
@@ -158,6 +159,9 @@ impl Shards<'_> {
                 return ControlFlow::Continue(why.into());
             }
             Ok(Some(Obstacle::Reconciliation)) => return ControlFlow::Break(RECONCILE.into()),
+            Ok(Some(Obstacle::Phase(Phase::GivenUp))) => {
+                return ControlFlow::Break(GIVEN_UP.into());
+            }
             Ok(Some(Obstacle::Phase(_))) => {
                 let why = "a command was interrupted: stop the server and give it again";
                 return ControlFlow::Break(why.into());
@@ -247,6 +251,10 @@ impl Host for Shards<'_> {
         let warning = self.warning.borrow();
         let warning = warning.iter().map(|w| format!(". {w}"));
         self.say(format!("open{}", warning.collect::<String>()));
+    }
+
+    fn uncleaned(&self, why: &str) {
+        self.say(format!("its old rows stay for the moment: {why}"));
     }
 
     fn failed(&self, shard: usize, why: &EngineError) {

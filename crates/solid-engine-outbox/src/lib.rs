@@ -9,7 +9,12 @@
 #[cfg(feature = "postgres")]
 pub mod command;
 #[cfg(feature = "postgres")]
+pub mod order;
+#[cfg(feature = "postgres")]
 pub mod postgres;
+pub mod reconcile;
 pub mod relay;
 pub mod settings;
 pub mod source;
+#[cfg(feature = "postgres")]
+mod tls;

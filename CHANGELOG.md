@@ -2,6 +2,10 @@
 
 ## Unreleased
 
+### Added
+
+- **Experimental, in the sources only: jobs that an application writes in PostgreSQL, in its own transactions** ([README](crates/solid-engine-outbox/README.md)). This prototype is not qualified for production and is in no published crate. It is an option of the server, `outbox-postgres`; without it, nothing changes on disk, on the wire or in the configuration, and the server has no new dependency.
+
 ### Corrected
 
 - **On Linux, a server that was suspended and then went on (`SIGSTOP`, `SIGCONT`) closed the connection of every client that was waiting** (every version up to 1.4.2). No acknowledged job was lost: the clients had to connect again. The read of a request now goes on after an interruption. The same function reads the answers in the Rust client.

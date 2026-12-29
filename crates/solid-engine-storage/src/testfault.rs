@@ -7,10 +7,18 @@ use std::io;
 #[cfg(test)]
 thread_local! {
     static ARMED: std::cell::RefCell<Option<&'static str>> = const { std::cell::RefCell::new(None) };
+    static PASSES: std::cell::Cell<u32> = const { std::cell::Cell::new(0) };
 }
 
 #[cfg(test)]
 pub(crate) fn arm(point: Option<&'static str>) {
+    arm_after(0, point);
+}
+
+/// The point only fails after `passes` passages.
+#[cfg(test)]
+pub(crate) fn arm_after(passes: u32, point: Option<&'static str>) {
+    PASSES.set(passes);
     ARMED.with(|a| *a.borrow_mut() = point);
 }
 
@@ -22,7 +30,10 @@ pub(crate) fn armed(point: &str) -> bool {
 #[cfg(test)]
 pub(crate) fn fault(point: &str) -> io::Result<()> {
     if armed(point) {
-        return Err(io::Error::other(format!("injected fault at {point}")));
+        let Some(passes) = PASSES.get().checked_sub(1) else {
+            return Err(io::Error::other(format!("injected fault at {point}")));
+        };
+        PASSES.set(passes);
     }
     Ok(())
 }

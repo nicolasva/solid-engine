@@ -8,7 +8,8 @@
 
 use crate::settings::Settings;
 use crate::source::{
-    Batch, Database, Date, Found, Known, Mark, Next, Place, Refusal, Row, RowState, SourceState,
+    Batch, Control, Database, Date, Found, Known, Mark, Next, Old, Place, Refusal, Row, RowState,
+    SourceState,
 };
 use solid_engine_core::channel_ref::ChannelRef;
 use solid_engine_core::outbox::{Admission, Intent, Reports, Source};
@@ -19,12 +20,18 @@ use solid_engine_storage::outbox::{name, State};
 use std::collections::{BTreeMap, BTreeSet};
 use std::convert::Infallible;
 use std::future::Future;
+use std::ops::Bound;
 
 /// Payloads of a batch, in bytes, or one row.
 const BYTES: usize = 8 << 20;
-/// Held jobs of a source, in batches. Beyond, the relay admits nothing new.
+/// Held jobs of a source, in batches, without those that wait for a decision. Beyond, the relay admits nothing new.
 const HELD: usize = 4;
-/// Before every pending row.
+/// Pause between two questions about the rows that wait for a decision, in milliseconds, unless `checkpoint_ms` is shorter.
+const DECISIONS: u64 = 1000;
+/// Old rows that are deleted together, and the pause after a failure, in milliseconds.
+const OLD: usize = 1000;
+const FAILED: u64 = 60_000;
+/// Before every row to deliver.
 const START: Place = (Date::MIN, 0);
 
 /// What surrounds a relay.
@@ -65,6 +72,9 @@ pub trait Host {
 
     /// A shard has failed: its rows wait for the next start of the engine. It can be said several times.
     fn failed(&self, shard: usize, why: &EngineError);
+
+    /// The old rows stay in the source for the moment.
+    fn uncleaned(&self, why: &str);
 }
 
 /// What a shard has to do for a relay, in this order.
@@ -189,6 +199,9 @@ pub async fn serve<H: Host, D: Database>(
         last: 0,
         behind: false,
         kept: BTreeMap::new(),
+        doubtful: BTreeMap::new(),
+        asked: 0,
+        next_decisions: 0,
         avoided: BTreeSet::new(),
         next_try: 0,
         unmarked: BTreeMap::new(),
@@ -196,6 +209,8 @@ pub async fn serve<H: Host, D: Database>(
         after: START,
         until: 0,
         rest: 0,
+        cleaned: 0,
+        next_cleaning: 0,
     };
     let Err(end) = relay.run().await;
     if let End::Reconcile(why) = &end {
@@ -231,9 +246,14 @@ struct Relay<'a, H, D> {
     last: u64,
     /// A shard has failed with jobs to release: `last` does not move before the next opening.
     behind: bool,
-    /// Pending rows whose job is already held, and its shard: those of an opening, and those that another transaction had during their mark. The
+    /// Rows to deliver whose job is already held, and its shard: those of an opening, and those that another transaction had during their mark. The
     /// source is asked what they become, since no mark may ever name them again.
     kept: BTreeMap<u128, usize>,
+    /// The same for the uncertain rows, after a reconciliation: an operator may never decide for them. They can be many: the source is asked for
+    /// some of them at a time, those after `asked`, not before `next_decisions`.
+    doubtful: BTreeMap<u128, usize>,
+    asked: u128,
+    next_decisions: u64,
     /// Refused rows that another transaction had during their mark.
     avoided: BTreeSet<u128>,
     /// When a mark can try all these rows again.
@@ -247,6 +267,9 @@ struct Relay<'a, H, D> {
     until: Date,
     /// Pause before the next rows, when some of the last ones found no room.
     rest: u64,
+    /// The marks before this one have no old row any more, and when to look for others.
+    cleaned: u64,
+    next_cleaning: u64,
 }
 
 /// Orders on their way to a shard.
@@ -274,6 +297,7 @@ impl<'a, H: Host, D: Database> Relay<'a, H, D> {
         let mut rows = Vec::new();
         loop {
             rows = self.turn(rows).await?;
+            self.clean().await;
         }
     }
 
@@ -331,11 +355,20 @@ impl<'a, H: Host, D: Database> Relay<'a, H, D> {
 
     /// What the source says of a row whose job is held.
     fn settle(&mut self, row: &Known) -> Result<(), End> {
-        let Some(&shard) = self.kept.get(&row.id) else {
+        let shard = self
+            .kept
+            .get(&row.id)
+            .or_else(|| self.doubtful.get(&row.id));
+        let Some(&shard) = shard else {
             return Ok(());
         };
         let fate = match row.state {
-            RowState::Pending | RowState::Again | RowState::Uncertain => return Ok(()),
+            RowState::Pending | RowState::Again => return Ok(()),
+            RowState::Uncertain => {
+                self.kept.remove(&row.id);
+                self.doubtful.insert(row.id, shard);
+                return Ok(());
+            }
             RowState::Delivered => Fate::Released {
                 run_at: milliseconds(row.run_at),
                 mark: row.mark,
@@ -348,6 +381,7 @@ impl<'a, H: Host, D: Database> Relay<'a, H, D> {
             }
         };
         self.kept.remove(&row.id);
+        self.doubtful.remove(&row.id);
         self.orders[shard].settle.push((row.id, fate));
         Ok(())
     }
@@ -414,6 +448,36 @@ impl<'a, H: Host, D: Database> Relay<'a, H, D> {
         }
     }
 
+    /// Deletes some old rows, if the source does not keep them for ever. The deliveries do not depend on it.
+    async fn clean(&mut self) {
+        let Some(keep) = self.settings.keep_delivered else {
+            return;
+        };
+        if self.host.clock() < self.next_cleaning {
+            return;
+        }
+        let old = Old {
+            link: self.link,
+            keep,
+            from: self.cleaned,
+            rows: OLD,
+        };
+        let pause = match self.database.clean(&old).await {
+            Ok((from, more)) => {
+                self.cleaned = from;
+                match more {
+                    true => 0,
+                    false => self.settings.checkpoint_ms,
+                }
+            }
+            Err(why) => {
+                self.host.uncleaned(&why);
+                FAILED
+            }
+        };
+        self.next_cleaning = self.host.clock() + pause;
+    }
+
     /// Jobs were given to workers or ended, maybe.
     fn notice(&mut self) {
         let active = self.source.take_activity();
@@ -430,6 +494,11 @@ impl<'a, H: Host, D: Database> Relay<'a, H, D> {
             let id = row.id;
             if self.kept.contains_key(&id) || self.avoided.contains(&id) {
                 outcome.left += 1;
+                continue;
+            }
+            if let Some(shard) = self.doubtful.remove(&id) {
+                // An operator has decided: its job is already there.
+                outcome.held.push((id, shard));
                 continue;
             }
             match self.intent(batch, row) {
@@ -460,7 +529,7 @@ impl<'a, H: Host, D: Database> Relay<'a, H, D> {
             priority,
             max_attempts,
             payload,
-            again: false,
+            again: row.again,
         };
         Ok((shard, intent))
     }
@@ -633,19 +702,34 @@ impl<'a, H: Host, D: Database> Relay<'a, H, D> {
             let until = self.host.date() + self.settings.look_ahead_ms;
             self.until = until as Date * 1000;
         }
+        let known = self.kept.keys().chain(self.unmarked.keys());
+        let mut known: Vec<u128> = known.copied().collect();
+        known.extend(self.undecided());
         Next {
-            known: self
-                .kept
-                .keys()
-                .chain(self.unmarked.keys())
-                .copied()
-                .collect(),
+            known,
             after: self.after,
             until: self.until,
             rows,
             bytes: BYTES,
             payload: self.host.max_payload(),
         }
+    }
+
+    /// Uncertain rows to ask for now.
+    fn undecided(&mut self) -> Vec<u128> {
+        let clock = self.host.clock();
+        if self.doubtful.is_empty() || clock < self.next_decisions {
+            return Vec::new();
+        }
+        self.next_decisions = clock + self.settings.checkpoint_ms.min(DECISIONS);
+        let after = (Bound::Excluded(self.asked), Bound::Unbounded);
+        let next = self.doubtful.range(after).take(self.settings.batch);
+        let next: Vec<u128> = next.map(|(id, _)| *id).collect();
+        self.asked = match next.last() {
+            Some(last) if next.len() == self.settings.batch => *last,
+            _ => 0,
+        };
+        next
     }
 
     /// What a read has brought.
@@ -697,18 +781,9 @@ pub(crate) fn verify(known: &State, found: &Found, held: usize, partial: bool) -
             return Err(End::Retry("it is not attached to any engine".into()));
         }
     }
-    let same = control.marks == known.marks;
-    let one_more = known.next_mark != 0 && control.marks == known.marks + 1;
-    let continues = match control.link {
-        0 => false,
-        link if link == known.link => same,
-        link if link == known.next_mark => one_more,
-        link if link == known.next_opening => same || one_more,
-        _ => false,
-    };
-    if !continues {
+    if !continues(known, control) {
         return Err(End::Reconcile(format!(
-            "its link is not one of this engine, or not at its place: {} marks, {} in the file",
+            "its link is not one of this engine, or not at its place: mark {}, and {} in the file",
             control.marks, known.marks
         )));
     }
@@ -722,7 +797,7 @@ pub(crate) fn verify(known: &State, found: &Found, held: usize, partial: bool) -
         let missing = held - found.known.len();
         return Err(End::Reconcile(format!("{missing} held jobs have no row")));
     }
-    if !same {
+    if control.marks != known.marks {
         // The file did not know this mark: none of its jobs was released.
         if partial {
             let why = "a shard has failed, and the last mark is to verify: restart the server";
@@ -741,6 +816,19 @@ pub(crate) fn verify(known: &State, found: &Found, held: usize, partial: bool) -
         }
     }
     Ok(())
+}
+
+/// True if the last write that the source has had is one of those that the file knows, at its place.
+pub(crate) fn continues(known: &State, control: &Control) -> bool {
+    let same = control.marks == known.marks;
+    let one_more = known.next_mark != 0 && control.marks == known.marks + 1;
+    match control.link {
+        0 => false,
+        link if link == known.link => same,
+        link if link == known.next_mark => one_more,
+        link if link == known.next_opening => same || one_more,
+        _ => false,
+    }
 }
 
 /// The disk of the shard has failed: it refuses everything until the next start.

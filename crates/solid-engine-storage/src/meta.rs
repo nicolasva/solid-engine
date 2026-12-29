@@ -69,6 +69,14 @@ fn content(shards: usize, requirements: Requirements) -> String {
     text
 }
 
+/// Number of shards of a directory, whose content is not checked.
+pub(crate) fn shards(dir: &Path) -> Result<usize, StorageError> {
+    let found = fs::read_to_string(dir.join(FILE))?;
+    let shards = found.lines().find_map(|line| line.strip_prefix("shards="));
+    let shards = shards.and_then(|n| n.parse().ok());
+    shards.ok_or_else(|| mismatch(&found))
+}
+
 /// `None` for any other content than the eight known forms.
 pub(crate) fn parse(found: &str, shards: usize) -> Option<Requirements> {
     let forms = (0..8).map(|form| Requirements {

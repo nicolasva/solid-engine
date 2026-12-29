@@ -1,11 +1,13 @@
 //! The relay of the server, with real shards. Its disks, databases, network and clock are simulated, like the workers, the operators and the
 //! application. Everything that can stop does: the engine, a relay at any of its steps, a disk, a connection. A seed gives the order of the events.
 //! After each of them, a reference that only reads the records of the disks verifies the rules of the outbox. At the end, a part comes from an older
-//! copy: the relay must see it.
+//! copy: the relay must see it. In `restores`, this happens in the middle of a run, and an operator repairs it.
 //!
 //! `OUTBOX_SEEDS=<first>:<count>` runs other seeds. The tables of a shard have an order of their own at each run: a failure can need several ones.
+mod orders;
 #[path = "../../solid-engine-core/tests/outbox_reference/mod.rs"]
 mod outbox_reference;
+mod restores;
 mod tables;
 
 use outbox_reference::{Fate, Random, Reference};
@@ -19,7 +21,8 @@ use solid_engine_core::*;
 use solid_engine_outbox::relay::{serve, Done, End, Host, Orders};
 use solid_engine_outbox::settings::Settings;
 use solid_engine_outbox::source::{
-    Batch, Control, Database, Found, Mark, Marked, Next, Refusal, Row, RowState, SourceState,
+    Batch, Change, Control, Database, Found, Mark, Marked, Next, Old, Refusal, Row, RowState,
+    SourceState,
 };
 use solid_engine_storage::outbox::{Phase, State};
 use std::cell::RefCell;
@@ -29,6 +32,7 @@ use std::pin::Pin;
 use std::rc::Rc;
 use std::sync::Arc;
 use std::task::{Context, Poll, Waker};
+use std::time::Duration;
 use tables::{Line, Tables};
 
 const SHARDS: usize = 2;
@@ -103,8 +107,12 @@ struct Site {
     usable: bool,
     /// Messages that can arrive.
     messages: usize,
+    /// Nothing arrives any more, before another session.
+    lost: bool,
     /// Answers that the relay waits for.
     slots: Vec<Slot>,
+    /// Link that the last opening, or the last command, has found.
+    found: u128,
     /// Event that chose each link.
     chosen: HashMap<u128, u64>,
     /// The last events that gave or ended a job, and that chose the link of a mark.
@@ -117,6 +125,8 @@ struct Site {
     /// When this relay has marked, or tried to mark, each row, and when it has made its last mark.
     tried: HashMap<u128, u64>,
     marked_at: Option<u64>,
+    /// When it can look for old rows again. `None`: the database has refused, and it waits for longer.
+    cleaning: Option<u64>,
     reads: usize,
 }
 
@@ -126,6 +136,7 @@ struct World {
     date: u64,
     /// The clock of the dates can go back: the latest one that it gave.
     latest: u64,
+    /// Never 0, which is no date at all for a delivery.
     clock: u64,
     incarnation: u32,
     nodes: Vec<Node>,
@@ -146,6 +157,38 @@ struct World {
     misplaced: bool,
     /// A part comes from an older copy.
     restored: bool,
+    /// And nothing says so: what happened just after the copy can happen again.
+    silent: bool,
+    /// What has really happened to the jobs of the rows: no restore changes it.
+    history: HashMap<u128, History>,
+    /// The jobs that have ended, and not by a death, with the last mark that had delivered their row.
+    done: HashMap<u128, u64>,
+    /// The engine is stopped, and a command changes its jobs: their ends are no execution.
+    edited: bool,
+    /// `outbox/COPY` is in the directory of the engine.
+    is_copy: bool,
+    /// Number of rows that the relays have deleted.
+    cleaned: usize,
+}
+
+#[derive(Clone, Copy, Debug, Default)]
+struct History {
+    life: Life,
+    /// Last mark that has delivered its row.
+    mark: u64,
+    /// Number of times that an operator has accepted another execution.
+    decisions: usize,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+enum Life {
+    #[default]
+    New,
+    /// An operator has accepted another execution, whatever has happened before.
+    Again,
+    /// A worker has received the job.
+    Given,
+    Over,
 }
 
 fn config(random: &mut Random) -> Arc<Config> {
@@ -186,7 +229,7 @@ impl World {
             cfg,
             date: T0,
             latest: T0,
-            clock: 0,
+            clock: 1,
             incarnation: 0,
             leases: vec![],
             direct: HashSet::new(),
@@ -196,6 +239,12 @@ impl World {
             full_until: 0,
             misplaced: false,
             restored: false,
+            silent: false,
+            history: HashMap::new(),
+            done: HashMap::new(),
+            edited: false,
+            is_copy: false,
+            cleaned: 0,
         };
         world.start();
         world
@@ -244,6 +293,19 @@ impl World {
     fn start(&mut self) {
         self.incarnation += 1;
         self.leases.clear();
+        for n in 0..SHARDS {
+            let node = &self.nodes[n];
+            let kept = node.durable + self.random.below(node.journal.len() - node.durable + 1);
+            self.reach(n, kept);
+            self.nodes[n].journal.truncate(kept);
+            for site in &mut self.sites {
+                if (kept as u64) < site.disk.synced[n] {
+                    assert!(self.restored, "shard {n}: false alarm");
+                    site.disk.suspect();
+                }
+            }
+        }
+        self.edited = false;
         for (s, site) in self.sites.iter_mut().enumerate() {
             let channels = channels(s).into_iter().map(|(_, c)| c).collect();
             site.source = Arc::new(Source::new(channels, SHARDS));
@@ -255,9 +317,6 @@ impl World {
         }
         let sources: Vec<_> = self.sites.iter().map(|r| r.source.clone()).collect();
         for (n, node) in self.nodes.iter_mut().enumerate() {
-            let kept = node.durable + self.random.below(node.journal.len() - node.durable + 1);
-            node.journal.truncate(kept);
-            node.durable = kept;
             node.disk = Reference::default();
             node.shard = Shard::new(n as u16, self.cfg.clone());
             for record in &node.journal {
@@ -348,25 +407,43 @@ impl World {
         assert!(held <= 4 * batch, "{held} held jobs, batch of {batch}");
     }
 
+    /// The disk of a shard has its journal up to `end`. Returns the jobs that these records end.
+    fn reach(&mut self, n: usize, end: usize) -> Vec<u128> {
+        let node = &mut self.nodes[n];
+        let mut ended = vec![];
+        for record in &node.journal[node.durable..end] {
+            let id = record.job_id();
+            // A held job that is dropped is no event: nobody has ever received it.
+            let live = node.disk.jobs.get(&id) == Some(&Fate::Live);
+            node.disk.apply(record);
+            let fate = node.disk.jobs[&id];
+            if !live || !matches!(fate, Fate::Ended | Fate::Dead) {
+                continue;
+            }
+            ended.push(id);
+            if self.edited || node.disk.direct.contains(&id) {
+                continue;
+            }
+            let (history, completed) = (self.history.entry(id).or_default(), fate == Fate::Ended);
+            if completed {
+                self.done.insert(id, history.mark);
+            }
+            // A job can also be cancelled before any worker has it. In a copy that comes back, it can lose its last attempt a second time.
+            if history.life == Life::Given || (completed && history.life == Life::New) {
+                history.life = Life::Over;
+            }
+        }
+        node.durable = end;
+        ended
+    }
+
     /// The disk of a shard confirms some turns: the relays learn the news, then the answers leave.
     fn disk(&mut self, n: usize, turns: usize) {
         for _ in 0..turns {
-            let node = &mut self.nodes[n];
-            let Some(turn) = node.turns.pop_front() else {
+            let Some(turn) = self.nodes[n].turns.pop_front() else {
                 return;
             };
-            let mut ended = vec![];
-            for record in &node.journal[node.durable..turn.end] {
-                let id = record.job_id();
-                // A held job that is dropped is no event: nobody has ever received it.
-                let live = node.disk.jobs.get(&id) == Some(&Fate::Live);
-                node.disk.apply(record);
-                let fate = node.disk.jobs[&id];
-                if live && matches!(fate, Fate::Ended | Fate::Dead) {
-                    ended.push(id);
-                }
-            }
-            node.durable = turn.end;
+            let ended = self.reach(n, turn.end);
             ended.into_iter().for_each(|id| self.happened(n, id));
             if let Some(news) = turn.news {
                 news.tell(true);
@@ -461,6 +538,14 @@ impl World {
         if let Some(s) = site {
             assert!(self.sites[s].opened, "job {id} runs before any opening");
         }
+        if !direct {
+            let history = self.history.entry(id).or_default();
+            assert!(
+                self.silent || history.life != Life::Over,
+                "job {id} runs again without any decision: {history:?}, {site:?}"
+            );
+            history.life = Life::Given;
+        }
         if let Some(s) = site.filter(|_| !self.restored) {
             let line = &self.sites[s].tables.lines[&id];
             assert_eq!(line.state, RowState::Delivered, "job {id}");
@@ -488,6 +573,9 @@ impl Site {
             poll_ms: 1 + random.below(100) as u64,
             checkpoint_ms: [100, 400, 3_000][random.below(3)],
             look_ahead_ms: [0, 100, 1_000][random.below(3)],
+            tls_ca: None,
+            keep_delivered: [None, Some(0), Some(200), Some(2_000)][random.below(4)]
+                .map(Duration::from_millis),
         };
         let (source, engine, link) = (100 + s as u128, 200, 300 + s as u128);
         let control = Control {
@@ -517,6 +605,7 @@ impl Site {
         Self {
             settings,
             tables: Tables {
+                date: 0,
                 control,
                 lines: BTreeMap::new(),
             },
@@ -526,7 +615,9 @@ impl Site {
             disk: file,
             usable: true,
             messages: 0,
+            lost: false,
             slots: vec![],
+            found: 0,
             chosen: HashMap::new(),
             active_at: 0,
             linked_at: 0,
@@ -535,6 +626,7 @@ impl Site {
             failed: BTreeSet::new(),
             tried: HashMap::new(),
             marked_at: None,
+            cleaning: Some(0),
             reads: 0,
         }
     }
@@ -564,7 +656,9 @@ impl Around {
             })
         })
         .await;
-        match self.world.borrow_mut().fails(80) {
+        let fails = self.world.borrow_mut().fails(80);
+        self.site(|site| site.lost |= fails);
+        match self.site(|site| site.lost) {
             true => Err("the connection is lost".into()),
             false => Ok(()),
         }
@@ -610,6 +704,7 @@ impl Host for Around {
         let (fails, written, event) = (world.fails(300), world.random.one_in(2), world.event);
         let site = &mut world.sites[self.s];
         let mut state = site.file.clone();
+        state.synced = world.nodes.iter().map(|n| n.durable as u64).collect();
         change(&mut state);
         if state.next_mark != site.file.next_mark {
             site.chosen.insert(state.next_mark, event);
@@ -661,6 +756,8 @@ impl Host for Around {
         });
     }
 
+    fn uncleaned(&self, _: &str) {}
+
     fn failed(&self, shard: usize, _: &EngineError) {
         let world = &mut *self.world.borrow_mut();
         assert!(world.nodes[shard].failed, "shard {shard}");
@@ -670,10 +767,13 @@ impl Host for Around {
 
 impl Database for Around {
     async fn look(&mut self, ids: &[u128]) -> std::result::Result<Found, String> {
+        self.site(|site| site.lost = false);
         self.travel().await?;
         let found = self.site(|site| {
             site.tried.clear();
             site.marked_at = None;
+            site.cleaning = Some(0);
+            site.found = site.tables.control.link;
             site.tables.look(ids)
         });
         self.travel().await?;
@@ -716,12 +816,35 @@ impl Database for Around {
         let batch = self.read(next).await?;
         Ok(marked.map(|marked| (marked, batch)))
     }
+
+    async fn clean(&mut self, old: &Old) -> std::result::Result<(u64, bool), String> {
+        self.travel().await?;
+        // A short page, to have more of them.
+        let rows = 1 + self.world.borrow_mut().random.below(4);
+        let old = Old { rows, ..*old };
+        if self.world.borrow_mut().fails(40) {
+            self.site(|site| site.cleaning = None);
+            return Err("refused".into());
+        }
+        let answer = self.world.borrow_mut().clean(self.s, &old);
+        self.travel().await?;
+        Ok(answer)
+    }
+
+    async fn change(&mut self, change: &Change) -> std::result::Result<(), String> {
+        self.travel().await?;
+        self.site(|site| site.tables.change(site.found, change))?;
+        let delivered = change.delivered.iter().copied();
+        self.world.borrow_mut().delivered(delivered, change.marks);
+        self.travel().await
+    }
 }
 
 impl World {
     /// The transaction of a mark, and what it must have before it.
     fn mark(&mut self, s: usize, mark: &Mark<'_>) -> Option<Marked> {
         let site = &mut self.sites[s];
+        site.tables.date = self.clock as i64 * 1000;
         assert_eq!(site.disk.next_mark, mark.link, "a link that no file has");
         let marked = site.tables.mark(mark)?;
         site.linked_at = site.chosen[&mark.link];
@@ -746,6 +869,10 @@ impl World {
             assert!(expected, "row {id}: {refusal:?}");
         }
         for (id, _) in &marked.delivered {
+            // The payload that its job has may not be there any more.
+            if self.restored && site.changed.contains(id) {
+                continue;
+            }
             let values = [
                 Refusal::InvalidId,
                 Refusal::PayloadTooLarge,
@@ -763,6 +890,9 @@ impl World {
             let early = former.is_some_and(|t| self.clock < t + least);
             assert!(!early, "row {id} at {former:?}, then at {}", self.clock);
         }
+        for (id, _) in &marked.delivered {
+            site.tried.remove(id);
+        }
         let former = site.marked_at.replace(self.clock);
         let early = former.is_some_and(|t| self.clock < t + least);
         let rows = [mark.held.len(), mark.refused.len(), mark.dead.len()];
@@ -772,7 +902,47 @@ impl World {
             self.clock
         );
         self.check_finished(s);
+        self.delivered(marked.delivered.iter().map(|(id, _)| *id), marked.marks);
         Some(marked)
+    }
+
+    /// Only the rows whose jobs have ended go away, and the last mark keeps its own ones.
+    fn clean(&mut self, s: usize, old: &Old) -> (u64, bool) {
+        let clock = self.clock as i64 * 1000;
+        let site = &mut self.sites[s];
+        let early = site.cleaning.is_none_or(|date| self.clock < date);
+        assert!(
+            !early,
+            "old rows at {}, not before {:?}",
+            self.clock, site.cleaning
+        );
+        site.tables.date = clock;
+        let before = site.tables.lines.clone();
+        let answer = site.tables.clean(old);
+        site.cleaning = Some(match answer {
+            (_, true) => self.clock,
+            _ => self.clock + site.settings.checkpoint_ms,
+        });
+        let gone = |id: &u128| !site.tables.lines.contains_key(id);
+        let mut gone: Vec<&Line> = before.values().filter(|l| gone(&l.row.id)).collect();
+        self.cleaned += gone.len();
+        gone.retain(|l| {
+            let done = self.done.get(&l.row.id).is_some_and(|mark| *mark >= l.mark);
+            let is_old = l.delivered + (old.keep.as_micros() as i64) < clock;
+            let is_last = l.mark == site.tables.control.last_mark;
+            l.state != RowState::Delivered || !done || !is_old || is_last
+        });
+        assert!(gone.is_empty(), "deleted: {gone:?}");
+        answer
+    }
+
+    /// Rows that a mark has just delivered.
+    fn delivered(&mut self, ids: impl Iterator<Item = u128>, mark: u64) {
+        ids.for_each(|id| self.history.entry(id).or_default().mark = mark);
+    }
+
+    fn decisions(&self, id: u128) -> usize {
+        self.history.get(&id).map_or(0, |h| h.decisions)
     }
 
     /// What the disks say of the job of a row. A direct one can have the same identifier in another shard.
@@ -787,13 +957,17 @@ impl World {
         if self.restored {
             return;
         }
-        let tables = &self.sites[s].tables;
-        for (id, line) in &tables.lines {
-            if line.state == RowState::Delivered && line.mark <= tables.control.finished {
-                let fates = self.fates(*id);
-                assert_eq!(fates, [Fate::Ended], "{:?}: {line:?}", tables.control);
-            }
+        for (id, line) in self.finished_rows(s) {
+            let control = &self.sites[s].tables.control;
+            assert_eq!(self.fates(*id), [Fate::Ended], "{control:?}: {line:?}");
         }
+    }
+
+    fn finished_rows(&self, s: usize) -> impl Iterator<Item = (&u128, &Line)> {
+        let Tables { control, lines, .. } = &self.sites[s].tables;
+        lines
+            .iter()
+            .filter(|(_, l)| l.state == RowState::Delivered && l.mark <= control.finished)
     }
 
     // -------------------------------------------------------------------------------------------- the application, the operator, the workers
@@ -817,6 +991,7 @@ impl World {
             priority: [random.below(256) as i32, 256][random.one_in(60) as usize],
             max_attempts: [random.below(3) as i32, -1][random.one_in(60) as usize],
             run_at: ((self.date + later) * 1000 - random.below(3_000) as u64) as i64,
+            again: false,
         };
         // Another client already uses this identifier, or is about to.
         if self.random.one_in(20) {
@@ -828,8 +1003,10 @@ impl World {
             row,
             state: RowState::Pending,
             mark: 0,
+            delivered: 0,
             refusal: None,
             locked: false,
+            kept: false,
         };
         self.sites[s].tables.lines.insert(id, line);
     }
@@ -887,10 +1064,46 @@ impl World {
         self.nodes[n].queue.push_back(end);
     }
 
+    /// The workers take everything, and finish it.
+    fn work_hard(&mut self, round: usize) {
+        for (_, channel) in (0..SOURCES).flat_map(channels) {
+            for node in &mut self.nodes {
+                node.queue.push_back(Command::Claim(channel));
+            }
+        }
+        for (n, job) in std::mem::take(&mut self.leases) {
+            let end = Command::End(reservation(&job), None);
+            self.nodes[n].queue.push_back(end);
+        }
+        // The jobs that wait for a date that never comes, and the direct ones that take the place of the others.
+        if round % 100 == 99 {
+            for id in 1..self.next_id {
+                for node in &mut self.nodes {
+                    node.queue.push_back(Command::Cancel(id));
+                }
+            }
+        }
+        self.go_on();
+    }
+
+    /// Every shard does what it has to do, and time goes on.
+    fn go_on(&mut self) {
+        self.event += 1;
+        for n in 0..SHARDS {
+            self.turn(n, usize::MAX);
+            self.disk(n, usize::MAX);
+        }
+        self.wait(20);
+    }
+
     // ---------------------------------------------------------------------------------------------------------------------------- the judge
 
-    /// One admission for each row, on the disks.
+    /// One admission for each row, on the disks, and one more for each decision of an operator.
     fn check(&self) {
+        // A command can have dropped a job whose row comes back later.
+        if self.restored {
+            return;
+        }
         let mut pushes: HashMap<u128, usize> = HashMap::new();
         for node in &self.nodes {
             for (id, n) in &node.disk.pushes {
@@ -898,10 +1111,10 @@ impl World {
             }
         }
         for (id, pushes) in pushes {
-            let direct = self.direct.contains(&id) as usize;
+            let more = self.direct.contains(&id) as usize + self.decisions(id);
             let line = self.site_of(id).map(|s| &self.sites[s].tables.lines[&id]);
             assert!(
-                pushes <= 1 + direct,
+                pushes <= 1 + more,
                 "{pushes} admissions: {line:?} {:?}",
                 self.fates(id)
             );
@@ -927,11 +1140,30 @@ impl World {
             if control.finished + 1 < control.marks {
                 return Err(format!("source {s}: {control:?}"));
             }
+            if let Some(line) = self.old_row(site) {
+                return Err(format!("source {s}: an old row stays: {line:?}"));
+            }
             if site.linked_at < site.active_at {
                 return Err(format!("source {s}: no mark after the last event"));
             }
         }
         Ok(())
+    }
+}
+
+impl World {
+    /// A row that the relay should have deleted.
+    fn old_row<'a>(&self, site: &'a Site) -> Option<&'a Line> {
+        let Tables { control, lines, .. } = &site.tables;
+        let keep = site.settings.keep_delivered?.as_millis() as u64;
+        let pause = site.settings.checkpoint_ms + 1_000;
+        let until = self.clock.checked_sub(keep + pause)? as i64 * 1000;
+        let ended = |l: &&Line| {
+            let mark = l.mark <= control.finished && l.mark < control.last_mark;
+            l.state == RowState::Delivered && mark && l.delivered < until
+        };
+        site.cleaning?;
+        lines.values().find(ended)
     }
 }
 
@@ -973,8 +1205,9 @@ impl Simulation {
             world: self.world.clone(),
             s,
         };
-        let required = around().state().required;
-        if self.relays[s].is_none() && !required {
+        let file = around().state();
+        let is_closed = file.required || file.phase != Phase::Attached;
+        if self.relays[s].is_none() && !is_closed && !self.world.borrow().is_copy {
             let (host, mut database) = (around(), around());
             let (source, settings) = around().site(|site| {
                 site.messages = 0;
@@ -1068,30 +1301,11 @@ impl Simulation {
                 self.relay(s);
             }
             let world = &mut *self.world.borrow_mut();
-            world.event += 1;
-            let all = (0..SOURCES).flat_map(channels).filter(|_| work);
-            for channel in all.map(|(_, c)| c) {
-                for node in &mut world.nodes {
-                    node.queue.push_back(Command::Claim(channel));
-                }
+            if work {
+                world.work_hard(round);
+            } else {
+                world.go_on();
             }
-            for (n, job) in world.leases.extract_if(.., |_| work) {
-                let end = Command::End(reservation(&job), None);
-                world.nodes[n].queue.push_back(end);
-            }
-            // The jobs that wait for a date that never comes, and the direct ones that take the place of the others.
-            if work && round % 100 == 99 {
-                for id in 1..world.next_id {
-                    for node in &mut world.nodes {
-                        node.queue.push_back(Command::Cancel(id));
-                    }
-                }
-            }
-            for n in 0..SHARDS {
-                world.turn(n, usize::MAX);
-                world.disk(n, usize::MAX);
-            }
-            world.wait(20);
             left = over(world);
             if left.is_ok() {
                 return;
@@ -1145,7 +1359,7 @@ impl Simulation {
         self.repair();
         {
             let world = &mut *self.world.borrow_mut();
-            world.restored = true;
+            (world.restored, world.silent) = (true, true);
             if engine {
                 for (node, journal) in world.nodes.iter_mut().zip(copy.journals) {
                     (node.durable, node.journal) = (journal.len(), journal);
@@ -1202,7 +1416,7 @@ impl Drop for Seed {
 }
 
 fn run(first: u64, count: u64) {
-    let (mut delivered, mut openings, mut seen) = (0, 0, 0);
+    let (mut delivered, mut openings, mut deleted, mut seen) = (0, 0, 0, 0);
     for seed in first..first + count {
         let _seed = Seed(seed);
         let mut simulation = Simulation::new(seed);
@@ -1232,13 +1446,15 @@ fn run(first: u64, count: u64) {
             delivered += lines.filter(|l| l.mark > 0).count();
             openings += site.openings;
         }
+        deleted += simulation.world.borrow().cleaned;
         let same = copy.is_none();
         let copy = copy.unwrap_or_else(|| simulation.copy());
         seen += simulation.restore(copy, engine, same);
     }
-    println!("{count} seeds from {first}: {delivered} rows delivered, {openings} openings, {seen} restores seen");
+    println!("{count} seeds from {first}: {delivered} rows delivered, {deleted} others deleted, {openings} openings, {seen} restores seen");
     // One seed alone can have none of them.
-    assert!(count < 100 || (delivered > 0 && openings > 0 && seen > 0));
+    let all = [delivered, deleted, openings, seen];
+    assert!(count < 100 || all.iter().all(|n| *n > 0));
 }
 
 #[test]
@@ -1422,13 +1638,16 @@ impl Simulation {
             priority: 0,
             max_attempts: 0,
             run_at: T0 as i64 * 1000 + us,
+            again: false,
         };
         let line = Line {
             row,
             state: RowState::Pending,
             mark: 0,
+            delivered: 0,
             refusal: None,
             locked: false,
+            kept: false,
         };
         let world = &mut *self.world.borrow_mut();
         world.sites[0].tables.lines.insert(id, line);
@@ -1576,7 +1795,7 @@ fn a_held_job_waits_for_the_word_of_its_own_source() {
             let world = &mut *simulation.world.borrow_mut();
             assert_eq!(world.fates(1), [Fate::Held]);
             world.restored = true;
-            let Tables { control, lines } = &mut world.sites[0].tables;
+            let Tables { control, lines, .. } = &mut world.sites[0].tables;
             if gone {
                 lines.clear();
             } else {

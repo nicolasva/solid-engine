@@ -6,7 +6,8 @@
   long_tests.py full-disk   the full-disk ones, on small tmpfs file systems (Linux; mounts and tests run through sudo)
 
 An ignored test that is neither in the tables below, nor in scripts/run_isolated_lib_tests.sh, nor in NOT_RUN is an error: no test
-is left aside without a word. {work} is a directory of the test, emptied before it.
+is left aside without a word. Those that need PostgreSQL say it in their attribute: the job "outbox" of the CI runs them all.
+{work} is a directory of the test, emptied before it.
 """
 import argparse
 import dataclasses
@@ -116,14 +117,18 @@ NOT_RUN = {
 }
 
 
+POSTGRESQL = "needs the programs of PostgreSQL"
+
+
 def ignored():
-    """Names of the ignored tests in the sources."""
+    """Names of the ignored tests in the sources, with their reasons."""
     names, marks = [], 0
     for pattern in ("crates/*/src/**/*.rs", "crates/*/tests/**/*.rs", "tests/*.rs"):
         for path in glob.glob(f"{common.REPOSITORY}/{pattern}", recursive=True):
             text = open(path).read()
             marks += len(re.findall(r"^\s*#\[ignore", text, re.M))
-            names += re.findall(r'#\[ignore(?: = "[^"]*")?\]\s*(?:#\[[^\]]*\]\s*)*fn (\w+)', text)
+            found = re.findall(r'#\[ignore(?: = "([^"]*)")?\]\s*(?:#\[[^\]]*\]\s*)*fn (\w+)', text)
+            names += [(name, reason) for reason, name in found]
     if marks != len(names):
         sys.exit(f"{marks} #[ignore] attributes, but {len(names)} names")
     return names
@@ -133,8 +138,9 @@ def inventory():
     isolated = open(f"{common.REPOSITORY}/scripts/run_isolated_lib_tests.sh").read()
     places = {**{t.name: "long" for t in LONG}, **{t.name: "full-disk" for t in FULL_DISK}, **NOT_RUN}
     unknown, names = 0, ignored()
-    for name in sorted(names):
+    for name, reason in sorted(names):
         place = places.pop(name, None) or (re.search(rf"\b{name}\b", isolated) and "scripts/run_isolated_lib_tests.sh")
+        place = place or (reason.startswith(POSTGRESQL) and "job outbox of the CI")
         unknown += not place
         print(f"{name}: {place or 'UNKNOWN'}")
     for name in places:

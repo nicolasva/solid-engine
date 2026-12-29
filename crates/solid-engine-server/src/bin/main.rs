@@ -1,7 +1,8 @@
 use solid_engine_core::config::Config;
 #[cfg(feature = "outbox-postgres")]
 use solid_engine_outbox::{
-    command::{self, Action},
+    command,
+    order::{Arguments, Order, USAGE as SOURCES},
     settings::Settings,
 };
 use solid_engine_server::Server;
@@ -13,10 +14,6 @@ const USAGE: &str = "usage: solid-engine-server [--config solid-engine.toml]
        solid-engine-server --config solid-engine.toml --activate-partitions
          [--copy <directory> [--confirm-irreversible <storage.data_dir>]]
        solid-engine-server --config solid-engine.toml --outbox --remove-marker [--confirm <storage.data_dir>]";
-#[cfg(feature = "outbox-postgres")]
-const SOURCES: &str = "
-       solid-engine-server --config solid-engine.toml --outbox <name of a source>
-         [--attach | --release [--confirm <identity of the source>]]";
 #[cfg(not(feature = "outbox-postgres"))]
 const SOURCES: &str = "";
 
@@ -26,7 +23,7 @@ fn main() {
     let (mut activate, mut copy, mut confirmation) = (false, None, None);
     let (mut sources, mut remove_marker, mut confirmed) = (false, false, None);
     #[cfg(feature = "outbox-postgres")]
-    let (mut described, mut named, mut actions) = (Vec::new(), None, Vec::new());
+    let (mut described, mut named, mut arguments) = (Vec::new(), None, Arguments::default());
     while let Some(a) = args.next() {
         match a.as_str() {
             "--config" => {
@@ -62,10 +59,6 @@ fn main() {
                     named = args.next_if(|a| !a.starts_with('-'));
                 }
             }
-            #[cfg(feature = "outbox-postgres")]
-            "--attach" => actions.push(Action::Attach),
-            #[cfg(feature = "outbox-postgres")]
-            "--release" => actions.push(Action::Release),
             "--remove-marker" => remove_marker = true,
             "--confirm" => {
                 let repeated = args.next();
@@ -77,18 +70,22 @@ fn main() {
                 println!("{USAGE}{SOURCES}");
                 return;
             }
+            #[cfg(feature = "outbox-postgres")]
+            other
+                if arguments
+                    .read(other, || args.next())
+                    .unwrap_or_else(|e| die(&e)) => {}
             other => die(&format!("unknown argument: {other}")),
         }
     }
     #[cfg(feature = "outbox-postgres")]
-    if named.is_some() || !actions.is_empty() {
+    if named.is_some() || arguments != Arguments::default() {
         let other = activate || remove_marker || copy.is_some() || confirmation.is_some();
-        let (name, action) = match (named, &actions[..]) {
-            (Some(name), []) if confirmed.is_none() && !other => (name, Action::Show),
-            (Some(name), [action]) if !other => (name, *action),
-            _ => die("for one source: --outbox <name> [--attach | --release [--confirm <identity of the source>]]"),
+        let Some(name) = named.filter(|_| !other) else {
+            die(&format!("for one source:{SOURCES}"))
         };
-        return source_command(cfg, &described, &name, action, confirmed.as_deref());
+        let order = arguments.order(confirmed).unwrap_or_else(|e| die(&e));
+        return source_command(cfg, &described, &name, &order);
     }
     if sources != remove_marker || (confirmed.is_some() && !sources) || (sources && activate) {
         die("--outbox, --remove-marker and --confirm go together, without --activate-partitions");
@@ -224,19 +221,13 @@ Without it, solid-engine 1.4.2 and older can use this directory again. To remove
 
 /// Command for one source of the configuration, without starting the engine.
 #[cfg(feature = "outbox-postgres")]
-fn source_command(
-    cfg: Config,
-    described: &[Settings],
-    name: &str,
-    action: Action,
-    confirmation: Option<&str>,
-) {
+fn source_command(cfg: Config, described: &[Settings], name: &str, order: &Order) {
     let Some(settings) = described.iter().find(|s| s.name == name) else {
         die(&format!(
             "--outbox {name}: the configuration has no source of this name"
         ));
     };
-    match command::run(&Arc::new(cfg), settings, action, confirmation) {
+    match command::run(&Arc::new(cfg), settings, order) {
         Ok(said) => println!("{said}"),
         Err(why) => die(&format!("--outbox {name}: {why}")),
     }

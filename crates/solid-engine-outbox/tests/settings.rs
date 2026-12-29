@@ -3,6 +3,7 @@
 use solid_engine_core::channel_ref::ChannelRef;
 use solid_engine_outbox::settings::Settings;
 use std::collections::BTreeMap;
+use std::time::Duration;
 
 const ORDERS: &str = r#"
 [[outbox.sources]]
@@ -21,12 +22,14 @@ fn a_source_has_reasonable_values_unless_the_file_has_others() {
     let orders = Settings {
         name: "orders".into(),
         url_env: "ORDERS_URL".into(),
+        tls_ca: None,
         schema: "public".into(),
         channels: channels(&[("mails", 7), ("bills", 8)]),
         batch: 200,
         poll_ms: 100,
         checkpoint_ms: 10_000,
         look_ahead_ms: 60_000,
+        keep_delivered: None,
     };
     assert_eq!(Settings::read(ORDERS), Ok(vec![orders.clone()]));
     // In the order of their numbers, not of their names.
@@ -44,10 +47,13 @@ fn a_source_has_reasonable_values_unless_the_file_has_others() {
         name = "2_stock-FR"
         kind = "postgresql"
         url_env = "STOCK_URL"
+        tls_ca = "/etc/ssl/stock.pem"
         schema = "Stock é"
         channels = {{ "" = 0 }}
         batch = 1000
         poll_ms = 1
+        keep_delivered = "30d"
+        restore_horizon = "720h"
         "#
     );
     let both = |settings| Settings {
@@ -58,10 +64,12 @@ fn a_source_has_reasonable_values_unless_the_file_has_others() {
     let stock = Settings {
         name: "2_stock-FR".into(),
         url_env: "STOCK_URL".into(),
+        tls_ca: Some("/etc/ssl/stock.pem".into()),
         schema: "Stock é".into(),
         channels: channels(&[("", 0)]),
         batch: 1000,
         poll_ms: 1,
+        keep_delivered: Some(Duration::from_secs(30 * 24 * 3600)),
         ..orders.clone()
     };
     assert_eq!(Settings::read(&two), Ok(vec![both(orders), both(stock)]));
@@ -103,9 +111,11 @@ fn what_is_not_understood_is_refused() {
         (with("poll_ms = 10001"), "poll_ms must be in"),
         (with("poll_ms = -1"), "invalid value"),
         (with("url = \"postgres://secret\""), "unknown field `url`"),
+        (with("keep_delivered = \"7d\""), "go together"),
+        (with("restore_horizon = \"7d\""), "go together"),
         (
-            with("keep_delivered = \"7d\""),
-            "unknown field `keep_delivered`",
+            with("keep_delivered = \"167h\"\nrestore_horizon = \"7d\""),
+            r#"keep_delivered = "167h" is shorter than restore_horizon = "7d""#,
         ),
         (
             without("url_env = \"ORDERS_URL\""),
@@ -126,6 +136,27 @@ fn what_is_not_understood_is_refused() {
     for (text, why) in refused {
         let e = Settings::read(&text).expect_err(&text);
         assert!(e.contains(why), "{why}: {e}");
+    }
+    let both = |keep: &str, horizon: &str| {
+        let lines = format!("keep_delivered = {keep:?}\nrestore_horizon = {horizon:?}");
+        Settings::read(&with(&lines)).map(|all| all[0].keep_delivered)
+    };
+    for (keep, horizon, seconds) in [
+        ("90s", "1m", 90),
+        ("2m", "120s", 120),
+        ("2h", "120m", 7200),
+        ("0s", "0d", 0),
+        ("65535d", "1d", 65_535 * 86_400),
+    ] {
+        assert_eq!(both(keep, horizon), Ok(Some(Duration::from_secs(seconds))));
+    }
+    for time in ["7", "d", "", "-1d", "+1w", "1.5h", " 1d", "1 d", "65536s"] {
+        for e in [both(time, "0s"), both("1d", time)] {
+            let e = e.expect_err(time);
+            let why =
+                format!("{time:?}: a time is a number up to 65535 and its unit: s, m, h or d");
+            assert!(e.contains(&why), "{e}");
+        }
     }
     // The names are arguments of the commands.
     for name in ["", "a b", "--attach", "-", "é", "a/b", "a\\n"] {

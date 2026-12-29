@@ -11,7 +11,7 @@ CREATE TABLE solid_engine_outbox_source (
   state      smallint    NOT NULL DEFAULT 0 CHECK (state BETWEEN 0 AND 3),      -- 0 new, 1 attached, 2 released, 3 restored
   engine_id  uuid,                                                              -- owner of the source
   link       uuid        NOT NULL DEFAULT gen_random_uuid(),                    -- replaced by every write of the engine
-  marks      bigint      NOT NULL DEFAULT 0 CHECK (marks >= 0),                 -- number of transactions that marked rows
+  marks      bigint      NOT NULL DEFAULT 0 CHECK (marks >= 0),                 -- number of the last transaction of the engine, or mark
   last_mark  bigint      NOT NULL DEFAULT 0 CHECK (last_mark >= 0),             -- the last one that delivered rows, and how many
   last_count integer     NOT NULL DEFAULT 0 CHECK (last_count >= 0),
   finished   bigint      NOT NULL DEFAULT 0 CHECK (finished >= 0),              -- every job delivered up to this mark has ended
@@ -37,7 +37,8 @@ CREATE TABLE solid_engine_outbox (
   mark          bigint,                                                         -- the transaction that delivered it
   delivered_at  timestamptz,
   -- 1 identifier 0, 2 payload too large, 3 identifier already used, 4 unknown channel, 5 priority or number of attempts
-  refusal       smallint
+  refusal       smallint,
+  CHECK (state <> 1 OR mark IS NOT NULL)                                        -- only the engine says that it has a job
 );
 CREATE INDEX solid_engine_outbox_pending ON solid_engine_outbox (run_at, id) WHERE state IN (0, 5);
 CREATE INDEX solid_engine_outbox_mark ON solid_engine_outbox (mark) WHERE mark IS NOT NULL;
@@ -60,3 +61,7 @@ CREATE TABLE solid_engine_outbox_log (
 --   GRANT SELECT, UPDATE (state, mark, delivered_at, refusal) ON solid_engine_outbox TO <server>;
 --   GRANT SELECT, UPDATE (state, engine_id, link, marks, last_mark, last_count, finished, marked_at) ON solid_engine_outbox_source TO <server>;
 --   GRANT INSERT ON solid_engine_outbox_log TO <server>;
+--
+-- Only if the server has to delete the old rows (keep_delivered in its configuration):
+--
+--   GRANT DELETE ON solid_engine_outbox TO <server>;

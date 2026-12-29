@@ -2,21 +2,28 @@
 //!
 //! The driver gives the answer to a request once the server is ready for the next one: a statement that writes is then committed, and its commit is
 //! on the disk of the server, since the session has `synchronous_commit`.
+//!
+//! The other sessions may not have it: a crash of the server can lose their last commits, which everybody has seen. A synchronous commit makes all
+//! those before it durable. The reads of an opening and of a mark therefore belong to a transaction that writes, and nothing uses them before its
+//! commit; a read alone asks the server how far its disk is, and makes a commit of its own if something is missing.
 
 use crate::settings::Settings;
 use crate::source::{
-    Batch, Control, Database, Date, Found, Known, Mark, Marked, Next, Row, RowState, SourceState,
+    Batch, Change, Control, Database, Date, Found, Known, Lost, Mark, Marked, Next, Old, Row,
+    RowState, SourceState,
 };
+use crate::tls::{explain, Tls};
 use bytes::BytesMut;
-use futures_util::future::try_join;
+use futures_util::future::{join3, try_join, try_join4};
 use solid_engine_storage::outbox::name;
 use std::error::Error as _;
 use std::future::Future;
 use std::net::IpAddr;
+use std::path::Path;
 use std::time::{Duration, Instant};
 use tokio::task::AbortHandle;
 use tokio::time::{sleep, timeout};
-use tokio_postgres::config::Host;
+use tokio_postgres::config::{Host, SslMode};
 use tokio_postgres::types::{accepts, to_sql_checked, FromSql, IsNull, ToSql, Type};
 use tokio_postgres::{Client, Config, Error, NoTls, Row as Columns, Statement};
 
@@ -27,11 +34,13 @@ const OLDEST: i32 = 15;
 /// Limits of the waits, for a connection and for an answer. The server has shorter ones for its own work.
 const CONNECT: Duration = Duration::from_secs(10);
 const ANSWER: Duration = Duration::from_secs(30);
-/// The same, to count all the rows of a source, in seconds.
-const COUNT: u64 = 600;
+/// The same, for a command that reads or changes all the rows of a source, in seconds.
+const LONG: u64 = 3600;
+/// Identifiers in one request of an opening or of a command.
+const PAGE: usize = 10_000;
 
 /// Settings of the session. They are a part of the connection itself: a pooler, which shares its connections, refuses them or forgets them.
-const SETTINGS: [(&str, &str); 9] = [
+const SETTINGS: [(&str, &str); 10] = [
     ("search_path", "pg_catalog"),
     ("default_transaction_isolation", "read committed"),
     ("synchronous_commit", "on"),
@@ -42,6 +51,8 @@ const SETTINGS: [(&str, &str); 9] = [
     ("idle_in_transaction_session_timeout", "30s"),
     ("client_min_messages", "error"),
     ("jit", "off"),
+    // The next rows are read in the order of an index. Without this, a planner that expects few of them reads and sorts them all for each page.
+    ("enable_sort", "off"),
 ];
 
 /// Reasons to refuse a server, in the order of `UNFIT`.
@@ -49,15 +60,19 @@ const REASONS: [&str; 4] = [
     "this server is a replica, or this account can only read",
     "without fsync and full_page_writes, this server can lose what it has committed",
     "something changes the settings of the session: the connection must go to the server itself, not to a pooler",
-    "the three tables of the outbox are not in this schema, or they are not ordinary permanent ones",
+    "the three tables of the outbox are not in this schema, or one of them, or a partition, is not an ordinary permanent table",
 ];
 const UNFIT: &str = "
 SELECT current_setting('server_version_num')::integer / 10000, ARRAY[
   pg_is_in_recovery() OR current_setting('transaction_read_only')::boolean,
   NOT (current_setting('fsync')::boolean AND current_setting('full_page_writes')::boolean),
   EXISTS (SELECT FROM unnest($1::text[], $2::text[]) AS s (name, value) WHERE current_setting(name) <> value),
-  3 > (SELECT count(*) FROM pg_class c JOIN pg_namespace n ON n.oid = c.relnamespace WHERE n.nspname = $3
-    AND c.relname IN ('solid_engine_outbox_source', 'solid_engine_outbox', 'solid_engine_outbox_log') AND c.relkind = 'r' AND c.relpersistence = 'p')
+  3 > (SELECT count(*) FROM pg_class c JOIN pg_namespace n ON n.oid = c.relnamespace WHERE n.nspname = $3 AND c.relpersistence = 'p'
+    AND c.relname IN ('solid_engine_outbox_source', 'solid_engine_outbox', 'solid_engine_outbox_log')
+    AND CASE c.relkind WHEN 'r' THEN NOT EXISTS (SELECT FROM pg_inherits WHERE inhparent = c.oid)
+      WHEN 'p' THEN c.relname = 'solid_engine_outbox' AND NOT EXISTS (SELECT FROM pg_partition_tree(c.oid) t JOIN pg_class l ON l.oid = t.relid
+        WHERE t.isleaf AND (l.relkind <> 'r' OR l.relpersistence <> 'p'))
+      ELSE false END)
 ]";
 
 // In the next statements, `@` is the schema of the tables.
@@ -70,33 +85,33 @@ const KNOWN: &str = "
 SELECT c.link, r.id, r.state, coalesce(r.mark, 0), r.run_at
 FROM @solid_engine_outbox_source c LEFT JOIN @solid_engine_outbox r ON r.id = ANY ($1)";
 
-/// The pending rows after a place, as many as `$4` and `$5` bytes allow. `found` counts those that only the bytes leave out.
+/// The rows to deliver after a place, as many as `$4` and `$5` bytes allow. `found` counts those that only the bytes leave out.
 const PENDING: &str = "
-SELECT id, channel, partition_key, CASE WHEN fits THEN payload END, priority::integer, max_attempts, run_at, found FROM (
+SELECT id, channel, partition_key, CASE WHEN fits THEN payload END, priority::integer, max_attempts, run_at, found, state = 5 FROM (
   SELECT *, count(*) OVER () AS found, row_number() OVER w AS place, sum(CASE WHEN fits THEN octet_length(payload) ELSE 0 END) OVER w AS bytes
   FROM (
-    SELECT id, channel, partition_key, payload, priority, max_attempts, run_at, octet_length(payload) <= $6::bigint AS fits
-    FROM @solid_engine_outbox WHERE state = 0 AND (run_at, id) > ($1, $2) AND run_at <= $3 ORDER BY run_at, id LIMIT $4
+    SELECT id, channel, partition_key, payload, priority, max_attempts, run_at, state, octet_length(payload) <= $6::bigint AS fits
+    FROM @solid_engine_outbox WHERE state IN (0, 5) AND (run_at, id) > ($1, $2) AND run_at <= $3 ORDER BY run_at, id LIMIT $4
   ) p WINDOW w AS (ORDER BY run_at, id)
 ) p WHERE place = 1 OR bytes <= $5::bigint ORDER BY run_at, id";
 
 /// One statement, so one transaction: nothing happens without the expected link. `s` locks the control row, `l` the rows that no other transaction
 /// has, and says their last state. `d` delivers those that are held, `b` blocks the refused ones, `e` tells the dead jobs, `c` ends with the control
-/// row.
+/// row. A job that dies has never finished: a dead one whose row says so died in a former life, that a restored engine brings back.
 const MARK: &str = "
 WITH s AS MATERIALIZED (
-  SELECT source_id, marks + 1 AS mark FROM @solid_engine_outbox_source WHERE link = $1 AND state = 1 AND engine_id = $2 FOR UPDATE
+  SELECT source_id, marks + 1 AS mark, finished FROM @solid_engine_outbox_source WHERE link = $1 AND state = 1 AND engine_id = $2 FOR UPDATE
 ), l AS MATERIALIZED (
-  SELECT r.id, r.state FROM @solid_engine_outbox r, s WHERE r.id = ANY ($5::uuid[] || $6::uuid[] || $8::uuid[])
+  SELECT r.id, r.state, r.mark > s.finished AS runs FROM @solid_engine_outbox r, s WHERE r.id = ANY ($5::uuid[] || $6::uuid[] || $8::uuid[])
   FOR NO KEY UPDATE OF r SKIP LOCKED
 ), d AS (
   UPDATE @solid_engine_outbox r SET state = 1, mark = s.mark, delivered_at = now() FROM s, l
-  WHERE r.id = l.id AND l.state = 0 AND r.id = ANY ($5) RETURNING r.id, r.run_at
+  WHERE r.id = l.id AND l.state IN (0, 5) AND r.id = ANY ($5) RETURNING r.id, r.run_at
 ), b AS (
   UPDATE @solid_engine_outbox r SET state = 2, refusal = x.code FROM l, unnest($6, $7::smallint[]) AS x (id, code)
-  WHERE r.id = l.id AND l.state = 0 AND r.id = x.id
+  WHERE r.id = l.id AND l.state IN (0, 5) AND r.id = x.id
 ), e AS (
-  UPDATE @solid_engine_outbox r SET state = 6 FROM l WHERE r.id = l.id AND l.state = 1 AND r.id = ANY ($8)
+  UPDATE @solid_engine_outbox r SET state = 6 FROM l WHERE r.id = l.id AND l.state = 1 AND l.runs AND r.id = ANY ($8)
 ), n AS (
   SELECT count(*)::integer AS rows, coalesce(array_agg(id), '{}') AS ids, coalesce(array_agg(run_at), '{}') AS dates FROM d
 ), c AS (
@@ -110,6 +125,29 @@ SELECT s.mark, n.ids, n.dates, ARRAY(SELECT id FROM l WHERE id = ANY ($6)), ARRA
 )
 FROM s, n";
 
+/// `l`: the next delivered rows whose jobs have ended, `k`: the old ones among them, unless another transaction has them. The first number is the
+/// mark of the first one that stays, or the last one. Whatever the planner knows of the table, this form only reads these rows: the limit comes
+/// before the last mark, the identities are in arrays, and the session does not sort.
+const CLEAN: &str = "
+WITH l AS MATERIALIZED (
+  SELECT id, mark, delivered_at < now() - $4 * interval '1 second' AS old
+  FROM (SELECT id, mark, delivered_at FROM @solid_engine_outbox WHERE state = 1 AND mark >= $2 ORDER BY mark LIMIT $3) r
+  WHERE mark <= (SELECT least(finished, last_mark - 1) FROM @solid_engine_outbox_source WHERE link = $1)
+), k AS (
+  SELECT id FROM @solid_engine_outbox WHERE id = ANY (ARRAY(SELECT id FROM l WHERE old)) AND state = 1 FOR UPDATE SKIP LOCKED
+), d AS (
+  DELETE FROM @solid_engine_outbox WHERE id = ANY (ARRAY(SELECT id FROM k)) RETURNING id
+)
+SELECT coalesce(min(l.mark) FILTER (WHERE d.id IS NULL), max(l.mark), $2), count(*) = $3 AND count(d.id) > 0 FROM l LEFT JOIN d ON d.id = l.id";
+/// A crash of the server can bring these rows back: nothing has to wait for its disk.
+const BEGIN_CLEAN: &str =
+    "BEGIN; SET LOCAL synchronous_commit = off; SET LOCAL statement_timeout = '2s'";
+
+/// True if the disk has everything that the former statements have seen: the record of a commit comes before anybody sees it.
+const DURABLE: &str = "SELECT pg_current_wal_flush_lsn() >= pg_current_wal_insert_lsn()";
+/// It changes nothing. A lock has a record in the journal of the server, so the end of its transaction waits for the disk.
+const COMMIT: &str = "SELECT FROM @solid_engine_outbox_source FOR UPDATE";
+
 /// Tables of the others that the account can read or change. The server needs none of them.
 const OTHERS: &str = "
 SELECT count(*) FROM pg_class c JOIN pg_namespace n ON n.oid = c.relnamespace
@@ -117,21 +155,38 @@ WHERE c.relkind IN ('r', 'p', 'v', 'm', 'f') AND n.nspname NOT IN ('pg_catalog',
   AND c.relname NOT IN ('solid_engine_outbox_source', 'solid_engine_outbox', 'solid_engine_outbox_log')
   AND (has_any_column_privilege(c.oid, 'SELECT, INSERT, UPDATE') OR has_table_privilege(c.oid, 'DELETE, TRUNCATE'))";
 
-/// The commands change the owner and the link together, and say it in the log.
-const ATTACH: &str = "
+/// The lock of the source, whose key has 64 bits, and whether a session has it.
+const LOCK: &str = "SELECT pg_try_advisory_lock($1)";
+const IS_LOCKED: &str = "
+SELECT EXISTS (SELECT FROM pg_locks WHERE locktype = 'advisory' AND granted AND objsubid = 1
+  AND database = (SELECT oid FROM pg_database WHERE datname = current_database())
+  AND classid = ($1::bigint >> 32 & 4294967295)::oid AND objid = ($1::bigint & 4294967295)::oid)";
+
+/// Rows without any job in the engine of a command, which may have been executed or lost (see `Lost`).
+const LOST: &str = "id <> ALL ($1) AND CASE state WHEN 1 THEN mark > $2 OR mark BETWEEN $3 AND $4 ELSE $5 AND state IN (0, 2, 5) END";
+
+/// The commands change the owner and the link together, and say it in the log. `$1` is the link that they have found.
+const CHANGE: &str = "
 WITH s AS (
-  UPDATE @solid_engine_outbox_source SET state = 1, engine_id = $1, link = $2 WHERE link = $3 RETURNING engine_id
+  UPDATE @solid_engine_outbox_source SET state = 1, engine_id = $3, link = $4, marks = $5, last_mark = $5, last_count = $6
+  WHERE link = $1 AND engine_id IS NOT DISTINCT FROM $2 RETURNING engine_id
 )
-INSERT INTO @solid_engine_outbox_log (action, engine_id) SELECT 'attach', engine_id FROM s";
+INSERT INTO @solid_engine_outbox_log (action, engine_id, former_engine_id, statement, details) SELECT $7, engine_id, $2, $8, $9 FROM s";
 const RELEASE: &str = "
 WITH s AS (
-  UPDATE @solid_engine_outbox_source SET state = 2, engine_id = NULL, link = $2, finished = marks WHERE link = $3 RETURNING link
+  UPDATE @solid_engine_outbox_source SET state = 2, engine_id = NULL, link = $3, finished = marks WHERE link = $1 AND engine_id = $2 RETURNING link
 )
-INSERT INTO @solid_engine_outbox_log (action, former_engine_id) SELECT 'release', $1 FROM s";
+INSERT INTO @solid_engine_outbox_log (action, former_engine_id) SELECT 'release', $2 FROM s";
+const TELL: &str = "
+UPDATE @solid_engine_outbox SET state = 6 WHERE state = 1 AND id = ANY ($1) AND mark > (SELECT finished FROM @solid_engine_outbox_source)";
 
 /// Address and account of a database. Nothing of it is ever a part of an error.
 #[derive(Clone)]
-pub struct Address(Config);
+pub struct Address {
+    config: Config,
+    /// Without it, the connection is clear, and stays on this machine.
+    tls: Option<Tls>,
+}
 
 /// Session with the database of a source, for a relay or a command. It has the lock of this source.
 pub struct Session {
@@ -143,6 +198,9 @@ pub struct Session {
     known: Statement,
     pending: Statement,
     mark: Statement,
+    durable: Statement,
+    commit: Statement,
+    clean: Statement,
     /// Link that `look` has found.
     found: u128,
     /// Carries the messages of the client.
@@ -160,9 +218,7 @@ impl Drop for Connection {
 impl Session {
     /// `patience`: how long another session can keep the lock of this source. The server sees the end of a session a little later than its client.
     pub async fn open(address: &Address, schema: &str, patience: Duration) -> Result<Self, String> {
-        let connect = async { Ok(address.0.connect(NoTls).await?) };
-        let (client, connection) = within(CONNECT, "connection", connect).await?;
-        let connection = Connection(tokio::spawn(connection).abort_handle());
+        let (client, connection) = within(CONNECT, "connection", address.connect()).await?;
         let start = Self::start(client, connection, schema, patience);
         within(ANSWER, "opening", start).await
     }
@@ -195,8 +251,7 @@ impl Session {
         let Id(source) = control.try_get(0)?;
         let limit = Instant::now() + patience;
         loop {
-            let lock = "SELECT pg_try_advisory_lock($1)";
-            let lock = client.query_one(lock, &[&(source as i64)]).await?;
+            let lock = client.query_one(LOCK, &[&(source as i64)]).await?;
             if lock.try_get(0)? {
                 break;
             }
@@ -214,6 +269,9 @@ impl Session {
             known: client.prepare(&named(KNOWN)).await?,
             pending: client.prepare(&named(PENDING)).await?,
             mark: client.prepare(&named(MARK)).await?,
+            durable: client.prepare(DURABLE).await?,
+            commit: client.prepare(&named(COMMIT)).await?,
+            clean: client.prepare(&named(CLEAN)).await?,
             found: 0,
             schema,
             client,
@@ -266,6 +324,19 @@ impl Session {
         })
     }
 
+    async fn read_durably(&self, next: &Next) -> Result<Batch, Failure> {
+        let durable = async {
+            let answer = self.client.query_one(&self.durable, &[]).await?;
+            Ok(answer.try_get::<_, bool>(0)?)
+        };
+        // In this order: the disk is asked after what the reads have seen.
+        let (batch, durable) = try_join(self.next(next), durable).await?;
+        if !durable && !(batch.known.is_empty() && batch.rows.is_empty()) {
+            self.client.execute(&self.commit, &[]).await?;
+        }
+        Ok(batch)
+    }
+
     async fn write(&self, mark: &Mark<'_>) -> Result<Option<Marked>, Failure> {
         let refused = mark.refused.iter().map(|(id, why)| (Id(*id), *why as i16));
         let (refused, codes): (Vec<Id>, Vec<i16>) = refused.unzip();
@@ -305,55 +376,182 @@ impl Session {
 
 /// For the commands only.
 impl Session {
-    /// Number of rows in each state.
+    /// `look`, without its transaction: a command can last. Its lock keeps every relay away.
+    pub async fn examine(&mut self, ids: &[u128]) -> Result<Found, String> {
+        let found = self.look(ids).await?;
+        // The lock of the control row makes it wait for the disk, which then has everything that was read.
+        let commit = async { Ok(self.client.batch_execute("COMMIT").await?) };
+        within(ANSWER, "opening", commit).await?;
+        Ok(found)
+    }
+
+    /// Gives the lock of the source back for this time, then takes it again. Fails if another session has had it, or has changed the link: the
+    /// former engine still runs. A success proves nothing: this engine may only be cut from the source for a while.
+    pub async fn observe(&mut self, time: Duration) -> Result<(), String> {
+        const RUNS: &str = "the former engine still serves the source";
+        let (key, found) = (self.source as i64, Id(self.found));
+        let observe = async {
+            let client = &self.client;
+            client
+                .query_one("SELECT pg_advisory_unlock($1)", &[&key])
+                .await?;
+            let limit = Instant::now() + time;
+            while Instant::now() < limit {
+                if client.query_one(IS_LOCKED, &[&key]).await?.try_get(0)? {
+                    return Err(RUNS.into());
+                }
+                sleep(Duration::from_millis(100)).await;
+            }
+            let link = self.named("SELECT link = $1 FROM @solid_engine_outbox_source");
+            let lock: bool = client.query_one(LOCK, &[&key]).await?.try_get(0)?;
+            let same: bool = client.query_one(&link, &[&found]).await?.try_get(0)?;
+            match lock && same {
+                true => Ok(()),
+                false => Err(RUNS.into()),
+            }
+        };
+        within(time + ANSWER, "observation", observe).await
+    }
+
+    /// Number of rows in each state, in the order of the states.
     pub async fn count(&self) -> Result<Vec<(RowState, u64)>, String> {
+        let text = "SELECT state, count(*) FROM @solid_engine_outbox GROUP BY state";
         let count = async {
-            // It ends with the transaction, or with the session.
-            let limit = format!("SET LOCAL statement_timeout = '{COUNT}s'");
-            self.client.batch_execute(&limit).await?;
-            let text =
-                "SELECT state, count(*) FROM @solid_engine_outbox GROUP BY state ORDER BY state";
             let rows = self.client.query(&self.named(text), &[]).await?;
             let read = |row: &Columns| {
                 let state = RowState::read(row.try_get(0)?).ok_or(NO_STATE)?;
                 Ok((state, number(row, 1)?))
             };
-            rows.iter().map(read).collect()
+            let mut rows = rows.iter().map(read).collect::<Result<Vec<_>, Failure>>()?;
+            rows.sort_unstable_by_key(|(state, _)| *state as u8);
+            Ok(rows)
         };
-        within(Duration::from_secs(COUNT + 10), "count", count).await
+        self.transaction("count", count).await
     }
 
-    /// Gives the source to an engine, and ends the transaction of `look`.
-    pub async fn attach(&mut self, engine: u128, link: u128) -> Result<(), String> {
-        within(ANSWER, "attachment", self.change(ATTACH, engine, link)).await
+    /// Number of rows that `Change::lost` describes.
+    pub async fn count_lost(&self, change: &Change) -> Result<u64, String> {
+        let text = format!("SELECT count(*) FROM @solid_engine_outbox WHERE {LOST}");
+        let count = async {
+            let lost = LostValues::new(change);
+            number(
+                &self
+                    .client
+                    .query_one(&self.named(&text), &lost.values())
+                    .await?,
+                0,
+            )
+        };
+        self.transaction("count", count).await
     }
 
-    /// Takes the source from its engine, whose jobs have all ended, and ends the transaction of `look`. `dead`: those that are dead.
+    /// Takes the source from its engine, whose jobs have all ended. `dead`: those that are dead.
     pub async fn release(&mut self, engine: u128, link: u128, dead: &[u128]) -> Result<(), String> {
-        let text = "UPDATE @solid_engine_outbox SET state = 6 WHERE state = 1 AND id = ANY ($1)";
-        let text = self.named(text);
-        for some in dead.chunks(10_000) {
-            let some = wire(some);
-            let tell = async { Ok(self.client.execute(&text, &[&some]).await?) };
-            within(ANSWER, "release", tell).await?;
-        }
-        within(ANSWER, "release", self.change(RELEASE, engine, link)).await
+        let release = async {
+            for some in dead.chunks(PAGE) {
+                self.client
+                    .execute(&self.named(TELL), &[&wire(some)])
+                    .await?;
+            }
+            let (found, engine, link) = (Id(self.found), Id(engine), Id(link));
+            let values: [&(dyn ToSql + Sync); 3] = [&found, &engine, &link];
+            self.replace_link(RELEASE, &values).await
+        };
+        self.transaction("release", release).await
     }
 
-    async fn change(&self, text: &str, engine: u128, link: u128) -> Result<(), Failure> {
-        let (engine, link, found) = (Id(engine), Id(link), Id(self.found));
-        let (text, values): (_, [&(dyn ToSql + Sync); 3]) =
-            (self.named(text), [&engine, &link, &found]);
-        match self.client.execute(&text, &values).await? {
-            1 => Ok(self.client.batch_execute("COMMIT").await?),
+    async fn replace_link(
+        &self,
+        text: &str,
+        values: &[&(dyn ToSql + Sync)],
+    ) -> Result<(), Failure> {
+        match self.client.execute(&self.named(text), values).await? {
+            1 => Ok(()),
             _ => Err("its link has changed".into()),
         }
+    }
+
+    /// A transaction that can last. It ends with the session if something fails.
+    async fn transaction<T>(
+        &self,
+        what: &str,
+        work: impl Future<Output = Result<T, Failure>>,
+    ) -> Result<T, String> {
+        let all = async {
+            let begin = format!("BEGIN; SET LOCAL statement_timeout = '{LONG}s'");
+            self.client.batch_execute(&begin).await?;
+            let done = work.await?;
+            self.client.batch_execute("COMMIT").await?;
+            Ok(done)
+        };
+        within(Duration::from_secs(LONG + 10), what, all).await
+    }
+
+    async fn rewrite(&self, change: &Change) -> Result<(), Failure> {
+        let client = &self.client;
+        let lost = LostValues::new(change);
+        let text = format!("UPDATE @solid_engine_outbox SET state = 3 WHERE {LOST}");
+        let mut uncertain = client.execute(&self.named(&text), &lost.values()).await?;
+        let text = "UPDATE @solid_engine_outbox SET state = 3 WHERE state <> 3 AND id = ANY ($1)";
+        for some in change.uncertain.chunks(PAGE) {
+            uncertain += client.execute(&self.named(text), &[&wire(some)]).await?;
+        }
+        let marks = change.marks as i64;
+        let text = "UPDATE @solid_engine_outbox SET state = 1, mark = $1, delivered_at = now() WHERE id = ANY ($2)";
+        let mut delivered = 0;
+        for some in change.delivered.chunks(PAGE) {
+            delivered += client
+                .execute(&self.named(text), &[&marks, &wire(some)])
+                .await?;
+        }
+        let former = (change.former != 0).then_some(Id(change.former));
+        let count = delivered as i32;
+        let details = format!("rows uncertain: {uncertain}, rows whose job goes on: {delivered}");
+        let (found, engine, link) = (Id(self.found), Id(change.engine), Id(change.link));
+        let values: [&(dyn ToSql + Sync); 9] = [
+            &found,
+            &former,
+            &engine,
+            &link,
+            &marks,
+            &count,
+            &change.action,
+            &change.statement,
+            &details,
+        ];
+        self.replace_link(CHANGE, &values).await
+    }
+}
+
+/// Values of `LOST`.
+struct LostValues(Vec<Id>, [i64; 3], bool);
+
+impl LostValues {
+    fn new(change: &Change) -> Self {
+        let Lost {
+            waiting,
+            above,
+            between: (first, last),
+        } = change.lost;
+        let marks = [above, first, last].map(|n| n as i64);
+        Self(wire(&change.jobs), marks, waiting)
+    }
+
+    fn values(&self) -> [&(dyn ToSql + Sync); 5] {
+        let Self(jobs, [above, first, last], waiting) = self;
+        [jobs, above, first, last, waiting]
     }
 }
 
 impl Database for Session {
     async fn look(&mut self, ids: &[u128]) -> Result<Found, String> {
-        let found = within(ANSWER, "opening", self.find(ids)).await?;
+        let (first, others) = ids.split_at(ids.len().min(PAGE));
+        let mut found = within(ANSWER, "opening", self.find(first)).await?;
+        for some in others.chunks(PAGE) {
+            let known =
+                async { read_known(&self.client.query(&self.known, &[&wire(some)]).await?) };
+            found.known.extend(within(ANSWER, "opening", known).await?);
+        }
         self.found = found.control.link;
         Ok(found)
     }
@@ -371,7 +569,7 @@ impl Database for Session {
     }
 
     async fn read(&mut self, next: &Next) -> Result<Batch, String> {
-        within(ANSWER, "read", self.next(next)).await
+        within(ANSWER, "read", self.read_durably(next)).await
     }
 
     async fn mark(
@@ -379,10 +577,37 @@ impl Database for Session {
         mark: &Mark<'_>,
         next: &Next,
     ) -> Result<Option<(Marked, Batch)>, String> {
-        // The three statements leave together, in this order, and each one is a transaction: the reads see what the mark has done.
-        let both = try_join(self.write(mark), self.next(next));
-        let (marked, batch) = within(ANSWER, "mark", both).await?;
+        let say = async |text| Ok(self.client.batch_execute(text).await?);
+        // They leave together, in this order. Without the expected link, the transaction writes nothing: what it has read is not used.
+        let all = try_join4(
+            say("BEGIN"),
+            self.write(mark),
+            self.next(next),
+            say("COMMIT"),
+        );
+        let ((), marked, batch, ()) = within(ANSWER, "mark", all).await?;
         Ok(marked.map(|marked| (marked, batch)))
+    }
+
+    async fn clean(&mut self, old: &Old) -> Result<(u64, bool), String> {
+        let (from, rows) = (old.from as i64, old.rows as i64);
+        let seconds = old.keep.as_secs_f64();
+        let say = async |text| Ok(self.client.batch_execute(text).await?);
+        let clean = async {
+            let values: [&(dyn ToSql + Sync); 4] = [&Id(old.link), &from, &rows, &seconds];
+            let row = self.client.query_one(&self.clean, &values).await?;
+            Ok((number(&row, 0)?, row.try_get(1)?))
+        };
+        // The end of the transaction leaves with the rest: a statement that fails does not leave it open.
+        let (begin, clean, end) = within(ANSWER, "old rows", async {
+            Ok(join3(say(BEGIN_CLEAN), clean, say("COMMIT")).await)
+        })
+        .await?;
+        begin.and(end).and(clean).map_err(|Failure(why)| why)
+    }
+
+    async fn change(&mut self, change: &Change) -> Result<(), String> {
+        self.transaction(change.action, self.rewrite(change)).await
     }
 }
 
@@ -392,11 +617,11 @@ impl Address {
         let variable = &settings.url_env;
         let url = std::env::var(variable);
         let url = url.map_err(|_| format!("the environment variable {variable} has no address"))?;
-        Self::read(&url).map_err(|e| format!("{variable}: {e}"))
+        Self::read(&url, settings.tls_ca.as_deref()).map_err(|e| format!("{variable}: {e}"))
     }
 
-    /// Address of a database of this machine: nothing here encrypts a connection.
-    pub fn read(url: &str) -> Result<Self, String> {
+    /// `authority`: the one of the certificate of the server. A database on another machine needs it.
+    pub fn read(url: &str, authority: Option<&Path>) -> Result<Self, String> {
         let config = url.parse::<Config>();
         let mut config =
             config.map_err(|_| "its address is not the one of a PostgreSQL database")?;
@@ -409,11 +634,26 @@ impl Address {
         if hosts.is_empty() && addresses.is_empty() {
             return Err("its address has no host".into());
         }
-        if !hosts.iter().all(is_here) || !addresses.iter().all(IpAddr::is_loopback) {
-            let why =
-                "its database is on another machine, and nothing would encrypt the connection";
-            return Err(why.into());
-        }
+        let is_here = hosts.iter().all(is_here) && addresses.iter().all(IpAddr::is_loopback);
+        let (is_unix, mode) = (|h: &Host| matches!(h, Host::Unix(_)), config.get_ssl_mode());
+        let tls = match authority {
+            Some(_) if mode == SslMode::Disable => {
+                return Err("its address refuses the encryption that tls_ca asks for".into());
+            }
+            Some(_) if hosts.is_empty() || hosts.iter().any(is_unix) => {
+                return Err("tls_ca is for a host with a name, which its certificate has".into());
+            }
+            Some(authority) => {
+                let tls = Tls::new(authority).map_err(|e| format!("tls_ca: {e}"))?;
+                config.ssl_mode(SslMode::Require);
+                Some(tls)
+            }
+            None if is_here && mode != SslMode::Require => None,
+            None => {
+                let why = "the connection has to be encrypted, and tls_ca must be the file of the authority of its certificate";
+                return Err(why.into());
+            }
+        };
         let mut options = config.get_options().unwrap_or_default().to_owned();
         for (name, value) in SETTINGS {
             options += &format!(" -c {name}={}", value.replace(' ', "\\ "));
@@ -425,7 +665,21 @@ impl Address {
         if config.get_application_name().is_none() {
             config.application_name("solid-engine-outbox");
         }
-        Ok(Self(config))
+        Ok(Self { config, tls })
+    }
+
+    async fn connect(&self) -> Result<(Client, Connection), Failure> {
+        let (client, task) = match &self.tls {
+            None => {
+                let (client, connection) = self.config.connect(NoTls).await?;
+                (client, tokio::spawn(connection))
+            }
+            Some(tls) => {
+                let (client, connection) = self.config.connect(tls.clone()).await?;
+                (client, tokio::spawn(connection))
+            }
+        };
+        Ok((client, Connection(task.abort_handle())))
     }
 }
 
@@ -467,7 +721,11 @@ impl From<Error> for Failure {
             };
             return Self(format!("{why} (SQLSTATE {code})"));
         }
-        let io = e.source().and_then(|e| e.downcast_ref::<std::io::Error>());
+        let cause = e.source();
+        if let Some(why) = cause.and_then(explain) {
+            return Self(why.into());
+        }
+        let io = cause.and_then(|e| e.downcast_ref::<std::io::Error>());
         Self(io.map_or(e.to_string(), |io| format!("{e}: {}", io.kind())))
     }
 }
@@ -526,6 +784,7 @@ fn read_row(row: &Columns) -> Result<Row, Failure> {
         priority: row.try_get(4)?,
         max_attempts: row.try_get(5)?,
         run_at,
+        again: row.try_get(8)?,
     })
 }
 

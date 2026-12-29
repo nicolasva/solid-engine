@@ -15,13 +15,17 @@
 //! `magic "SEOBXSR1"(8) | version u32 (4) | length u32 (4) | content (length) | crc32 of the previous bytes (4)`, then zeros up to a multiple of
 //! 4,096 bytes. The valid slot with the greatest counter is the state. Without any valid slot, the file is refused, and never taken for a new one.
 
-use crate::recovery::inspect_shard;
+use crate::recovery::{inspect_shard, recover_shard_with_sources};
 use crate::routes::Routes;
 use crate::testfault::fault;
-use crate::{channels, corrupt, meta, read_data_dir, sync_dir, DataDirLock, StorageError};
+use crate::{
+    channels, corrupt, engine_gen, meta, read_data_dir, sync_dir, DataDirLock, ExactValidator,
+    StorageError,
+};
 use solid_engine_core::channel_ref::{ChannelKind, ChannelRef};
 use solid_engine_core::config::{Config, Durability};
 use solid_engine_core::outbox::{Reports, Source};
+use solid_engine_core::shard::Shard;
 use std::collections::BTreeMap;
 use std::fs::{self, File, OpenOptions};
 use std::io::{self, Read, Write};
@@ -42,6 +46,8 @@ const BLOCK: usize = 4096;
 const HEAD: usize = 16;
 const CRC: usize = 4;
 const REQUIRED: &str = "requires a reconciliation";
+/// Changes of a command that go together in a journal.
+const EDITS: usize = 1000;
 
 /// What this engine does with a source.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -77,7 +83,7 @@ pub struct State {
     pub phase: Phase,
     /// The source and the engine do not have the same history: only the command of an operator goes further.
     pub required: bool,
-    /// Last link that the source is known to have, and its number of marks.
+    /// Last link that the source is known to have, and the number of its last mark.
     pub link: u128,
     pub marks: u64,
     /// Links on their way to the source: the one of the next mark, of the next opening, of the command in progress.
@@ -136,6 +142,14 @@ impl State {
             "source {}: the journal of shard {shard} ends at {last_seq} and it had {known}: these files are not of the same age",
             name(self.source)
         ))
+    }
+
+    /// A journal is older than this file: all the marks that it knows of are doubtful, and a command that was not finished starts again, since what
+    /// it had already changed in the journals is lost.
+    pub fn suspect(&mut self) {
+        let last = self.doubtful.1.max(self.marks);
+        self.doubtful = (last.min(1), last);
+        (self.required, self.command) = (true, 0);
     }
 
     /// Counter and state. Only an engine that has a fault, or another version, writes something else with a right checksum.
@@ -295,25 +309,26 @@ impl SourceFile {
         Ok(())
     }
 
-    /// Compares a journal with this file. After an older one, all the marks of the file are doubtful.
+    /// Compares a journal with this file.
     fn compare(&mut self, shard: u16, last_seq: u64) -> Result<(), StorageError> {
         if let Err(e) = self.state.compare(shard as usize, last_seq) {
             eprintln!("{e}");
-            let last = self.state.doubtful.1.max(self.state.marks);
-            self.require_reconciliation((last.min(1), last))?;
+            self.require_reconciliation(State::suspect)?;
         }
         Ok(())
     }
 
     /// The source and the engine do not have the same history. This is written as soon as it is known, before anything else, and again if the file
     /// already says it: a former attempt can have stopped before the disk had it.
-    fn require_reconciliation(&mut self, doubtful: (u64, u64)) -> Result<(), StorageError> {
+    fn require_reconciliation(
+        &mut self,
+        change: impl FnOnce(&mut State),
+    ) -> Result<(), StorageError> {
         fault("required")?;
-        self.store(State {
-            required: true,
-            doubtful,
-            ..self.state.clone()
-        })
+        let mut state = self.state.clone();
+        change(&mut state);
+        state.required = true;
+        self.store(state)
     }
 }
 
@@ -441,9 +456,12 @@ impl Directory {
     }
 
     /// The directory is a restored copy, and an operator takes it: every source needs a reconciliation, and only then is it an ordinary directory.
+    /// A command that was not finished starts again: its jobs may have run since the copy, whatever the source says of its link. A released source
+    /// has nothing to reconcile: this copy does not have any of its jobs either.
     pub fn take_copy(&mut self) -> Result<(), StorageError> {
-        for file in self.files.values_mut() {
-            file.require_reconciliation(file.state.doubtful)?;
+        let files = self.files.values_mut();
+        for file in files.filter(|f| f.state.phase != Phase::Released) {
+            file.require_reconciliation(|s| s.command = 0)?;
         }
         fault("copy_remove")?;
         match fs::remove_file(self.path.join(COPY)) {
@@ -459,6 +477,10 @@ impl Directory {
     pub fn serve(self, served: &[u128]) -> Result<Sources, StorageError> {
         self.check_served(served)
             .map_err(StorageError::ConfigIncompatible)?;
+        self.sources()
+    }
+
+    fn sources(self) -> Result<Sources, StorageError> {
         let mut sources = Sources {
             served: Vec::new(),
             released: Vec::new(),
@@ -569,17 +591,45 @@ pub struct Stopped {
     cfg: Arc<Config>,
     routes: Option<Routes>,
     directory: Option<Directory>,
-    _lock: DataDirLock,
+    lock: DataDirLock,
 }
 
-/// What the journals have in some channels. The held jobs come with their shard.
-#[derive(Debug, Default)]
+/// What the journals have in some channels. The jobs that have not ended come with their shard.
+#[derive(Clone, Debug, Default)]
 pub struct Jobs {
-    pub held: Vec<(usize, u128)>,
-    /// Number of jobs that are neither held nor ended.
-    pub unfinished: usize,
+    /// Held jobs. True for those in doubt.
+    pub held: Vec<(usize, u128, bool)>,
+    /// Those that are not held.
+    pub released: Vec<(usize, u128)>,
     /// Dead jobs whose trace is still there.
     pub dead: Vec<u128>,
+}
+
+/// Sources whose file knows more than a journal, and the reason.
+pub type Older = BTreeMap<u128, String>;
+
+/// What a command does with a job that has not ended.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Edit {
+    /// It is held, in doubt.
+    Hold,
+    /// It disappears.
+    Drop,
+    /// It is an ordinary job, although it has no row.
+    Release,
+}
+
+impl Edit {
+    pub fn run(self, shard: &mut Shard, id: u128, now: u64) -> solid_engine_core::Result<()> {
+        match self {
+            Self::Hold => drop(shard.hold_again(id, now)?),
+            // The start that comes before can have ended the job: its worker had the last attempt.
+            Self::Drop if !shard.drop_held(id, now)? => drop(shard.cancel(id, now)),
+            Self::Drop => {}
+            Self::Release => drop(shard.release_held(id, now, 0, now)?),
+        }
+        Ok(())
+    }
 }
 
 impl Stopped {
@@ -607,8 +657,15 @@ impl Stopped {
             cfg: cfg.clone(),
             routes,
             directory: directory.transpose().map_err(|e| e.to_string())?,
-            _lock: lock,
+            lock,
         })
+    }
+
+    /// Directory of another engine, whatever its number of shards is.
+    pub fn of_another(dir: &Path, cfg: &Config) -> Result<Self, String> {
+        let mut cfg = cfg.clone();
+        cfg.engine.shards = meta::shards(dir).map_err(|e| e.to_string())?;
+        Self::open(dir, &Arc::new(cfg))
     }
 
     /// Files of the sources, if the directory has their marker.
@@ -616,39 +673,98 @@ impl Stopped {
         self.directory.as_mut()
     }
 
-    /// Reads every journal as the next start will do, and gives the jobs of each of these lists of channels. A journal that is older than the file of
-    /// a source is an error.
-    pub fn jobs(&self, lists: &[Vec<ChannelRef>]) -> Result<Vec<Jobs>, String> {
+    fn validator(&self) -> Result<ExactValidator, String> {
+        let published = channels::published(&self.dir, self.cfg.engine.shards);
+        let published = published.map_err(|e| e.to_string())?;
+        let known =
+            move |c: ChannelRef| matches!(c.kind(), ChannelKind::Exact(id) if id <= published);
+        Ok(Arc::new(known))
+    }
+
+    /// Reads every journal, and gives the jobs of each of these lists of channels. A job that a worker had is not ended, even if the next start gives
+    /// it up.
+    pub fn jobs(&self, lists: &[Vec<ChannelRef>]) -> Result<(Vec<Jobs>, Older), String> {
         let shards = self.cfg.engine.shards;
-        let published = channels::published(&self.dir, shards).map_err(|e| e.to_string())?;
+        let validator = self.validator()?;
         let now = solid_engine_core::now_ms();
         let mut found: Vec<Jobs> = lists.iter().map(|_| Jobs::default()).collect();
+        let mut older = Older::new();
         for i in 0..shards {
             let refused = |e: String| format!("shard {i}: {e}");
             let path = self.dir.join(format!("shard-{i}"));
-            let validator = Arc::new(
-                move |c: ChannelRef| matches!(c.kind(), ChannelKind::Exact(id) if id <= published),
-            );
             let (routes, cfg) = (self.routes.as_ref(), self.cfg.clone());
-            let shard = inspect_shard(routes, &path, i as u16, cfg, now, validator);
+            let shard = inspect_shard(routes, &path, i as u16, cfg, now, validator.clone());
             let (mut shard, last_seq) = shard.map_err(|e| refused(e.to_string()))?;
             for state in self.directory.iter().flat_map(Directory::states) {
-                state.compare(i, last_seq)?;
+                if let Err(e) = state.compare(i, last_seq) {
+                    older.insert(state.source, e);
+                }
             }
             for (channels, found) in lists.iter().zip(&mut found) {
                 let source = Arc::new(Source::new(channels.clone(), shards));
                 shard.set_sources(std::slice::from_ref(&source));
-                let all = shard.held_jobs(&source, 0, usize::MAX).and_then(|held| {
-                    let Reports { unmarked, dead } = shard.reports(&source, usize::MAX)?;
-                    Ok((held, unmarked.len(), dead))
-                });
-                let (held, unfinished, dead) = all.map_err(|e| refused(e.to_string()))?;
-                found.held.extend(held.into_iter().map(|(id, _)| (i, id)));
-                found.unfinished += unfinished;
+                let all = shard
+                    .held_jobs(&source, 0, usize::MAX)
+                    .and_then(|held| Ok((held, shard.reports(&source, usize::MAX)?)));
+                let (held, Reports { unmarked, dead }) = all.map_err(|e| refused(e.to_string()))?;
+                found
+                    .held
+                    .extend(held.into_iter().map(|(id, d)| (i, id, d)));
+                found
+                    .released
+                    .extend(unmarked.into_iter().map(|id| (i, id)));
                 found.dead.extend(dead);
             }
         }
-        Ok(found)
+        Ok((found, older))
+    }
+
+    /// Changes jobs in the journals, durably. Every shard is opened like by a start: its journal is compared with the files of the sources, which say
+    /// at once if it is an older one, and its former reservations end. Returns the last sequence of each journal.
+    pub fn edit(&mut self, edits: &[(usize, u128, Edit)]) -> Result<Vec<u64>, StorageError> {
+        let shards = self.cfg.engine.shards;
+        let mut of_shard: Vec<Vec<(u128, Edit)>> = vec![Vec::new(); shards];
+        for (shard, id, edit) in edits {
+            of_shard[*shard].push((*id, *edit));
+        }
+        if let Some(routes) = &mut self.routes {
+            routes.settle()?;
+        }
+        let first = engine_gen::precheck(&self.dir, shards)?;
+        let validator = self.validator().map_err(io::Error::other)?;
+        let directory = self.directory.take();
+        let directory =
+            directory.ok_or_else(|| io::Error::other("this directory has no source"))?;
+        let sources = directory.sources()?;
+        let (auth, mut ends) = (self.lock.authority(), Vec::with_capacity(shards));
+        for (i, edits) in of_shard.iter().enumerate() {
+            let (mut shard, mut wal) = recover_shard_with_sources(
+                &auth,
+                self.routes.as_ref(),
+                Some(&sources),
+                &self.dir.join(format!("shard-{i}")),
+                i as u16,
+                self.cfg.clone(),
+                validator.clone(),
+            )?;
+            for some in edits.chunks(EDITS) {
+                for (id, edit) in some {
+                    let done = edit.run(&mut shard, *id, solid_engine_core::now_ms());
+                    done.map_err(|e| io::Error::other(format!("shard {i}: {e}")))?;
+                }
+                fault("edit_append")?;
+                wal.append_batch(&shard.take_batch())?;
+            }
+            fault("edit_sync")?;
+            wal.sync()?;
+            ends.push(wal.last_seq());
+        }
+        if first {
+            engine_gen::publish(&self.dir, shards)?;
+        }
+        drop(sources);
+        self.directory = Some(Directory::read(&self.dir, shards)?);
+        Ok(ends)
     }
 
     /// Gives an identity to the engine, then the marker to its directory. Both stay if they are already there.
@@ -673,9 +789,12 @@ impl Stopped {
         }
         directory.check_served(&[])?;
         let channels: Vec<_> = directory.states().map(|s| s.channels.clone()).collect();
-        let jobs = self.jobs(&channels)?;
+        let (jobs, older) = self.jobs(&channels)?;
+        if let Some(e) = older.into_values().next() {
+            return Err(e);
+        }
         for (source, jobs) in directory.files.keys().zip(jobs) {
-            if let Some((shard, id)) = jobs.held.first() {
+            if let Some((shard, id, _)) = jobs.held.first() {
                 let source = name(*source);
                 return Err(format!(
                     "shard {shard}: the job {id:#x} of the source {source} is held"

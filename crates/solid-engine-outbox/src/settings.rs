@@ -4,6 +4,8 @@ use serde::Deserialize;
 use solid_engine_core::channel_ref::ChannelRef;
 use std::collections::{BTreeMap, BTreeSet};
 use std::ops::RangeInclusive;
+use std::path::PathBuf;
+use std::time::Duration;
 
 /// One source to serve.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -12,6 +14,8 @@ pub struct Settings {
     pub name: String,
     /// Environment variable that has the address of the database.
     pub url_env: String,
+    /// PEM file with the authority of its certificate, which a database on another machine needs.
+    pub tls_ca: Option<PathBuf>,
     /// Schema of its tables.
     pub schema: String,
     /// Channels of the engine, by their name in the rows.
@@ -24,6 +28,8 @@ pub struct Settings {
     pub checkpoint_ms: u64,
     /// The rows with a later date wait in the source.
     pub look_ahead_ms: u64,
+    /// A delivered row whose job has ended is deleted after this time. Without it, no row is ever deleted.
+    pub keep_delivered: Option<Duration>,
 }
 
 #[derive(Deserialize)]
@@ -47,6 +53,7 @@ struct Source {
     name: String,
     kind: Kind,
     url_env: String,
+    tls_ca: Option<PathBuf>,
     #[serde(default = "schema")]
     schema: String,
     channels: BTreeMap<String, u16>,
@@ -54,6 +61,8 @@ struct Source {
     batch: u64,
     #[serde(default = "poll_ms")]
     poll_ms: u64,
+    keep_delivered: Option<String>,
+    restore_horizon: Option<String>,
 }
 
 #[derive(Deserialize)]
@@ -126,20 +135,55 @@ impl Settings {
             }
             within("batch", source.batch, 1..=1000).map_err(refused)?;
             within("poll_ms", source.poll_ms, 1..=10_000).map_err(refused)?;
+            let (keep, horizon) = (source.keep_delivered, source.restore_horizon);
+            let keep_delivered = retention(keep.as_deref(), horizon.as_deref()).map_err(refused)?;
             let channel = |(name, id)| (name, ChannelRef::legacy(id));
             all.push(Self {
                 name: source.name,
                 url_env: source.url_env,
+                tls_ca: source.tls_ca,
                 schema: source.schema,
                 channels: source.channels.into_iter().map(channel).collect(),
                 batch: source.batch as usize,
                 poll_ms: source.poll_ms,
                 checkpoint_ms: section.checkpoint_ms,
                 look_ahead_ms: section.look_ahead_ms,
+                keep_delivered,
             });
         }
         Ok(all)
     }
+}
+
+/// How long the delivered rows stay. `horizon`: age of the oldest copy of the engine that can still be restored. Such a copy brings back jobs that
+/// have ended since: their rows say so.
+fn retention(keep: Option<&str>, horizon: Option<&str>) -> Result<Option<Duration>, String> {
+    match (keep, horizon) {
+        (None, None) => Ok(None),
+        (Some(keep), Some(horizon)) => {
+            let time = time("keep_delivered", keep)?;
+            if time < self::time("restore_horizon", horizon)? {
+                return Err(format!(
+                    "keep_delivered = {keep:?} is shorter than restore_horizon = {horizon:?}"
+                ));
+            }
+            Ok(Some(time))
+        }
+        _ => Err("keep_delivered and restore_horizon go together".into()),
+    }
+}
+
+/// A number and its unit.
+fn time(name: &str, text: &str) -> Result<Duration, String> {
+    let units = [("s", 1), ("m", 60), ("h", 3600), ("d", 86_400)];
+    let read = |(unit, seconds): (&str, u64)| {
+        let number: u16 = text.strip_suffix(unit)?.parse().ok()?;
+        Some(Duration::from_secs(number as u64 * seconds))
+    };
+    let time = units.into_iter().find_map(read);
+    time.ok_or_else(|| {
+        format!("{name} = {text:?}: a time is a number up to 65535 and its unit: s, m, h or d")
+    })
 }
 
 fn within(name: &str, value: u64, range: RangeInclusive<u64>) -> Result<(), String> {

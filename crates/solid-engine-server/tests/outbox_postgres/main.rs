@@ -15,10 +15,11 @@ mod program_common;
 mod proxy;
 #[path = "../../../solid-engine-core/tests/outbox_reference/random.rs"]
 mod random;
+mod restores;
 mod site;
 
 use program_common::{alone, finish};
-use proxy::{Fault, Proxy};
+use proxy::{Fault, Proxy, FAR};
 use site::*;
 use solid_engine_core::config::Config;
 use solid_engine_core::{now_ms, JobState, NackKind};
@@ -27,7 +28,7 @@ use solid_engine_protocol::{Request, Response};
 use solid_engine_storage::outbox::{Phase, State};
 use std::io::Read;
 use std::os::unix::net::UnixListener;
-use std::process::{Command, Stdio};
+use std::process::Command;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -78,11 +79,12 @@ fn a_source_is_attached_served_and_released() {
     // A command first says what it would do.
     let before = site.everything(ENGINE);
     let shown = site.says(&[]);
-    let sides = "its database: new, marks: 0, all jobs ended up to: 0\nthis engine: no file";
+    let sides = "its database: new, last mark: 0, all jobs ended up to: 0\nthis engine: no file";
     assert!(shown.contains(sides), "{shown}");
     let asked = site.says(&["--attach"]);
     for part in [
         "can be attached to this engine",
+        "If this database was restored from a backup",
         "Nothing has been changed",
         &format!("add: --confirm {source}\n"),
     ] {
@@ -246,17 +248,10 @@ fn a_row_is_blocked_for_a_reason_or_runs_at_its_date() {
 fn a_copy_of_the_directory_never_shares_the_source() {
     let _alone = alone();
     let site = Site::attached("copy");
-    let copy = |name: &str| {
-        let copied = Command::new("cp")
-            .arg("-R")
-            .args([site.data(ENGINE), site.data(name)])
-            .status();
-        assert!(copied.unwrap().success());
-    };
     let original = site.serve();
     original.opens();
     let engine = site.control("engine_id");
-    copy("copy");
+    site.copy(ENGINE, "copy");
     let second = site.start(&mut site.program("copy", ORDERS));
     let busy = "opening: another session has the lock of this source, which belongs to the engine";
     second.says(&format!("{busy} {engine}. Trying again"));
@@ -286,7 +281,7 @@ fn a_copy_of_the_directory_never_shares_the_source() {
     site.refused("copy", &["--release"], &busy[9..]);
 
     // Nothing tells a copy of this very moment from the original. The first one that writes in the source has it, and the other one has lost it.
-    copy("twin");
+    site.copy(ENGINE, "twin");
     original.signal("-STOP");
     site.disconnect();
     let twin = site.start(&mut site.program("twin", ORDERS));
@@ -379,17 +374,22 @@ fn a_source_goes_to_another_engine_and_comes_back() {
     }
 }
 
-/// The source, or the engine, does not have the state that its other side knows. A command refuses it and changes nothing.
+/// The source, or the engine, does not have the state that its other side knows. Neither a relay nor an ordinary command goes on.
 #[test]
 #[ignore = "needs the programs of PostgreSQL: OUTBOX_POSTGRES_BIN"]
 fn a_side_that_was_restored_is_refused() {
     let _alone = alone();
     const CONTROL: &str = "app.solid_engine_outbox_source";
     let site = Site::attached("restored");
-    let refused = |change: &str, attach: &str, release: &str| {
+    let with = |change: &str, work: &dyn Fn()| {
         let save = format!("CREATE TABLE app.saved AS SELECT * FROM {CONTROL}");
         site.0
             .sql(&format!("{save}; UPDATE {CONTROL} SET {change}"));
+        work();
+        let back = format!("DELETE FROM {CONTROL}; INSERT INTO {CONTROL} SELECT * FROM app.saved");
+        site.0.sql(&format!("{back}; DROP TABLE app.saved"));
+    };
+    let refuses = |attach: &str, release: &str| {
         site.refused(ENGINE, &["--attach"], attach);
         site.refused(ENGINE, &["--release"], release);
         // What prevents a relay from serving the source, or an engine from attaching it.
@@ -397,8 +397,9 @@ fn a_side_that_was_restored_is_refused() {
         let attached = site.file().phase == Phase::Attached;
         let why = if attached { release } else { attach };
         assert!(shown.contains(why), "{why}: {shown}");
-        let back = format!("DELETE FROM {CONTROL}; INSERT INTO {CONTROL} SELECT * FROM app.saved");
-        site.0.sql(&format!("{back}; DROP TABLE app.saved"));
+    };
+    let refused = |change: &str, attach: &str, release: &str| {
+        with(change, &|| refuses(attach, release));
     };
     let server = site.serve();
     site.insert(ROW, "VALUES ('mails', 'a row')");
@@ -446,14 +447,16 @@ fn a_side_that_was_restored_is_refused() {
         "its file does not say so: an older copy of the directory was restored",
         released,
     );
-    refused(
-        "marks = marks - 1",
-        "when this engine gave it back: the source was restored",
-        released,
-    );
-    refused("state = 3", declared, released);
+    // It belongs to nobody. Its rows may have run since the backup of a restored source, in this engine or in another one.
+    site.insert(ROW, "VALUES ('mails', 'another row')");
+    let in_doubt = "\nrows that wait for a decision: 1\n";
+    let asked = || site.says(&["--attach"]);
+    assert!(!asked().contains(in_doubt));
+    for change in ["marks = marks - 1", "state = 3"] {
+        with(change, &|| assert!(asked().contains(in_doubt), "{change}"));
+    }
     // The channels of another source.
-    site.0.source("shop");
+    site.0.source("shop", false);
     site.confirmed("--attach");
     let shop = ORDERS
         .replace("orders", "shop")
@@ -466,7 +469,7 @@ fn a_side_that_was_restored_is_refused() {
     // An order has given the source to another engine.
     let source = site.control("source_id");
     let write = |change: &dyn Fn(&mut State)| {
-        let mut stopped = site.stopped();
+        let mut stopped = site.stopped(ENGINE);
         let file = stopped.directory().unwrap().file(number(&source)).unwrap();
         let synced = file.state().synced.clone();
         file.write(synced, change).unwrap();
@@ -478,14 +481,15 @@ fn a_side_that_was_restored_is_refused() {
     }
     write(&|s| s.phase = Phase::Attached);
 
-    // This engine has begun to give the source back: it does so, and leaves the declared restore to the next owner.
+    // This engine has begun to give the source back: it does so, and the declared restore stays.
     let attached = site.file();
     write(&|s| s.phase = Phase::Releasing);
     site.0.sql(&format!("UPDATE {CONTROL} SET state = 3"));
     site.confirmed("--release");
     assert_eq!(site.file().phase, Phase::Released);
     assert_eq!(site.control("state"), "3");
-    site.refused(ENGINE, &["--attach"], declared);
+    site.refused(ENGINE, &["--attach"], "It requires a reconciliation");
+    assert!(site.says(&["--reconcile", "both"]).contains(in_doubt));
     site.0.sql(&format!("UPDATE {CONTROL} SET state = 1"));
     write(&|s| s.clone_from(&attached));
 
@@ -509,14 +513,22 @@ fn a_side_that_was_restored_is_refused() {
 fn a_release_waits_for_the_end_of_the_jobs() {
     let _alone = alone();
     let site = Site::attached("jobs");
-    // The server dies during its last write, and the database ends this write without it.
+    // The commits of the relay wait for this lock, once their transaction has written everything.
+    let function = "app.wait() RETURNS trigger LANGUAGE plpgsql AS 'BEGIN PERFORM pg_advisory_xact_lock_shared(1); RETURN NULL; END'";
+    let trigger = "wait AFTER UPDATE ON app.solid_engine_outbox_source DEFERRABLE INITIALLY DEFERRED FOR EACH ROW EXECUTE FUNCTION app.wait()";
+    site.0.sql(&format!(
+        "CREATE FUNCTION {function}; CREATE CONSTRAINT TRIGGER {trigger}"
+    ));
+    // The server dies during its last commit, and the database ends this commit without it.
     let die = |row: &str, states: &str| {
         let server = site.serve_until_quiet(ORDERS);
-        let table = "app.solid_engine_outbox (channel, payload)";
-        let mark = site.keep_a_mark(&format!("INSERT INTO {table} VALUES {row}"));
+        let mut other = Psql::open(&site);
+        other.run("SELECT pg_advisory_lock(1)");
+        site.insert(ROW, &format!("VALUES {row}"));
+        site.waits_in("COMMIT");
         drop(server);
-        drop(mark);
-        wait("a late mark", || site.states() == states);
+        drop(other);
+        wait("a late commit", || site.states() == states);
         assert!(!site.file_is_final());
     };
     die("('letters', 'nobody has this channel')", "2:4");
@@ -697,6 +709,165 @@ fn the_database_can_be_away() {
     server.stop();
 }
 
+/// The network between the engine and the database is cut for a long time, while both go on: the jobs that were released run, the others wait, and
+/// the server itself can be replaced meanwhile. Nothing is lost, and each row runs once.
+#[test]
+#[ignore = "needs the programs of PostgreSQL: OUTBOX_POSTGRES_BIN"]
+fn a_long_absence_loses_nothing() {
+    let _alone = alone();
+    let site = Site::attached("absence");
+    let proxy = Proxy::start(&site);
+    // No trace of a job stays in the engine when the database comes back.
+    let section =
+        format!("[jobs]\ncompleted_retention_ms = 100\ndead_retention_ms = 100\n{ORDERS}");
+    let start = || {
+        let mut program = site.program(ENGINE, &section);
+        proxy.between(&mut program, Fault::Cut, FAR);
+        site.start(&mut program)
+    };
+    let server = start();
+    insert_numbers(&site, 1, 200);
+    let pending = "SELECT count(*) FROM app.solid_engine_outbox WHERE state = 0";
+    wait("the delivery of the rows", || site.0.sql(pending) == "0");
+    proxy.away(true);
+    let mut client = server.client();
+    let mut ran: Vec<String> = (0..100).map(|_| run(&mut client, MAILS)).collect();
+    let direct = |server: &Server, id| {
+        let mut client = server.client();
+        push(&mut client, DIRECT, id);
+        assert_eq!(run(&mut client, DIRECT), "direct");
+    };
+    direct(&server, 1);
+    for batch in 1..4 {
+        insert_numbers(&site, batch * 200 + 1, batch * 200 + 200);
+        std::thread::sleep(Duration::from_millis(500));
+    }
+    ran.extend((0..50).map(|_| run(&mut client, MAILS)));
+    let printed = server.printed.lock().unwrap().clone();
+    assert!(printed.matches("source orders").count() <= 3, "{printed}");
+    drop(server);
+
+    // Another process does not know whether the source still agrees with it: none of its jobs starts.
+    let server = start();
+    server.says("connection: ");
+    direct(&server, 2);
+    assert!(claim(&mut server.client(), MAILS, 1000).is_none());
+    proxy.away(false);
+    ran.extend(server.runs(&site));
+    ran.sort_unstable();
+    assert_eq!(ran, numbers(1, 800));
+    server.stop();
+    assert!(site
+        .says(&[])
+        .contains("jobs held: 0, not ended: 0, dead: 0"));
+}
+
+/// Its connection is encrypted, and only goes to the server that has this name.
+#[test]
+#[ignore = "needs the programs of PostgreSQL: OUTBOX_POSTGRES_BIN, and openssl"]
+fn a_database_on_another_machine_is_served() {
+    let _alone = alone();
+    let site = Site::new("tls");
+    let port = site.0.certificates();
+    site.0.up_on(port, Some("good"), "");
+    let ca = site.0.dir.join("ca.pem");
+    let program = |host: &str, section: &str| {
+        let mut program = site.program(ENGINE, section);
+        let address = format!("host={host} hostaddr=127.0.0.1 port={port}");
+        let url = format!("{address} user=relay dbname=postgres password=secret");
+        program.env("ORDERS_URL", url);
+        program
+    };
+    let encrypted = format!("schema = \"app\"\ntls_ca = \"{}\"", ca.display());
+    let section = ORDERS.replace("schema = \"app\"", &encrypted);
+    let name = "db.example.com";
+    let clear = "ORDERS_URL: the connection has to be encrypted, and tls_ca must be the file";
+    let source = site.control("source_id");
+    let attach = ["--outbox", "orders", "--attach", "--confirm", &source];
+    let (code, text) = finish(program(name, ORDERS).args(attach));
+    assert!(code == Some(2) && text.contains(clear), "{text}");
+    let (code, text) = finish(program(name, &section).args(attach));
+    assert_eq!(code, Some(0), "{text}");
+
+    let server = site.start(&mut program(name, &section));
+    insert_numbers(&site, 1, 50);
+    assert_eq!(server.runs(&site), numbers(1, 50));
+    let encrypted = "SELECT bool_and(ssl) FROM pg_stat_ssl JOIN pg_stat_activity USING (pid) WHERE usename = 'relay'";
+    assert_eq!(site.0.sql(encrypted), "t");
+    server.stop();
+    let server = site.start(&mut program("db.example.org", &section));
+    server.says("connection: the certificate of the server is for another name. Trying again");
+    server.stop();
+}
+
+/// The rows whose jobs have ended go away after their time, one by one or a whole day at once. Nothing else does, and the server goes on.
+#[test]
+#[ignore = "needs the programs of PostgreSQL: OUTBOX_POSTGRES_BIN"]
+fn the_old_rows_go_away_while_the_server_works() {
+    let _alone = alone();
+    let site = Site(cluster::Cluster::start("old"));
+    site.0.source("app", true);
+    site.start(&mut site.program(ENGINE, "")).stop();
+    site.confirmed("--attach");
+    let keep = "poll_ms = 10\nkeep_delivered = \"2s\"\nrestore_horizon = \"1s\"";
+    let section = ORDERS.replace("poll_ms = 10", keep);
+    let table = "app.solid_engine_outbox";
+    site.0.sql(&format!("REVOKE DELETE ON {table} FROM relay"));
+    let server = site.start(&mut site.program(ENGINE, &section));
+    insert_numbers(&site, 1, 20);
+    assert_eq!(server.runs(&site), numbers(1, 20));
+    let refused = "its old rows stay for the moment: missing right (SQLSTATE 42501)";
+    server.says(refused);
+    insert_numbers(&site, 21, 40);
+    assert_eq!(server.runs(&site), numbers(21, 40));
+    server.stop();
+    site.0.sql(&format!("GRANT DELETE ON {table} TO relay"));
+
+    let server = site.start(&mut site.program(ENGINE, &section));
+    // This one has not ended.
+    insert_numbers(&site, 41, 41);
+    let job = claim(&mut server.client(), MAILS, 40_000).unwrap();
+    let left = "SELECT string_agg(convert_from(payload, 'UTF8'), ' ' ORDER BY payload)";
+    let left = format!("{left} FROM {table}");
+    wait("the end of the old rows", || site.0.sql(&left) == "row 041");
+    ack(&mut server.client(), &job);
+    // The last mark that has rows always keeps them.
+    settled(&site);
+    std::thread::sleep(Duration::from_millis(2500));
+    assert_eq!(site.0.sql(&left), "row 041");
+
+    // The jobs of a former day have just ended.
+    let day = "(current_date - 1)";
+    let id =
+        format!("app.solid_engine_outbox_first_id({day})::text, 24) || lpad(n::text, 12, '0')");
+    let rows = format!("SELECT (left({id})::uuid, 'mails', 'old' FROM generate_series(1, 20) n");
+    site.insert("id, channel, payload", &rows);
+    assert_eq!(server.runs(&site).len(), 20);
+    insert_numbers(&site, 42, 42);
+    assert_eq!(server.runs(&site), numbers(42, 42));
+    let name = format!("'app.solid_engine_outbox_' || to_char({day}, 'YYYYMMDD')");
+    let drop = |keep: &str| {
+        let day =
+            format!("SELECT app.solid_engine_outbox_drop_partition(({name})::regclass, '{keep}')");
+        site.0.psql(&["-c", &day])
+    };
+    let refused = drop("1 hour").unwrap_err();
+    assert!(refused.contains("still has rows to keep"), "{refused}");
+    assert_eq!(
+        site.0.sql(&format!("SELECT to_regclass({name}) IS NULL")),
+        "f"
+    );
+    drop("0").unwrap();
+    assert_eq!(
+        site.0.sql(&format!("SELECT to_regclass({name}) IS NULL")),
+        "t"
+    );
+    insert_numbers(&site, 43, 60);
+    assert_eq!(server.runs(&site), numbers(43, 60));
+    server.stop();
+    assert!(site.says(&[]).contains("both sides have the same history"));
+}
+
 /// The process of a server can go on after its stop: nobody uses its engine any more, and another server can have the source.
 #[test]
 #[ignore = "needs the programs of PostgreSQL: OUTBOX_POSTGRES_BIN"]
@@ -749,7 +920,8 @@ fn a_frozen_database_holds_nothing_else_back() {
     server.stop();
     std::thread::scope(|s| {
         let shown = s.spawn(|| site.says(&[]));
-        std::thread::sleep(Duration::from_millis(700));
+        let waits = "SELECT count(*) FROM pg_stat_activity WHERE usename = 'relay' AND query LIKE '%pg_try_advisory_lock%'";
+        wait("the command", || site.0.sql(waits) == "1");
         signal(session, "-CONT");
         let shown = shown.join().unwrap();
         assert!(
@@ -774,7 +946,7 @@ fn what_is_wrong_is_said_without_any_secret() {
         ),
         (
             "host=192.0.2.1 user=relay password=secret",
-            "ORDERS_URL: its database is on another machine",
+            "ORDERS_URL: the connection has to be encrypted, and tls_ca must be the file",
         ),
     ] {
         for arguments in [&[][..], &["--outbox", "orders"]] {
@@ -835,40 +1007,47 @@ fn what_is_wrong_is_said_without_any_secret() {
     assert!(site.says(&["--attach"]).contains(warning));
 }
 
-/// An application that accepts to lose its last commits, and a database that loses one of them although the relay has already read its row. Nothing
-/// tells it from a source that was restored: its job never runs, and the source waits for an operator.
+/// An application accepts to lose its last commits, and the database loses one of them although the relay has already read its row. Its job was not
+/// admitted: the relay first waits for the disk of the database.
 #[test]
 #[ignore = "needs the programs of PostgreSQL: OUTBOX_POSTGRES_BIN"]
-fn a_commit_that_the_database_loses_closes_the_source() {
+fn a_commit_that_the_database_loses_is_never_admitted() {
     let _alone = alone();
     let site = Site::attached("lost");
-    let mut attempt = 0;
-    let server = loop {
-        attempt += 1;
+    let slow_disk = "-c wal_writer_delay=10s";
+    site.0.crash();
+    site.0.up(slow_disk);
+    let server = site.serve_until_quiet(ORDERS);
+    let mut client = server.client();
+    for attempt in 1.. {
         assert!(attempt < 20, "the database never loses a commit");
+        let mut other = Psql::open(&site);
+        other.run("BEGIN; SELECT FROM app.solid_engine_outbox_source FOR UPDATE");
+        let table = "app.solid_engine_outbox";
+        let row = format!("{table} (channel, payload) VALUES ('mails', 'last {attempt}')");
+        site.0
+            .sql(&format!("SET synchronous_commit = off; INSERT INTO {row}"));
+        // It has read the row, and its own commit would come after the one of the application.
+        site.waits_in("SELECT FROM");
         site.0.crash();
-        site.0.up("-c wal_writer_delay=10s");
-        let server = site.serve_until_quiet(ORDERS);
-        let row = format!("(channel, payload) VALUES ('mails', 'lost {attempt}')");
-        let commit = format!("INSERT INTO app.solid_engine_outbox {row}");
-        let mark = site.keep_a_mark(&format!("SET synchronous_commit = off; {commit}"));
-        site.0.crash();
-        drop(mark);
-        site.0.up("");
-        let row = format!("app.solid_engine_outbox WHERE payload = 'lost {attempt}'");
-        if site.0.sql(&format!("SELECT count(*) FROM {row}")) == "0" {
-            break server;
+        drop(other);
+        site.0.up(slow_disk);
+        let row = format!("SELECT count(*) FROM {table} WHERE payload = 'last {attempt}'");
+        let is_lost = site.0.sql(&row) == "0";
+        if !is_lost {
+            // The database has written it in time.
+            assert_eq!(run(&mut client, MAILS), format!("last {attempt}"));
         }
-        // The database has written it in time.
-        assert_eq!(run(&mut server.client(), MAILS), format!("lost {attempt}"));
+        site.insert(ROW, "VALUES ('mails', 'after')");
+        assert_eq!(run(&mut client, MAILS), "after");
         settled(&site);
-        server.stop();
-    };
-    // Its relay does not try again.
-    let closed = "It requires a reconciliation, and none of its jobs starts before\n";
-    server.says(&format!("1 held jobs have no row. {closed}"));
-    assert!(claim(&mut server.client(), MAILS, 100).is_none());
+        if is_lost {
+            break;
+        }
+    }
+    assert!(claim(&mut client, MAILS, 0).is_none());
     server.stop();
+    assert!(site.says(&[]).contains("both sides have the same history"));
 }
 
 #[test]
@@ -876,7 +1055,7 @@ fn a_commit_that_the_database_loses_closes_the_source() {
 fn a_broken_source_leaves_the_others_alone() {
     let _alone = alone();
     let site = Site::attached("two");
-    site.0.source("shop");
+    site.0.source("shop", false);
     let shop = ORDERS.split_once("[[").unwrap().1.replace("orders", "shop");
     let shop = shop.replace("\"app\"", "\"shop\"");
     let shop = shop.replace("mails = 5, bills = 6", "parcels = 7");
@@ -959,9 +1138,11 @@ fn what_cannot_be_delivered_leaves_the_other_rows_alone() {
     server.stop();
 }
 
-/// A command loses one of the messages that it exchanges with the database, each one in turn. It is then given again.
+/// A command loses one of the messages that it exchanges with the database, or is killed between two changes of its files, each one in turn. It is
+/// then given again.
 fn a_command_goes_on(name: &str, fault: Fault) {
     let site = Site::new(name);
+    site.copy(ENGINE, "new");
     let proxy = Proxy::start(&site);
     let source = site.control("source_id");
     let log = "SELECT count(*) FILTER (WHERE action = 'attach') - count(*) FILTER (WHERE action = 'release') FROM app.solid_engine_outbox_log";
@@ -970,6 +1151,11 @@ fn a_command_goes_on(name: &str, fault: Fault) {
     loop {
         message += 1;
         let mut struck = false;
+        if fault == Fault::Change {
+            // The first attachment of a directory also writes its identity and its marker.
+            std::fs::remove_dir_all(site.data(ENGINE)).unwrap();
+            site.copy("new", ENGINE);
+        }
         for (action, after, done, balance) in [
             (
                 "--attach",
@@ -987,20 +1173,7 @@ fn a_command_goes_on(name: &str, fault: Fault) {
             let confirmed = [action, "--confirm", &source];
             let mut program = site.program(ENGINE, ORDERS);
             program.args(["--outbox", "orders"]).args(confirmed);
-            proxy.between(&mut program, fault, message);
-            let program = program
-                .stdout(Stdio::piped())
-                .stderr(Stdio::piped())
-                .spawn();
-            let program = program.unwrap();
-            proxy.watch(program.id());
-            let ended = program.wait_with_output().unwrap();
-            assert_ne!(
-                proxy.has_struck(),
-                ended.status.success(),
-                "{message}: {ended:?}"
-            );
-            if proxy.has_struck() {
+            if proxy.interrupt(&mut program, fault, message) {
                 struck = true;
                 let shown = site.says(&[]);
                 if shown.contains("not finished") {
@@ -1027,7 +1200,7 @@ fn a_command_goes_on(name: &str, fault: Fault) {
         }
     }
     println!(
-        "{fault:?}: {} messages, {interrupted} interrupted commands",
+        "{fault:?}: {} moments, {interrupted} interrupted commands",
         message - 1
     );
     assert!(interrupted > 0);
@@ -1048,32 +1221,49 @@ fn a_command_without_its_answer_goes_on() {
 }
 
 #[test]
+#[cfg(target_os = "linux")]
+#[ignore = "needs the programs of PostgreSQL: OUTBOX_POSTGRES_BIN, and strace"]
+fn a_command_killed_between_two_changes_goes_on() {
+    let _alone = alone();
+    a_command_goes_on("changes", Fault::Change);
+}
+
+#[test]
 fn the_other_command_lines_are_refused() {
     let _alone = alone();
     let run = |arguments: &[&str]| {
         let mut program = Command::new(env!("CARGO_BIN_EXE_solid-engine-server"));
         finish(program.args(arguments))
     };
-    let form = "for one source: --outbox <name> [--attach | --release [--confirm <identity of the source>]]";
-    for arguments in [
-        &["--attach"][..],
-        &["--outbox", "--release"],
-        &["--outbox", "orders", "--confirm", "x"],
-        &["--outbox", "orders", "--attach", "--release"],
-        &["--outbox", "orders", "--remove-marker"],
-        &["--outbox", "orders", "--attach", "--activate-partitions"],
-        &["--outbox", "orders", "--copy", "x"],
-        &[
-            "--outbox",
-            "orders",
-            "--release",
-            "--confirm-irreversible",
-            "x",
-        ],
+    let form = "for one source:\n       solid-engine-server --config solid-engine.toml --outbox <name of a source>\n";
+    let one = "one action at a time";
+    for (arguments, why) in [
+        ("--attach", form),
+        ("--jobs-without-row keep", form),
+        ("--outbox --release", form),
+        ("--outbox orders --remove-marker", form),
+        ("--outbox orders --attach --activate-partitions", form),
+        ("--outbox orders --copy x", form),
+        ("--outbox orders --release --confirm-irreversible x", form),
+        (
+            "--outbox orders --confirm x",
+            "--confirm requires an action",
+        ),
+        ("--outbox orders --attach --release", one),
+        (
+            "--outbox orders --reconcile all",
+            "--reconcile all: unknown value",
+        ),
+        (
+            "--outbox orders --attach --replace",
+            "--replace requires a value",
+        ),
+        ("--outbox orders --anything", "unknown argument: --anything"),
     ] {
-        let (code, text) = run(arguments);
-        assert_eq!(code, Some(2), "{arguments:?}: {text}");
-        assert!(text.contains(form), "{arguments:?}: {text}");
+        let words: Vec<&str> = arguments.split(' ').collect();
+        let (code, text) = run(&words);
+        assert_eq!(code, Some(2), "{arguments}: {text}");
+        assert!(text.contains(why), "{arguments}: {text}");
     }
     let (code, text) = run(&["--outbox", "orders"]);
     assert_eq!(code, Some(2), "{text}");
@@ -1089,4 +1279,11 @@ fn the_other_command_lines_are_refused() {
 fn every_row_is_accounted_for_whatever_stops() {
     let _alone = alone();
     campaign::run();
+}
+
+#[test]
+#[ignore = "needs the programs of PostgreSQL: OUTBOX_POSTGRES_BIN"]
+fn every_row_is_accounted_for_whatever_comes_back() {
+    let _alone = alone();
+    campaign::run_with_restores();
 }

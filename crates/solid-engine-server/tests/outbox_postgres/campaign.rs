@@ -1,14 +1,15 @@
 //! The server, PostgreSQL and the connection between them stop at any moment, while an application, an operator and workers go on. Then every row
-//! is accounted for: what the database has committed says what had to run.
-use crate::proxy::{Fault, Proxy};
+//! is accounted for: what the database has committed says what had to run. In the second campaign, both sides also come back from copies, and the
+//! source goes to other engines: nothing runs again without a decision, and every row that has lost its job waits for one.
+use crate::proxy::{Fault, Proxy, FAR};
 use crate::random::Random;
 use crate::site::*;
-use solid_engine_core::channel_ref::ChannelRef;
 use solid_engine_core::{now_ms, ClaimedJob, NackKind};
+use solid_engine_outbox::reconcile::DECLARATION;
 use solid_engine_protocol::client::Client;
 use solid_engine_protocol::{ProtocolError, Request, Response};
 use solid_engine_storage::outbox::name;
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::os::unix::net::UnixStream;
 use std::path::PathBuf;
 use std::process::Stdio;
@@ -24,7 +25,7 @@ struct Job {
     /// The order to end it was given, with a success or a permanent failure.
     acked: bool,
     failed: bool,
-    /// The engine has confirmed that it is over.
+    /// The engine has confirmed that it is over, and no operator has wanted it again since.
     over: bool,
 }
 
@@ -32,6 +33,8 @@ struct World<'a> {
     site: &'a Site,
     socket: PathBuf,
     jobs: Mutex<BTreeMap<u128, Job>>,
+    /// Rows that a restore of the database has taken away.
+    gone: Mutex<BTreeSet<u128>>,
     /// Nobody writes in the source any more.
     closing: AtomicBool,
     over: AtomicBool,
@@ -54,8 +57,8 @@ fn milliseconds(random: &mut Random, limit: usize) -> Duration {
 }
 
 impl World<'_> {
-    /// A transaction that lasts for `pause` seconds. The database does not count them, since its clock can jump. It may be away: its tables say what it
-    /// has committed.
+    /// A transaction that lasts for `pause` seconds. The database does not count them, since its clock can jump. It may be away: its tables say what
+    /// it has committed.
     fn transaction(&self, work: &str, pause: &str, end: &str) {
         let (work, pause) = (format!("BEGIN; {work}"), format!("\\! sleep {pause}"));
         let parts = ["-c", &work, "-c", &pause, "-c", end];
@@ -87,10 +90,34 @@ impl World<'_> {
         }
     }
 
+    /// Every row that waits for a decision gets one. Returns their number.
+    fn decide(&self, random: &mut Random) -> usize {
+        let table = "app.solid_engine_outbox";
+        let select = format!("SELECT id FROM {table} WHERE state = 3 ORDER BY id");
+        // The database can be away.
+        let found = self.site.0.psql(&["-c", &select]).unwrap_or_default();
+        let (again, never): (Vec<&str>, Vec<&str>) = found.lines().partition(|_| random.one_in(2));
+        let mut jobs = self.jobs.lock().unwrap();
+        for id in &again {
+            jobs.entry(number(id)).and_modify(|job| job.over = false);
+        }
+        drop(jobs);
+        let decide = |state: u8, ids: &[&str]| {
+            let row = format!("state = 3 AND id = ANY ('{{{}}}')", ids.join(","));
+            format!("UPDATE {table} SET state = {state} WHERE {row}")
+        };
+        let _ = self
+            .site
+            .0
+            .psql(&["-c", &decide(5, &again), "-c", &decide(4, &never)]);
+        found.lines().count()
+    }
+
     /// Does not want some of the pending rows any more, and sometimes changes its mind. Nobody else has them meanwhile.
     fn operator(&self, mut random: Random) {
         let _stop = Stop(self);
         while !self.closing.load(SeqCst) {
+            self.decide(&mut random);
             let table = "app.solid_engine_outbox";
             let some = format!("SELECT id FROM {table} WHERE state = 0 ORDER BY random() LIMIT 2");
             let end = random.pick(&["COMMIT", "ROLLBACK"]).unwrap();
@@ -196,7 +223,7 @@ impl World<'_> {
     /// The jobs that end before the mark `finished` of the source have all ended. `known`: the ones that were already verified.
     fn verify_finished(&self, known: &mut u64) {
         let text = "SELECT finished, coalesce(string_agg(r.id::text, ' '), '') FROM app.solid_engine_outbox_source
-            LEFT JOIN app.solid_engine_outbox r ON mark <= finished AND mark >";
+            LEFT JOIN app.solid_engine_outbox r ON r.state IN (1, 6) AND mark <= finished AND mark >";
         let found = self.site.0.sql(&format!("{text} {known} GROUP BY 1"));
         let (finished, ids) = found.split_once('|').unwrap();
         let jobs = self.jobs.lock().unwrap();
@@ -209,8 +236,9 @@ impl World<'_> {
     }
 
     /// Every row that was committed has run, unless it could not or an operator did not want it, and nothing else has.
-    fn account(self) {
-        let mut jobs = self.jobs.into_inner().unwrap();
+    fn account(self, is_restored: bool) {
+        let (mut jobs, gone) = (self.jobs.into_inner(), self.gone.into_inner().unwrap());
+        let jobs = jobs.as_mut().unwrap();
         let rows = self.site.0.sql(
             "SELECT id, CASE WHEN kind < 0.02 THEN 4 WHEN kind > 0.98 THEN 2 ELSE 0 END, state, coalesce(refusal, 0)
              FROM app.orders FULL JOIN app.solid_engine_outbox USING (id)",
@@ -223,7 +251,8 @@ impl World<'_> {
             let runs_as_expected = match (columns[2], &job) {
                 ("1", Some(job)) => job.acked && columns[1] == "0",
                 ("6", Some(job)) => job.failed && columns[1] == "0",
-                ("4", None) => true,
+                // It could have run before a restore.
+                ("4", job) => job.is_none() || is_restored,
                 ("2", None) => columns[1] == columns[3] && columns[1] != "0",
                 _ => false,
             };
@@ -231,6 +260,7 @@ impl World<'_> {
             *states.entry(columns[2].to_owned()).or_insert(0) += 1;
             runs += job.map_or(0, |j| j.runs);
         }
+        jobs.retain(|id, _| !gone.contains(id));
         assert!(jobs.is_empty(), "jobs without any row: {jobs:?}");
         println!("rows by state: {states:?}, executions: {runs}");
         assert!(["1", "2", "4", "6"].iter().all(|s| states.contains_key(*s)));
@@ -239,9 +269,7 @@ impl World<'_> {
 
 /// What the last end of the engine has left. The link of the source is always one of those that its file has.
 fn left(site: &Site, ends: &mut BTreeMap<&'static str, usize>) {
-    let channels = [MAILS, BILLS].map(ChannelRef::legacy).to_vec();
-    let jobs = site.stopped().jobs(&[channels]).unwrap();
-    if !jobs[0].held.is_empty() {
+    if !site.jobs(ENGINE).held.is_empty() {
         *ends.entry("with held jobs").or_default() += 1;
     }
     let (file, link) = (site.file(), number(&site.control("link")));
@@ -276,6 +304,7 @@ pub fn run() {
         site: &site,
         socket: site.data("engine.sock"),
         jobs: Mutex::default(),
+        gone: Mutex::default(),
         closing: AtomicBool::new(false),
         over: AtomicBool::new(false),
     };
@@ -369,6 +398,223 @@ pub fn run() {
         shown.contains("both sides have the same history"),
         "{shown}"
     );
-    world.account();
+    world.account(false);
+    site.confirmed("--release");
+}
+
+/// A side of the source, or both.
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum Restored {
+    Engine,
+    Source,
+    Both,
+}
+
+const TABLES: [&str; 4] = [
+    "orders",
+    "solid_engine_outbox_source",
+    "solid_engine_outbox",
+    "solid_engine_outbox_log",
+];
+
+impl World<'_> {
+    /// A backup of the database, of one moment.
+    fn back_up(&self) {
+        let save = TABLES.map(|t| format!("CREATE TABLE saved.{t} AS TABLE app.{t}"));
+        self.site.0.sql(&format!(
+            "BEGIN ISOLATION LEVEL REPEATABLE READ; DROP SCHEMA IF EXISTS saved CASCADE; CREATE SCHEMA saved; {}; COMMIT",
+            save.join("; ")
+        ));
+    }
+
+    /// The database goes back to its backup. The operator says it before any server starts.
+    fn restore_source(&self) {
+        let tables = TABLES.map(|t| format!("app.{t}")).join(", ");
+        let rows = |schema| format!("SELECT id FROM {schema}.solid_engine_outbox");
+        let gone = format!("{} EXCEPT {}", rows("app"), rows("saved"));
+        let back = TABLES.map(|t| format!("INSERT INTO app.{t} SELECT * FROM saved.{t}"));
+        let gone = self.site.0.sql(&format!(
+            "BEGIN; LOCK TABLE {tables}; {gone}; TRUNCATE {tables}; {}; SET search_path = app; {DECLARATION}; COMMIT",
+            back.join("; ")
+        ));
+        self.gone.lock().unwrap().extend(gone.lines().map(number));
+    }
+
+    /// Gives a command that is interrupted once or twice before it succeeds.
+    fn command(&self, proxy: &Proxy, random: &mut Random, action: &[&str]) {
+        let source = self.site.control("source_id");
+        let run = |fault, message| {
+            let mut program = self.site.program(ENGINE, ORDERS);
+            program.args(["--outbox", "orders"]).args(action);
+            proxy.between(program.args(["--confirm", &source]), fault, message);
+            let program = program.stdout(Stdio::piped()).stderr(Stdio::piped());
+            let program = program.spawn().unwrap();
+            proxy.watch(program.id());
+            let ended = program.wait_with_output().unwrap();
+            let said = [ended.stdout, ended.stderr].concat();
+            (ended.status.success(), String::from_utf8(said).unwrap())
+        };
+        for _ in 0..random.below(3) {
+            let fault = random.pick(&[Fault::Kill, Fault::Cut]).unwrap();
+            if run(fault, 40 + random.below(40)).0 {
+                return;
+            }
+        }
+        let (is_done, said) = run(Fault::Cut, FAR);
+        // The last write of an interrupted command can be the last one of all.
+        let already = ["have the same history", "already belongs to this engine"];
+        let is_done = is_done || already.iter().any(|a| said.contains(a));
+        assert!(is_done, "{action:?}: {said}");
+    }
+
+    /// The jobs of this directory that have no row in the source run again if the operator keeps them.
+    fn permit_orphans(&self) {
+        let jobs = self.site.jobs(ENGINE);
+        let held = jobs.held.iter().map(|(_, id, _)| *id);
+        let released = jobs.released.iter().map(|(_, id)| *id);
+        let mut known = self.jobs.lock().unwrap();
+        for id in held.chain(released) {
+            known.entry(id).and_modify(|job| job.over = false);
+        }
+    }
+}
+
+/// Neither the application nor the workers stop when a side comes back from its last copy, or when the source goes to another engine.
+pub fn run_with_restores() {
+    let (seed, lives) = (
+        environment("OUTBOX_SEED", 1),
+        environment("OUTBOX_LIVES", 12),
+    );
+    let site = Site::attached("copies");
+    let orders = "CREATE TABLE app.orders (id uuid PRIMARY KEY, kind float8, run_at timestamptz)";
+    site.0.sql(orders);
+    let proxy = Proxy::start(&site);
+    let section = format!(
+        "[jobs]\ncompleted_retention_ms = 100\ndead_retention_ms = 100\n[jobs.retry]\nmax_delay_ms = 100\n[limits]\nmax_payload_bytes = 500\n{ORDERS}"
+    );
+    let world = World {
+        site: &site,
+        socket: site.data("engine.sock"),
+        jobs: Mutex::default(),
+        gone: Mutex::default(),
+        closing: AtomicBool::new(false),
+        over: AtomicBool::new(false),
+    };
+    let mut random = Random(seed as u64);
+    let (mut what, mut decisions) = (BTreeMap::new(), 0);
+    let serve = || site.start(&mut site.program(ENGINE, &section));
+    std::thread::scope(|s| {
+        let _stop = Stop(&world);
+        let mut someone = || Random(random.next());
+        let (application, operator) = (someone(), someone());
+        let writers = [
+            s.spawn(|| world.application(application)),
+            s.spawn(|| world.operator(operator)),
+        ];
+        for worker in [(); 6].map(|()| someone()) {
+            let world = &world;
+            s.spawn(move || world.worker(worker));
+        }
+        let (mut has_copy, mut has_backup) = (false, false);
+        for _ in 0..lives {
+            let server = serve();
+            for _ in 0..2 {
+                sleep(milliseconds(&mut random, 300));
+                match random.below(4) {
+                    0 | 1 => {
+                        world.back_up();
+                        has_backup = true;
+                    }
+                    2 => {
+                        // Its files are those of one moment, and its marker goes with them.
+                        let _ = std::fs::remove_dir_all(site.data("copy"));
+                        server.signal("-STOP");
+                        site.copy(ENGINE, "copy");
+                        server.signal("-CONT");
+                        std::fs::write(site.data("copy").join("outbox/COPY"), "").unwrap();
+                        has_copy = true;
+                    }
+                    _ => {}
+                }
+            }
+            sleep(milliseconds(&mut random, 300));
+            match random.one_in(2) {
+                true => drop(server.stop()),
+                false => drop(server),
+            }
+            world.verify_finished(&mut 0);
+
+            let sides = match (has_copy, has_backup) {
+                (true, true) => &[Restored::Engine, Restored::Source, Restored::Both][..],
+                (true, false) => &[Restored::Engine],
+                (false, true) => &[Restored::Source],
+                (false, false) => &[],
+            };
+            let Some(side) = random.pick(sides).filter(|_| !random.one_in(4)) else {
+                if random.one_in(2) {
+                    // Another engine takes the source, from the directory of this one. The former copies are not of any use any more.
+                    let _ = std::fs::remove_dir_all(site.data("former"));
+                    std::fs::rename(site.data(ENGINE), site.data("former")).unwrap();
+                    site.start(&mut site.program(ENGINE, "")).stop();
+                    let (engine, former) = (site.control("engine_id"), site.data("former"));
+                    let replace = ["--attach", "--replace", &engine, "--former-directory"];
+                    let replace = [&replace[..], &[former.to_str().unwrap()]].concat();
+                    world.command(&proxy, &mut random, &replace);
+                    (has_copy, has_backup) = (false, false);
+                    *what.entry("replaced".to_owned()).or_insert(0) += 1;
+                }
+                continue;
+            };
+            if side != Restored::Source {
+                std::fs::remove_dir_all(site.data(ENGINE)).unwrap();
+                site.copy("copy", ENGINE);
+            }
+            if side != Restored::Engine {
+                world.restore_source();
+            }
+            if random.one_in(3) {
+                // Whoever starts the server first: no job of the source starts.
+                let runs = world.runs();
+                let server = serve();
+                let closed = match side {
+                    Restored::Source => "a restore was declared in the source",
+                    _ => "outbox/COPY is there",
+                };
+                server.says(closed);
+                sleep(Duration::from_millis(50));
+                server.stop();
+                assert_eq!(world.runs(), runs);
+            }
+            let keep = random.one_in(2);
+            if keep && side == Restored::Both {
+                world.permit_orphans();
+            }
+            let restored = format!("{side:?}").to_lowercase();
+            let orphans = if keep { "keep" } else { "drop" };
+            let reconcile = ["--reconcile", &restored, "--jobs-without-row", orphans];
+            world.command(&proxy, &mut random, &reconcile);
+            *what.entry(restored).or_default() += 1;
+        }
+        world.closing.store(true, SeqCst);
+        for writer in writers {
+            writer.join().unwrap();
+        }
+        let server = serve();
+        wait_for_all(
+            "the end of every row",
+            || world.runs(),
+            || {
+                let left = world.decide(&mut random);
+                decisions += left;
+                left == 0 && site.is_settled()
+            },
+        );
+        world.verify_finished(&mut 0);
+        world.over.store(true, SeqCst);
+        server.stop();
+    });
+    println!("seed {seed}, {lives} lives: {what:?}, last decisions: {decisions}");
+    assert!(site.says(&[]).contains("jobs held: 0, not ended: 0,"));
+    world.account(true);
     site.confirmed("--release");
 }

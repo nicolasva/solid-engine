@@ -181,6 +181,11 @@ jobs:
           cargo clippy -p solid-engine-server --all-targets
           --features levelc-fault,snapshot-fault-injection,wal-fault-injection,test-state-hooks,wal-diagnostics,wal-perf-stats,diag-publish,spsc-stats,p4c-wait-stats,spawn-fault-injection,spsc-test-hooks --
           -D warnings -D clippy::allow_attributes -D clippy::allow_attributes_without_reason -D clippy::undocumented_unsafe_blocks
+      - name: clippy outbox et serveur avec PostgreSQL
+        run: >
+          cargo clippy -p solid-engine-outbox -p solid-engine-server --all-targets
+          --features solid-engine-outbox/postgres,solid-engine-server/outbox-postgres --
+          -D warnings -D clippy::allow_attributes -D clippy::allow_attributes_without_reason -D clippy::undocumented_unsafe_blocks
       - name: clippy bibliothèques solid-* (features de validation)
         run: >
           cargo clippy -p solid-wal -p solid-snapshot -p solid-spsc -p solid-mpsc
@@ -239,6 +244,44 @@ jobs:
       - name: scripts/run_isolated_lib_tests.sh
         if: matrix.kind == 'units'
         run: scripts/run_isolated_lib_tests.sh --release --locked
+
+  # The tests that need the programs of PostgreSQL, which an ordinary `cargo test` ignores: each one starts a server of its own.
+  outbox:
+    name: outbox, PostgreSQL ${{ matrix.postgres }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    strategy:
+      fail-fast: false
+      matrix:
+        postgres: [15, 16, 17, 18, 19]
+    env:
+      OUTBOX_POSTGRES_BIN: /usr/lib/postgresql/${{ matrix.postgres }}/bin
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: ${{ env.RUST_TOOLCHAIN }}
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: outbox
+      - name: programmes de PostgreSQL et strace
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends postgresql-common strace
+          sudo /usr/share/postgresql-common/pgdg/apt.postgresql.org.sh -y
+          sudo apt-get install -y --no-install-recommends postgresql-${{ matrix.postgres }}
+      - name: requêtes et transactions
+        run: cargo test --locked -p solid-engine-outbox --features postgres -- --include-ignored
+      - name: serveur réel
+        run: >
+          cargo test --locked -p solid-engine-server --features outbox-postgres --test outbox_postgres --
+          --include-ignored --skip a_full_disk_loses_nothing
+      - name: disque plein
+        run: |
+          sudo mkdir /mnt/small
+          sudo mount -t tmpfs -o size=48m,mode=1777 tmpfs /mnt/small
+          OUTBOX_SMALL_DISK=/mnt/small cargo test --locked -p solid-engine-server --features outbox-postgres --test outbox_postgres -- \
+            --include-ignored --exact limits::a_full_disk_loses_nothing
 
   loom:
     name: modèles Loom et contrôles négatifs

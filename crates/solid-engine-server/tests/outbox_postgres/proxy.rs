@@ -1,26 +1,39 @@
 //! Between the program and PostgreSQL. It counts the messages of both, and one of them never arrives: the program is killed at this moment, or its
-//! connection is cut.
+//! connection is cut. A program can also be killed between two changes of its own files.
 use crate::site::Site;
 use std::io::{Read, Write};
 use std::net::Shutdown;
 use std::os::unix::net::{UnixListener, UnixStream};
+use std::os::unix::process::ExitStatusExt;
 use std::path::PathBuf;
-use std::process::Command;
+use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU32, Ordering::SeqCst};
 use std::sync::Arc;
 use std::time::Duration;
+
+/// A message that never comes.
+pub const FAR: usize = 1_000_000_000;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Fault {
     Kill,
     Cut,
+    /// It has nothing to do with the messages: the program is killed when it asks the system for a change in its directory, or for the disk to have
+    /// the former ones. This needs `strace`.
+    Change,
 }
+
+/// What the program asks for. Some systems do not have the last ones.
+const CHANGES: &str =
+    "fsync,fdatasync,ftruncate,mkdirat,renameat,renameat2,unlinkat,?mkdir,?rename,?unlink";
 
 pub struct Proxy {
     dir: PathBuf,
     /// Messages to come, the one that never arrives included. Below 1, it has come.
     left: AtomicI64,
     kills: AtomicBool,
+    /// Nothing goes through.
+    away: AtomicBool,
     /// The program, once it is known.
     process: AtomicU32,
 }
@@ -35,6 +48,7 @@ impl Proxy {
             dir,
             left: AtomicI64::new(i64::MAX),
             kills: AtomicBool::new(false),
+            away: AtomicBool::new(false),
             process: AtomicU32::new(0),
         });
         let shared = proxy.clone();
@@ -57,6 +71,9 @@ impl Proxy {
     fn carry(&self, mut from: UnixStream, mut to: UnixStream) {
         let mut bytes = [0; 1 << 16];
         while let Ok(length @ 1..) = from.read(&mut bytes) {
+            if self.away.load(SeqCst) {
+                break;
+            }
             if self.left.fetch_sub(1, SeqCst) == 1 {
                 self.strike();
                 break;
@@ -93,12 +110,50 @@ impl Proxy {
         self.left.store(message as i64, SeqCst);
     }
 
+    /// Every connection is cut at its next message, until it is over.
+    pub fn away(&self, away: bool) {
+        self.away.store(away, SeqCst);
+    }
+
     /// What dies at this message.
     pub fn watch(&self, process: u32) {
         self.process.store(process, SeqCst);
     }
 
-    pub fn has_struck(&self) -> bool {
-        self.left.load(SeqCst) < 1
+    /// Runs a program that has this fault at one of its messages, or of its changes, counted from 1. False if it has ended before.
+    pub fn interrupt(&self, program: &mut Command, fault: Fault, number: usize) -> bool {
+        let mut strace = Command::new("strace");
+        let program = match fault {
+            Fault::Change => {
+                self.between(program, fault, FAR);
+                let kill = format!("inject={CHANGES}:signal=KILL:when={number}");
+                let only = format!("trace={CHANGES}");
+                strace.args(["-f", "-qq", "-o", "/dev/null", "-e", &only, "-e", &kill]);
+                strace.arg(program.get_program()).args(program.get_args());
+                for (name, value) in program.get_envs() {
+                    strace.env(name, value.unwrap());
+                }
+                &mut strace
+            }
+            _ => {
+                self.between(program, fault, number);
+                program
+            }
+        };
+        let program = program.stdout(Stdio::piped()).stderr(Stdio::piped());
+        let program = program.spawn().unwrap();
+        self.watch(program.id());
+        let ended = program.wait_with_output().unwrap();
+        let struck = match fault {
+            Fault::Change => ended.status.signal() == Some(9),
+            _ => self.left.load(SeqCst) < 1,
+        };
+        assert_ne!(struck, ended.status.success(), "{number}: {ended:?}");
+        struck
+    }
+
+    /// Messages since the program was told to connect through here.
+    pub fn count(&self, message: usize) -> usize {
+        message - self.left.load(SeqCst) as usize
     }
 }

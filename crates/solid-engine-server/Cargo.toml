@@ -126,6 +126,10 @@ name = "outbox_faults"
 required-features = ["wal-fault-injection"]
 
 [[test]]
+name = "outbox_edit_sync"
+required-features = ["levelc-fault"]
+
+[[test]]
 name = "levelc_smoke"
 required-features = ["snapshot-fault-injection", "wal-fault-injection"]
 
