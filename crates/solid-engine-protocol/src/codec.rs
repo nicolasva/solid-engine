@@ -128,10 +128,13 @@ pub fn read_frame<R: Read>(r: &mut R, max_body: usize) -> Result<Frame, Protocol
     let mut header = [0u8; HEADER_LEN];
     let mut got = 0;
     while got < HEADER_LEN {
-        match r.read(&mut header[got..])? {
-            0 if got == 0 => return Err(ProtocolError::Eof),
-            0 => return Err(ProtocolError::Io(io::ErrorKind::UnexpectedEof.into())),
-            n => got += n,
+        match r.read(&mut header[got..]) {
+            Ok(0) if got == 0 => return Err(ProtocolError::Eof),
+            Ok(0) => return Err(ProtocolError::Io(io::ErrorKind::UnexpectedEof.into())),
+            Ok(n) => got += n,
+            // On Linux, for example, when a process that was suspended goes on.
+            Err(e) if e.kind() == io::ErrorKind::Interrupted => {}
+            Err(e) => return Err(e.into()),
         }
     }
     if u32::from_le_bytes(header[0..4].try_into().unwrap()) != MAGIC {

@@ -1,5 +1,11 @@
 # Changelog
 
+## Unreleased
+
+### Corrected
+
+- **On Linux, a server that was suspended and then went on (`SIGSTOP`, `SIGCONT`) closed the connection of every client that was waiting** (every version up to 1.4.2). No acknowledged job was lost: the clients had to connect again. The read of a request now goes on after an interruption. The same function reads the answers in the Rust client.
+
 ## 1.4.2 (2026-12-28)
 
 **One correction in the start of the server.** Nothing changes on disk, on the wire, in the configuration or in the public interface.
