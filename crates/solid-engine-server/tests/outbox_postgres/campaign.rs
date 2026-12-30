@@ -301,12 +301,133 @@ fn environment(name: &str, default: usize) -> usize {
     std::env::var(name).map_or(default, |v| v.parse().unwrap())
 }
 
+/// The database and the engine on machines of their own, if there is a program for it: qualification/outbox_machines.sh.
+struct Machines<'a> {
+    site: &'a Site,
+    program: String,
+    port: u16,
+}
+
+const DISKS: [&str; 2] = ["data", ENGINE];
+
+impl<'a> Machines<'a> {
+    fn install(site: &'a Site) -> Option<Self> {
+        let program = std::env::var("OUTBOX_MACHINES").ok()?;
+        let port = site.0.certificates();
+        let machines = Self {
+            site,
+            program,
+            port,
+        };
+        site.0.crash();
+        machines.run("install", &site.0.dir.display().to_string(), &DISKS);
+        site.0.up("");
+        site.0.up_on(port, Some("good"), "");
+        Some(machines)
+    }
+
+    fn run(&self, action: &str, place: &str, more: &[&str]) {
+        let mut program = std::process::Command::new(&self.program);
+        let done = program.args([action, place]).args(more).status().unwrap();
+        assert!(done.success(), "{action} {more:?}");
+    }
+
+    /// These disks only have what they had received. Nobody uses them.
+    fn cut(&self, disks: &[&str]) {
+        self.run("cut", &self.site.0.dir.display().to_string(), disks);
+    }
+
+    /// What the network loses: `all`, `answers` of the database, `some`, `none`.
+    fn lose(&self, what: &str) {
+        self.run("network", &self.port.to_string(), &[what]);
+    }
+
+    /// The program goes through the network.
+    fn far(&self, section: &str) -> std::process::Command {
+        let ca = self.site.0.dir.join("ca.pem");
+        let encrypted = format!("schema = \"app\"\ntls_ca = \"{}\"", ca.display());
+        let section = section.replace("schema = \"app\"", &encrypted);
+        let mut program = self.site.program(ENGINE, &section);
+        let address = format!(
+            "host=db.example.com hostaddr=127.0.0.1 port={} user=relay dbname=postgres password=secret",
+            self.port
+        );
+        program.env("ORDERS_URL", address);
+        program
+    }
+
+    /// One of the ends that a machine can have.
+    fn end(&self, random: &mut Random, section: &str) -> &'static str {
+        let site = self.site;
+        let server = site.start(&mut self.far(section));
+        sleep(milliseconds(random, 600));
+        match random.below(6) {
+            0 => {
+                site.0.crash();
+                self.cut(&["data"]);
+                let server = random.one_in(2).then_some(server);
+                self.up();
+                sleep(milliseconds(random, 400));
+                drop(server);
+                "killed around a power cut of the database"
+            }
+            1 => {
+                drop(server);
+                self.cut(&[ENGINE]);
+                "power cut of the engine"
+            }
+            2 => {
+                drop(server);
+                site.0.crash();
+                self.cut(&DISKS);
+                self.up();
+                "power cut of both"
+            }
+            _ => {
+                let lost = random.pick(&["all", "answers", "some"]).unwrap();
+                self.lose(lost);
+                // Longer than the time that both sides wait for an answer, sometimes.
+                let long = Duration::from_secs(if random.one_in(6) { 35 } else { 0 });
+                sleep(long + milliseconds(random, 1500));
+                let server = random.one_in(2).then_some(server);
+                self.lose("none");
+                sleep(milliseconds(random, 1500));
+                drop(server);
+                "killed around a silence of the network"
+            }
+        }
+    }
+
+    fn up(&self) {
+        let options = self.site.0.listening(self.port, Some("good"));
+        self.site.0.up(&options);
+    }
+}
+
+impl Drop for Machines<'_> {
+    fn drop(&mut self) {
+        self.lose("none");
+        // It may be away already, after an error.
+        let _ = std::process::Command::new(self.site.0.bin.join("pg_ctl"))
+            .args(["-m", "immediate", "stop", "-D"])
+            .arg(self.site.data("data"))
+            .status();
+        self.run("remove", &self.site.0.dir.display().to_string(), &DISKS);
+    }
+}
+
 pub fn run() {
     let (seed, lives) = (
         environment("OUTBOX_SEED", 1),
         environment("OUTBOX_LIVES", 15),
     );
     let site = Site::attached("lives");
+    let machines = Machines::install(&site);
+    let up = || {
+        machines
+            .as_ref()
+            .map_or_else(|| site.0.up(""), Machines::up)
+    };
     let orders = "CREATE TABLE app.orders (id uuid PRIMARY KEY, kind float8, run_at timestamptz)";
     site.0.sql(orders);
     let proxy = Proxy::start(&site);
@@ -340,7 +461,9 @@ pub fn run() {
         for _ in 0..lives {
             let mut program = site.program(ENGINE, &section);
             let message = 1 + random.below(100);
+            let ends_alone = machines.is_none() || random.one_in(2);
             let end = match random.below(10) {
+                _ if !ends_alone => machines.as_ref().unwrap().end(&mut random, &section),
                 0 => {
                     let mut child = program.stderr(Stdio::null()).spawn().unwrap();
                     sleep(milliseconds(&mut random, 80));
@@ -370,7 +493,7 @@ pub fn run() {
                     site.0.crash();
                     let survives = random.one_in(2);
                     let server = survives.then_some(server);
-                    site.0.up("");
+                    up();
                     sleep(milliseconds(&mut random, 400));
                     drop(server);
                     "killed around a crash of the database"

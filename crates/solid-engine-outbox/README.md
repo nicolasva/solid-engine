@@ -13,7 +13,7 @@ As long as the database and the engine keep what they have written ([what the da
 - a job starts only when its row durably says that it is delivered. A pending row has never been executed;
 - a row that cannot be delivered stays in its table, with a reason. Nothing is dropped to make room.
 
-When one of them comes back from a copy, the two sides do not have the same history any more. The server then closes the source, and none of its jobs starts before the command of an operator. After it, a job that may have been executed waits for a decision: none runs again by itself. [Three cases](#what-nothing-can-see) escape the server, and the procedures of this document avoid them.
+When one of them comes back from a copy, the two sides do not have the same history any more. The server then closes the source, and none of its jobs starts before the command of an operator. After it, a job that may have been executed waits for a decision: none runs again by itself. [Some restores](#what-nothing-can-see) escape the server, and the procedures of this document avoid them.
 
 It does not guarantee a single execution. Once admitted, a job runs *at least once*, like any job of SolidEngine: the effects of its worker have to be idempotent. The jobs have no order, whatever the order of the commits.
 
@@ -282,13 +282,24 @@ A new engine that attaches a source without an owner cannot know that this datab
 
 ### What nothing can see
 
-A restore that is not declared is seen in every other case, but not in these ones:
+Each mark that the engine writes in the source has a random link, and the file of the engine knows the last one and the one that it prepares. A restore that nobody declares is seen when these links do not agree. This is what happens when a server opens the source:
 
-- both sides come back from copies of the same moment, and the one of the data directory was made without `outbox/COPY`;
-- the data directory alone comes back from a copy without `outbox/COPY`, and the engine has not written in the source since this copy. With a database that answers, this lasts `checkpoint_ms` at most after the first job that has started or ended;
-- one of the tables of the source is restored alone.
+| What came back, without any declaration | |
+|---|---|
+| database alone | seen, if the engine had written in the source since the backup. Otherwise only the rows committed since then are lost, and none of their jobs has run |
+| data directory alone, with `outbox/COPY` | seen, always |
+| data directory alone, without it | seen, if the engine has written more than one mark in the source since the copy. **Otherwise not** |
+| both, the data directory with `outbox/COPY` | seen, always |
+| both, without it | seen, if more than one mark separates the two copies. **Otherwise not, however old they are** |
+| one of the three tables alone | seen if its last mark does not agree with the others. **Otherwise not** |
+| anything, declared before the first start | seen, always |
 
-Jobs of the copy can then run again in silence. The file `outbox/COPY` in every backup, or the declaration after every restore, avoids the first two; the declaration avoids them all. In the same way, nothing contradicts a false `--isolated`.
+How long this lasts:
+
+- **data directory alone:** with a database that answers, `checkpoint_ms` at most after the first job that has started or ended since the copy;
+- **both sides:** no time limit. Two backups of the same night, while the source has nothing to do, have the same links. The jobs that ran after them have left no trace in either copy: no program can find them again.
+
+Jobs of the copy can then run again in silence. The file `outbox/COPY` in every backup avoids the first two cases, and the declaration after every restore avoids them all. In the same way, nothing contradicts a false `--isolated`.
 
 ## Limits
 

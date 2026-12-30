@@ -1880,6 +1880,26 @@ fn every_dead_job_is_told_soon() {
     (1..=9).for_each(|id| assert_eq!(simulation.line(id).state, RowState::Dead, "row {id}"));
 }
 
+/// Many old rows: their pages follow one another. With a pause after each one, the table of a busy source would never stop growing.
+#[test]
+fn the_old_rows_do_not_wait_for_one_another() {
+    let few = |c: &Config, s: &Settings| {
+        let keeps_nothing = s.keep_delivered == Some(Duration::ZERO);
+        keeps_nothing && s.checkpoint_ms == 3_000 && c.limits.max_jobs_per_shard == 1000
+    };
+    let mut simulation = Simulation::with(few);
+    (1..=60).for_each(|id| simulation.row(id, "mails", 0, 0));
+    simulation.deliver(1..=60);
+    simulation.idle();
+    simulation.claim(MAILS, 60);
+    simulation.end(None);
+    // One checkpoint for the end of the jobs, one for the first page. A page has four rows at most.
+    simulation.wait(3 * 3_000);
+    let world = simulation.world.borrow();
+    let (batch, left) = (world.sites[0].settings.batch, &world.sites[0].tables.lines);
+    assert!(left.len() <= batch, "{} rows", left.len());
+}
+
 /// After a restart, nothing happens any more: the source still learns how far its jobs have ended.
 #[test]
 fn a_restart_does_not_hide_what_has_ended() {

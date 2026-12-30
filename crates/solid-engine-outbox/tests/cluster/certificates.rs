@@ -49,15 +49,20 @@ impl Cluster {
         port.unwrap().port()
     }
 
-    /// Restarts the server on this port, with one of the certificates or without any.
-    pub fn up_on(&self, port: u16, certificate: Option<&str>, more: &str) {
+    /// Options of a server that listens to this port, with one of the certificates or without any.
+    pub fn listening(&self, port: u16, certificate: Option<&str>) -> String {
         let dir = self.dir.display();
         let tls = certificate.map(|name| {
             format!("-c ssl=on -c ssl_cert_file={dir}/{name}.pem -c ssl_key_file={dir}/server.key")
         });
-        self.crash();
         let address = format!("-c listen_addresses=127.0.0.1 -c port={port}");
-        self.up(&format!("{address} {} {more}", tls.unwrap_or_default()));
+        format!("{address} {}", tls.unwrap_or_default())
+    }
+
+    /// Restarts the server on this port.
+    pub fn up_on(&self, port: u16, certificate: Option<&str>, more: &str) {
+        self.crash();
+        self.up(&format!("{} {more}", self.listening(port, certificate)));
         // The programs of the tests still find its socket.
         let socket = |port| self.dir.join(format!(".s.PGSQL.{port}"));
         let _ = std::fs::remove_file(socket(5432));

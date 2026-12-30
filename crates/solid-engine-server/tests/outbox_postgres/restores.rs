@@ -11,6 +11,7 @@ use solid_engine_storage::outbox::{name, Phase};
 use std::fs;
 use std::io::Write;
 use std::process::Command;
+use std::time::{Duration, Instant};
 
 const SECOND: &str = "second";
 const NOTHING: [&str; 0] = [];
@@ -401,6 +402,71 @@ fn both_sides_that_come_back_from_copies_run_nothing_again() {
     }
 }
 
+/// The limits of the documentation, with copies that have no marker and that nobody declares. More than one mark after a copy, the restore is seen.
+/// Without any, nothing shows it: a job runs again in silence. This is not wanted, only true: the documentation has to say it.
+#[test]
+#[ignore = "needs the programs of PostgreSQL: OUTBOX_POSTGRES_BIN"]
+fn a_restore_that_nobody_declares_is_seen_after_two_marks() {
+    let _alone = alone();
+    for (engine, source, marks_between) in [
+        (true, true, false),
+        (true, true, true),
+        (true, false, false),
+        (true, false, true),
+        (false, true, false),
+        (false, true, true),
+    ] {
+        let case = format!("engine {engine}, source {source}, marks {marks_between}");
+        let site = Site::attached("undeclared");
+        let works = || {
+            let server = site.serve();
+            insert_numbers(&site, 2, 3);
+            assert_eq!(server.runs(&site), numbers(1, 3));
+            server.stop();
+        };
+        let server = site.serve();
+        insert_numbers(&site, 1, 1);
+        has_states(&site, "1");
+        server.stop();
+        // The job of the first row has not run yet.
+        let marks = || site.control("marks").parse::<usize>().unwrap();
+        let before = marks();
+        if engine {
+            site.copy(ENGINE, "copy");
+        }
+        if marks_between && engine && source {
+            works();
+            assert!(marks() > before + 1);
+        }
+        if source {
+            Backup::Files.take(&site);
+        }
+        if marks_between && !(engine && source) {
+            works();
+            assert!(marks() > before + 1);
+        }
+        if engine && source && !marks_between {
+            // Both copies are of the same history, and this one goes on.
+            let server = site.serve();
+            assert_eq!(server.runs(&site), numbers(1, 1), "{case}");
+            server.stop();
+        }
+        if source {
+            Backup::Files.restore(&site);
+        }
+        if engine {
+            restore_engine(&site, "copy");
+        }
+        if marks_between {
+            stays_closed(&site, ENGINE, NOT_ITS_LINK);
+        } else {
+            let server = site.serve();
+            assert_eq!(server.runs(&site), numbers(1, 1), "{case}");
+            server.stop();
+        }
+    }
+}
+
 /// The source goes to another engine. The directory of the former one proves that it has stopped, and says from then on that it has nothing to serve.
 #[test]
 #[ignore = "needs the programs of PostgreSQL: OUTBOX_POSTGRES_BIN"]
@@ -508,7 +574,10 @@ fn an_engine_that_was_said_to_be_isolated_delivers_nothing_more() {
     insert_numbers(&site, 4, 4);
     let parts = ["rows that wait for a decision: 2\n"];
     asked(&site, SECOND, &isolated, &parts, MAYBE_A_COPY);
+    let start = Instant::now();
     confirmed(&site, SECOND, &isolated);
+    let looked = start.elapsed();
+    assert!(looked >= Duration::from_secs(30), "{looked:?}");
     let second = site.start(&mut site.program(SECOND, ORDERS));
     assert_eq!(second.runs(&site), numbers(4, 4));
     assert_eq!(site.states(), "1 3 3 1");
