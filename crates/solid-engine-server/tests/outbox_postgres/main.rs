@@ -267,7 +267,10 @@ fn a_copy_of_the_directory_never_shares_the_source() {
     site.disconnect();
     second.says("its link is not one of this engine, or not at its place");
     let closed = "It requires a reconciliation, and none of its jobs starts before";
-    assert!(second.stop().contains(closed));
+    let printed = second.stop();
+    let mut lines = printed.lines().filter(|l| l.contains("not at its place"));
+    // It does not try again.
+    assert!(lines.next().unwrap().ends_with(closed), "{printed}");
     assert_eq!(site.tables(), tables);
     original.signal("-CONT");
     site.insert(ROW, "VALUES ('mails', 'second')");

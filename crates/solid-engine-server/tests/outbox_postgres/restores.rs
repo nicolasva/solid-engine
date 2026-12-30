@@ -5,7 +5,7 @@ use crate::proxy::{Fault, Proxy, FAR};
 use crate::site::*;
 use crate::{insert_numbers, numbers, ROW};
 use solid_engine_core::NackKind;
-use solid_engine_outbox::reconcile::DECLARATION;
+use solid_engine_outbox::reconcile::{DECLARATION, REQUIRED};
 use solid_engine_protocol::{Request, Response};
 use solid_engine_storage::outbox::{name, Phase};
 use std::fs;
@@ -343,6 +343,9 @@ fn older_journals_are_refused() {
     };
     journals_come_back();
     site.refused("mixed", &["--release"], age);
+    let (code, shown) = site.command("mixed", &[]);
+    assert_eq!(code, Some(0), "{shown}");
+    assert!(shown.contains(age) && shown.contains(REQUIRED), "{shown}");
     site.confirmed("--release");
     fs::remove_dir_all(site.data("mixed")).unwrap();
     journals_come_back();

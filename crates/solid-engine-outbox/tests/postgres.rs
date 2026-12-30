@@ -994,7 +994,9 @@ fn the_old_rows_can_stay() {
             rows: 2,
         };
         assert_eq!(relay.clean(&old).await, Ok((1, true)));
-        assert_eq!(relay.clean(&old).await, Ok((1, false)));
+        // Its third row has the same mark as the last one that was read.
+        let next = Old { from: 1, ..old };
+        assert_eq!(relay.clean(&next).await, Ok((1, false)));
         assert_eq!(
             cluster.sql("SELECT count(*) FROM a.solid_engine_outbox"),
             "1"
