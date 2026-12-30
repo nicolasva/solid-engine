@@ -98,6 +98,7 @@ SELECT id, channel, partition_key, CASE WHEN fits THEN payload END, priority::in
 /// One statement, so one transaction: nothing happens without the expected link. `s` locks the control row, `l` the rows that no other transaction
 /// has, and says their last state. `d` delivers those that are held, `b` blocks the refused ones, `e` tells the dead jobs, `c` ends with the control
 /// row. A job that dies has never finished: a dead one whose row says so died in a former life, that a restored engine brings back.
+/// The updates find their rows with one array each. With a join, the planner can compare every row with the whole batch.
 const MARK: &str = "
 WITH s AS MATERIALIZED (
   SELECT source_id, marks + 1 AS mark, finished FROM @solid_engine_outbox_source WHERE link = $1 AND state = 1 AND engine_id = $2 FOR UPDATE
@@ -105,13 +106,13 @@ WITH s AS MATERIALIZED (
   SELECT r.id, r.state, r.mark > s.finished AS runs FROM @solid_engine_outbox r, s WHERE r.id = ANY ($5::uuid[] || $6::uuid[] || $8::uuid[])
   FOR NO KEY UPDATE OF r SKIP LOCKED
 ), d AS (
-  UPDATE @solid_engine_outbox r SET state = 1, mark = s.mark, delivered_at = now() FROM s, l
-  WHERE r.id = l.id AND l.state IN (0, 5) AND r.id = ANY ($5) RETURNING r.id, r.run_at
+  UPDATE @solid_engine_outbox r SET state = 1, mark = s.mark, delivered_at = now() FROM s
+  WHERE r.id = ANY (ARRAY(SELECT id FROM l WHERE state IN (0, 5) AND id = ANY ($5))) RETURNING r.id, r.run_at
 ), b AS (
-  UPDATE @solid_engine_outbox r SET state = 2, refusal = x.code FROM l, unnest($6, $7::smallint[]) AS x (id, code)
-  WHERE r.id = l.id AND l.state IN (0, 5) AND r.id = x.id
+  UPDATE @solid_engine_outbox r SET state = 2, refusal = ($7::smallint[])[array_position($6, r.id)]
+  WHERE r.id = ANY (ARRAY(SELECT id FROM l WHERE state IN (0, 5) AND id = ANY ($6)))
 ), e AS (
-  UPDATE @solid_engine_outbox r SET state = 6 FROM l WHERE r.id = l.id AND l.state = 1 AND l.runs AND r.id = ANY ($8)
+  UPDATE @solid_engine_outbox r SET state = 6 WHERE r.id = ANY (ARRAY(SELECT id FROM l WHERE state = 1 AND runs AND id = ANY ($8)))
 ), n AS (
   SELECT count(*)::integer AS rows, coalesce(array_agg(id), '{}') AS ids, coalesce(array_agg(run_at), '{}') AS dates FROM d
 ), c AS (
