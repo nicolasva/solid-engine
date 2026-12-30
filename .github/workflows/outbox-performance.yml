@@ -1,8 +1,14 @@
 name: Performance de l'outbox
 
-# Costs of a source in PostgreSQL, measured by qualification/outbox_perf.py. By hand only: a measure, not a check of each push.
+# Costs of a source in PostgreSQL, measured by qualification/outbox_perf.py, and what the default server costs against the last version that does not
+# have the outbox. By hand only: measures, not checks of each push.
 on:
   workflow_dispatch:
+    inputs:
+      part:
+        description: What to measure
+        type: choice
+        options: [everything, source, without-outbox]
 
 permissions:
   contents: read
@@ -14,6 +20,7 @@ env:
 jobs:
   measure:
     name: PostgreSQL ${{ matrix.postgres }}, ${{ matrix.only }}
+    if: inputs.part != 'without-outbox'
     runs-on: ubuntu-latest
     timeout-minutes: 120
     strategy:
@@ -55,4 +62,56 @@ jobs:
         if: always()
         with:
           name: postgres-${{ matrix.postgres }}-${{ strategy.job-index }}
+          path: /tmp/results
+
+  without-outbox:
+    name: sans l'outbox, ${{ matrix.name }}
+    if: inputs.part != 'source'
+    runs-on: ubuntu-latest
+    timeout-minutes: 150
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - name: instructions
+            run: |
+              sudo apt-get update -q && sudo apt-get install -y -q valgrind
+              ./instructions.py --previous /tmp/previous | tee /tmp/results/instructions.txt
+          - name: compatibilité
+            run: ./compat.py --previous /tmp/previous --seeds 1,2,3,4
+          - { name: cycles et admission, only: '^(cycle|admission)' }
+          - { name: "files d'attente, snapshots et reprise", only: '^(backlog|drain|snapshots|recover)' }
+          - { name: réacteurs et moteur seul, only: '^(direct|spsc|engine|shard|micro)' }
+          - { name: 'cycles et admission, sans disque', only: '^(cycle|admission).*(balanced|strict)$', work: /dev/shm/qualification }
+          - { name: "files d'attente et snapshots, sans disque", only: '^(backlog|drain|snapshots).*(balanced|strict)$', work: /dev/shm/qualification }
+    defaults:
+      run:
+        shell: bash
+        working-directory: qualification
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: ${{ env.RUST_TOOLCHAIN }}
+      - name: serveur, version précédente et outils
+        run: |
+          mkdir -p /tmp/results
+          (cd .. && cargo build --release --locked --workspace --bins --examples)
+          cargo build --release --locked
+          ./build_previous.sh v1.4.2 /tmp/previous
+      - name: comparaison
+        if: matrix.run
+        run: ${{ matrix.run }}
+      - name: performance
+        if: matrix.only
+        run: |
+          ./perf.py run --previous /tmp/previous --out /tmp/results/performance.tsv --blocks 20 --only '${{ matrix.only }}' \
+            --work '${{ matrix.work || '/tmp/solid-engine-qualification' }}'
+          ./perf.py report /tmp/results/performance.tsv | tee /tmp/results/performance.md "$GITHUB_STEP_SUMMARY"
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: without-outbox-${{ strategy.job-index }}
           path: /tmp/results
