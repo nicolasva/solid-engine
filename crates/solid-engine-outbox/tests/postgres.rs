@@ -1514,10 +1514,16 @@ fn a_large_table_is_never_read_whole() {
     let cluster = Cluster::start("large");
     run(async {
         let admin = session(&cluster, "admin").await;
-        for (schema, by_day) in [("a", false), ("b", true)] {
+        for (schema, by_day, statistics) in [
+            ("a", false, false),
+            ("b", true, false),
+            ("c", false, true),
+            ("d", true, true),
+        ] {
             cluster.source(schema, by_day);
             attached(&admin, schema).await;
-            // The planner never has any statistics.
+            // The planner has no statistics, or those of a moment without any row to deliver.
+            let analyze = if statistics { "ANALYZE" } else { "" };
             let rows = format!(
                 "SET search_path = {schema};
                  DO $$ DECLARE t regclass; BEGIN
@@ -1525,11 +1531,12 @@ fn a_large_table_is_never_read_whole() {
                      EXECUTE format('ALTER TABLE %s SET (autovacuum_enabled = off)', t);
                    END LOOP;
                  END $$;
-                 INSERT INTO solid_engine_outbox (channel, payload, run_at)
-                   SELECT 'mails', 'x', now() + interval '1 day' FROM generate_series(1, 40000);
                  INSERT INTO solid_engine_outbox (id, channel, payload, run_at, state, mark, delivered_at)
                    SELECT overlay(gen_random_uuid()::text PLACING to_hex((extract(epoch FROM now() - n % 3 * interval '1 day') * 1000)::bigint >> 16)
-                       FROM 1)::uuid, 'mails', 'x', '2020-01-01', 1, 1 + n / 100, '2020-01-01' FROM generate_series(1, 40000) n"
+                       FROM 1)::uuid, 'mails', 'x', '2020-01-01', 1, 1 + n / 100, '2020-01-01' FROM generate_series(1, 40000) n;
+                 {analyze};
+                 INSERT INTO solid_engine_outbox (channel, payload, run_at)
+                   SELECT 'mails', 'x', now() + interval '1 day' FROM generate_series(1, 40000)"
             );
             admin.batch_execute(&rows).await.unwrap();
             let row = ROW.replace("a.solid", &format!("{schema}.solid"));
@@ -1572,15 +1579,27 @@ fn a_large_table_is_never_read_whole() {
             let (marked, batch) = relay.mark(&mark, &next).await.unwrap().unwrap();
             let found = (marked.delivered.len(), batch.rows.len(), batch.end);
             assert_eq!(found, (1, 0, true));
-            for _ in 0..20 {
-                relay.read(&next).await.unwrap();
+            // Most reads have nothing to ask about former rows.
+            let mut next = next;
+            for known in [vec![5], vec![]] {
+                next.known = known;
+                for _ in 0..10 {
+                    relay.read(&next).await.unwrap();
+                }
+            }
+            // A mark can only say that jobs have ended.
+            for link in 2..12 {
+                control.link = link - 1;
+                let (mark, _) = first_mark(&control, &[]);
+                let mark = Mark { link, ..mark };
+                assert!(relay.mark(&mark, &next).await.unwrap().is_some());
             }
             drop(relay);
             let second = read().await;
 
             let mut relay = open(&cluster.url("relay"), schema).await;
             let mut old = Old {
-                link: 1,
+                link: 11,
                 keep: Duration::from_micros(HOUR as u64),
                 from: 0,
                 rows: 100,

@@ -81,9 +81,11 @@ const CONTROL: &str = "
 SELECT source_id, state, coalesce(engine_id, '00000000-0000-0000-0000-000000000000'), link, marks, last_mark, last_count::bigint, finished
 FROM @solid_engine_outbox_source FOR UPDATE";
 
+/// Most reads ask for no row. If the planner sees an empty array, any index looks free, and it can choose to read a large one whole. So it never
+/// sees the array, here and in the next statements: a query gives it.
 const KNOWN: &str = "
 SELECT c.link, r.id, r.state, coalesce(r.mark, 0), r.run_at
-FROM @solid_engine_outbox_source c LEFT JOIN @solid_engine_outbox r ON r.id = ANY ($1)";
+FROM @solid_engine_outbox_source c LEFT JOIN @solid_engine_outbox r ON r.id = ANY (ARRAY(SELECT unnest($1::uuid[])))";
 
 /// The rows to deliver after a place, as many as `$4` and `$5` bytes allow. `found` counts those that only the bytes leave out.
 const PENDING: &str = "
@@ -103,7 +105,8 @@ const MARK: &str = "
 WITH s AS MATERIALIZED (
   SELECT source_id, marks + 1 AS mark, finished FROM @solid_engine_outbox_source WHERE link = $1 AND state = 1 AND engine_id = $2 FOR UPDATE
 ), l AS MATERIALIZED (
-  SELECT r.id, r.state, r.mark > s.finished AS runs FROM @solid_engine_outbox r, s WHERE r.id = ANY ($5::uuid[] || $6::uuid[] || $8::uuid[])
+  SELECT r.id, r.state, r.mark > s.finished AS runs FROM @solid_engine_outbox r, s
+  WHERE r.id = ANY (ARRAY(SELECT unnest($5::uuid[] || $6::uuid[] || $8::uuid[])))
   FOR NO KEY UPDATE OF r SKIP LOCKED
 ), d AS (
   UPDATE @solid_engine_outbox r SET state = 1, mark = s.mark, delivered_at = now() FROM s
