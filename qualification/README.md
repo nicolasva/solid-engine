@@ -41,6 +41,8 @@ description of the machine (`machine.txt`).
 | Instructions (Linux, `valgrind`) | `./instructions.py --previous /tmp/previous` | what each operation costs in the program itself, within +10 % of the previous release; the count does not depend on the load of the machine |
 | Limits (Linux) | `./limits.py --work <directory on the disk>` | in `memory`, `balanced` and `strict`, whether the disk, the processor of a shard or the whole machine limits the throughput |
 | Outbox in PostgreSQL | `./outbox_perf.py --bin <programs of PostgreSQL>` | costs of a source (`crates/solid-engine-outbox`): backlog, delay, contention with an application, many delivered rows, cleaning, partitions by day. Measures without a limit; fails if a row is missing or received twice. The server needs the option `outbox-postgres`; workflow `outbox-performance.yml`, by hand |
+| Outbox for hours | `./outbox_soak.py --bin <programs of PostgreSQL> --hours 8 [--days 31]` | constant load, while the server deletes the old rows, or while an operator drops old days: each job once, and neither the table, the memory, the files nor the delay grow |
+| Outbox, power and network | `OUTBOX_MACHINES=$PWD/outbox_machines.sh cargo test -p solid-engine-server --features outbox-postgres --test outbox_postgres -- --include-ignored every_row_is_accounted_for_whatever_stops` | Linux, `sudo`: the database and the engine have an ext4 disk each and an encrypted connection. Their disks keep what they had received, together or not, and the network loses everything, the answers or some packets. `OUTBOX_SEED`, `OUTBOX_LIVES` |
 
 ## Directories divided into partitions
 

@@ -1,0 +1,92 @@
+name: Qualification de l'outbox
+
+# Long campaigns of a source in PostgreSQL, on native Linux. By hand only.
+on:
+  workflow_dispatch:
+    inputs:
+      hours:
+        description: Hours of constant load
+        default: "5"
+
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: always
+  RUST_TOOLCHAIN: "1.97.1"
+  VERSIONS: 15 16 17 18 19
+
+jobs:
+  campaign:
+    name: ${{ matrix.name }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 350
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          # Each version in turns on the same machine, and its disk at the same time: what differs between two machines does not count.
+          - name: latence sur une même machine, 1
+            run: &latency |
+              for round in 1 2 3 4 5 6; do for version in 15 17 19; do
+                /usr/lib/postgresql/17/bin/pg_test_fsync -s 1 -f /tmp/fsync > /tmp/results/disk-$round-$version.txt
+                ./outbox_perf.py --bin /usr/lib/postgresql/$version/bin --only latency --rounds 1 --out /tmp/results/latency-$round-$version.tsv
+              done; done
+          - name: latence sur une même machine, 2
+            run: *latency
+          - name: latence sur une même machine, 3
+            run: *latency
+          - name: latence sur une même machine, 4
+            run: *latency
+          - name: coupures de courant et de réseau
+            run: |
+              export OUTBOX_MACHINES=$PWD/outbox_machines.sh OUTBOX_LIVES=20
+              cd ..
+              campaign() {
+                cargo test --locked -p solid-engine-server --features outbox-postgres --test outbox_postgres -- --include-ignored --nocapture \
+                  --exact every_row_is_accounted_for_whatever_stops
+              }
+              status=0
+              for seed in $(seq ${{ github.run_number }}001 ${{ github.run_number }}050); do
+                version=$((15 + seed % 5))
+                export OUTBOX_POSTGRES_BIN=/usr/lib/postgresql/$version/bin OUTBOX_SEED=$seed
+                campaign > /tmp/results/$version-$seed.log 2>&1 || { status=1; echo "failed: $version, seed $seed"; }
+              done
+              exit $status
+          - name: longue durée, suppression des anciennes lignes
+            run: ./outbox_soak.py --bin /usr/lib/postgresql/17/bin --hours ${{ inputs.hours }} --keep 1800 --out /tmp/results/soak.tsv
+          - name: longue durée, une partition par jour
+            run: ./outbox_soak.py --bin /usr/lib/postgresql/19/bin --hours ${{ inputs.hours }} --rate 200 --days 31 --out /tmp/results/soak.tsv
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: ${{ env.RUST_TOOLCHAIN }}
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: outbox-performance
+          workspaces: |
+            .
+            qualification
+      - name: programmes de PostgreSQL
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends postgresql-common iptables
+          sudo sed -i 's/^#*create_main_cluster.*/create_main_cluster = false/' /etc/postgresql-common/createcluster.conf
+          sudo /usr/share/postgresql-common/pgdg/apt.postgresql.org.sh -y
+          sudo apt-get install -y --no-install-recommends $(printf 'postgresql-%s ' $VERSIONS)
+      - name: serveur et programme de mesure
+        run: |
+          cargo build --release --locked -p solid-engine-server --features outbox-postgres
+          cd qualification && cargo build --release --locked --bin outbox_worker
+      - name: campagne
+        working-directory: qualification
+        run: |
+          mkdir -p /tmp/results
+          { uname -srm; nproc; grep -m1 'model name' /proc/cpuinfo; df -hT /tmp; git log -1 --format='commit %H'; } | tee /tmp/results/machine.txt
+          ${{ matrix.run }}
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: ${{ matrix.name }}
+          path: /tmp/results
