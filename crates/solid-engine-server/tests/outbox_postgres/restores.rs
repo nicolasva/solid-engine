@@ -322,7 +322,7 @@ fn journals_that_come_back_alone_are_seen() {
 /// An engine that has given the source up can take it again, but not with journals older than what it has said.
 #[test]
 #[ignore = "needs the programs of PostgreSQL: OUTBOX_POSTGRES_BIN"]
-fn an_attachment_refuses_older_journals() {
+fn older_journals_are_refused() {
     let _alone = alone();
     let site = Site::attached("older");
     for (from, to) in [(1, 3), (4, 6)] {
@@ -332,13 +332,21 @@ fn an_attachment_refuses_older_journals() {
         assert_eq!(server.runs(&site), numbers(from, to));
         server.stop();
     }
-    site.confirmed("--release");
-    let [engine, copy] = [ENGINE, "before 4"].map(|d| site.data(d).join("outbox"));
-    fs::remove_dir_all(&copy).unwrap();
-    fs::rename(engine, copy).unwrap();
-    restore_engine(&site, "before 4");
     let age = "these files are not of the same age";
-    site.refused(ENGINE, &["--attach"], age);
+    let journals_come_back = || {
+        site.copy("before 4", "mixed");
+        fs::remove_dir_all(site.data("mixed").join("outbox")).unwrap();
+        copy(
+            &site.data(ENGINE).join("outbox"),
+            &site.data("mixed").join("outbox"),
+        );
+    };
+    journals_come_back();
+    site.refused("mixed", &["--release"], age);
+    site.confirmed("--release");
+    fs::remove_dir_all(site.data("mixed")).unwrap();
+    journals_come_back();
+    site.refused("mixed", &["--attach"], age);
 }
 
 /// Neither side knows what has happened since. The copy of the engine has its marker, or the operator declares the restore in the source.

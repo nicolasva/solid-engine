@@ -181,7 +181,7 @@ These values are choices, and none of them is a guarantee.
 
 ## Commands
 
-The server is stopped. `--outbox orders` shows both sides of the source and changes nothing. The other commands say what they would do, and do nothing without `--confirm`. An interrupted one is given again: it goes on from where it was, or does everything again with `--reconcile both`. Until then, no job of the source starts. The table `solid_engine_outbox_log` keeps what they have done.
+The server is stopped. `--outbox orders` shows both sides of the source and changes nothing. The other commands say what they would do, and do nothing without `--confirm`. An interrupted one is given again: it goes on from where it was, or does everything again with `--reconcile both`. So is one that the database refuses because another session changes the same rows (`SQLSTATE 40P01`): nothing was done in the source. Until then, no job of the source starts. The table `solid_engine_outbox_log` keeps what they have done.
 
 ### Release
 

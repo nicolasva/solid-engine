@@ -18,6 +18,9 @@ use std::sync::Mutex;
 use std::thread::sleep;
 use std::time::Duration;
 
+/// Lease of the jobs.
+const LEASE: Duration = Duration::from_millis(400);
+
 /// What the workers did with a job.
 #[derive(Debug, Default)]
 struct Job {
@@ -27,6 +30,15 @@ struct Job {
     failed: bool,
     /// The engine has confirmed that it is over, and no operator has wanted it again since.
     over: bool,
+    /// Number of times that an operator has wanted it again.
+    wanted: usize,
+}
+
+impl Job {
+    fn want_again(&mut self) {
+        self.over = false;
+        self.wanted += 1;
+    }
 }
 
 struct World<'a> {
@@ -99,7 +111,7 @@ impl World<'_> {
         let (again, never): (Vec<&str>, Vec<&str>) = found.lines().partition(|_| random.one_in(2));
         let mut jobs = self.jobs.lock().unwrap();
         for id in &again {
-            jobs.entry(number(id)).and_modify(|job| job.over = false);
+            jobs.entry(number(id)).and_modify(Job::want_again);
         }
         drop(jobs);
         let decide = |state: u8, ids: &[&str]| {
@@ -158,13 +170,13 @@ impl World<'_> {
         }
         let claim = Request::ClaimNextJob {
             channel_id: random.pick(&[MAILS, BILLS]).unwrap(),
-            lease_ms: 400,
+            lease_ms: LEASE.as_millis() as u32,
             wait_ms: 20,
         };
         let Response::Claim(Some(job)) = client.call(&claim)? else {
             return Ok(());
         };
-        let Some(order) = self.given(&job, random) else {
+        let Some((order, wanted)) = self.given(&job, random) else {
             return Ok(());
         };
         let done = client.call(&order)?;
@@ -177,16 +189,20 @@ impl World<'_> {
         );
         if ends && matches!(done, Response::Ack | Response::Nack) {
             let mut jobs = self.jobs.lock().unwrap();
-            jobs.get_mut(&job.job_id).unwrap().over = true;
+            let known = jobs.get_mut(&job.job_id).unwrap();
+            // This worker can have been suspended since the answer, until an operator wants the job again.
+            known.over = known.over || known.wanted == wanted;
         }
         Ok(())
     }
 
-    /// A worker has received a job. Returns what it says, or nothing: its lease will expire.
-    fn given(&self, job: &ClaimedJob, random: &mut Random) -> Option<Request> {
+    /// A worker has received a job. Returns what it says, with the number of times that the job was wanted, or nothing: its lease will expire.
+    fn given(&self, job: &ClaimedJob, random: &mut Random) -> Option<(Request, usize)> {
         let payload = String::from_utf8(job.payload.clone()).unwrap();
         let (id, date) = payload.split_once(' ').unwrap();
         assert_eq!(id, name(job.job_id));
+        // Read once nobody else can end the job: a worker can be suspended for longer than its lease before that.
+        let mut jobs = self.jobs.lock().unwrap();
         let now = now_ms();
         // A tool can make the clocks of the server and of the database jump: a job that was ready stays ready.
         let clocks_jump = std::env::var_os("OUTBOX_CLOCKS").is_some();
@@ -198,7 +214,6 @@ impl World<'_> {
         if now >= job.lease_deadline {
             return None;
         }
-        let mut jobs = self.jobs.lock().unwrap();
         let known = jobs.entry(job.job_id).or_default();
         assert!(!known.over, "{id} runs after its end: {known:?}");
         known.runs += 1;
@@ -214,10 +229,10 @@ impl World<'_> {
             3 => return None,
             _ => {
                 known.acked = true;
-                return Some(Request::AckJob(reservation));
+                return Some((Request::AckJob(reservation), known.wanted));
             }
         };
-        Some(Request::NackJob { reservation, kind })
+        Some((Request::NackJob { reservation, kind }, known.wanted))
     }
 
     /// The jobs that end before the mark `finished` of the source have all ended. `known`: the ones that were already verified.
@@ -460,7 +475,13 @@ impl World<'_> {
                 return;
             }
         }
-        let (is_done, said) = run(Fault::Cut, FAR);
+        // The database can refuse a command whose rows another session changes too (40P01, deadlock). Nothing is done, and it is given again.
+        let (is_done, said) = loop {
+            let (is_done, said) = run(Fault::Cut, FAR);
+            if !said.contains("refused (SQLSTATE 40P01)") {
+                break (is_done, said);
+            }
+        };
         // The last write of an interrupted command can be the last one of all.
         let already = ["have the same history", "already belongs to this engine"];
         let is_done = is_done || already.iter().any(|a| said.contains(a));
@@ -474,7 +495,7 @@ impl World<'_> {
         let released = jobs.released.iter().map(|(_, id)| *id);
         let mut known = self.jobs.lock().unwrap();
         for id in held.chain(released) {
-            known.entry(id).and_modify(|job| job.over = false);
+            known.entry(id).and_modify(Job::want_again);
         }
     }
 }
@@ -542,6 +563,8 @@ pub fn run_with_restores() {
                 true => drop(server.stop()),
                 false => drop(server),
             }
+            // A worker that has received a job and was suspended does not run it any more.
+            sleep(LEASE);
             world.verify_finished(&mut 0);
 
             let sides = match (has_copy, has_backup) {
