@@ -386,7 +386,6 @@ fn conn_with_big_job(payload: usize, first: usize) -> Conn {
             payload: vec![7; payload],
         })
         .unwrap();
-    p4c2_observe::reset();
     let (tx, rx) = channel();
     let st = Arc::new(Wst::default());
     let w = SlowW {
@@ -410,7 +409,7 @@ fn conn_with_big_job(payload: usize, first: usize) -> Conn {
     // serve_connection enregistre sa file avant de lancer ses threads
     let t = Instant::now();
     let q = loop {
-        if let Some(q) = p4c2_observe::last() {
+        if let Some(q) = p4c2_observe::of(h.thread().id()) {
             break q;
         }
         assert!(t.elapsed() < Duration::from_secs(5));

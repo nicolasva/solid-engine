@@ -234,15 +234,10 @@ mod slow_client {
         held: Option<Resv>,
         need: usize,
         h: Option<std::thread::JoinHandle<()>>,
-        _serial: std::sync::MutexGuard<'static, ()>,
     }
-
-    /// The p4c2 observer is process-global: one rig at a time.
-    static RIG_SERIAL: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
     /// Push sent, response partially written (1 byte), then a Claim whose reservation does not fit: requester blocked.
     fn rig(fail: bool) -> Rig {
-        let serial = RIG_SERIAL.lock().unwrap_or_else(|e| e.into_inner());
         std::env::remove_var("SOLID_ENGINE_REACTOR_DIRECT");
         let mut cfg = Config::default();
         cfg.engine.shards = 1;
@@ -255,7 +250,6 @@ mod slow_client {
         let need = claim_reserve(engine.config(), &claim);
         let limit = out_bytes_limit();
         assert!(need > 0 && need < limit);
-        p4c2_observe::reset();
         let (tx, rx) = channel();
         let (go, failf, accepted) = (
             Arc::new(AtomicBool::new(false)),
@@ -285,7 +279,7 @@ mod slow_client {
         });
         let t = std::time::Instant::now();
         let q = loop {
-            if let Some(q) = p4c2_observe::last() {
+            if let Some(q) = p4c2_observe::of(h.thread().id()) {
                 break q;
             }
             assert!(t.elapsed() < std::time::Duration::from_secs(5));
@@ -319,7 +313,6 @@ mod slow_client {
             held: Some(held),
             need,
             h: Some(h),
-            _serial: serial,
         };
         r.tx.as_ref().unwrap().send(frame(&claim, 2)).unwrap();
         until(|| r.q.stats.blocked.load(SeqCst) >= 1);

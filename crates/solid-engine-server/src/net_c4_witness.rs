@@ -1,24 +1,20 @@
 //! C2.5-c4: witnesses of the output carrier (classic path). Reader = `Cursor` (EOF after the requests), writer = stub that
-//! Witnesses requiring exact counters are in `tests/c25c_carrier_classic.rs` (dedicated process: counters are
-//! global). Here: unit invariants of the carrier (a stray abandon from another test may cause a failure, never a false success).
+//! Witnesses requiring the exact counters of the process are in `tests/c25c_carrier_classic.rs` (dedicated process).
+//! Here: unit invariants of the carrier, on what the thread of the test abandons.
 use super::*;
 
 /// Double closure impossible: `into_frame` consumes the carrier; only a carrier destroyed without closure is counted, once.
 #[test]
 fn c4_carrier_is_closed_once() {
-    let before = OUT_ABANDONED_QUEUED.load(Ordering::SeqCst);
+    let before = ABANDONED_HERE.get();
     let c = OutCarrier(Some(OutMsg::Frame(Response::Pong.to_frame(0, 1))));
     let _f = c.into_parts();
-    assert_eq!(
-        OUT_ABANDONED_QUEUED.load(Ordering::SeqCst),
-        before,
-        "clôturé : pas d'abandon"
-    );
+    assert_eq!(ABANDONED_HERE.get(), before, "clôturé : pas d'abandon");
     drop(OutCarrier(Some(OutMsg::Frame(
         Response::Pong.to_frame(0, 2),
     ))));
     assert_eq!(
-        OUT_ABANDONED_QUEUED.load(Ordering::SeqCst),
+        ABANDONED_HERE.get(),
         before + 1,
         "détruit sans clôture : un abandon"
     );
@@ -27,17 +23,13 @@ fn c4_carrier_is_closed_once() {
 /// Pending frame (`Carry`): abandoned once if the writer terminates before writing it; a resumed frame is not counted.
 #[test]
 fn c4_carry_abandon_is_recorded_once() {
-    let before = OUT_ABANDONED_QUEUED.load(Ordering::SeqCst);
+    let before = ABANDONED_HERE.get();
     let mut c = Carry(Some((Response::Pong.to_frame(0, 1), 0)));
     let _taken = c.0.take();
     drop(c);
-    assert_eq!(
-        OUT_ABANDONED_QUEUED.load(Ordering::SeqCst),
-        before,
-        "reprise : pas d'abandon"
-    );
+    assert_eq!(ABANDONED_HERE.get(), before, "reprise : pas d'abandon");
     drop(Carry(Some((Response::Pong.to_frame(0, 2), 0))));
-    assert_eq!(OUT_ABANDONED_QUEUED.load(Ordering::SeqCst), before + 1);
+    assert_eq!(ABANDONED_HERE.get(), before + 1);
 }
 
 /// D498: sizes (bytes). The carrier adds no field: `Option<OutMsg>` uses the enum niche.
@@ -78,10 +70,10 @@ fn c4_push_on_closed_channel_disposes_carrier_once_and_restores_depth() {
     });
     let (tx, rx) = std::sync::mpsc::channel::<OutCarrier>();
     let out = Out(tx, queue.clone());
-    let before = OUT_ABANDONED_QUEUED.load(Ordering::SeqCst);
+    let before = ABANDONED_HERE.get();
     assert!(out.send(Response::Pong.to_frame(0, 1)).is_ok());
     assert_eq!(
-        OUT_ABANDONED_QUEUED.load(Ordering::SeqCst),
+        ABANDONED_HERE.get(),
         before,
         "transfert nominal : pas d'abandon"
     );
@@ -91,7 +83,7 @@ fn c4_push_on_closed_channel_disposes_carrier_once_and_restores_depth() {
     drop(rx);
     assert!(out.send(Response::Pong.to_frame(0, 2)).is_err());
     assert_eq!(
-        OUT_ABANDONED_QUEUED.load(Ordering::SeqCst),
+        ABANDONED_HERE.get(),
         before + 1,
         "canal fermé : une disposition d'abandon"
     );
@@ -108,7 +100,7 @@ fn c4_push_on_closed_channel_disposes_carrier_once_and_restores_depth() {
     }
     drop(rx);
     assert_eq!(
-        OUT_ABANDONED_QUEUED.load(Ordering::SeqCst),
+        ABANDONED_HERE.get(),
         before + 4,
         "3 porteurs en file détruits avec le canal : 3 abandons"
     );

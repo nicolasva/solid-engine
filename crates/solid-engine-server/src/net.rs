@@ -353,7 +353,15 @@ pub static OUT_ABANDONED_PARTIAL: std::sync::atomic::AtomicU64 =
 pub(crate) fn out_abandon(counter: &std::sync::atomic::AtomicU64, n: u64) {
     if n > 0 {
         counter.fetch_add(n, std::sync::atomic::Ordering::SeqCst);
+        #[cfg(test)]
+        ABANDONED_HERE.set(ABANDONED_HERE.get() + n);
     }
+}
+
+#[cfg(test)]
+thread_local! {
+    /// Responses abandoned by the current thread: the tests of a process run together, and share the counters above.
+    static ABANDONED_HERE: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
 }
 
 /// Exclusive carrier of a queued response. Its closure is `take` (the writer becomes responsible); destroyed without `take` (channel
@@ -2037,15 +2045,17 @@ mod c4_witness;
 pub(crate) mod p4c2_observe {
     use super::OutQueue;
     use std::sync::{Arc, Mutex};
-    static LAST: Mutex<Option<Arc<OutQueue>>> = Mutex::new(None);
+    use std::thread::{current, ThreadId};
+    /// Queue of each connection, by the thread that serves it: the tests run together, and each one only wants its own.
+    static QUEUES: Mutex<Vec<(ThreadId, Arc<OutQueue>)>> = Mutex::new(Vec::new());
     pub(crate) fn record(q: &Arc<OutQueue>) {
-        *LAST.lock().unwrap_or_else(|e| e.into_inner()) = Some(q.clone());
+        let mut queues = QUEUES.lock().unwrap_or_else(|e| e.into_inner());
+        queues.push((current().id(), q.clone()));
     }
-    pub(crate) fn reset() {
-        *LAST.lock().unwrap_or_else(|e| e.into_inner()) = None;
-    }
-    pub(crate) fn last() -> Option<Arc<OutQueue>> {
-        LAST.lock().unwrap_or_else(|e| e.into_inner()).clone()
+    pub(crate) fn of(thread: ThreadId) -> Option<Arc<OutQueue>> {
+        let queues = QUEUES.lock().unwrap_or_else(|e| e.into_inner());
+        let found = queues.iter().find(|(id, _)| *id == thread);
+        found.map(|(_, q)| q.clone())
     }
 }
 
@@ -2064,69 +2074,69 @@ mod wd6_witness;
 #[cfg(test)]
 mod failed_write_tests {
     use super::*;
-    use std::time::Instant;
 
-    /// The write of a large response fails after its first bytes: the client, which waits for the rest, is told at once,
-    /// not after the idle timeout (here there is none).
+    /// Socket that refuses every write once it has accepted `left` bytes.
+    struct Failing {
+        stream: TcpStream,
+        left: usize,
+    }
+
+    impl Write for Failing {
+        fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+            if self.left == 0 {
+                return Err(std::io::Error::other("refused by the test"));
+            }
+            let n = self.stream.write(&buf[..buf.len().min(self.left)])?;
+            self.left -= n;
+            Ok(n)
+        }
+
+        fn flush(&mut self) -> std::io::Result<()> {
+            self.stream.flush()
+        }
+    }
+
+    /// The write of a response fails after its first bytes: the client, which waits for the rest, is told at once, not
+    /// after the idle timeout (here there is none).
     #[test]
     fn a_client_whose_response_is_cut_does_not_wait() {
         let mut cfg = Config::default();
         cfg.engine.shards = 1;
         cfg.limits.idle_timeout_ms = 0;
         let engine = Engine::start(cfg).unwrap();
-        for job_id in 1..=16 {
-            let push = PushRequest {
-                job_id,
-                channel_id: 1,
-                priority: 0,
-                max_attempts: 0,
-                delay_ms: 0,
-                partition_key: vec![],
-                payload: vec![7; 1 << 20],
-            };
-            engine.push(push).unwrap();
-        }
+        let push = PushRequest {
+            job_id: 1,
+            channel_id: 1,
+            priority: 0,
+            max_attempts: 0,
+            delay_ms: 0,
+            partition_key: vec![],
+            payload: vec![7; 100_000],
+        };
+        engine.push(push).unwrap();
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let mut client = TcpStream::connect(listener.local_addr().unwrap()).unwrap();
         let (e, conns) = (engine.clone(), Arc::new(AtomicUsize::new(0)));
         let accepting = std::thread::spawn(move || {
             accept_loop(&e, &conns, None, || {
                 let (s, _) = listener.accept()?;
-                // The client does not read: the system refuses the rest of the response after this delay.
-                s.set_write_timeout(Some(Duration::from_millis(100)))?;
-                Ok((s.try_clone()?, WriteHalf(s, TcpStream::shutdown), None))
+                let stream = s.try_clone()?;
+                let failing = Failing { stream, left: 1000 };
+                Ok((s, WriteHalf(failing, |w, how| w.stream.shutdown(how)), None))
             })
         });
-        let claim = Request::ClaimBatch {
+        let claim = Request::ClaimNextJob {
             channel_id: 1,
             lease_ms: 60_000,
-            max: 16,
             wait_ms: 0,
         };
         solid_engine_protocol::write_frame(&mut client, &claim.to_frame(1)).unwrap();
-        let start = Instant::now();
-        while OUT_ABANDONED_PARTIAL.load(Ordering::SeqCst) == 0 {
-            assert!(
-                start.elapsed() < Duration::from_secs(10),
-                "the write did not fail"
-            );
-            std::thread::sleep(Duration::from_millis(5));
-        }
-        client
-            .set_read_timeout(Some(Duration::from_secs(5)))
-            .unwrap();
+        let delay = Some(Duration::from_secs(10));
+        client.set_read_timeout(delay).unwrap();
         let mut received = Vec::new();
         let end = client.read_to_end(&mut received);
-        assert!(
-            !received.is_empty() && received.len() < 16 << 20,
-            "{} bytes",
-            received.len()
-        );
-        assert!(
-            end.is_ok(),
-            "still waiting after {} bytes: {end:?}",
-            received.len()
-        );
+        assert_eq!(received.len(), 1000);
+        assert!(end.is_ok(), "still waiting for the rest: {end:?}");
         engine.shutdown();
         let _ = TcpStream::connect(client.peer_addr().unwrap());
         accepting.join().unwrap();
