@@ -662,9 +662,9 @@ impl Address {
         for (name, value) in SETTINGS {
             options += &format!(" -c {name}={}", value.replace(' ', "\\ "));
         }
-        // The server sees that the machine of a relay has disappeared, and frees its lock.
-        options +=
-            " -c tcp_keepalives_idle=10 -c tcp_keepalives_interval=5 -c tcp_keepalives_count=3";
+        // The server sees that the machine of a relay has disappeared, and frees its lock. The last one is for an answer that was on its way: Linux
+        // does not send the others meanwhile, and would wait for a quarter of an hour. Other systems ignore it.
+        options += " -c tcp_keepalives_idle=10 -c tcp_keepalives_interval=5 -c tcp_keepalives_count=3 -c tcp_user_timeout=25000";
         config.options(options);
         if config.get_application_name().is_none() {
             config.application_name("solid-engine-outbox");
