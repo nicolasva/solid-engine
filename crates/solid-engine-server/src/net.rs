@@ -5,9 +5,9 @@ use solid_engine_core::config::Config;
 use solid_engine_core::*;
 use solid_engine_protocol::{msg, read_frame, Frame, ProtocolError, Request, Response};
 use std::io::{Read, Write};
-use std::net::{SocketAddr, TcpListener};
+use std::net::{Shutdown, SocketAddr, TcpListener, TcpStream};
 use std::os::fd::AsRawFd;
-use std::os::unix::net::UnixListener;
+use std::os::unix::net::{UnixListener, UnixStream};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
@@ -127,7 +127,7 @@ impl Server {
                         })?;
                         s.set_nonblocking(false)?;
                         s.set_nodelay(true)?;
-                        let w = s.try_clone()?;
+                        let w = WriteHalf(s.try_clone()?, TcpStream::shutdown);
                         let timeout = idle_timeout(&e);
                         let fd = s.as_raw_fd();
                         s.set_read_timeout(timeout)?;
@@ -185,7 +185,7 @@ impl Server {
                         .accept()
                         .inspect_err(|err| pause_after_accept_error(err, listener.as_raw_fd()))?;
                     s.set_nonblocking(false)?;
-                    let w = s.try_clone()?;
+                    let w = WriteHalf(s.try_clone()?, UnixStream::shutdown);
                     let fd = s.as_raw_fd();
                     s.set_read_timeout(idle_timeout(&e))?;
                     Ok((s, w, Some(fd)))
@@ -230,6 +230,30 @@ fn idle_timeout(e: &Engine) -> Option<Duration> {
     match e.config().limits.idle_timeout_ms {
         0 => None,
         ms => Some(Duration::from_millis(ms)),
+    }
+}
+
+/// Sending side of a connection. When its writer ends, the connection ends in both directions: after a failed write, the
+/// reader would otherwise wait for a request, and the client for the rest of its response, until the idle timeout.
+struct WriteHalf<S>(S, fn(&S, Shutdown) -> std::io::Result<()>);
+
+impl<S: Write> Write for WriteHalf<S> {
+    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        self.0.write(buf)
+    }
+
+    fn write_vectored(&mut self, bufs: &[std::io::IoSlice<'_>]) -> std::io::Result<usize> {
+        self.0.write_vectored(bufs)
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        self.0.flush()
+    }
+}
+
+impl<S> Drop for WriteHalf<S> {
+    fn drop(&mut self) {
+        let _ = (self.1)(&self.0, Shutdown::Both);
     }
 }
 
@@ -1986,3 +2010,75 @@ mod p4c_notify_witness;
 #[cfg(test)]
 #[path = "net_wd6_witness.rs"]
 mod wd6_witness;
+
+#[cfg(test)]
+mod failed_write_tests {
+    use super::*;
+    use std::time::Instant;
+
+    /// The write of a large response fails after its first bytes: the client, which waits for the rest, is told at once,
+    /// not after the idle timeout (here there is none).
+    #[test]
+    fn a_client_whose_response_is_cut_does_not_wait() {
+        let mut cfg = Config::default();
+        cfg.engine.shards = 1;
+        cfg.limits.idle_timeout_ms = 0;
+        let engine = Engine::start(cfg).unwrap();
+        for job_id in 1..=16 {
+            let push = PushRequest {
+                job_id,
+                channel_id: 1,
+                priority: 0,
+                max_attempts: 0,
+                delay_ms: 0,
+                partition_key: vec![],
+                payload: vec![7; 1 << 20],
+            };
+            engine.push(push).unwrap();
+        }
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let mut client = TcpStream::connect(listener.local_addr().unwrap()).unwrap();
+        let (e, conns) = (engine.clone(), Arc::new(AtomicUsize::new(0)));
+        let accepting = std::thread::spawn(move || {
+            accept_loop(&e, &conns, None, || {
+                let (s, _) = listener.accept()?;
+                // The client does not read: the system refuses the rest of the response after this delay.
+                s.set_write_timeout(Some(Duration::from_millis(100)))?;
+                Ok((s.try_clone()?, WriteHalf(s, TcpStream::shutdown), None))
+            })
+        });
+        let claim = Request::ClaimBatch {
+            channel_id: 1,
+            lease_ms: 60_000,
+            max: 16,
+            wait_ms: 0,
+        };
+        solid_engine_protocol::write_frame(&mut client, &claim.to_frame(1)).unwrap();
+        let start = Instant::now();
+        while OUT_ABANDONED_PARTIAL.load(Ordering::SeqCst) == 0 {
+            assert!(
+                start.elapsed() < Duration::from_secs(10),
+                "the write did not fail"
+            );
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        client
+            .set_read_timeout(Some(Duration::from_secs(5)))
+            .unwrap();
+        let mut received = Vec::new();
+        let end = client.read_to_end(&mut received);
+        assert!(
+            !received.is_empty() && received.len() < 16 << 20,
+            "{} bytes",
+            received.len()
+        );
+        assert!(
+            end.is_ok(),
+            "still waiting after {} bytes: {end:?}",
+            received.len()
+        );
+        engine.shutdown();
+        let _ = TcpStream::connect(client.peer_addr().unwrap());
+        accepting.join().unwrap();
+    }
+}
