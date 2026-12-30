@@ -319,6 +319,28 @@ fn journals_that_come_back_alone_are_seen() {
     }
 }
 
+/// An engine that has given the source up can take it again, but not with journals older than what it has said.
+#[test]
+#[ignore = "needs the programs of PostgreSQL: OUTBOX_POSTGRES_BIN"]
+fn an_attachment_refuses_older_journals() {
+    let _alone = alone();
+    let site = Site::attached("older");
+    for (from, to) in [(1, 3), (4, 6)] {
+        site.copy(ENGINE, &format!("before {from}"));
+        let server = site.serve();
+        insert_numbers(&site, from, to);
+        assert_eq!(server.runs(&site), numbers(from, to));
+        server.stop();
+    }
+    site.confirmed("--release");
+    let [engine, copy] = [ENGINE, "before 4"].map(|d| site.data(d).join("outbox"));
+    fs::remove_dir_all(&copy).unwrap();
+    fs::rename(engine, copy).unwrap();
+    restore_engine(&site, "before 4");
+    let age = "these files are not of the same age";
+    site.refused(ENGINE, &["--attach"], age);
+}
+
 /// Neither side knows what has happened since. The copy of the engine has its marker, or the operator declares the restore in the source.
 #[test]
 #[ignore = "needs the programs of PostgreSQL: OUTBOX_POSTGRES_BIN"]
@@ -396,6 +418,10 @@ fn an_engine_that_goes_away_for_good_is_replaced() {
     let server = site.start(program.env("ORDERS_URL", "host=/nowhere user=relay"));
     site.refused(SECOND, &first_out, "is locked by another process");
     server.stop();
+    let marker = site.data(ENGINE).join("outbox/COPY");
+    fs::write(&marker, "").unwrap();
+    site.refused(SECOND, &first_out, "a copy says nothing of its original");
+    fs::remove_file(&marker).unwrap();
     asked(
         &site,
         SECOND,
@@ -513,26 +539,30 @@ fn the_end_is_the_same(name: &str, fault: Fault) {
     let site = Site::attached(name);
     site.start(&mut site.program(SECOND, "")).stop();
     let (source, first) = (site.control("source_id"), site.control("engine_id"));
-    // One job of each kind: over, dead, to run, to run without its row, held. Two rows wait, one of them in vain.
+    // One job of each kind: over, dead, dead without its row saying so, to run, to run without its row, held. Two rows wait, one of them in vain.
     let server = site.serve();
-    insert_numbers(&site, 1, 4);
+    insert_numbers(&site, 1, 5);
     site.insert(ROW, "VALUES ('letters', 'nobody has this channel')");
-    has_states(&site, "2:4 1 1 1 1");
+    has_states(&site, "2:4 1 1 1 1 1");
     let mut client = server.client();
     run(&mut client, MAILS);
-    let job = claim(&mut client, MAILS, 40_000).unwrap();
-    let fail = Request::NackJob {
-        reservation: reservation(&job),
-        kind: NackKind::Fail,
+    let kill = |client: &mut Worker| {
+        let job = claim(client, MAILS, 40_000).unwrap();
+        let fail = Request::NackJob {
+            reservation: reservation(&job),
+            kind: NackKind::Fail,
+        };
+        assert!(matches!(client.call(&fail), Ok(Response::Nack)));
     };
-    assert!(matches!(client.call(&fail), Ok(Response::Nack)));
+    kill(&mut client);
     server.stop();
     let server = site.serve_until_quiet(ORDERS);
     let mut other = Psql::open(&site);
     other.run("BEGIN; SELECT FROM app.solid_engine_outbox_source FOR UPDATE");
-    insert_numbers(&site, 5, 5);
+    insert_numbers(&site, 6, 6);
     // Its job is held, and its mark waits.
     site.waits_in("\nWITH s AS MATERIALIZED (");
+    kill(&mut server.client());
     drop(server);
     drop(other);
     let (_, id) = site.jobs(ENGINE).released[0];
@@ -541,10 +571,10 @@ fn the_end_is_the_same(name: &str, fault: Fault) {
         "DELETE FROM {table} WHERE id = '{}'",
         self::name(id)
     ));
-    insert_numbers(&site, 6, 6);
+    insert_numbers(&site, 7, 7);
     let jobs = site.jobs(ENGINE);
     let kinds = [jobs.held.len(), jobs.released.len(), jobs.dead.len()];
-    assert_eq!(kinds, [1, 2, 1], "{jobs:?}");
+    assert_eq!(kinds, [1, 2, 2], "{jobs:?}");
 
     for directory in [ENGINE, SECOND] {
         site.copy(directory, &format!("{directory} before"));
@@ -573,7 +603,10 @@ fn the_end_is_the_same(name: &str, fault: Fault) {
         let control = format!(
             "SELECT state, engine_id = '{first}', last_mark = marks, last_count, finished FROM {table}_source"
         );
-        let log = format!("SELECT action, statement FROM {table}_log ORDER BY at");
+        // Only the reconciliation of both sides does everything again after its transaction, and says it again.
+        let log = format!(
+            "SELECT action, statement, count(*) = 1 OR statement LIKE 'restored: both%' FROM {table}_log GROUP BY 1, 2 ORDER BY min(at)"
+        );
         let tables = [rows, control, log].map(|t| site.0.sql(&t));
         let jobs = [ENGINE, SECOND].map(|directory| {
             let mut jobs = site.jobs(directory);
@@ -614,6 +647,21 @@ fn the_end_is_the_same(name: &str, fault: Fault) {
         let (code, text) = finish(whole.args(["--outbox", "orders"]).args(&action));
         assert_eq!(code, Some(0), "{text}");
         let (expected, messages) = (end(), proxy.count(FAR));
+        // Rows: held, not read yet, refused, over, dead, dead without its row saying so, to run. The last mark that is finished does not have those
+        // of the first one: only an engine that has them says what is over. A source that was restored may have rows that were delivered since.
+        // Jobs of the first engine: held, and ready to run. The one without its row disappears, unless it must be kept.
+        let (states, kinds) = match action[1] {
+            "engine" => ("0 0 1 2 3 3 6", [2, 0]),
+            "source" => ("0 1 1 3 3 3 6", [1, 2]),
+            "both" => ("3 3 3 3 3 3 6", [2, 0]),
+            _ => ("0 0 2 3 3 3 6", [1, 2]),
+        };
+        let jobs = site.jobs(ENGINE);
+        assert_eq!([jobs.held.len(), jobs.released.len()], kinds, "{action:?}");
+        let states_now = format!("SELECT string_agg(state::text, ' ' ORDER BY state) FROM {table}");
+        assert_eq!(site.0.sql(&states_now), states, "{action:?}");
+        let date = "SELECT marks > extract(epoch FROM now() - interval '1 hour') * 1000000";
+        assert_eq!(site.0.sql(&format!("{date} FROM {table}_source")), "t");
         // The first messages are those of an opening, which changes nothing: some of them are enough.
         let some = |m: &usize| m.is_multiple_of(9) || m + 25 > messages;
         let is_chosen = |m: &usize| fault == Fault::Change || some(m);

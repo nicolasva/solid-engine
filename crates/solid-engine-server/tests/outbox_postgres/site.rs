@@ -119,6 +119,15 @@ impl Site {
         let before = self.control("marks");
         let server = self.start(&mut self.program(ENGINE, section));
         wait("the mark of an opening", || self.control("marks") != before);
+        // What it has found can need another one. The relay reads its source every 10 ms.
+        let (mut link, mut since) = (self.control("link"), Instant::now());
+        wait("a relay without anything to write", || {
+            let now = self.control("link");
+            if now != link {
+                (link, since) = (now, Instant::now());
+            }
+            since.elapsed() > Duration::from_millis(500)
+        });
         server
     }
 

@@ -7,7 +7,7 @@
 //! There are four durable steps: the journals, if this engine may have jobs of the source, its file, one transaction in the source, the file again.
 //! From the beginning to the last one, the file says that the source is not to open. It only gets the link of the transaction once the journals are
 //! ready: a copy of the directory that knows this link has the same jobs. After an interruption, the link of the source tells whether the
-//! transaction is there. Then the last step is left; otherwise everything starts again, with the same result.
+//! transaction is there. Then the last step is left; otherwise, and if both sides were restored, everything starts again, with the same result.
 //!
 //! An engine that comes back from a copy takes the rows up to its last mark, without any job, for finished ones: this number must tell the truth. So
 //! the next mark is the date, in microseconds, which is more than any former number: two histories that a restore has separated never have the same
@@ -254,7 +254,8 @@ impl Sides {
         if self.phase() == Some(Phase::GivenUp) {
             return Err(GIVEN_UP.into());
         }
-        if self.is_almost_done() {
+        // Copies of both sides, of a moment when the last step of a former command was left, look like this command: jobs may have run since.
+        if restored != Restored::Both && self.is_almost_done() {
             return Ok(Work::LastStep);
         }
         match self.owner() {

@@ -460,7 +460,19 @@ fn a_reconciliation_refuses_what_the_other_side_disproves() {
         // Source, then engine, then both.
         (ENGINE, Some(Attached), "", [Err(equal); 3]),
         (ENGINE, Some(Attached), "next-mark", [Err(equal); 3]),
-        (ENGINE, Some(Attached), "announced", [Err("last step"); 3]),
+        // Both sides can come from copies of the same moment, before the last step of a former command.
+        (
+            ENGINE,
+            Some(Attached),
+            "required announced",
+            [Err("last step"), Err("last step"), Ok(true)],
+        ),
+        (
+            ENGINE,
+            Some(Attached),
+            "announced",
+            [Err("last step"), Err("last step"), Err(equal)],
+        ),
         (
             ENGINE,
             Some(Attached),
@@ -580,7 +592,7 @@ fn the_marks_that_an_engine_does_not_know_stay_in_doubt() {
             },
             writes: 0,
         };
-        let order = |s: &Sides| s.reconcile(Restored::Both);
+        let order = |s: &Sides| s.reconcile(Restored::Source);
         disks.give(&order, LINK + 4, 1).unwrap();
         let ready = State {
             link: LINK + 1,
@@ -797,8 +809,17 @@ fn an_interrupted_command_does_the_same_thing_in_the_end() {
             assert!(closed || stop == 0, "{what}, {stop}: {:?}", disks.file);
 
             let mut copy = disks.clone();
+            let is_done = disks.tables.control.link != first.tables.control.link;
             disks.give(&order, LINK + 2, 1000).unwrap();
-            assert_eq!(disks.result(), whole.result(), "{what}, {stop}");
+            let mut expected = whole.clone();
+            if what == "both" && is_done {
+                // Everything is done again, with the next mark: the engine does not know the first one.
+                let file = expected.file.as_mut().unwrap();
+                (file.marks, file.doubtful.1) = (file.marks + 1, file.marks);
+                let control = &mut expected.tables.control;
+                (control.marks, control.last_mark) = (file.marks, file.marks);
+            }
+            assert_eq!(disks.result(), expected.result(), "{what}, {stop}");
 
             copy.tables = whole.tables.clone();
             let reconcile = |s: &Sides| s.reconcile(Restored::Engine);
