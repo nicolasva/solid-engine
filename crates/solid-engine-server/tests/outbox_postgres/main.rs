@@ -835,8 +835,10 @@ fn the_old_rows_go_away_while_the_server_works() {
     settled(&site);
     std::thread::sleep(Duration::from_millis(2500));
     assert_eq!(site.0.sql(&left), "row 041");
+    server.stop();
 
-    // The jobs of a former day have just ended.
+    // The jobs of a former day have just ended. Without `keep_delivered`, their rows stay.
+    let server = site.serve();
     let day = "(current_date - 1)";
     let id =
         format!("app.solid_engine_outbox_first_id({day})::text, 24) || lpad(n::text, 12, '0')");

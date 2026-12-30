@@ -734,3 +734,73 @@ fn nothing_runs_again_without_a_decision_whatever_comes_back() {
     }
     println!("{count} seeds from {first}: {seen:?}");
 }
+
+/// After a reconciliation, many held jobs can wait for the decision of an operator, or never have it. The source is asked for each of them in turn, a
+/// few at a time, and no more for those that have it.
+#[test]
+fn rows_that_wait_for_a_decision_cost_little() {
+    let wanted = |c: &Config, s: &Settings| c.limits.max_jobs_per_shard >= 1000 && s.batch == 3;
+    let mut simulation = Simulation::with(wanted);
+    (1..=10).for_each(|id| simulation.row(id, "mails", 0, 0));
+    simulation.deliver(1..=10);
+    let world = simulation.world.clone();
+    {
+        let world = &mut *world.borrow_mut();
+        (world.restored, world.edited) = (true, true);
+        world.declare(0);
+    }
+    simulation.restart();
+    let order = Order::Reconcile(Restored::Engine);
+    let mut command = Box::pin(execute(
+        world.clone(),
+        0,
+        order,
+        Rc::default(),
+        Rc::default(),
+    ));
+    loop {
+        world.borrow_mut().sites[0].messages = 1;
+        if let Poll::Ready(done) = command
+            .as_mut()
+            .poll(&mut Context::from_waker(Waker::noop()))
+        {
+            break done.unwrap();
+        }
+    }
+    drop(command);
+    simulation.restart();
+    let state = |id| simulation.line(id).state;
+    assert!((1..=10)
+        .all(|id| state(id) == RowState::Uncertain && world.borrow().fates(id) == [Fate::Held]));
+
+    let asked = |simulation: &mut Simulation| {
+        simulation.wait(1_000);
+        {
+            let site = &mut world.borrow_mut().sites[0];
+            (site.asked, site.most) = (BTreeMap::new(), 0);
+        }
+        simulation.wait(20_000);
+        let site = &world.borrow().sites[0];
+        let turns = 20_000 / site.settings.checkpoint_ms.min(1_000) as usize;
+        let all: usize = site.asked.values().sum();
+        assert!(
+            site.most <= 3 && all <= 3 * (turns + 1),
+            "{all}, {}",
+            site.most
+        );
+        site.asked.clone()
+    };
+    let before = asked(&mut simulation);
+    let (least, most) = (
+        before.values().min().unwrap(),
+        before.values().max().unwrap(),
+    );
+    assert!(before.len() == 10 && most - least <= 1, "{before:?}");
+    simulation.change(9, |l| l.state = RowState::Skipped);
+    simulation.change(10, |l| l.state = RowState::Again);
+    world.borrow_mut().accept(10);
+    let after: Vec<u128> = asked(&mut simulation).into_keys().collect();
+    assert_eq!(after, (1..=8).collect::<Vec<_>>());
+    assert_eq!(simulation.line(10).state, RowState::Delivered);
+    assert_eq!(world.borrow().fates(9), [Fate::Ended]);
+}

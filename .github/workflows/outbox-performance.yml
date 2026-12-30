@@ -78,7 +78,8 @@ jobs:
               sudo apt-get update -q && sudo apt-get install -y -q valgrind
               ./instructions.py --previous /tmp/previous | tee /tmp/results/instructions.txt
           - name: compatibilité
-            run: ./compat.py --previous /tmp/previous --seeds 1,2,3,4
+            # `one-way` needs a release that does not know the division of a directory: 1.4.2 knows it.
+            run: ./compat.py --previous /tmp/previous --seeds 1,2,3,4 bytes cross chain damage
           - { name: cycles et admission, only: '^(cycle|admission)' }
           - { name: "files d'attente, snapshots et reprise", only: '^(backlog|drain|snapshots|recover)' }
           - { name: réacteurs et moteur seul, only: '^(direct|spsc|engine|shard|micro)' }

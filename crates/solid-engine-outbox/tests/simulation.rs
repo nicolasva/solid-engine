@@ -127,7 +127,13 @@ struct Site {
     marked_at: Option<u64>,
     /// When it can look for old rows again. `None`: the database has refused, and it waits for longer.
     cleaning: Option<u64>,
+    /// Where the next page of old rows starts, and a failure that its relay has not told.
+    page: u64,
+    untold: bool,
     reads: usize,
+    /// How many times each row was asked for, beside those to deliver, and most of them in one read.
+    asked: BTreeMap<u128, usize>,
+    most: usize,
 }
 
 struct World {
@@ -627,6 +633,10 @@ impl Site {
             tried: HashMap::new(),
             marked_at: None,
             cleaning: Some(0),
+            page: 0,
+            untold: false,
+            asked: BTreeMap::new(),
+            most: 0,
             reads: 0,
         }
     }
@@ -756,7 +766,9 @@ impl Host for Around {
         });
     }
 
-    fn uncleaned(&self, _: &str) {}
+    fn uncleaned(&self, _: &str) {
+        self.site(|site| site.untold = false);
+    }
 
     fn failed(&self, shard: usize, _: &EngineError) {
         let world = &mut *self.world.borrow_mut();
@@ -773,6 +785,7 @@ impl Database for Around {
             site.tried.clear();
             site.marked_at = None;
             site.cleaning = Some(0);
+            site.page = 0;
             site.found = site.tables.control.link;
             site.tables.look(ids)
         });
@@ -800,6 +813,10 @@ impl Database for Around {
         };
         let batch = self.site(|site| {
             site.reads += 1;
+            site.most = site.most.max(next.known.len());
+            for id in &next.known {
+                *site.asked.entry(*id).or_default() += 1;
+            }
             site.tables.read(&next)
         });
         self.travel().await?;
@@ -819,11 +836,12 @@ impl Database for Around {
 
     async fn clean(&mut self, old: &Old) -> std::result::Result<(u64, bool), String> {
         self.travel().await?;
+        self.site(|site| assert!(!site.untold && old.from == site.page, "{old:?}"));
         // A short page, to have more of them.
         let rows = 1 + self.world.borrow_mut().random.below(4);
         let old = Old { rows, ..*old };
         if self.world.borrow_mut().fails(40) {
-            self.site(|site| site.cleaning = None);
+            self.site(|site| (site.cleaning, site.untold) = (None, true));
             return Err("refused".into());
         }
         let answer = self.world.borrow_mut().clean(self.s, &old);
@@ -919,6 +937,7 @@ impl World {
         site.tables.date = clock;
         let before = site.tables.lines.clone();
         let answer = site.tables.clean(old);
+        site.page = answer.0;
         site.cleaning = Some(match answer {
             (_, true) => self.clock,
             _ => self.clock + site.settings.checkpoint_ms,
