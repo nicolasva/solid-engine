@@ -239,6 +239,8 @@ No line has an address, a password nor the content of a row.
 
 When the disk of the engine is full, the rows wait in the database, and the line of each shard gives its error. Make room, then restart the server: [DURABILITY.md](../../docs/DURABILITY.md#torn-or-doubtful-wal-tail-decision-q-c10) says what to do if it refuses to start.
 
+After a power cut, the engine can also refuse the end of a journal, and the same page says how to cut it. If this removes something that the engine had confirmed to the source, the source is closed and requires a reconciliation.
+
 ## Backups and restores
 
 The rules of [DURABILITY.md](../../docs/DURABILITY.md#copies-clones-and-restored-backups) stay. A source adds these ones.

@@ -10,6 +10,7 @@ use solid_engine_protocol::client::Client;
 use solid_engine_protocol::{ProtocolError, Request, Response};
 use solid_engine_storage::outbox::name;
 use std::collections::{BTreeMap, BTreeSet};
+use std::io::Write;
 use std::os::unix::net::UnixStream;
 use std::path::PathBuf;
 use std::process::Stdio;
@@ -337,6 +338,43 @@ impl<'a> Machines<'a> {
         self.run("cut", &self.site.0.dir.display().to_string(), disks);
     }
 
+    /// Its disk was writing records that nobody had confirmed, sometimes: the engine refuses such an end of a journal, and does not repair it. This is
+    /// what docs/DURABILITY.md tells the operator to do. Returns the number of ends that were cut.
+    fn repair(&self, random: &mut Random) -> usize {
+        let segments = |shard: &str| {
+            let dir = self.site.data(ENGINE).join(shard);
+            let files = std::fs::read_dir(dir).unwrap().map(|f| f.unwrap().path());
+            let is_segment = |f: &PathBuf| f.extension().is_some_and(|e| e == "log");
+            let mut segments: Vec<PathBuf> = files.filter(is_segment).collect();
+            segments.sort();
+            segments
+        };
+        let open = |file: &PathBuf| std::fs::OpenOptions::new().append(true).open(file).unwrap();
+        if random.one_in(3) {
+            // The file system has kept the size of the file, not its content.
+            let last = segments(random.pick(&["shard-0", "shard-1"]).unwrap()).pop();
+            let zeros = vec![0; 100 + random.below(9000)];
+            open(&last.unwrap()).write_all(&zeros).unwrap();
+        }
+        let mut cut = 0;
+        while let Err(why) = self.site.stopped(ENGINE).jobs(&[]) {
+            // shard 1: storage corruption: wal-00000000000000000001.log: checksum mismatch at offset 312584
+            let parts: Vec<&str> = why.split(": ").collect();
+            let [shard, "storage corruption", segment, damage] = parts[..] else {
+                panic!("{why}");
+            };
+            let shard = shard.replace(' ', "-");
+            let offset = damage.split_once("at offset ").expect(&why).1;
+            let offset = offset.split(' ').next().unwrap().parse().unwrap();
+            let last = segments(&shard).pop().unwrap();
+            assert!(last.ends_with(segment), "not the last one: {why}");
+            open(&last).set_len(offset).unwrap();
+            cut += 1;
+            assert!(cut <= 2, "{why}");
+        }
+        cut
+    }
+
     /// What the network loses: `all`, `answers` of the database, `some`, `none`.
     fn lose(&self, what: &str) {
         self.run("network", &self.port.to_string(), &[what]);
@@ -357,7 +395,7 @@ impl<'a> Machines<'a> {
     }
 
     /// One of the ends that a machine can have.
-    fn end(&self, random: &mut Random, section: &str) -> &'static str {
+    fn end(&self, random: &mut Random, section: &str, repairs: &mut usize) -> &'static str {
         let site = self.site;
         let server = site.start(&mut self.far(section));
         sleep(milliseconds(random, 600));
@@ -374,12 +412,14 @@ impl<'a> Machines<'a> {
             1 => {
                 drop(server);
                 self.cut(&[ENGINE]);
+                *repairs += self.repair(random);
                 "power cut of the engine"
             }
             2 => {
                 drop(server);
                 site.0.crash();
                 self.cut(&DISKS);
+                *repairs += self.repair(random);
                 self.up();
                 "power cut of both"
             }
@@ -445,7 +485,7 @@ pub fn run() {
         over: AtomicBool::new(false),
     };
     let mut random = Random(seed as u64);
-    let (mut ends, mut finished) = (BTreeMap::new(), 0);
+    let (mut ends, mut finished, mut repairs) = (BTreeMap::new(), 0, 0);
     std::thread::scope(|s| {
         let _stop = Stop(&world);
         let mut someone = || Random(random.next());
@@ -463,7 +503,12 @@ pub fn run() {
             let message = 1 + random.below(100);
             let ends_alone = machines.is_none() || random.one_in(2);
             let end = match random.below(10) {
-                _ if !ends_alone => machines.as_ref().unwrap().end(&mut random, &section),
+                _ if !ends_alone => {
+                    machines
+                        .as_ref()
+                        .unwrap()
+                        .end(&mut random, &section, &mut repairs)
+                }
                 0 => {
                     let mut child = program.stderr(Stdio::null()).spawn().unwrap();
                     sleep(milliseconds(&mut random, 80));
@@ -529,7 +574,7 @@ pub fn run() {
         world.over.store(true, SeqCst);
         server.stop();
     });
-    println!("seed {seed}, {lives} lives: {ends:?}");
+    println!("seed {seed}, {lives} lives: {ends:?}, ends of journals that were cut: {repairs}");
     let shown = site.says(&[]);
     assert!(shown.contains("jobs held: 0, not ended: 0,"), "{shown}");
     assert!(
