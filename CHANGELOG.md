@@ -9,6 +9,7 @@
 ### Corrected
 
 - **On Linux, a server that was suspended and then went on (`SIGSTOP`, `SIGCONT`) closed the connection of every client that was waiting** (every version up to 1.4.2). No acknowledged job was lost: the clients had to connect again. The read of a request now goes on after an interruption. The same function reads the answers in the Rust client.
+- **When the server could not send the rest of a response, the client waited for it until the idle timeout** (`limits.idle_timeout_ms`, 5 minutes by default; every version up to 1.4.2; not with the optional reactors). The server stopped writing but left the connection open. It now closes it at once. No job is lost: those of the interrupted response become available again at the end of their lease, as after any lost connection.
 
 ## 1.4.2 (2026-12-28)
 
