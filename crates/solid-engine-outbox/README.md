@@ -2,7 +2,7 @@
 
 An application writes its jobs as rows of its own database, in the transaction of its business data. SolidEngine reads these rows and runs the jobs.
 
-**Prototype: not published, not qualified for production.** What exists is PostgreSQL: a source is attached, served whatever stops, released, given to another engine, and brought back into service after a restore. MySQL and SQLite do not exist yet.
+**Experimental: not qualified for production.** Its tests are long campaigns with synthetic data ([what they are](../../docs/VALIDATION.md#transactional-outbox-experimental)): no application uses it yet, and nobody but its author has reviewed it. Its tables, settings and commands can change in a later minor version. What exists is PostgreSQL 15 to 19: a source is attached, served whatever stops, released, given to another engine, and brought back into service after a restore. MySQL and SQLite do not exist yet. [A shop](../../examples/outbox-orders) shows it at work.
 
 ## What it guarantees
 
@@ -22,7 +22,7 @@ It does not guarantee a single execution. Once admitted, a job runs *at least on
 The server is compiled with an option that the default build does not have. It needs a C compiler, for the library that encrypts the connections:
 
 ```sh
-cargo build --release -p solid-engine-server --features outbox-postgres
+cargo install solid-engine-server --features outbox-postgres
 ```
 
 **1. Tables.** The owner of the database runs [`sql/postgresql.sql`](sql/postgresql.sql) once, in the schema of the application. These three tables are one *source*. The server never creates nor changes a table.
@@ -160,6 +160,10 @@ restore_horizon = "14d"
 SELECT app.solid_engine_outbox_add_days(current_date, 7);
 SELECT app.solid_engine_outbox_drop_partition('app.solid_engine_outbox_20270115', '30 days');
 ```
+
+- **During a long transaction that reads the table, `pg_dump` for example, a day cannot be dropped.** The function gives up after 0.2 s (`canceling statement due to lock timeout`), and the insertions of the application wait during this time. Call it again once the transaction is over, not in a loop.
+- **One row that is blocked, uncertain, skipped or dead keeps its whole day.** Look for them before the end of the retention, with the query of [the states](#follow-the-rows).
+- The more days are kept, the slower the server reads: about a week is a good choice, and a month already costs up to half of the speed of a backlog.
 
 ## Settings
 

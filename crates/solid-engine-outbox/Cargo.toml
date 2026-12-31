@@ -4,17 +4,15 @@ version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
 license.workspace = true
-description.workspace = true
+description = "Experimental: jobs that an application writes in PostgreSQL, in its own transactions, for SolidEngine"
 repository.workspace = true
 keywords.workspace = true
 categories.workspace = true
 readme = "README.md"
-# Prototype: nothing here is qualified for a release yet.
-publish = false
 
 [dependencies]
-solid-engine-core = { path = "../solid-engine-core", version = "1.4.2", default-features = false }
-solid-engine-storage = { path = "../solid-engine-storage", version = "1.4.2" }
+solid-engine-core = { path = "../solid-engine-core", version = "1.5.0", default-features = false }
+solid-engine-storage = { path = "../solid-engine-storage", version = "1.5.0" }
 serde.workspace = true
 toml.workspace = true
 bytes = { version = "1", optional = true }

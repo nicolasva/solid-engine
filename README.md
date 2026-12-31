@@ -42,6 +42,7 @@ crates/
   solid-engine-protocol/  binary wire protocol
   solid-engine-storage/   per-shard storage: recovery, WAL and snapshot coordination, disk capacity
   solid-engine-server/    engine runtime, network layer, server binary
+  solid-engine-outbox/    experimental: jobs written in PostgreSQL by the transactions of an application
   solid-wal/              write-ahead log (segments, records, group commit, directory sync)
   solid-snapshot/         snapshot files (format, atomic publication, retention)
   solid-spsc/             bounded single-producer / single-consumer lane
@@ -50,6 +51,7 @@ tests/                    cross-crate tests of the persistent formats
 benches/                  micro-benchmarks (cargo bench -p solid-engine-benches)
 fuzz/                     fuzz targets (cargo-fuzz)
 qualification/            long campaigns: crashes, power cuts, stress, compatibility, performance
+examples/                 a shop with a transactional outbox
 docs/                     documentation
 ```
 
@@ -62,6 +64,26 @@ docs/                     documentation
 | `strict` | After the `fsync` of the batch (group commit) | WAL, every acknowledged operation is durable |
 
 An operation is never acknowledged before the level promised by its mode. SIGTERM and SIGINT stop the server in order: when its exit code is 0, nothing that was acknowledged is lost, in `balanced` and in `strict`. A WAL tail that cannot be proven safe is refused, never silently truncated (decision Q-C10); only the record that the process was writing when it was killed is removed, and its bytes are kept. Details, the unknown-outcome rule and recovery: [docs/DURABILITY.md](docs/DURABILITY.md).
+
+## Transactional Integrity & End-to-End Durability
+
+**Experimental, PostgreSQL only, off by default.** An application that saves an order and then pushes its job can stop between the two: the order exists, its job does not. With the [transactional outbox](crates/solid-engine-outbox/README.md), the application writes the job as a row of its own database, in the same transaction, and the server reads it there.
+
+- The business data and the job are committed together, or not at all.
+- Each committed row is admitted once by the engine, whatever stops and whenever it stops, as long as the database and the engine keep what they have written. The engine has to be in `strict`.
+- After a restore from a backup, the source closes and an operator decides: no job that may have been executed runs again by itself. [Some restores cannot be detected](crates/solid-engine-outbox/README.md#what-nothing-can-see) if nobody declares them.
+- **This is not exactly-once.** A job runs at least once, and its effects have to be idempotent.
+
+| A job that belongs to a transaction | Sidekiq, `transactional_push!` | Sidekiq with `sidekiq-staged_push` | SolidEngine, option `outbox-postgres` |
+|---|---|---|---|
+| Rollback of the transaction | no job | no job | no job |
+| Where the job waits after the commit | memory of the process | table of the same database | table of the same database |
+| The process stops between the commit and the push | the job is lost | the job is still in the table | the job is still in the table |
+| Sent to the queue by | a callback after the commit | a separate process | the server |
+
+`transactional_push!` is a part of Sidekiq; [sidekiq-staged_push](https://github.com/adamniedzielski/sidekiq-staged_push) is made by a third party. Read in their sources and documentation on 31 December 2026, Sidekiq 8.1.9.
+
+[Databases and prerequisites](crates/solid-engine-outbox/README.md#what-the-database-must-keep) · [backups and restores](crates/solid-engine-outbox/README.md#backups-and-restores) · [what was tested, and what was not](docs/VALIDATION.md#transactional-outbox-experimental) · [a shop that uses it](examples/outbox-orders)
 
 ## Quick start
 

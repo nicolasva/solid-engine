@@ -1,10 +1,17 @@
 # Changelog
 
-## Unreleased
+## 1.5.0 (not published)
+
+**One optional and experimental addition.** Without it, nothing changes on disk, on the wire or in the configuration, and the server has no new dependency.
 
 ### Added
 
-- **Experimental, in the sources only: jobs that an application writes in PostgreSQL, in its own transactions** ([README](crates/solid-engine-outbox/README.md)). This prototype is not qualified for production and is in no published crate. It is an option of the server, `outbox-postgres`; without it, nothing changes on disk, on the wire or in the configuration, and the server has no new dependency.
+- **Experimental: jobs that an application writes in PostgreSQL, in its own transactions** ([README](crates/solid-engine-outbox/README.md), new crate `solid-engine-outbox`). The business data and the job are committed together or not at all, and the server admits each committed row once in the documented conditions of recovery. A job still runs *at least once*. It is an option of the build, `outbox-postgres`, that the default server does not have, and a source has to be configured and attached. It is not qualified for production.
+- [A shop](examples/outbox-orders) that uses it, with Docker Compose, and its accounts after failures.
+
+## 1.4.3 (2026-12-31)
+
+**Two corrections in the connections of the server.** Nothing changes on disk, on the wire, in the configuration or in the public interface.
 
 ### Corrected
 

@@ -11,5 +11,5 @@ categories.workspace = true
 readme = "README.md"
 
 [dependencies]
-solid-engine-core = { path = "../solid-engine-core", version = "1.4.2", default-features = false }
+solid-engine-core = { path = "../solid-engine-core", version = "1.5.0", default-features = false }
 crc32fast.workspace = true

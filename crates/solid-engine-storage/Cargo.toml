@@ -11,9 +11,9 @@ categories.workspace = true
 readme = "README.md"
 
 [dependencies]
-solid-engine-core = { path = "../solid-engine-core", version = "1.4.2", default-features = false }
-solid-wal = { path = "../solid-wal", version = "1.4.2" }
-solid-snapshot = { path = "../solid-snapshot", version = "1.4.2" }
+solid-engine-core = { path = "../solid-engine-core", version = "1.5.0", default-features = false }
+solid-wal = { path = "../solid-wal", version = "1.5.0" }
+solid-snapshot = { path = "../solid-snapshot", version = "1.5.0" }
 crc32fast.workspace = true
 
 [features]

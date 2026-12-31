@@ -15,7 +15,7 @@ members = [
 ]
 
 [workspace.package]
-version = "1.4.2"
+version = "1.5.0"
 edition = "2021"
 # Minimum supported Rust version (atomic `try_update`), checked by the CI job `msrv`.
 rust-version = "1.95"

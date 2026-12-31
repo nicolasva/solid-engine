@@ -50,6 +50,24 @@ The options of the server (reactors, direct mode, SPSC lane, rotation, two snaps
 
 A test that does not run is not a success: `qualification/long_tests.py list` fails when an ignored test of the repository is in no table.
 
+## Transactional outbox (experimental)
+
+The option `outbox-postgres` of the server, with real PostgreSQL servers and synthetic data. It is **qualified with reservations as an experimental feature, not for production**. Results of December 2026, before 1.5.0:
+
+| Campaign | Result |
+|---|---|
+| Power cuts, silent networks and kills, PostgreSQL 15 to 19, connection in TLS | 259 campaigns of 260: 1,322 power cuts, 1,354 silences. Every row had one admission, the right state and the right number of executions |
+| Restores of one side or both, replacement and return of an engine | 60 campaigns of 60 |
+| Jumps of the clocks, up to 2 hours | 15 campaigns of 15, 1,039 jumps |
+| Constant load | 26 hours in 4 runs: no job missing nor received twice, stable memory |
+| Default server against 1.4.2 | 119 comparisons: 107 within the limits, 0 beyond, 12 not conclusive |
+
+The campaign that failed stopped because the engine refused the end of a journal after a power cut ([decision Q-C10](DURABILITY.md#torn-or-doubtful-wal-tail-decision-q-c10)). Its files were not kept, so this cause is deduced from the message. The campaigns now keep them.
+
+Not established: weeks of use, a production application, a database at a real distance, a managed database, a failover to a replica, a review by someone else than the author. A few PostgreSQL machines had delays ten times higher than the others, for a reason that is not known.
+
+The commands are in [`qualification/README.md`](../qualification/README.md); `ci.yml` runs the tests of the option with PostgreSQL at every push.
+
 ## Concurrency verification
 
 - **Loom** explores every interleaving, within the bounds of each model, of the SPSC lane (`loom_spsc`), of its wake-up protocol together with the shared mailbox over several sleep cycles (`loom_wake_cycles`), and of the directory synchronization (`loom_dirsync`). A bounded model is not a proof of the server.

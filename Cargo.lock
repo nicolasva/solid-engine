@@ -802,7 +802,7 @@ dependencies = [
 
 [[package]]
 name = "solid-engine-benches"
-version = "1.4.2"
+version = "1.5.0"
 dependencies = [
  "solid-mpsc",
  "solid-spsc",
@@ -811,7 +811,7 @@ dependencies = [
 
 [[package]]
 name = "solid-engine-core"
-version = "1.4.2"
+version = "1.5.0"
 dependencies = [
  "crc32fast",
  "serde",
@@ -821,7 +821,7 @@ dependencies = [
 
 [[package]]
 name = "solid-engine-outbox"
-version = "1.4.2"
+version = "1.5.0"
 dependencies = [
  "bytes",
  "futures-util",
@@ -836,7 +836,7 @@ dependencies = [
 
 [[package]]
 name = "solid-engine-protocol"
-version = "1.4.2"
+version = "1.5.0"
 dependencies = [
  "crc32fast",
  "solid-engine-core",
@@ -844,7 +844,7 @@ dependencies = [
 
 [[package]]
 name = "solid-engine-server"
-version = "1.4.2"
+version = "1.5.0"
 dependencies = [
  "core_affinity",
  "crc32fast",
@@ -861,7 +861,7 @@ dependencies = [
 
 [[package]]
 name = "solid-engine-storage"
-version = "1.4.2"
+version = "1.5.0"
 dependencies = [
  "crc32fast",
  "solid-engine-core",
@@ -871,7 +871,7 @@ dependencies = [
 
 [[package]]
 name = "solid-engine-tests"
-version = "1.4.2"
+version = "1.5.0"
 dependencies = [
  "crc32fast",
  "solid-engine-core",
@@ -884,11 +884,11 @@ dependencies = [
 
 [[package]]
 name = "solid-mpsc"
-version = "1.4.2"
+version = "1.5.0"
 
 [[package]]
 name = "solid-snapshot"
-version = "1.4.2"
+version = "1.5.0"
 dependencies = [
  "crc32fast",
  "solid-wal",
@@ -896,14 +896,14 @@ dependencies = [
 
 [[package]]
 name = "solid-spsc"
-version = "1.4.2"
+version = "1.5.0"
 dependencies = [
  "loom",
 ]
 
 [[package]]
 name = "solid-wal"
-version = "1.4.2"
+version = "1.5.0"
 dependencies = [
  "crc32fast",
  "loom",
