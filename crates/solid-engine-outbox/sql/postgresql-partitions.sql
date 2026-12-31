@@ -55,9 +55,10 @@ BEGIN
 END $$;
 
 -- Deletes a partition, unless it still has a row that is not delivered, whose job has not ended, or that was delivered since this time. The table is
--- locked while the indexes say it: insertions wait for some milliseconds. If another transaction has the table, this one gives up after two seconds.
+-- locked while the indexes say it: insertions wait for some milliseconds. If another transaction has the table, a backup for example, the insertions
+-- wait behind this function: it gives up after 0.2 s. Call it again later.
 CREATE FUNCTION solid_engine_outbox_drop_partition(old regclass, keep interval) RETURNS void LANGUAGE plpgsql
-SET search_path FROM CURRENT SET lock_timeout = '2s' AS $$
+SET search_path FROM CURRENT SET lock_timeout = '200ms' AS $$
 DECLARE
   is_over boolean;
 BEGIN

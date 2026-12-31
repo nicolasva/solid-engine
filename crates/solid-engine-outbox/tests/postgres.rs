@@ -1147,9 +1147,12 @@ fn an_old_day_disappears_at_once() {
         let start = Instant::now();
         let busy = Err("canceling statement due to lock timeout".to_string());
         assert_eq!(drop_day(&day).await, busy);
-        assert!(start.elapsed() < Duration::from_secs(5));
+        // The insertions wait behind it.
+        assert!(start.elapsed() < Duration::from_secs(1));
         application.batch_execute("ROLLBACK").await.unwrap();
-        // A row that arrives in the day at the last moment is seen.
+        // A row that arrives in the day at the last moment is seen. A slow machine has the time to commit it.
+        let patience = "ALTER FUNCTION solid_engine_outbox_drop_partition SET lock_timeout = '10s'";
+        admin.batch_execute(patience).await.unwrap();
         let late = uuid(first + 2);
         let row = format!(
             "BEGIN; INSERT INTO a.solid_engine_outbox (id, channel, payload) VALUES ({late}, 'mails', '')"
