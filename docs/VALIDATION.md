@@ -52,7 +52,7 @@ A test that does not run is not a success: `qualification/long_tests.py list` fa
 
 ## Transactional outbox (experimental)
 
-The option `outbox-postgres` of the server, with real PostgreSQL servers and synthetic data. It is **qualified with reservations as an experimental feature, not for production**. Results of December 2026, before 1.5.0:
+The option `outbox-postgres` of the server, with real PostgreSQL servers and synthetic data. It is **qualified with reservations as an experimental feature, not for production**. Results of December 2026, before the release of 1.5.0:
 
 | Campaign | Result |
 |---|---|
@@ -60,12 +60,12 @@ The option `outbox-postgres` of the server, with real PostgreSQL servers and syn
 | Restores of one side or both, replacement and return of an engine | 60 campaigns of 60 |
 | Jumps of the clocks, up to 2 hours | 15 campaigns of 15, 1,039 jumps |
 | End of the old rows under load, 2 to 92 days kept, PostgreSQL 15, 17 and 19 | No job missing nor received twice. On machines with a slow disk, a day could not be dropped at the first call: a commit of the application lasted longer than the 0.2 s of the function. A second call is enough. The study of this case found that the function also waited for an automatic `VACUUM` of another day; it now locks only the day that it drops |
-| Constant load | 26 hours in 4 runs: no job missing nor received twice, stable memory |
+| Constant load | 40 hours in 10 runs: no job missing nor received twice, stable memory |
 | Default server against 1.4.2 | 119 comparisons: 107 within the limits, 0 beyond, 12 not conclusive |
 
-The campaign that failed stopped because the engine refused the end of a journal after a power cut ([decision Q-C10](DURABILITY.md#torn-or-doubtful-wal-tail-decision-q-c10)). Its files were not kept, so this cause is deduced from the message. The campaigns now keep them. `qualification/ext4_unsynchronized.py` has since shown how it happens, on the same kind of machine (Linux 7.0, ext4): after a power cut, the bytes that nobody had synchronized come back as zeros up to the end of their page, when another file of the disk was synchronized. The engine reads them as a record whose checksum is wrong, the message of the failure. They were never confirmed in `strict`. 50 more campaigns have passed, without a refusal of this kind.
+The campaign that failed stopped because the engine refused the end of a journal after a power cut ([decision Q-C10](DURABILITY.md#torn-or-doubtful-wal-tail-decision-q-c10)). Its files were not kept, so this cause is deduced from the message. The campaigns now keep them. `qualification/ext4_unsynchronized.py` has since shown how it happens, on the same kind of machine (Linux 7.0, ext4): after a power cut, the bytes that nobody had synchronized come back as zeros up to the end of their page, when another file of the disk was synchronized. The engine reads them as a record whose checksum is wrong, the message of the failure. They were never confirmed in `strict`. 150 more campaigns have passed, without a refusal of this kind.
 
-Not established: weeks of use, a production application, a database at a real distance, a managed database, a failover to a replica, a review by someone else than the author. Some machines have delays ten times higher than the others: one of four in the last measure, with the three versions of PostgreSQL alike, and it was the only one whose disk was irregular (0.09 to 0.38 ms for one synchronization). The disk is the probable cause, not proved.
+Not established: weeks of use, a production application, a database at a real distance, a managed database, a failover to a replica, a review by someone else than the author. Some machines have delays ten times higher than the others: one of four in the last measure, with the three versions of PostgreSQL alike, and it was the only one whose disk was irregular (0.09 to 0.38 ms for one synchronization). The disk is the probable cause, not proved. Just after 2 million rows were written, one transaction of the application in a hundred also waited for more than 2.6 s.
 
 The commands are in [`qualification/README.md`](../qualification/README.md); `ci.yml` runs the tests of the option with PostgreSQL at every push.
 

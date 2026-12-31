@@ -1,6 +1,6 @@
 # Changelog
 
-## 1.5.0 (not published)
+## 1.5.0 (2027-01-01)
 
 **One optional and experimental addition.** Without it, nothing changes on disk, on the wire or in the configuration, and the server has no new dependency.
 
