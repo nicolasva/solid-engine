@@ -1,6 +1,8 @@
 # Changelog
 
-## Unreleased
+## 1.4.3 (2026-12-31)
+
+**Two corrections in the connections of the server.** Nothing changes on disk, on the wire, in the configuration or in the public interface.
 
 ### Corrected
 
