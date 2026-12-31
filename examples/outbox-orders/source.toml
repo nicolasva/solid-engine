@@ -1,0 +1,7 @@
+
+[[outbox.sources]]
+name = "shop"
+kind = "postgresql"
+url_env = "SOLID_OUTBOX_SHOP_URL"
+schema = "app"
+channels = { receipts = 5 }

@@ -1,0 +1,8 @@
+*
+!Cargo.toml
+!Cargo.lock
+!crates
+!tests
+!benches
+!examples/outbox-orders/engine*
+!examples/outbox-orders/source.toml

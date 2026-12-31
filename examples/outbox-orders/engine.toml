@@ -1,0 +1,9 @@
+[engine]
+shards = 2
+
+[server]
+unix_socket = "/run/solid-engine/engine.sock"
+
+[storage]
+durability = "strict"
+data_dir = "/var/lib/solid-engine/data"

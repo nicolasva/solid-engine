@@ -1,0 +1,58 @@
+# The database and the engine share a Unix socket: between two machines, the engine wants TLS (tls_ca).
+name: solid-engine-shop
+
+services:
+  database:
+    image: postgres:17-bookworm
+    environment:
+      POSTGRES_HOST_AUTH_METHOD: trust # only for a demonstration: the database listens on no network
+    command: [postgres, -c, listen_addresses=]
+    volumes:
+      - database:/var/lib/postgresql/data
+      - database-socket:/var/run/postgresql
+      - ./schema.sql:/docker-entrypoint-initdb.d/schema.sql:ro
+      - ../../crates/solid-engine-outbox/sql/postgresql.sql:/docker-entrypoint-initdb.d/postgresql.sql.included:ro
+    healthcheck:
+      # The last right that schema.sql gives.
+      test: psql -XAt -U postgres postgres -c "SELECT has_table_privilege('solid_engine', 'app.solid_engine_outbox_log', 'INSERT')" | grep -q t
+      interval: 1s
+      retries: 60
+
+  engine:
+    build: {context: ../.., dockerfile: examples/outbox-orders/engine.Dockerfile}
+    init: true
+    environment:
+      SOLID_OUTBOX_SHOP_URL: host=/var/run/postgresql user=solid_engine dbname=postgres
+    volumes:
+      - engine:/var/lib/solid-engine
+      - engine-socket:/run/solid-engine
+      - database-socket:/var/run/postgresql
+    depends_on:
+      database: {condition: service_healthy}
+
+  web:
+    build: &shop {context: ., dockerfile: shop.Dockerfile}
+    init: true
+    command: [bundle, exec, ruby, web.rb, -o, 0.0.0.0, -p, "4567", -e, production]
+    environment: &environment
+      DATABASE_URL: host=/var/run/postgresql user=shop dbname=postgres
+      SOLID_ENGINE_URL: unix:///run/solid-engine/engine.sock
+    ports: ["127.0.0.1:4567:4567"]
+    volumes: [database-socket:/var/run/postgresql]
+    depends_on:
+      database: {condition: service_healthy}
+
+  worker:
+    build: *shop
+    init: true
+    command: [bundle, exec, solid-jobs, --require, ./tasks.rb, --concurrency, "4", --channel, receipts]
+    environment: *environment
+    restart: always
+    volumes: [database-socket:/var/run/postgresql, engine-socket:/run/solid-engine]
+    depends_on: [engine]
+
+volumes:
+  database:
+  database-socket:
+  engine:
+  engine-socket:
