@@ -55,18 +55,19 @@ BEGIN
 END $$;
 
 -- Deletes a partition, unless it still has a row that is not delivered, whose job has not ended, or that was delivered since this time. The table is
--- locked while the indexes say it: insertions wait for some milliseconds. If another transaction has the table, a backup for example, the insertions
--- wait behind this function: it gives up after 0.2 s. Call it again later.
+-- locked while the indexes say it: insertions wait for some milliseconds. The other days are not locked: an automatic VACUUM of one of them can last.
+-- If another transaction has the table, a backup for example, the insertions wait behind this function: it gives up after 0.2 s. Call it again later.
 CREATE FUNCTION solid_engine_outbox_drop_partition(old regclass, keep interval) RETURNS void LANGUAGE plpgsql
 SET search_path FROM CURRENT SET lock_timeout = '200ms' AS $$
 DECLARE
   is_over boolean;
 BEGIN
-  LOCK TABLE solid_engine_outbox IN ACCESS EXCLUSIVE MODE;
+  LOCK TABLE ONLY solid_engine_outbox IN ACCESS EXCLUSIVE MODE;
   IF NOT EXISTS (SELECT FROM pg_inherits JOIN pg_class ON oid = inhrelid WHERE oid = old AND inhparent = 'solid_engine_outbox'::regclass
       AND pg_get_expr(relpartbound, oid) <> 'DEFAULT') THEN
     RAISE '% is not a day of solid_engine_outbox', old;
   END IF;
+  EXECUTE format('LOCK TABLE %s IN ACCESS EXCLUSIVE MODE', old);
   EXECUTE format('
     SELECT NOT EXISTS (SELECT FROM %1$s WHERE state IN (0, 5)) AND NOT EXISTS (SELECT FROM %1$s WHERE state NOT IN (0, 1, 5))
       AND (l.mark IS NULL OR (l.mark <= s.finished AND l.mark < s.last_mark AND l.delivered_at < now() - $1) IS TRUE)

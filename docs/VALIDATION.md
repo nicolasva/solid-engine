@@ -59,12 +59,13 @@ The option `outbox-postgres` of the server, with real PostgreSQL servers and syn
 | Power cuts, silent networks and kills, PostgreSQL 15 to 19, connection in TLS | 259 campaigns of 260: 1,322 power cuts, 1,354 silences. Every row had one admission, the right state and the right number of executions |
 | Restores of one side or both, replacement and return of an engine | 60 campaigns of 60 |
 | Jumps of the clocks, up to 2 hours | 15 campaigns of 15, 1,039 jumps |
+| End of the old rows under load, 2 to 92 days kept, PostgreSQL 15, 17 and 19 | 24 cases: no job missing nor received twice. In one of them, a day could not be dropped at the first call: the function waited for a lock on every day, also during an automatic `VACUUM` of another one. It now locks the day that it drops; 9 cases run again, all passed, on a container |
 | Constant load | 26 hours in 4 runs: no job missing nor received twice, stable memory |
 | Default server against 1.4.2 | 119 comparisons: 107 within the limits, 0 beyond, 12 not conclusive |
 
-The campaign that failed stopped because the engine refused the end of a journal after a power cut ([decision Q-C10](DURABILITY.md#torn-or-doubtful-wal-tail-decision-q-c10)). Its files were not kept, so this cause is deduced from the message. The campaigns now keep them.
+The campaign that failed stopped because the engine refused the end of a journal after a power cut ([decision Q-C10](DURABILITY.md#torn-or-doubtful-wal-tail-decision-q-c10)). Its files were not kept, so this cause is deduced from the message. The campaigns now keep them. `qualification/ext4_unsynchronized.py` has since shown how it happens, on the same kind of machine (Linux 7.0, ext4): after a power cut, the bytes that nobody had synchronized come back as zeros up to the end of their page, when another file of the disk was synchronized. The engine reads them as a record whose checksum is wrong, the message of the failure. They were never confirmed in `strict`. 50 more campaigns have passed, without a refusal of this kind.
 
-Not established: weeks of use, a production application, a database at a real distance, a managed database, a failover to a replica, a review by someone else than the author. A few PostgreSQL machines had delays ten times higher than the others, for a reason that is not known.
+Not established: weeks of use, a production application, a database at a real distance, a managed database, a failover to a replica, a review by someone else than the author. Some machines have delays ten times higher than the others: one of four in the last measure, with the three versions of PostgreSQL alike, and it was the only one whose disk was irregular (0.09 to 0.38 ms for one synchronization). The disk is the probable cause, not proved.
 
 The commands are in [`qualification/README.md`](../qualification/README.md); `ci.yml` runs the tests of the option with PostgreSQL at every push.
 

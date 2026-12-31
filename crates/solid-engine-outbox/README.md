@@ -99,6 +99,33 @@ COMMIT;
 - The channels of a source are for its rows only: a direct push to them is refused.
 - A transaction that stays open for a long time does not hold the other rows back.
 
+### Make a row cost less
+
+On a database at its limit, a row is a second write in each transaction. The number of round trips between the application and the database counts as much as the row:
+
+- **Several rows in a transaction: insert them together**, with one `INSERT` of several rows.
+- **One row: write it in the same statement as the business data** when the application can. This statement is a transaction by itself, without `BEGIN` nor `COMMIT`:
+
+```sql
+WITH placed AS (INSERT INTO app.orders (id, total) VALUES (42, 99.90) RETURNING id)
+INSERT INTO app.solid_engine_outbox (channel, payload)
+SELECT 'mails', convert_to(json_build_object('order', id)::text, 'UTF8') FROM placed;
+```
+
+- Use prepared statements.
+
+| Transactions per second, 16 clients | PostgreSQL 15 | 17 | 19 |
+|---|---|---|---|
+| `BEGIN`, an order, `COMMIT` | 39,186 | 38,490 | 37,819 |
+| the same, and a second order | -23 % | -21 % | -23 % |
+| the same, and a row | -44 % | -45 % | -43 % |
+| an order and a row in one statement | -23 % | -23 % | -23 % |
+| `BEGIN`, ten orders, `COMMIT` | 10,536 | 10,410 | 10,370 |
+| the same, and ten rows one by one | -67 % | -67 % | -66 % |
+| the same, and ten rows together | -42 % | -42 % | -43 % |
+
+This is the worst case: very small transactions that do nothing else, on a machine of 4 cores that also runs the clients, and without the server, which takes its own part of the database. Below the limit of the database, a row adds a fraction of a millisecond to its transaction. The measure is `outbox_perf.py --only parts`, in [`qualification/`](https://github.com/nicolasva/solid-engine/tree/main/qualification).
+
 ## Follow the rows
 
 | `state` | | An operator can give it |
@@ -161,7 +188,7 @@ SELECT app.solid_engine_outbox_add_days(current_date, 7);
 SELECT app.solid_engine_outbox_drop_partition('app.solid_engine_outbox_20270115', '30 days');
 ```
 
-- **During a long transaction that reads the table, `pg_dump` for example, a day cannot be dropped.** The function gives up after 0.2 s (`canceling statement due to lock timeout`), and the insertions of the application wait during this time. Call it again once the transaction is over, not in a loop.
+- **During a long transaction that reads the table, `pg_dump` for example, a day cannot be dropped.** The function gives up after 0.2 s (`canceling statement due to lock timeout`), and the insertions of the application wait during this time. Call it again once the transaction is over, not in a loop. An automatic `VACUUM` of this same day, or a disk so slow that a commit lasts longer than that, has the same effect.
 - **One row that is blocked, uncertain, skipped or dead keeps its whole day.** Look for them before the end of the retention, with the query of [the states](#follow-the-rows).
 - The more days are kept, the slower the server reads: about a week is a good choice, and a month already costs up to half of the speed of a backlog.
 

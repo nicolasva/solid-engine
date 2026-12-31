@@ -1174,9 +1174,20 @@ fn an_old_day_disappears_at_once() {
             admin.query_one(rows, &[]).await.unwrap().get::<_, i64>(0),
             1001
         );
+        // The lock of an automatic VACUUM on another day, which can last, holds nothing back.
+        let vacuum =
+            "BEGIN; LOCK TABLE solid_engine_outbox_20400229 IN SHARE UPDATE EXCLUSIVE MODE";
+        let other = session(&cluster, "admin").await;
+        other.batch_execute("SET search_path = a").await.unwrap();
+        other.batch_execute(vacuum).await.unwrap();
+        admin
+            .batch_execute(&patience.replace("10s", "200ms"))
+            .await
+            .unwrap();
         for table in [&day, "solid_engine_outbox_20400228"] {
             assert_eq!(drop_day(table).await, Ok(()));
         }
+        other.batch_execute("ROLLBACK").await.unwrap();
         assert_eq!(days("").await, before + 2);
         assert_eq!(
             admin.query_one(rows, &[]).await.unwrap().get::<_, i64>(0),
