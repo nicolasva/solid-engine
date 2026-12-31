@@ -59,7 +59,7 @@ The option `outbox-postgres` of the server, with real PostgreSQL servers and syn
 | Power cuts, silent networks and kills, PostgreSQL 15 to 19, connection in TLS | 259 campaigns of 260: 1,322 power cuts, 1,354 silences. Every row had one admission, the right state and the right number of executions |
 | Restores of one side or both, replacement and return of an engine | 60 campaigns of 60 |
 | Jumps of the clocks, up to 2 hours | 15 campaigns of 15, 1,039 jumps |
-| End of the old rows under load, 2 to 92 days kept, PostgreSQL 15, 17 and 19 | 24 cases: no job missing nor received twice. In one of them, a day could not be dropped at the first call: the function waited for a lock on every day, also during an automatic `VACUUM` of another one. It now locks the day that it drops; 9 cases run again, all passed, on a container |
+| End of the old rows under load, 2 to 92 days kept, PostgreSQL 15, 17 and 19 | No job missing nor received twice. On machines with a slow disk, a day could not be dropped at the first call: a commit of the application lasted longer than the 0.2 s of the function. A second call is enough. The study of this case found that the function also waited for an automatic `VACUUM` of another day; it now locks only the day that it drops |
 | Constant load | 26 hours in 4 runs: no job missing nor received twice, stable memory |
 | Default server against 1.4.2 | 119 comparisons: 107 within the limits, 0 beyond, 12 not conclusive |
 

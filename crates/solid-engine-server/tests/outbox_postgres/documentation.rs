@@ -29,7 +29,8 @@ fn the_documentation_is_exact() {
     let _alone = alone();
     let [_build, attach, release, remove, replace, reconcile] = blocks("sh");
     let [section, authority, retention] = blocks("toml");
-    let [commit, states, unfinished, withdraw, unblock, again, days, declare] = blocks("sql");
+    let [commit, together, states, unfinished, withdraw, unblock, again, days, declare] =
+        blocks("sql");
     let site = Site(Cluster::start("readme"));
     site.0.source("app", true);
     for directory in [ENGINE, SECOND] {
@@ -79,6 +80,8 @@ fn the_documentation_is_exact() {
         .sql("CREATE TABLE app.orders (id integer, total numeric)");
     site.0.sql(commit);
     assert_eq!(run(&mut client, MAILS), "{\"order\": 42}");
+    site.0.sql(together);
+    assert_eq!(run(&mut client, MAILS), "{\"order\" : 42}");
     site.insert("channel, payload", "VALUES ('bills', 'a')");
     let job = claim(&mut client, BILLS, 40_000).unwrap();
     let left = site.0.sql(unfinished);
@@ -100,7 +103,7 @@ fn the_documentation_is_exact() {
         .lines()
         .map(|l| l.rsplit_once('|').unwrap().0)
         .collect();
-    assert_eq!(found, ["1||2", "2|2|1", "4||1"]);
+    assert_eq!(found, ["1||3", "2|2|1", "4||1"]);
     server.stop();
 
     let server = start(ENGINE, &limited(30));

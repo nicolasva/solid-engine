@@ -10,7 +10,8 @@
   8 days, long reader   a transaction reads the table, as a backup does: this day stays, and the application waits for 0.2 s at most
 
 Meanwhile an application commits 200 rows per second. Each line has the delays of its transactions and of its jobs. The run fails if a job is missing
-or received twice, or if a day that still has something to keep can be dropped.
+or received twice, or if a day that still has something to keep can be dropped. A commit that waits for a slow disk also holds a drop back: the run
+then calls the function again, as the README says, counts it in `slow_disk`, and shows what was in the way. Any other refusal is a failure.
 """
 import argparse
 import glob
@@ -25,6 +26,11 @@ from outbox_perf import ORDER, ROW, Site, values
 TABLE = "app.solid_engine_outbox"
 RATE = 200
 CHANGES = 5
+TRIES = 5
+BLOCKERS = """
+  SELECT coalesce(string_agg(DISTINCT b.backend_type || ', ' || coalesce(b.wait_event, 'no wait') || ', ' || left(b.query, 40), ' / '), '')
+  FROM pg_stat_activity w, pg_stat_activity b
+  WHERE w.query LIKE '%drop_partition%' AND w.pid <> pg_backend_pid() AND b.pid = ANY(pg_blocking_pids(w.pid))"""
 CASES = {  # name: (days kept, times more rows in a day, does the server delete, is there a long reader)
     "2 days": (2, 1, False, False),
     "8 days": (8, 1, False, False),
@@ -42,13 +48,25 @@ def percentile(sorted_values, part):
 
 
 def change(site, day, next_day):
-    """Drops a day and adds one. Returns the milliseconds, or why the day stays."""
+    """Drops a day and adds one. Returns the milliseconds, why the day stays, and what was in the way after 0.1 s."""
     start = time.monotonic()
     drop = f"SET search_path = app; SELECT solid_engine_outbox_drop_partition('{day}', '30 days')"
     add = f"SET search_path = app; SELECT solid_engine_outbox_add_days(current_date + {next_day}, 1)"
-    done = subprocess.run([f"{site.a.bin}/psql", "-XqAt", "-v", "ON_ERROR_STOP=1", "-U", "admin", "-h", site.dir, "-c", drop, "-c", add, "postgres"],
-                          capture_output=True, text=True)
-    return (time.monotonic() - start) * 1000, re.sub(r"\s+", " ", done.stderr)[:200]
+    command = [f"{site.a.bin}/psql", "-XqAt", "-v", "ON_ERROR_STOP=1", "-U", "admin", "-h", site.dir, "-c", drop, "-c", add, "postgres"]
+    done = subprocess.Popen(command, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE, text=True)
+    blockers = ""
+    try:
+        done.wait(0.1)
+    except subprocess.TimeoutExpired:
+        blockers = site.sql(BLOCKERS)
+    why = done.communicate()[1]
+    return (time.monotonic() - start) * 1000, re.sub(r"\s+", " ", why)[:200], blockers
+
+
+def is_slow_disk(why, blockers):
+    """Each transaction in the way waits for the journal of the database to reach the disk."""
+    waits = [b.split(", ")[1].lower() for b in blockers.split(" / ")] if blockers else []
+    return "lock timeout" in why and bool(waits) and all(w in ("walsync", "walwrite") for w in waits)
 
 
 def one(a, name, problems):
@@ -66,7 +84,7 @@ def one(a, name, problems):
         load = subprocess.Popen([f"{a.bin}/pgbench", "-n", "-h", site.dir, "-U", "admin", "-c", "4", "-T", str(secs), "-R", str(RATE), "-l",
                                  "--log-prefix", f"{site.dir}/transactions", "-f", f"{site.dir}/load.sql", "postgres"], stdout=subprocess.PIPE,
                                 stderr=subprocess.STDOUT, text=True)
-        changes, refused, start = [], [], time.monotonic()
+        changes, refused, slow_disk, start = [], [], 0, time.monotonic()
         for n in range(CHANGES if days else 0):
             time.sleep(max(0, start + 2 + 4 * n - time.monotonic()))
             reader = None
@@ -75,10 +93,16 @@ def one(a, name, problems):
                                            f"BEGIN; SELECT count(*) FROM {TABLE}; SELECT pg_sleep(4); COMMIT"], stdout=subprocess.DEVNULL)
                 time.sleep(0.5)
             day = site.sql(f"SELECT 'app.solid_engine_outbox_' || to_char(current_date - {days - 2 - n}, 'YYYYMMDD')")
-            took, why = change(site, day, 2 + n)
-            (refused if why else changes).append(took)
+            for left in reversed(range(TRIES)):
+                took, why, blockers = change(site, day, 2 + n)
+                (refused if why else changes).append(took)
+                if reader or not left or not is_slow_disk(why, blockers):
+                    break
+                slow_disk += 1
+                print(f"{name}: change {n}: a slow disk: {blockers}", flush=True)
+                time.sleep(0.5)
             if bool(why) != bool(reader):
-                problems.append(f"{name}: change {n}: {why or 'a day has gone under a reader'}")
+                problems.append(f"{name}: change {n}: {why or 'a day has gone under a reader'} [{blockers}]")
             if reader:
                 reader.wait()
         committed = int(re.search(r"actually processed: (\d+)", load.communicate()[0])[1])
@@ -94,7 +118,7 @@ def one(a, name, problems):
         if reads and waits[-1] > 1000:
             problems.append(f"{name}: a transaction has waited for {waits[-1]:.0f} ms")
         left = int(site.sql(f"SELECT count(*) FROM {TABLE} WHERE delivered_at < now() - interval '35 days'"))
-        result = {"changes": len(changes), "change_max_ms": max(changes, default=0), "refused_ms": max(refused, default=0),
+        result = {"changes": len(changes), "change_max_ms": max(changes, default=0), "refused_ms": max(refused, default=0), "slow_disk": slow_disk,
                   "transaction_p50_ms": percentile(waits, 0.5), "transaction_p99_ms": percentile(waits, 0.99), "transaction_max_ms": waits[-1],
                   "job_p99_ms": found["p99_ms"], "job_max_ms": found["max_ms"], "old_rows_left": left}
     return name + "\t" + "\t".join(f"{k}={v:.6g}" for k, v in result.items())
