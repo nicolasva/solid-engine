@@ -6,6 +6,7 @@
   drain       rows per second when a backlog waits, by size of batch
   latency     time between a row and its reception by a worker, without backlog
   contention  transactions of an application: without any row of the outbox, with one, with the server that reads them, with an old open transaction
+  parts       where the cost of a row goes: statement, indexes, journal; rows one by one or together, prepared statements
   growth      drain with many delivered rows that stay in the table
   cleaning    deletion of old rows while the server delivers
   partitions  drain by number of days, end of a day
@@ -149,15 +150,15 @@ class Site:
             sys.exit(f"{rows} rows, and {found}")
         return rows / found["seconds"]
 
-    def bench(self, statements, clients, secs, rate=None):
+    def bench(self, statements, clients, secs, rate=None, prepared=False, block=True):
         """Transactions per second of an application, and their latencies in milliseconds."""
         file, log = f"{self.dir}/transaction.sql", f"{self.dir}/bench"
         for old in glob.glob(f"{log}*"):
             os.remove(old)
         with open(file, "w") as f:
-            f.write("BEGIN;\n" + "\n".join(statements) + "\nCOMMIT;\n")
+            f.write("\n".join(["BEGIN;", *statements, "COMMIT;"] if block else statements) + "\n")
         command = [f"{self.a.bin}/pgbench", "-n", "-h", self.dir, "-U", "admin", "-c", str(clients), "-j", "2", "-T", str(secs), "-f", file,
-                   "-l", "--log-prefix", log, *(["-R", str(rate)] if rate else []), "postgres"]
+                   "-l", "--log-prefix", log, *(["-R", str(rate)] if rate else []), "-M", "prepared" if prepared else "simple", "postgres"]
         done = subprocess.run(command, capture_output=True, text=True)
         if done.returncode:
             sys.exit(done.stderr)
@@ -216,6 +217,35 @@ def contention(a, say):
                     old.communicate("ROLLBACK;\n")
                 read = values(worker) if worker else {"jobs": 0, "seconds": 1}
                 say(f"{clients} clients, {case}", **found, delivered_s=read["jobs"] / read["seconds"])
+
+
+def parts(a, say):
+    pending = "DROP INDEX app.solid_engine_outbox_pending;"
+    every = f"{pending} DROP INDEX app.solid_engine_outbox_mark; ALTER TABLE app.solid_engine_outbox DROP CONSTRAINT solid_engine_outbox_pkey"
+    both = f"WITH o AS ({ORDER[:-1]}) {ROW}"
+    ten = f"INSERT INTO app.solid_engine_outbox (channel, payload) SELECT 'jobs', {DATE} FROM generate_series(1, 10);"
+    for case, statements, change in (
+        ("an order", [ORDER], ""),
+        ("an order, an empty statement", [ORDER, "SELECT 1;"], ""),
+        ("two orders", [ORDER, ORDER], ""),
+        ("an order, a row", [ORDER, ROW], ""),
+        ("an order and a row in one statement", [both], ""),
+        ("an order, a row, no index of the pending ones", [ORDER, ROW], pending),
+        ("an order, a row, no index", [ORDER, ROW], every),
+        ("prepared, an order", [ORDER], ""),
+        ("prepared, an order, a row", [ORDER, ROW], ""),
+        ("prepared, an order and a row in one statement", [both], ""),
+        ("ten orders", [ORDER] * 10, ""),
+        ("ten orders, ten rows one by one", [ORDER, ROW] * 10, ""),
+        ("ten orders, ten rows together", [*[ORDER] * 10, ten], ""),
+    ):
+        with Site(a) as site:
+            if change:
+                site.sql(change)
+            before = int(site.sql("SELECT pg_current_wal_lsn() - '0/0'"))
+            found = site.bench(statements, 16, a.secs, prepared=case.startswith("prepared"), block="in one statement" not in case)
+            journal = int(site.sql("SELECT pg_current_wal_lsn() - '0/0'")) - before
+            say(case, **found, journal_bytes=journal / (found["tps"] * a.secs))
 
 
 def growth(a, say):
@@ -310,7 +340,7 @@ def main():
     a = parser.parse_args()
     results, out = collections.OrderedDict(), open(a.out, "w", buffering=1) if a.out else None
     for n in range(a.rounds):
-        for measure in (drain, latency, contention, growth, cleaning, partitions, idle):
+        for measure in (drain, latency, contention, parts, growth, cleaning, partitions, idle):
             if not re.search(a.only, measure.__name__):
                 continue
 

@@ -27,7 +27,7 @@ jobs:
       fail-fast: false
       matrix:
         postgres: [15, 17, 19]
-        only: [drain|latency|idle, contention, growth, cleaning|partitions]
+        only: [drain|latency|idle, contention, parts, growth, cleaning|partitions]
     env:
       OUTBOX_POSTGRES_BIN: /usr/lib/postgresql/${{ matrix.postgres }}/bin
     steps:

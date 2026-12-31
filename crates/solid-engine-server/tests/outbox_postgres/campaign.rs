@@ -307,6 +307,15 @@ struct Machines<'a> {
     site: &'a Site,
     program: String,
     port: u16,
+    /// Directory of the files that an investigation needs, with OUTBOX_KEEP: those of every refusal, and everything after a failure.
+    kept: Option<PathBuf>,
+}
+
+/// Ends of journals that were cut.
+#[derive(Debug, Default)]
+struct Repairs {
+    damaged_by_the_campaign: usize,
+    damaged_by_a_power_cut: usize,
 }
 
 const DISKS: [&str; 2] = ["data", ENGINE];
@@ -319,6 +328,7 @@ impl<'a> Machines<'a> {
             site,
             program,
             port,
+            kept: std::env::var_os("OUTBOX_KEEP").map(PathBuf::from),
         };
         site.0.crash();
         machines.run("install", &site.0.dir.display().to_string(), &DISKS);
@@ -338,9 +348,20 @@ impl<'a> Machines<'a> {
         self.run("cut", &self.site.0.dir.display().to_string(), disks);
     }
 
+    /// Copies these directories in the one of OUTBOX_KEEP, with what was seen.
+    fn keep(&self, name: &str, directories: &[&str], seen: &str) {
+        let Some(kept) = &self.kept else { return };
+        let to = kept.join(name);
+        std::fs::create_dir_all(&to).unwrap();
+        std::fs::write(to.join("seen.txt"), seen).unwrap();
+        for directory in directories {
+            copy(&self.site.data(directory), &to.join(directory));
+        }
+    }
+
     /// Its disk was writing records that nobody had confirmed, sometimes: the engine refuses such an end of a journal, and does not repair it. This is
-    /// what docs/DURABILITY.md tells the operator to do. Returns the number of ends that were cut.
-    fn repair(&self, random: &mut Random) -> usize {
+    /// what docs/DURABILITY.md tells the operator to do.
+    fn repair(&self, random: &mut Random, repairs: &mut Repairs) {
         let segments = |shard: &str| {
             let dir = self.site.data(ENGINE).join(shard);
             let files = std::fs::read_dir(dir).unwrap().map(|f| f.unwrap().path());
@@ -350,12 +371,15 @@ impl<'a> Machines<'a> {
             segments
         };
         let open = |file: &PathBuf| std::fs::OpenOptions::new().append(true).open(file).unwrap();
-        if random.one_in(3) {
+        let damaged = random.one_in(3).then(|| {
             // The file system has kept the size of the file, not its content.
-            let last = segments(random.pick(&["shard-0", "shard-1"]).unwrap()).pop();
+            let shard = random.pick(&["shard-0", "shard-1"]).unwrap();
+            let last = segments(shard).pop().unwrap();
+            let length = last.metadata().unwrap().len();
             let zeros = vec![0; 100 + random.below(9000)];
-            open(&last.unwrap()).write_all(&zeros).unwrap();
-        }
+            open(&last).write_all(&zeros).unwrap();
+            (shard, length)
+        });
         let mut cut = 0;
         while let Err(why) = self.site.stopped(ENGINE).jobs(&[]) {
             // shard 1: storage corruption: wal-00000000000000000001.log: checksum mismatch at offset 312584
@@ -365,14 +389,20 @@ impl<'a> Machines<'a> {
             };
             let shard = shard.replace(' ', "-");
             let offset = damage.split_once("at offset ").expect(&why).1;
-            let offset = offset.split(' ').next().unwrap().parse().unwrap();
+            let offset: u64 = offset.split(' ').next().unwrap().parse().unwrap();
             let last = segments(&shard).pop().unwrap();
             assert!(last.ends_with(segment), "not the last one: {why}");
+            if damaged.is_some_and(|(name, length)| name == shard && offset >= length) {
+                repairs.damaged_by_the_campaign += 1;
+            } else {
+                repairs.damaged_by_a_power_cut += 1;
+                let name = format!("refusal-{}", repairs.damaged_by_a_power_cut);
+                self.keep(&name, &[ENGINE], &why);
+            }
             open(&last).set_len(offset).unwrap();
             cut += 1;
             assert!(cut <= 2, "{why}");
         }
-        cut
     }
 
     /// What the network loses: `all`, `answers` of the database, `some`, `none`.
@@ -395,7 +425,7 @@ impl<'a> Machines<'a> {
     }
 
     /// One of the ends that a machine can have.
-    fn end(&self, random: &mut Random, section: &str, repairs: &mut usize) -> &'static str {
+    fn end(&self, random: &mut Random, section: &str, repairs: &mut Repairs) -> &'static str {
         let site = self.site;
         let server = site.start(&mut self.far(section));
         sleep(milliseconds(random, 600));
@@ -412,14 +442,14 @@ impl<'a> Machines<'a> {
             1 => {
                 drop(server);
                 self.cut(&[ENGINE]);
-                *repairs += self.repair(random);
+                self.repair(random, repairs);
                 "power cut of the engine"
             }
             2 => {
                 drop(server);
                 site.0.crash();
                 self.cut(&DISKS);
-                *repairs += self.repair(random);
+                self.repair(random, repairs);
                 self.up();
                 "power cut of both"
             }
@@ -452,6 +482,9 @@ impl Drop for Machines<'_> {
             .args(["-m", "immediate", "stop", "-D"])
             .arg(self.site.data("data"))
             .status();
+        if std::thread::panicking() {
+            self.keep("failure", &DISKS, "see the output of the test");
+        }
         self.run("remove", &self.site.0.dir.display().to_string(), &DISKS);
     }
 }
@@ -485,7 +518,7 @@ pub fn run() {
         over: AtomicBool::new(false),
     };
     let mut random = Random(seed as u64);
-    let (mut ends, mut finished, mut repairs) = (BTreeMap::new(), 0, 0);
+    let (mut ends, mut finished, mut repairs) = (BTreeMap::new(), 0, Repairs::default());
     std::thread::scope(|s| {
         let _stop = Stop(&world);
         let mut someone = || Random(random.next());
@@ -574,7 +607,7 @@ pub fn run() {
         world.over.store(true, SeqCst);
         server.stop();
     });
-    println!("seed {seed}, {lives} lives: {ends:?}, ends of journals that were cut: {repairs}");
+    println!("seed {seed}, {lives} lives: {ends:?}, ends of journals that were cut: {repairs:?}");
     let shown = site.says(&[]);
     assert!(shown.contains("jobs held: 0, not ended: 0,"), "{shown}");
     assert!(

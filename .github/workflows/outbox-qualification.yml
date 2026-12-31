@@ -40,6 +40,7 @@ jobs:
             run: *latency
           - name: coupures de courant et de réseau
             run: |
+              ./ext4_unsynchronized.py | tee /tmp/results/ext4.txt
               export OUTBOX_MACHINES=$PWD/outbox_machines.sh OUTBOX_LIVES=20
               cd ..
               campaign() {
@@ -49,10 +50,15 @@ jobs:
               status=0
               for seed in $(seq ${{ github.run_number }}001 ${{ github.run_number }}050); do
                 version=$((15 + seed % 5))
-                export OUTBOX_POSTGRES_BIN=/usr/lib/postgresql/$version/bin OUTBOX_SEED=$seed
+                export OUTBOX_POSTGRES_BIN=/usr/lib/postgresql/$version/bin OUTBOX_SEED=$seed OUTBOX_KEEP=/tmp/results/kept/$version-$seed
                 campaign > /tmp/results/$version-$seed.log 2>&1 || { status=1; echo "failed: $version, seed $seed"; }
               done
               exit $status
+          - name: fin des anciennes lignes
+            run: |
+              for version in 15 17 19; do
+                ./outbox_retention.py --bin /usr/lib/postgresql/$version/bin --out /tmp/results/retention-$version.tsv
+              done
           - name: longue durée, suppression des anciennes lignes
             run: ./outbox_soak.py --bin /usr/lib/postgresql/17/bin --hours ${{ inputs.hours }} --keep 1800 --out /tmp/results/soak.tsv
           - name: longue durée, une partition par jour
