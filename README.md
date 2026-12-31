@@ -83,7 +83,19 @@ An operation is never acknowledged before the level promised by its mode. SIGTER
 
 `transactional_push!` is a part of Sidekiq; [sidekiq-staged_push](https://github.com/adamniedzielski/sidekiq-staged_push) is made by a third party. Read in their sources and documentation on 31 December 2026, Sidekiq 8.1.9.
 
-[Databases and prerequisites](crates/solid-engine-outbox/README.md#what-the-database-must-keep) · [backups and restores](crates/solid-engine-outbox/README.md#backups-and-restores) · [what was tested, and what was not](docs/VALIDATION.md#transactional-outbox-experimental) · [a shop that uses it](examples/outbox-orders)
+[Databases and prerequisites](crates/solid-engine-outbox/README.md#what-the-database-must-keep) · [backups and restores](crates/solid-engine-outbox/README.md#backups-and-restores) · [what was tested, and what was not](docs/VALIDATION.md#transactional-outbox-experimental)
+
+### An example: a shop
+
+[`examples/outbox-orders`](examples/outbox-orders) is a small web application with PostgreSQL, SolidEngine and an ordinary SolidJobs worker. The order, its stock and the job that sends its receipt are in one transaction. It needs Docker with Compose, and `curl`:
+
+```sh
+cd examples/outbox-orders
+./try.sh                      # orders while the engine, the worker and the database are killed, then the accounts
+docker compose down --volumes # removes everything
+```
+
+One of its runs ended with 849 orders and 849 receipts. Some orders had no answer, because the database had stopped, and each committed one still has its receipt. It shows how to write the transaction and the job; it is not a model for production.
 
 ## Quick start
 
@@ -120,6 +132,7 @@ SolidEngine is under active development. Every push is tested on Linux (x86_64) 
 | [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) | Shards, network, concurrency, crates |
 | [docs/DURABILITY.md](docs/DURABILITY.md) | Memory, balanced and strict contracts; recovery |
 | [docs/CONFIGURATION.md](docs/CONFIGURATION.md) | Options and environment variables |
+| [crates/solid-engine-outbox](crates/solid-engine-outbox/README.md) | Transactional outbox (experimental): installation, old rows, restores, limits |
 | [docs/PARTITIONS.md](docs/PARTITIONS.md) | Division of a data directory into partitions |
 | [docs/PROTOCOL.md](docs/PROTOCOL.md) | Binary protocol |
 | [docs/MEMORY.md](docs/MEMORY.md) | Tables, retention, RSS |
