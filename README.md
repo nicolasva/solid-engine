@@ -85,6 +85,35 @@ An operation is never acknowledged before the level promised by its mode. SIGTER
 
 [Databases and prerequisites](crates/solid-engine-outbox/README.md#what-the-database-must-keep) · [backups and restores](crates/solid-engine-outbox/README.md#backups-and-restores) · [what was tested, and what was not](docs/VALIDATION.md#transactional-outbox-experimental)
 
+### Enable it
+
+The default server cannot read any source. Six steps, each explained in [Installation](crates/solid-engine-outbox/README.md#installation):
+
+1. Install the server with its option; it needs a C compiler: `cargo install solid-engine-server --features outbox-postgres`.
+2. Create the three tables in the database of the application, with [`sql/postgresql.sql`](crates/solid-engine-outbox/sql/postgresql.sql).
+3. Give the server its own PostgreSQL account, with the rights that the end of this script gives and no others.
+4. In `solid-engine.toml`, set `durability = "strict"` and describe the source. The address of the database is in an environment variable:
+
+   ```toml
+   [[outbox.sources]]
+   name = "orders"
+   kind = "postgresql"
+   url_env = "SOLID_OUTBOX_ORDERS_URL"
+   schema = "app"
+   channels = { mails = 5, bills = 6 }
+   ```
+
+5. Attach the source while the server is stopped. A new data directory first needs one start and one stop without this section. The second command repeats the identity that the first one prints:
+
+   ```sh
+   solid-engine-server --config solid-engine.toml --outbox orders --attach
+   solid-engine-server --config solid-engine.toml --outbox orders --attach --confirm <identity>
+   ```
+
+6. Start the server: it prints `source orders: open`.
+
+Then the application [writes its jobs](crates/solid-engine-outbox/README.md#what-the-application-writes) in its transactions. Once attached, the data directory only starts with its source in the configuration, and solid-engine 1.4.2 or older refuses it; the way back is a [release](crates/solid-engine-outbox/README.md#release).
+
 ### An example: a shop
 
 [`examples/outbox-orders`](examples/outbox-orders) is a small web application with PostgreSQL, SolidEngine and an ordinary SolidJobs worker. The order, its stock and the job that sends its receipt are in one transaction. It needs Docker with Compose, and `curl`:
