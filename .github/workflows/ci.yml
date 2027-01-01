@@ -191,6 +191,16 @@ jobs:
           cargo clippy -p solid-engine-outbox -p solid-engine-server --all-targets
           --features solid-engine-outbox/sqlite,solid-engine-server/outbox-sqlite --
           -D warnings -D clippy::allow_attributes -D clippy::allow_attributes_without_reason -D clippy::undocumented_unsafe_blocks
+      - name: clippy outbox et serveur avec MariaDB
+        run: >
+          cargo clippy -p solid-engine-outbox -p solid-engine-server --all-targets
+          --features solid-engine-outbox/mariadb,solid-engine-server/outbox-mariadb --
+          -D warnings -D clippy::allow_attributes -D clippy::allow_attributes_without_reason -D clippy::undocumented_unsafe_blocks
+      - name: clippy outbox et serveur avec toutes les bases
+        run: >
+          cargo clippy -p solid-engine-outbox -p solid-engine-server --all-targets
+          --features solid-engine-server/outbox-mariadb,solid-engine-server/outbox-postgres,solid-engine-server/outbox-sqlite --
+          -D warnings -D clippy::allow_attributes -D clippy::allow_attributes_without_reason -D clippy::undocumented_unsafe_blocks
       - name: clippy bibliothèques solid-* (features de validation)
         run: >
           cargo clippy -p solid-wal -p solid-snapshot -p solid-spsc -p solid-mpsc
@@ -328,6 +338,58 @@ jobs:
           OUTBOX_POSTGRES_BIN=$(ls -d /usr/lib/postgresql/*/bin | tail -1)
           cargo test --locked -p solid-engine-server --features outbox-sqlite,outbox-postgres --test outbox_postgres --
           --ignored --exact both_kinds_of_sources_are_served_together
+
+  outbox-mariadb:
+    name: outbox, MariaDB ${{ matrix.mariadb }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    strategy:
+      fail-fast: false
+      matrix:
+        mariadb: ['10.11', '11.4', '11.8', '12.3']
+    env:
+      OUTBOX_MARIADB: /opt/mariadb/usr
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: ${{ env.RUST_TOOLCHAIN }}
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: outbox-mariadb
+      # Its packages are not installed: they would replace the MySQL of the machine, and start a server.
+      - name: programmes de MariaDB et strace
+        run: |
+          sudo curl -sSfo /etc/apt/keyrings/mariadb.pgp https://mariadb.org/mariadb_release_signing_key.pgp
+          echo "deb [signed-by=/etc/apt/keyrings/mariadb.pgp] https://deb.mariadb.org/${{ matrix.mariadb }}/ubuntu noble main" |
+            sudo tee /etc/apt/sources.list.d/mariadb.list
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends libaio1t64 libedit2 libncurses6 liburing2 strace
+          cd "$(mktemp -d)"
+          apt-get download mariadb-{server,client}{,-core} mariadb-{backup,common} libmariadb3
+          for package in *.deb; do sudo dpkg -x "$package" /opt/mariadb; done
+          "$OUTBOX_MARIADB/sbin/mariadbd" --version
+      - name: requêtes et transactions
+        run: cargo test --locked -p solid-engine-outbox --features mariadb -- --include-ignored
+      - name: serveur réel
+        run: >
+          cargo test --locked -p solid-engine-server --features outbox-mariadb --test outbox_mariadb --
+          --include-ignored --skip full_disk
+      - name: serveur réel, avec un journal binaire
+        run: >
+          OUTBOX_BINARY_LOG=1 cargo test --locked -p solid-engine-server --features outbox-mariadb --test outbox_mariadb --
+          --include-ignored --skip full_disk
+      - name: disque plein
+        run: |
+          sudo mkdir /mnt/small
+          sudo mount -t tmpfs -o size=48m,mode=1777 tmpfs /mnt/small
+          OUTBOX_SMALL_DISK=/mnt/small cargo test --locked -p solid-engine-server --features outbox-mariadb --test outbox_mariadb -- \
+            --include-ignored --test-threads=1 full_disk
+      - name: coupures de courant
+        run: >
+          OUTBOX_MACHINES=$PWD/qualification/outbox_machines.sh OUTBOX_LIVES=40
+          cargo test --locked -p solid-engine-server --features outbox-mariadb --test outbox_mariadb --
+          --include-ignored --exact campaign::every_row_is_accounted_for_whatever_stops
 
   loom:
     name: modèles Loom et contrôles négatifs

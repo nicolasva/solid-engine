@@ -31,6 +31,7 @@ tokio = { version = "1", features = ["rt", "sync", "time"], optional = true }
 [features]
 default = ["split-done"]
 # Relays of the sources in the databases of this kind (section `[outbox]` of the settings). Without any, the server has no driver and refuses the section.
+outbox-mariadb = ["dep:futures-util", "dep:solid-engine-outbox", "dep:tokio", "solid-engine-outbox/mariadb"]
 outbox-postgres = ["dep:futures-util", "dep:solid-engine-outbox", "dep:tokio", "solid-engine-outbox/postgres"]
 outbox-sqlite = ["dep:futures-util", "dep:solid-engine-outbox", "dep:tokio", "solid-engine-outbox/sqlite"]
 dense-done = ["solid-engine-core/dense-done"]
@@ -61,6 +62,10 @@ mut_spsc_no_barrier = ["spsc-stats"]
 mut_spsc_late_snapshot = ["spsc-stats"]
 mut_spsc_producer_returns_pending = ["spsc-stats", "solid-spsc/mut_producer_returns_pending"]
 mut_spsc_no_fence = ["spsc-stats", "solid-spsc/mut_no_fence"]
+
+[[test]]
+name = "outbox_mariadb"
+required-features = ["outbox-mariadb"]
 
 [[test]]
 name = "outbox_postgres"
@@ -124,6 +129,7 @@ name = "c1_capture_consistency"
 [dev-dependencies]
 crc32fast.workspace = true
 libc = "0.2"
+mysql_async = { version = "0.37.1", default-features = false, features = ["minimal-rust"] }
 rusqlite = { version = "0.44", features = ["backup", "bundled"] }
 solid-engine-core = { path = "../solid-engine-core", default-features = false, features = ["test-support"] }
 

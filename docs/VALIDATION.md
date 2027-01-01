@@ -89,6 +89,24 @@ Two of these defects, a mark that does not wait for the disk and a read that doe
 
 Not established: everything that is missing for PostgreSQL above, and also a long constant load, other file systems than ext4 and APFS, and a power cut of a real machine.
 
+### In MariaDB
+
+The option `outbox-mariadb`, with real servers of MariaDB and synthetic data, in a Linux container on one laptop, on 2027-01-01. It is **experimental, not for production**:
+
+| Campaign | Result |
+|---|---|
+| The requests and the real server with MariaDB 10.11, 11.4, 11.8 and 12.3 | Every test passes with each of them, and with 11.8 and a binary log too |
+| Random orders, given to the database and to the tables of the simulation | 100 sequences with each version: same answers |
+| Kills and crashes of both sides, silent networks | 16 campaigns of 16 |
+| Power cuts of the two disks (ext4) and silent networks | 12 campaigns of 12, 360 lives of the server, seven of the campaigns with a binary log |
+| Restores by `mariadb-backup`, by a dump, and with the binary log up to a moment; replacement of an engine | 16 campaigns of 16 |
+| Commands whose connection is cut at each message, or killed at each change of their files | Each one is done or not done, and can be given again |
+| Full disk of the engine, full disk of the binary log, frozen database, locks of another process | As documented |
+| Constant load, 200 transactions per second, with a binary log | One run of 15 minutes: 180,004 jobs, none missing nor received twice, 24 MB of memory. 1 % of the transactions of the application waited for more than one second |
+| 26 defects put in the code on purpose | 23 are seen by a test. The three others change nothing that can be observed: a longer wait, or another protection of the same transaction |
+
+Not established: everything that is missing for PostgreSQL above, and also a long constant load, a managed database, and a power cut of a real machine.
+
 ## Concurrency verification
 
 - **Loom** explores every interleaving, within the bounds of each model, of the SPSC lane (`loom_spsc`), of its wake-up protocol together with the shared mailbox over several sleep cycles (`loom_wake_cycles`), and of the directory synchronization (`loom_dirsync`). A bounded model is not a proof of the server.

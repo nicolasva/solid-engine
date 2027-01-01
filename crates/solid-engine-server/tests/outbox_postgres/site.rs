@@ -1,10 +1,11 @@
 //! A PostgreSQL server with a source, the program that serves it, and those who use both.
 use crate::cluster::Cluster;
 pub use crate::outbox_databases::*;
+use crate::outbox_servers::{Host, DATA};
 use crate::restores::Backup;
 use solid_engine_outbox::postgres::DECLARATION;
 use std::io::{Read, Write};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 
 /// Its section in the configuration.
@@ -103,6 +104,50 @@ impl Source for Site {
         self.insert_numbers(row, row);
         self.waits_in("\nWITH s AS MATERIALIZED (");
         then(server);
+    }
+}
+
+impl Host for Site {
+    fn socket(&self) -> PathBuf {
+        self.0.dir.join(".s.PGSQL.5432")
+    }
+
+    fn url(socket: &Path) -> String {
+        let dir = socket.parent().unwrap().display();
+        format!("host={dir} user=relay dbname=postgres password=secret")
+    }
+
+    /// It may be away already, after an error.
+    fn crash(&self) {
+        if self.data(DATA).join("postmaster.pid").exists() {
+            self.0.crash();
+        }
+    }
+
+    fn up(&self) {
+        self.0.up("");
+    }
+
+    fn open_to_the_network(&self) -> u16 {
+        let port = self.0.certificates();
+        self.0.up_on(port, Some("good"), "");
+        port
+    }
+
+    fn up_on(&self, port: u16) {
+        self.0.up(&self.0.listening(port, Some("good")));
+    }
+
+    fn far(&self, port: u16, section: &str) -> Command {
+        let ca = self.data("ca.pem");
+        let encrypted = format!("schema = \"app\"\ntls_ca = \"{}\"", ca.display());
+        let section = section.replace("schema = \"app\"", &encrypted);
+        let mut program = self.program(ENGINE, &section);
+        let address = format!(
+            "host=db.example.com hostaddr=127.0.0.1 port={port} user=relay dbname=postgres password=secret"
+        );
+        program.env("ORDERS_URL", address);
+        program
     }
 }
 

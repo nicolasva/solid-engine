@@ -368,13 +368,13 @@ impl<'a> Command<'a> {
             .map_err(|e| format!("{why}, and its file does not say it: {e}"))
     }
 
-    async fn warning(&self) -> Result<String, String> {
+    async fn warning(&mut self) -> Result<String, String> {
         let warning = self.session.warning().await?;
         Ok(warning.map_or_else(String::new, |w| format!("\n{w}.")))
     }
 
     /// What a command changes besides the owner, in numbers.
-    async fn report(&self, work: &Work) -> Result<String, String> {
+    async fn report(&mut self, work: &Work) -> Result<String, String> {
         let Work::Plan(plan) = work else {
             return Ok(" A former command was interrupted before its last step.".into());
         };

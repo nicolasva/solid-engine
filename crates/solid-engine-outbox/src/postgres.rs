@@ -11,7 +11,7 @@ use crate::source::{
     Batch, Change, Control, Database, Date, Found, Known, Lost, Mark, Marked, Next, Old, Row,
     RowState, SourceState,
 };
-use crate::tls::{explain, Tls};
+use crate::tls::explain;
 use bytes::BytesMut;
 use futures_util::future::{join3, try_join, try_join4};
 use solid_engine_storage::outbox::name;
@@ -20,11 +20,14 @@ use std::future::Future;
 use std::net::IpAddr;
 use std::path::Path;
 use std::time::{Duration, Instant};
+use tls::Tls;
 use tokio::task::AbortHandle;
 use tokio::time::{sleep, timeout};
 use tokio_postgres::config::{Host, SslMode};
 use tokio_postgres::types::{accepts, to_sql_checked, FromSql, IsNull, ToSql, Type};
 use tokio_postgres::{Client, Config, Error, NoTls, Row as Columns, Statement};
+
+mod tls;
 
 /// How an operator says, in the source, that one side was restored.
 pub const DECLARATION: &str =
@@ -295,7 +298,8 @@ impl Session {
         let control = client.query_opt(&self.named(CONTROL), &[]).await?;
         let control = read_control(&control.ok_or(NO_CONTROL)?)?;
         // The former statement has waited for the last transaction of any other relay: the next ones see it.
-        let count = self.named("SELECT count(*) FROM @solid_engine_outbox WHERE mark = $1");
+        let count =
+            self.named("SELECT count(*) FROM @solid_engine_outbox WHERE mark = $1 AND mark > 0");
         let last_mark = control.last_mark as i64;
         let last_rows = number(&client.query_one(&count, &[&last_mark]).await?, 0)?;
         let known = client.query(&self.known, &[&wire(ids)]).await?;
@@ -727,10 +731,13 @@ impl From<Error> for Failure {
             return Self(format!("{why} (SQLSTATE {code})"));
         }
         let cause = e.source();
-        if let Some(why) = cause.and_then(explain) {
-            return Self(why.into());
+        if cause.is_some_and(|e| e.to_string() == "server does not support TLS") {
+            return Self("the server does not encrypt its connections".into());
         }
         let io = cause.and_then(|e| e.downcast_ref::<std::io::Error>());
+        if let Some(why) = io.and_then(explain) {
+            return Self(why.into());
+        }
         Self(io.map_or(e.to_string(), |io| format!("{e}: {}", io.kind())))
     }
 }

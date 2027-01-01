@@ -1,8 +1,9 @@
 //! Backups of the database, as an operator makes them, and what their restores become.
 use crate::outbox_databases::restores;
 use crate::outbox_databases::restores::*;
+use crate::outbox_servers::proxy::{interruptions, Fault};
+use crate::outbox_servers::ready;
 use crate::program_common::alone;
-use crate::proxy::{interruptions, Fault};
 use crate::site::*;
 use std::fs;
 use std::io::Write;
@@ -197,6 +198,7 @@ fn an_engine_that_was_said_to_be_isolated_delivers_nothing_more() {
     assert_eq!(site.control("engine_id"), first);
     site.insert_numbers(3, 3);
     has_states(&site, "1 1 1");
+    ready(&mut server.client(), MAILS, 2);
 
     // It is away for longer than the observation.
     server.signal("-STOP");

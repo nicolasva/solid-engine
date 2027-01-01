@@ -17,6 +17,7 @@ serde.workspace = true
 toml.workspace = true
 bytes = { version = "1", optional = true }
 futures-util = { version = "0.3", default-features = false, optional = true }
+mysql_async = { version = "0.37.1", default-features = false, features = ["aws-lc-rs", "minimal-rust", "rustls-tls", "tls12"], optional = true }
 rusqlite = { version = "0.44", features = ["bundled", "fallible_uint"], optional = true }
 tokio = { version = "1", features = ["net", "rt", "time"], optional = true }
 tokio-postgres = { version = "0.7.19", optional = true }
@@ -24,6 +25,7 @@ tokio-rustls = { version = "0.26.6", default-features = false, features = ["aws_
 
 [features]
 # Each database is an option: without any of them, this crate has no driver.
+mariadb = ["dep:mysql_async", "dep:tokio", "dep:tokio-rustls"]
 postgres = ["dep:bytes", "dep:futures-util", "dep:tokio", "dep:tokio-postgres", "dep:tokio-rustls"]
 # It contains SQLite itself.
 sqlite = ["dep:rusqlite", "dep:tokio"]

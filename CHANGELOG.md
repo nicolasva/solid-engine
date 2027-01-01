@@ -5,6 +5,11 @@
 ### Added
 
 - **Experimental: the same jobs, in a SQLite file** ([SQLITE.md](crates/solid-engine-outbox/SQLITE.md)), for an application on the machine of the server. It is another option of the build, `outbox-sqlite`, with the guarantees and the commands of a source in PostgreSQL. It contains SQLite. A source in PostgreSQL does not change, nor its tables.
+- **Experimental: the same jobs, in MariaDB** 10.11 or later ([MARIADB.md](crates/solid-engine-outbox/MARIADB.md)), with the option `outbox-mariadb`. MySQL is refused.
+
+### Corrected
+
+- A source in PostgreSQL that had not delivered anything yet was refused at its opening, when somebody had written the mark 0 in one of its rows by hand. No job was lost nor received twice.
 
 ## 1.5.0 (2027-01-01)
 

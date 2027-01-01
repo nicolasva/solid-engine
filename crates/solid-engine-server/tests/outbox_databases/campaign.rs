@@ -7,7 +7,7 @@ use super::*;
 use crate::random::Random;
 use solid_engine_core::now_ms;
 use solid_engine_protocol::ProtocolError;
-use solid_engine_storage::outbox::name;
+use solid_engine_storage::outbox::{name, random as random_id};
 use std::collections::BTreeSet;
 use std::os::unix::net::UnixStream;
 use std::sync::atomic::{AtomicBool, Ordering::SeqCst};
@@ -15,7 +15,7 @@ use std::thread::sleep;
 
 /// What the application, the operator and those who save the database do in it. It can be away.
 pub trait Shop: Source {
-    /// The business data: an identity, what its job becomes, and its date.
+    /// The business data: an identity, and what its job becomes.
     const SHOP: &'static str;
 
     fn open_shop(&self);
@@ -23,11 +23,49 @@ pub trait Shop: Source {
     /// Runs these statements one after the other.
     fn attempt(&self, statements: &[&str]) -> Result<String, String>;
 
+    /// The operator does not want some of the pending rows any more.
+    fn skip_some(&self) -> String {
+        let table = Self::TABLE;
+        let some = format!("SELECT id FROM {table} WHERE state = 0 ORDER BY random() LIMIT 2");
+        format!("UPDATE {table} SET state = 4 WHERE state = 0 AND id IN ({some})")
+    }
+
     /// A transaction that lasts for `pause` seconds.
     fn transaction(&self, work: &str, pause: &str, end: &str);
 
+    /// A date of the rows, in a statement, from milliseconds since 1970.
+    fn date(&self, ms: u64) -> String;
+
     /// Business data with their rows. `kind`: below 0.02, nobody has the channel; above 0.98, the payload is too large.
-    fn new_orders(&self, number: usize) -> String;
+    fn new_orders(&self, number: usize) -> String {
+        let mut random = Random(random_id().unwrap() as u64);
+        let (mut orders, mut rows) = (Vec::new(), Vec::new());
+        for _ in 0..number {
+            let id = name(random_id().unwrap());
+            let kind = random.below(1_000_000) as f64 / 1e6;
+            let channel = match kind {
+                ..0.02 => "letters",
+                ..0.5 => "mails",
+                _ => "bills",
+            };
+            let key = if kind < 0.7 { "" } else { &id[..1] };
+            let end = " ".repeat(if kind > 0.98 { 1000 } else { 0 });
+            let date = now_ms() + if random.one_in(3) { 250 } else { 0 };
+            let [key, payload] = [key, &format!("{id} {date}{end}")].map(|text| self.payload(text));
+            let (id, date) = (self.identity(&id), self.date(date));
+            orders.push(format!("({id}, {kind:?})"));
+            rows.push(format!(
+                "({id}, '{channel}', {key}, {payload}, 1000, {date})"
+            ));
+        }
+        let (orders, rows) = (orders.join(", "), rows.join(", "));
+        let columns = "id, channel, partition_key, payload, max_attempts, run_at";
+        format!(
+            "INSERT INTO {} (id, kind) VALUES {orders}; INSERT INTO {} ({columns}) VALUES {rows}",
+            Self::SHOP,
+            Self::TABLE
+        )
+    }
 
     /// A backup of the database, of one moment.
     fn back_up(&self);
@@ -127,11 +165,8 @@ impl<S: Shop> World<'_, S> {
         let _stop = Stop(self);
         while !self.closing.load(SeqCst) {
             self.decide(&mut random);
-            let table = S::TABLE;
-            let some = format!("SELECT id FROM {table} WHERE state = 0 ORDER BY random() LIMIT 2");
             let end = random.pick(&["COMMIT", "ROLLBACK"]).unwrap();
-            let work = format!("UPDATE {table} SET state = 4 WHERE state = 0 AND id IN ({some})");
-            self.site.transaction(&work, "0.03", end);
+            self.site.transaction(&self.site.skip_some(), "0.03", end);
             sleep(milliseconds(&mut random, 60));
         }
     }
@@ -254,11 +289,11 @@ impl<S: Shop> World<'_, S> {
     fn account(self, is_restored: bool) {
         let (mut jobs, gone) = (self.jobs.into_inner(), self.gone.into_inner().unwrap());
         let jobs = jobs.as_mut().unwrap();
+        let (shop, table) = (S::SHOP, S::TABLE);
         let rows = self.site.sql(&format!(
             "SELECT id, CASE WHEN kind < 0.02 THEN 4 WHEN kind > 0.98 THEN 2 ELSE 0 END, state, coalesce(refusal, 0)
-             FROM {} FULL JOIN {} USING (id)",
-            S::SHOP,
-            S::TABLE
+             FROM {shop} LEFT JOIN {table} USING (id)
+             UNION ALL SELECT id, 0, state, 0 FROM {table} WHERE id NOT IN (SELECT id FROM {shop})"
         ));
         let (mut states, mut runs) = (BTreeMap::new(), 0);
         for row in rows.lines() {
@@ -396,10 +431,11 @@ impl<S: Shop> World<'_, S> {
                 return;
             }
         }
-        // PostgreSQL can refuse a command whose rows another session changes too (40P01, deadlock). Nothing is done, and it is given again.
+        // A database can refuse a command whose rows another session changes too: a deadlock. Nothing is done, and it is given again.
         let (code, said) = loop {
             let (code, said) = finish(&mut program());
-            if !said.contains("refused (SQLSTATE 40P01)") {
+            let deadlocks = ["refused (SQLSTATE 40P01)", "refused (MariaDB 1213)"];
+            if !deadlocks.iter().any(|d| said.contains(d)) {
                 break (code, said);
             }
         };

@@ -67,7 +67,7 @@ An operation is never acknowledged before the level promised by its mode. SIGTER
 
 ## Transactional Integrity & End-to-End Durability
 
-**Experimental, off by default, for PostgreSQL** and, after the version 1.5.0, [for a SQLite file](crates/solid-engine-outbox/SQLITE.md). An application that saves an order and then pushes its job can stop between the two: the order exists, its job does not. With the [transactional outbox](crates/solid-engine-outbox/README.md), the application writes the job as a row of its own database, in the same transaction, and the server reads it there.
+**Experimental, off by default, for PostgreSQL** and, after the version 1.5.0, [for a SQLite file](crates/solid-engine-outbox/SQLITE.md) and [for MariaDB](crates/solid-engine-outbox/MARIADB.md). An application that saves an order and then pushes its job can stop between the two: the order exists, its job does not. With the [transactional outbox](crates/solid-engine-outbox/README.md), the application writes the job as a row of its own database, in the same transaction, and the server reads it there.
 
 - The business data and the job are committed together, or not at all.
 - Each committed row is admitted once by the engine, whatever stops and whenever it stops, as long as the database and the engine keep what they have written. The engine has to be in `strict`.

@@ -1,8 +1,8 @@
-//! Between the program and PostgreSQL. It counts the messages of both, and one of them never arrives: the program is killed at this moment, or its
+//! Between the program and its database. It counts the messages of both, and one of them never arrives: the program is killed at this moment, or its
 //! connection is cut.
+use super::Host;
 use crate::outbox_databases::commands::Interruptions;
 use crate::program_common::finish;
-use crate::site::Site;
 use std::io::{Read, Write};
 use std::net::Shutdown;
 use std::os::unix::net::{UnixListener, UnixStream};
@@ -22,7 +22,8 @@ pub enum Fault {
 }
 
 pub struct Proxy {
-    dir: PathBuf,
+    /// Where the program connects.
+    socket: PathBuf,
     /// Messages to come, the one that never arrives included. Below 1, it has come.
     left: AtomicI64,
     kills: AtomicBool,
@@ -33,13 +34,13 @@ pub struct Proxy {
 }
 
 impl Proxy {
-    pub fn start(site: &Site) -> Arc<Self> {
-        const SOCKET: &str = ".s.PGSQL.5432";
-        let (dir, server) = (site.0.dir.join("proxy"), site.0.dir.join(SOCKET));
+    pub fn start(site: &impl Host) -> Arc<Self> {
+        let (dir, server) = (site.data("proxy"), site.socket());
         std::fs::create_dir(&dir).unwrap();
-        let listener = UnixListener::bind(dir.join(SOCKET)).unwrap();
+        let socket = dir.join(server.file_name().unwrap());
+        let listener = UnixListener::bind(&socket).unwrap();
         let proxy = Arc::new(Self {
-            dir,
+            socket,
             left: AtomicI64::new(i64::MAX),
             kills: AtomicBool::new(false),
             away: AtomicBool::new(false),
@@ -96,9 +97,8 @@ impl Proxy {
     }
 
     /// The program connects through here, and loses this message, counted from 1.
-    pub fn between(&self, program: &mut Command, fault: Fault, message: usize) {
-        let url = format!("host={} user=relay dbname=postgres", self.dir.display());
-        program.env("ORDERS_URL", url);
+    pub fn between<S: Host>(&self, program: &mut Command, fault: Fault, message: usize) {
+        program.env("ORDERS_URL", S::url(&self.socket));
         self.process.store(0, SeqCst);
         self.kills.store(fault == Fault::Kill, SeqCst);
         self.left.store(message as i64, SeqCst);
@@ -115,8 +115,8 @@ impl Proxy {
     }
 
     /// Runs a program that has this fault at one of its messages, counted from 1.
-    pub fn run(&self, program: &mut Command, fault: Fault, number: usize) -> Output {
-        self.between(program, fault, number);
+    pub fn run<S: Host>(&self, program: &mut Command, fault: Fault, number: usize) -> Output {
+        self.between::<S>(program, fault, number);
         let program = program.stdout(Stdio::piped()).stderr(Stdio::piped());
         let program = program.spawn().unwrap();
         self.watch(program.id());
@@ -124,8 +124,8 @@ impl Proxy {
     }
 
     /// The same. False if it has ended before.
-    fn interrupt(&self, program: &mut Command, fault: Fault, number: usize) -> bool {
-        let ended = self.run(program, fault, number);
+    fn interrupt<S: Host>(&self, program: &mut Command, fault: Fault, number: usize) -> bool {
+        let ended = self.run::<S>(program, fault, number);
         let struck = self.left.load(SeqCst) < 1;
         assert_ne!(struck, ended.status.success(), "{number}: {ended:?}");
         struck
@@ -138,13 +138,13 @@ impl Proxy {
 }
 
 /// A command loses one of its messages, each one in turn.
-pub fn interruptions(site: &Site, fault: Fault) -> Interruptions {
+pub fn interruptions<S: Host>(site: &S, fault: Fault) -> Interruptions {
     let proxy = Proxy::start(site);
     let whole = proxy.clone();
     Interruptions {
-        interrupt: Box::new(move |program, number| proxy.interrupt(program, fault, number)),
+        interrupt: Box::new(move |program, number| proxy.interrupt::<S>(program, fault, number)),
         count: Box::new(move |program| {
-            whole.between(program, fault, FAR);
+            whole.between::<S>(program, fault, FAR);
             let (code, text) = finish(program);
             assert_eq!(code, Some(0), "{text}");
             Some(whole.count(FAR))

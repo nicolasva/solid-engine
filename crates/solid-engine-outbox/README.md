@@ -2,7 +2,7 @@
 
 An application writes its jobs as rows of its own database, in the transaction of its business data. SolidEngine reads these rows and runs the jobs.
 
-**Experimental: not qualified for production.** Its tests are long campaigns with synthetic data ([what they are](../../docs/VALIDATION.md#transactional-outbox-experimental)): no application uses it yet, and nobody but its author has reviewed it. Its tables, settings and commands can change in a later minor version. Two kinds of databases exist: PostgreSQL 15 to 19, which this page describes, and [a SQLite file](SQLITE.md) on the machine of the server, after the version 1.5.0. A source is attached, served whatever stops, released, given to another engine, and brought back into service after a restore. MySQL and MariaDB do not exist yet. [A shop](../../examples/outbox-orders) shows it at work.
+**Experimental: not qualified for production.** Its tests are long campaigns with synthetic data ([what they are](../../docs/VALIDATION.md#transactional-outbox-experimental)): no application uses it yet, and nobody but its author has reviewed it. Its tables, settings and commands can change in a later minor version. Three kinds of databases exist: PostgreSQL 15 to 19, which this page describes, and, after the version 1.5.0, [a SQLite file](SQLITE.md) on the machine of the server and [MariaDB](MARIADB.md). A source is attached, served whatever stops, released, given to another engine, and brought back into service after a restore. MySQL is refused. [A shop](../../examples/outbox-orders) shows it at work.
 
 ## What it guarantees
 
@@ -199,7 +199,7 @@ SELECT app.solid_engine_outbox_drop_partition('app.solid_engine_outbox_20270115'
 | `[outbox]` `checkpoint_ms` | 10000 | 100 to 3600000 | without any row to deliver, how long the database can ignore that jobs have started or ended. A shorter time makes more commits |
 | `[outbox]` `look_ahead_ms` | 60000 | 0 to 86400000 | rows with a later date wait in the database |
 | `name` | | letters, digits, `-`, `_` | for the commands and the messages |
-| `kind` | | `postgresql`, `sqlite` | [a SQLite file](SQLITE.md) has `path` instead of the three next ones |
+| `kind` | | `postgresql`, `sqlite`, `mariadb` | [a SQLite file](SQLITE.md) has `path` instead of the three next ones, and [MariaDB](MARIADB.md) has no `schema` |
 | `url_env` | | | environment variable with the address: `postgres://account:password@localhost/database`, or `host=/run/postgresql user=account dbname=database` |
 | `tls_ca` | none | | authority of a [database on another machine](#a-database-on-another-machine) |
 | `schema` | `public` | | schema of the tables |

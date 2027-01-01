@@ -30,6 +30,11 @@ pub struct Settings {
 /// Where the tables of a source are.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Place {
+    /// As for PostgreSQL. The address has the name of the database.
+    MariaDb {
+        url_env: String,
+        tls_ca: Option<PathBuf>,
+    },
     PostgreSql {
         /// Environment variable that has the address of the database.
         url_env: String,
@@ -77,6 +82,7 @@ struct Source {
 #[derive(Deserialize)]
 #[serde(rename_all = "lowercase")]
 enum Kind {
+    MariaDb,
     PostgreSql,
     Sqlite,
 }
@@ -177,7 +183,12 @@ fn place(
             tls_ca,
             schema: schema.unwrap_or_else(|| "public".into()),
         }),
-        (Kind::PostgreSql, _) => Err("path is only for sqlite".into()),
+        (Kind::MariaDb, (url_env, tls_ca, None, None)) => Ok(Place::MariaDb {
+            url_env: url_env.ok_or_else(|| missing("url_env"))?,
+            tls_ca,
+        }),
+        (Kind::MariaDb, (.., Some(_), _)) => Err("schema is only for postgresql".into()),
+        (Kind::MariaDb | Kind::PostgreSql, _) => Err("path is only for sqlite".into()),
         (Kind::Sqlite, (None, None, None, path)) => {
             let path = path.ok_or_else(|| missing("path"))?;
             if !path.is_absolute() {

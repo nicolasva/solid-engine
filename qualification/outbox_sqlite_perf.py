@@ -15,6 +15,7 @@ measure of its machine, not a promise; no limit is judged here. The run fails if
 """
 import argparse
 import collections
+import functools
 import multiprocessing
 import os
 import re
@@ -56,19 +57,29 @@ def begin(connection, asks_often):
             time.sleep(0.001)
 
 
-def write(file, number, rate, secs, with_row, asks_often, start, answer):
-    """One process of the application. `rate`: its transactions per second, or none to never stop. A late one counts from its date."""
-    connection, times = connect(file, 0 if asks_often else 60), []
-    start.wait()
-    began, n = time.time(), 0
-    while time.time() < began + secs:
-        due = began + (n + number) / rate if rate else time.time()
-        time.sleep(max(0, due - time.time()))
+def application(file, asks_often, with_row):
+    """Returns what makes one transaction, in a process of the application."""
+    connection = connect(file, 0 if asks_often else 60)
+
+    def transact():
         begin(connection, asks_often)
         connection.execute("INSERT INTO orders (total, note) VALUES (99.9, ?)", ("o" * 100,))
         if with_row:
             connection.execute(ROW, (payload(),))
         connection.execute("COMMIT")
+
+    return transact
+
+
+def write(open_application, number, rate, secs, start, answer):
+    """One process of the application. `rate`: its transactions per second, or none to never stop. A late one counts from its date."""
+    transact, times = open_application(), []
+    start.wait()
+    began, n = time.time(), 0
+    while time.time() < began + secs:
+        due = began + (n + number) / rate if rate else time.time()
+        time.sleep(max(0, due - time.time()))
+        transact()
         times.append((time.time() - due) * 1000)
         n += 1
     answer.put(times)
@@ -87,10 +98,32 @@ class Site:
         self.app.executescript(open(TABLES).read())
         self.app.execute("CREATE TABLE orders (id INTEGER PRIMARY KEY, total REAL, note TEXT)")
 
+    def one(self, text):
+        """The first row of an answer."""
+        return self.app.execute(text).fetchone()
+
+    def insert(self, rows):
+        """A backlog, in one transaction."""
+        self.app.execute("BEGIN")
+        self.app.executemany(ROW, ((payload(),) for _ in range(rows)))
+        self.app.execute("COMMIT")
+
+    def keep(self, rows):
+        """Rows that were delivered long ago."""
+        self.app.execute(f"WITH RECURSIVE n(n) AS (VALUES (0) UNION ALL SELECT n + 1 FROM n WHERE n < {rows} - 1) "
+                         "INSERT INTO solid_engine_outbox (channel, payload, state, mark, delivered_at) "
+                         "SELECT 'jobs', randomblob(200), 1, 1 + n / 200, 1 FROM n")
+
+    def megabytes(self):
+        return os.path.getsize(self.file) / 1e6
+
+    def application(self, with_row):
+        return functools.partial(application, self.file, self.a.busy == "often", with_row)
+
     def attach(self):
         self.start()
         self.stop()
-        source = self.app.execute("SELECT hex(source_id) FROM solid_engine_outbox_source").fetchone()[0].lower()
+        source = self.one("SELECT hex(source_id) FROM solid_engine_outbox_source")[0].lower()
         source = "-".join([source[:8], source[8:12], source[12:16], source[16:20], source[20:]])
         done = subprocess.run(**self.program(self.section(), "--outbox", "s", "--attach", "--confirm", source), stdout=subprocess.DEVNULL)
         if done.returncode:
@@ -99,9 +132,12 @@ class Site:
     def __enter__(self):
         return self
 
+    def close(self):
+        self.app.close()
+
     def __exit__(self, *_):
         self.stop()
-        self.app.close()
+        self.close()
         shutil.rmtree(self.dir)
 
     def section(self, poll_ms=100):
@@ -142,9 +178,7 @@ class Site:
         return subprocess.Popen(command, stdout=subprocess.PIPE, text=True)
 
     def drain(self, rows):
-        self.app.execute("BEGIN")
-        self.app.executemany(ROW, ((payload(),) for _ in range(rows)))
-        self.app.execute("COMMIT")
+        self.insert(rows)
         self.start(self.section())
         found = values(self.worker(count=rows, secs=300))
         self.stop()
@@ -155,7 +189,7 @@ class Site:
     def bench(self, clients, rate, secs, with_row):
         start, answer = multiprocessing.Event(), multiprocessing.Queue()
         each = rate / clients if rate else None
-        writers = [multiprocessing.Process(target=write, args=(self.file, n / clients, each, secs, with_row, self.a.busy == "often", start, answer))
+        writers = [multiprocessing.Process(target=write, args=(self.application(with_row), n / clients, each, secs, start, answer))
                    for n in range(clients)]
         for writer in writers:
             writer.start()
@@ -176,14 +210,14 @@ def values(process):
 
 
 def drain(a, say):
-    with Site(a) as site:
+    with a.site(a) as site:
         site.attach()
         say("200 rows at a time", rows_s=site.drain(a.rows))
 
 
 def compare(a, say, clients, rate):
     for case in ("orders alone", "with a row", "with a row and the server"):
-        with Site(a) as site:
+        with a.site(a) as site:
             site.attach()
             served = "server" in case
             if served:
@@ -192,8 +226,8 @@ def compare(a, say, clients, rate):
             found = site.bench(clients, rate, a.secs, case != "orders alone")
             if served:
                 read = values(worker)
-                rows = site.app.execute("SELECT count(*), sum(state = 1) FROM solid_engine_outbox").fetchone()
-                found.update({f"job_{k}": read[k] for k in ("p50_ms", "p99_ms", "max_ms")}, delivered=rows[1] / rows[0])
+                rows = site.one("SELECT count(*), sum(state = 1) FROM solid_engine_outbox")
+                found.update({f"job_{k}": read[k] for k in ("p50_ms", "p99_ms", "max_ms")}, delivered=float(rows[1] / rows[0]))
                 lines = site.stop()
                 if read["duplicates"] or rate and read["jobs"] != rows[0] or lines:
                     sys.exit(f"{rows} rows, and {read} {lines}")
@@ -212,15 +246,13 @@ def contention(a, say):
 
 def growth(a, say):
     for kept in (0, a.kept):
-        with Site(a) as site:
-            rows = (f"WITH RECURSIVE n(n) AS (VALUES (0) UNION ALL SELECT n + 1 FROM n WHERE n < {kept} - 1) "
-                    "INSERT INTO solid_engine_outbox (channel, payload, state, mark, delivered_at) "
-                    "SELECT 'jobs', randomblob(200), 1, 1 + n / 200, 1 FROM n")
+        with a.site(a) as site:
             if kept:
-                site.app.execute(rows)
-                site.app.execute(f"UPDATE solid_engine_outbox_source SET marks = 1 + {kept} / 200, finished = 1 + {kept} / 200")
+                site.keep(kept)
+                last = 1 + kept // 200
+                site.app.execute(f"UPDATE solid_engine_outbox_source SET marks = {last}, finished = {last}")
             site.attach()
-            say(f"{kept} delivered rows", rows_s=site.drain(a.rows), megabytes=os.path.getsize(site.file) / 1e6)
+            say(f"{kept} delivered rows", rows_s=site.drain(a.rows), megabytes=site.megabytes())
 
 
 def processor(pid):
@@ -230,28 +262,29 @@ def processor(pid):
 
 
 def idle(a, say):
-    with Site(a) as site:
+    with a.site(a) as site:
         site.attach()
         site.start(site.section())
         time.sleep(2)
         waits = "SELECT waits + marks FROM solid_engine_outbox_source"
-        before = processor(site.server.pid), site.app.execute(waits).fetchone()[0]
+        before = processor(site.server.pid), site.one(waits)[0]
         time.sleep(a.secs)
-        after = processor(site.server.pid), site.app.execute(waits).fetchone()[0]
+        after = processor(site.server.pid), site.one(waits)[0]
         say("a source with nothing to deliver", server_percent=100 * (after[0] - before[0]) / a.secs, commits=after[1] - before[1])
 
 
-def main():
-    parser = common.options(argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawTextHelpFormatter), previous=False)
+def main(site=Site, description=__doc__, more=lambda parser: None):
+    parser = common.options(argparse.ArgumentParser(description=description, formatter_class=argparse.RawTextHelpFormatter), previous=False)
     parser.add_argument("--worker", default=common.tool("outbox_worker"))
     parser.add_argument("--only", default="", help="regular expression on the name of a measure")
-    parser.add_argument("--busy", choices=["often", "sqlite"], default="often", help="how the application waits for the file")
     parser.add_argument("--rounds", type=int, default=3)
     parser.add_argument("--secs", type=int, default=10, help="time of a measure under a load")
     parser.add_argument("--more", type=int, default=5, help="time that the last jobs have to run")
     parser.add_argument("--rows", type=int, default=50_000, help="rows of a backlog")
     parser.add_argument("--kept", type=int, default=1_000_000, help="delivered rows that stay")
+    more(parser)
     a = parser.parse_args()
+    a.site = site
     results, out = collections.OrderedDict(), open(a.out, "w", buffering=1) if a.out else None
     for n in range(a.rounds):
         for measure in (drain, latency, contention, growth, idle):
@@ -278,4 +311,5 @@ def main():
 
 
 if __name__ == "__main__":
-    sys.exit(main())
+    sys.exit(main(more=lambda parser: parser.add_argument(
+        "--busy", choices=["often", "sqlite"], default="often", help="how the application waits for the file")))

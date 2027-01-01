@@ -8,9 +8,7 @@ use crate::program_common::{alone, try_serve};
 use crate::random::Random;
 use crate::site::*;
 use rusqlite::Connection;
-use solid_engine_core::now_ms;
 use solid_engine_outbox::sqlite::DECLARATION;
-use solid_engine_storage::outbox::{name, random as random_id};
 use std::collections::BTreeSet;
 use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicU64, Ordering::SeqCst};
@@ -80,36 +78,8 @@ impl Shop for Site {
         drop(works);
     }
 
-    fn new_orders(&self, number: usize) -> String {
-        let mut random = Random(random_id().unwrap() as u64);
-        let (mut orders, mut rows) = (Vec::new(), Vec::new());
-        for _ in 0..number {
-            let id = random_id().unwrap();
-            let kind = random.below(1_000_000) as f64 / 1e6;
-            let channel = match kind {
-                ..0.02 => "letters",
-                ..0.5 => "mails",
-                _ => "bills",
-            };
-            let key = if kind < 0.7 { 0 } else { 1 };
-            let end = if kind > 0.98 {
-                " ".repeat(1000)
-            } else {
-                "".into()
-            };
-            let run_at = now_ms() + if random.one_in(3) { 250 } else { 0 };
-            let payload = bytes(&format!("{} {run_at}{end}", name(id)));
-            orders.push(format!("(x'{id:032x}', {kind:?})"));
-            rows.push(format!(
-                "(x'{id:032x}', '{channel}', substr(x'{id:032x}', 1, {key}), {payload}, 1000, {run_at} * 1000)"
-            ));
-        }
-        let columns = "id, channel, partition_key, payload, max_attempts, run_at";
-        format!(
-            "INSERT INTO orders VALUES {}; INSERT INTO solid_engine_outbox ({columns}) VALUES {}",
-            orders.join(", "),
-            rows.join(", ")
-        )
+    fn date(&self, ms: u64) -> String {
+        format!("{ms} * 1000")
     }
 
     fn back_up(&self) {

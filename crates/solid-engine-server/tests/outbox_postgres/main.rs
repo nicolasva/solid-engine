@@ -12,17 +12,18 @@ mod full_disk;
 mod limits;
 #[path = "../outbox_databases/mod.rs"]
 mod outbox_databases;
+#[path = "../outbox_servers/mod.rs"]
+mod outbox_servers;
 #[path = "../program_common/mod.rs"]
 mod program_common;
-mod proxy;
 #[path = "../../../solid-engine-core/tests/outbox_reference/random.rs"]
 mod random;
 mod restores;
 mod site;
 
 use outbox_databases::commands;
+use outbox_servers::proxy::{interruptions, Fault, Proxy};
 use program_common::{alone, finish};
-use proxy::{interruptions, Fault, Proxy, FAR};
 use site::*;
 use solid_engine_core::config::Config;
 use solid_engine_core::{now_ms, JobState, NackKind};
@@ -564,7 +565,7 @@ fn an_interrupted_attachment_can_be_given_back() {
         message += 1;
         let mut program = site.program(ENGINE, ORDERS);
         program.args(["--outbox", "orders", "--attach", "--confirm", &source]);
-        proxy.between(&mut program, Fault::Cut, message);
+        proxy.between::<Site>(&mut program, Fault::Cut, message);
         let (code, text) = finish(&mut program);
         if code == Some(0) {
             if found == [true; 2] {
@@ -692,57 +693,11 @@ fn the_database_can_be_away() {
     server.stop();
 }
 
-/// The network between the engine and the database is cut for a long time, while both go on: the jobs that were released run, the others wait, and
-/// the server itself can be replaced meanwhile. Nothing is lost, and each row runs once.
 #[test]
 #[ignore = "needs the programs of PostgreSQL: OUTBOX_POSTGRES_BIN"]
 fn a_long_absence_loses_nothing() {
     let _alone = alone();
-    let site = Site::attached("absence");
-    let proxy = Proxy::start(&site);
-    // No trace of a job stays in the engine when the database comes back.
-    let section =
-        format!("[jobs]\ncompleted_retention_ms = 100\ndead_retention_ms = 100\n{ORDERS}");
-    let start = || {
-        let mut program = site.program(ENGINE, &section);
-        proxy.between(&mut program, Fault::Cut, FAR);
-        site.start(&mut program)
-    };
-    let server = start();
-    site.insert_numbers(1, 200);
-    let pending = "SELECT count(*) FROM app.solid_engine_outbox WHERE state = 0";
-    wait("the delivery of the rows", || site.0.sql(pending) == "0");
-    proxy.away(true);
-    let mut client = server.client();
-    let mut ran: Vec<String> = (0..100).map(|_| run(&mut client, MAILS)).collect();
-    let direct = |server: &Server, id| {
-        let mut client = server.client();
-        push(&mut client, DIRECT, id);
-        assert_eq!(run(&mut client, DIRECT), "direct");
-    };
-    direct(&server, 1);
-    for batch in 1..4 {
-        site.insert_numbers(batch * 200 + 1, batch * 200 + 200);
-        std::thread::sleep(Duration::from_millis(500));
-    }
-    ran.extend((0..50).map(|_| run(&mut client, MAILS)));
-    let printed = server.printed.lock().unwrap().clone();
-    assert!(printed.matches("source orders").count() <= 3, "{printed}");
-    drop(server);
-
-    // Another process does not know whether the source still agrees with it: none of its jobs starts.
-    let server = start();
-    server.says("connection: ");
-    direct(&server, 2);
-    assert!(claim(&mut server.client(), MAILS, 1000).is_none());
-    proxy.away(false);
-    ran.extend(server.runs(&site));
-    ran.sort_unstable();
-    assert_eq!(ran, numbers(1, 800));
-    server.stop();
-    assert!(site
-        .says(&[])
-        .contains("jobs held: 0, not ended: 0, dead: 0"));
+    outbox_servers::a_long_absence_loses_nothing::<Site>();
 }
 
 /// Its connection is encrypted, and only goes to the server that has this name.

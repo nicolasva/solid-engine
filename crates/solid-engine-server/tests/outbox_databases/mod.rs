@@ -116,7 +116,7 @@ pub trait Source: Sized + Sync {
 
     /// State of the rows, with the reason of a refusal, in the order of their payloads.
     fn states(&self) -> String {
-        let state = "CAST(state AS text) || coalesce(':' || refusal, '')";
+        let state = "CAST(state AS char) || coalesce(':' || refusal, '')";
         let states = format!("SELECT {state} FROM {} ORDER BY payload", Self::TABLE);
         self.sql(&states).replace('\n', " ")
     }

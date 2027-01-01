@@ -106,6 +106,28 @@ fn a_file_has_its_own_settings() {
 }
 
 #[test]
+fn a_database_of_mariadb_has_no_schema() {
+    let shop = ORDERS.replace("postgresql", "mariadb");
+    let with = |line: &str| format!("{shop}{line}");
+    for (text, tls_ca) in [
+        (shop.clone(), None),
+        (with("tls_ca = \"/a.pem\""), Some("/a.pem".into())),
+    ] {
+        let url_env = "ORDERS_URL".into();
+        let read = Settings::read(&text).unwrap().remove(0);
+        assert_eq!(read.place, Place::MariaDb { url_env, tls_ca });
+    }
+    for (text, why) in [
+        (shop.replace("url_env", "#"), "missing field `url_env`"),
+        (with("schema = \"a\""), "schema is only for postgresql"),
+        (with("path = \"/a\""), "path is only for sqlite"),
+    ] {
+        let e = Settings::read(&text).expect_err(&text);
+        assert!(e.contains(why), "{why}: {e}");
+    }
+}
+
+#[test]
 fn no_section_means_no_source() {
     assert_eq!(Settings::read(""), Ok(vec![]));
     assert_eq!(Settings::read("[engine]\nshards = 2"), Ok(vec![]));

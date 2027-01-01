@@ -23,7 +23,8 @@ pub fn go_on<S: Source>(name: &str, interruptions: impl FnOnce(&S) -> Interrupti
     site.copy(ENGINE, "new");
     let interruptions = interruptions(&site);
     let source = site.control("source_id");
-    let log = "SELECT count(*) FILTER (WHERE action = 'attach') - count(*) FILTER (WHERE action = 'release')";
+    let log =
+        "SELECT coalesce(sum(CASE action WHEN 'attach' THEN 1 WHEN 'release' THEN -1 END), 0)";
     let log = format!("{log} FROM {}_log", S::TABLE);
     let mut interrupted = 0;
     let mut message = 0;

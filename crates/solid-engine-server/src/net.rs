@@ -1,7 +1,11 @@
 //! Network server: Unix and TCP sockets, persistent connections, multiple in-flight requests.
 
 use crate::engine::Engine;
-#[cfg(any(feature = "outbox-postgres", feature = "outbox-sqlite"))]
+#[cfg(any(
+    feature = "outbox-mariadb",
+    feature = "outbox-postgres",
+    feature = "outbox-sqlite"
+))]
 use crate::relays::{self, Relays};
 use solid_engine_core::config::Config;
 use solid_engine_core::*;
@@ -58,7 +62,11 @@ pub struct Server {
     tcp_addr: Option<SocketAddr>,
     unix_path: Option<PathBuf>,
     accept_threads: Vec<JoinHandle<()>>,
-    #[cfg(any(feature = "outbox-postgres", feature = "outbox-sqlite"))]
+    #[cfg(any(
+        feature = "outbox-mariadb",
+        feature = "outbox-postgres",
+        feature = "outbox-sqlite"
+    ))]
     relays: Relays,
 }
 
@@ -68,7 +76,11 @@ impl Server {
     }
 
     /// Like `start`, with the sources of the configuration.
-    #[cfg(any(feature = "outbox-postgres", feature = "outbox-sqlite"))]
+    #[cfg(any(
+        feature = "outbox-mariadb",
+        feature = "outbox-postgres",
+        feature = "outbox-sqlite"
+    ))]
     #[doc(hidden)]
     pub fn start_with_sources(
         cfg: Config,
@@ -221,7 +233,11 @@ impl Server {
                     tcp_addr,
                     unix_path,
                     accept_threads,
-                    #[cfg(any(feature = "outbox-postgres", feature = "outbox-sqlite"))]
+                    #[cfg(any(
+                        feature = "outbox-mariadb",
+                        feature = "outbox-postgres",
+                        feature = "outbox-sqlite"
+                    ))]
                     relays: Relays::default(),
                 });
             }
@@ -243,7 +259,11 @@ impl Server {
             tcp_addr,
             unix_path,
             accept_threads,
-            #[cfg(any(feature = "outbox-postgres", feature = "outbox-sqlite"))]
+            #[cfg(any(
+                feature = "outbox-mariadb",
+                feature = "outbox-postgres",
+                feature = "outbox-sqlite"
+            ))]
             relays: Relays::default(),
         })
     }
@@ -257,7 +277,11 @@ impl Server {
     }
 
     pub fn shutdown(mut self) {
-        #[cfg(any(feature = "outbox-postgres", feature = "outbox-sqlite"))]
+        #[cfg(any(
+            feature = "outbox-mariadb",
+            feature = "outbox-postgres",
+            feature = "outbox-sqlite"
+        ))]
         std::mem::take(&mut self.relays).stop();
         self.engine.shutdown();
         for t in self.accept_threads.drain(..) {

@@ -1,37 +1,17 @@
 //! A real SQLite file does what the tables of the simulation do.
-//!
-//! `OUTBOX_SEEDS=<first>:<count>` runs other sequences of orders.
 #![cfg(feature = "sqlite")]
-#[path = "../../solid-engine-core/tests/outbox_reference/random.rs"]
-mod random;
-mod tables;
+mod comparison;
 
-use random::Random;
+use comparison::{compare, run, Source, Transaction, Written, ENGINE};
 use rusqlite::{params, Connection};
-use solid_engine_outbox::source::{
-    Change, Control, Database, Lost, Mark, Next, Old, Refusal, Row, RowState, SourceState,
-};
+use solid_engine_outbox::database;
+use solid_engine_outbox::source::{Control, Database, Mark, Next, Old, Row, RowState, SourceState};
 use solid_engine_outbox::sqlite::{Address, Session, DECLARATION};
-use std::collections::{BTreeMap, BTreeSet};
-use std::future::Future;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::{Duration, Instant};
-use tables::{Line, Tables};
 
 const TABLES: &str = include_str!("../sql/sqlite.sql");
-const ENGINE: u128 = 77;
-/// 2026-01-01, in microseconds.
-const DATE: i64 = 1_767_225_600_000_000;
-/// The same, for the age of a delivery.
-const HOUR: i64 = 3_600_000_000;
-
-fn run<T>(test: impl Future<Output = T>) -> T {
-    let runtime = tokio::runtime::Builder::new_current_thread()
-        .enable_all()
-        .build();
-    runtime.unwrap().block_on(test)
-}
 
 /// A directory that disappears with its test.
 struct Dir(PathBuf);
@@ -116,113 +96,65 @@ fn control(connection: &Connection) -> Control {
     connection.query_row(&text, [], read).unwrap()
 }
 
-struct Comparison {
+/// A source for the comparison, in a file of its own.
+struct Compared {
     dir: Dir,
-    random: Random,
     application: Connection,
-    session: Option<Session>,
-    tables: Tables,
-    /// Rows deleted for their age, commands done, commands refused, releases.
-    done: [usize; 4],
 }
 
-impl Comparison {
-    async fn new(seed: u64) -> Self {
+impl Compared {
+    fn new() -> Self {
         let dir = Dir::new();
         let application = dir.attached();
-        Self {
-            random: Random(seed),
-            session: Some(open(&dir.file()).await),
-            tables: Tables {
-                date: DATE,
-                control: control(&application),
-                lines: BTreeMap::new(),
-            },
-            application,
-            dir,
-            done: [0; 4],
-        }
+        Self { dir, application }
+    }
+}
+
+impl Source for Compared {
+    const CHANNELS: [&'static str; 4] = ["mails", "bills", "", "é🎉\"'\\"];
+
+    async fn open(&self) -> database::Session {
+        let address = database::Address::Sqlite(Address::of(&self.dir.file()));
+        let session = database::Session::open(&address, Duration::from_secs(10));
+        session.await.unwrap()
     }
 
-    /// Some identifiers: most of them are those of a row.
-    fn some(&mut self, most: usize) -> Vec<u128> {
-        let all: Vec<u128> = self.tables.lines.keys().copied().collect();
-        let mut some = BTreeSet::new();
-        for _ in 0..self.random.below(most + 1) {
-            some.extend(self.random.pick(&all));
-        }
-        if self.random.one_in(4) {
-            some.insert(self.random.next() as u128);
-        }
-        some.into_iter().collect()
+    async fn control(&self) -> Control {
+        control(&self.application)
     }
 
-    fn next(&mut self) -> Next {
-        let random = &mut self.random;
-        let places = self.tables.lines.values();
-        let places: Vec<_> = places.map(|l| (l.row.run_at, l.row.id)).collect();
-        let place = random.pick(&places).filter(|_| random.one_in(2));
-        let last = random.pick(&places).filter(|_| random.one_in(2));
-        let (rows, bytes, payload) = (
-            random.pick(&[0, 1, 2, 5, 1000]).unwrap(),
-            random.pick(&[0, 1, 200, 6_000, 8 << 20]).unwrap(),
-            random.pick(&[0, 10, 4_999, 1 << 20]).unwrap(),
-        );
-        Next {
-            after: place.unwrap_or((i64::MIN, 0)),
-            until: last.map_or(DATE + random.below(6_000_000) as i64, |place| place.0),
-            rows,
-            bytes,
-            payload,
-            known: self.some(6),
-        }
+    async fn rows(&self) -> Vec<Written> {
+        let text = "SELECT id, state, coalesce(mark, 0), refusal, coalesce(delivered_at > (unixepoch() - 3600) * 1000000, false)
+            FROM solid_engine_outbox ORDER BY id";
+        let mut text = self.application.prepare_cached(text).unwrap();
+        let rows = text.query_map([], |r| {
+            Ok(Written {
+                id: u128::from_be_bytes(r.get(0)?),
+                state: r.get(1)?,
+                mark: r.get(2)?,
+                refusal: r.get(3)?,
+                is_recent: r.get(4)?,
+            })
+        });
+        rows.unwrap().collect::<Result<_, _>>().unwrap()
     }
 
-    async fn step(&mut self) {
-        self.tables.date += 1;
-        match self.random.below(24) {
-            0..=4 => self.insert(),
-            5..=7 => self.touch(),
-            8..=10 => {
-                let next = self.next();
-                let batch = self.session().read(&next).await.unwrap();
-                assert_eq!(batch, self.tables.read(&next), "{next:?}");
-            }
-            11..=16 => self.mark().await,
-            17 => self.age(),
-            18..=20 => self.clean().await,
-            21 => self.change().await,
-            22 => self.leave().await,
-            _ => self.open().await,
-        }
-        self.verify();
+    async fn log(&self) -> (String, u128, u128, [Option<String>; 2]) {
+        let text = "SELECT action, coalesce(engine_id, zeroblob(16)), coalesce(former_engine_id, zeroblob(16)), statement, details
+            FROM solid_engine_outbox_log ORDER BY rowid DESC LIMIT 1";
+        let written = self.application.query_row(text, [], |r| {
+            let id = |column| r.get(column).map(u128::from_be_bytes);
+            Ok((r.get(0)?, id(1)?, id(2)?, [r.get(3)?, r.get(4)?]))
+        });
+        written.unwrap()
     }
 
-    fn insert(&mut self) {
-        for _ in 0..1 + self.random.below(5) {
-            let random = &mut self.random;
-            let id = ((random.next() as u128) << 64) | random.next() as u128;
-            let mut bytes = |n: usize| (0..n).map(|_| random.next() as u8).collect::<Vec<u8>>();
-            let key = bytes(3);
-            let size = random.pick(&[0, 1, 100, 5_000]).unwrap();
-            let payload = (0..size).map(|_| random.next() as u8).collect();
-            let row = Row {
-                id,
-                channel: random
-                    .pick(&["mails", "bills", "", "é🎉\"'\\"])
-                    .unwrap()
-                    .into(),
-                key: key[..random.below(4)].to_vec(),
-                payload: Some(payload),
-                priority: random.below(256) as i32,
-                max_attempts: random.pick(&[0, 1, i32::MAX]).unwrap(),
-                run_at: DATE + (random.below(5) * 1_000_000 + random.below(3)) as i64,
-                again: false,
-            };
+    async fn insert(&self, rows: &[Row]) {
+        for row in rows {
             let text = "INSERT INTO solid_engine_outbox (id, channel, partition_key, payload, priority, max_attempts, run_at)
                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)";
             let values = params![
-                wire(id),
+                wire(row.id),
                 row.channel,
                 row.key,
                 row.payload,
@@ -231,320 +163,46 @@ impl Comparison {
                 row.run_at
             ];
             self.application.execute(text, values).unwrap();
-            let line = Line {
-                row,
-                state: RowState::Pending,
-                mark: 0,
-                delivered: 0,
-                refusal: None,
-                locked: false,
-                kept: false,
-            };
-            self.tables.lines.insert(id, line);
         }
     }
 
-    /// An operator changes a row, or deletes it.
-    fn touch(&mut self) {
-        let all: Vec<u128> = self.tables.lines.keys().copied().collect();
-        let Some(id) = self.random.pick(&all) else {
-            return;
-        };
-        let state = self.random.below(8) as i16;
-        let text = match RowState::read(state) {
-            Some(read) => {
-                self.tables.lines.get_mut(&id).unwrap().state = read;
-                format!("UPDATE solid_engine_outbox SET state = {state}, mark = coalesce(mark, 0) WHERE id = ?1")
-            }
-            None => {
-                self.tables.lines.remove(&id);
-                "DELETE FROM solid_engine_outbox WHERE id = ?1".into()
-            }
+    async fn touch(&self, id: u128, state: Option<RowState>) {
+        let text = match state {
+            Some(state) => format!(
+                "UPDATE solid_engine_outbox SET state = {}, mark = coalesce(mark, 0) WHERE id = ?1",
+                state as i16
+            ),
+            None => "DELETE FROM solid_engine_outbox WHERE id = ?1".into(),
         };
         self.application.execute(&text, [wire(id)]).unwrap();
     }
 
-    async fn mark(&mut self) {
-        let (mut held, mut refused, mut dead) = (vec![], vec![], vec![]);
-        let reasons = [
-            Refusal::InvalidId,
-            Refusal::PayloadTooLarge,
-            Refusal::IdTaken,
-            Refusal::UnknownChannel,
-            Refusal::InvalidValue,
-        ];
-        // The jobs of the marks up to `finished` have ended: a death that comes back must not be told, not even for the last one.
-        let control = &self.tables.control;
-        let last = |l: &&Line| l.state == RowState::Delivered && l.mark == control.finished;
-        let ended = self.tables.lines.values().find(last).map(|l| l.row.id);
-        dead.extend(ended.filter(|_| self.random.one_in(2)));
-        for id in self.some(12) {
-            if dead.contains(&id) {
-                continue;
-            }
-            match self.random.below(4) {
-                0 | 1 => held.push(id),
-                2 => refused.push((id, self.random.pick(&reasons).unwrap())),
-                _ => dead.push(id),
-            }
-        }
-        let marks = self.tables.lines.values().filter(|l| l.mark > 0);
-        let marks: Vec<u64> = marks.map(|l| l.mark).collect();
-        let control = &self.tables.control;
-        let finished = self.random.below(control.marks as usize + 1) as u64;
-        let of_a_row = self.random.pick(&marks).filter(|m| *m <= control.marks);
-        let mark = Mark {
-            engine: ENGINE + self.random.one_in(20) as u128,
-            expected: control.link + self.random.one_in(10) as u128,
-            link: self.random.next() as u128 + 1,
-            finished: of_a_row.unwrap_or(finished),
-            held: &held,
-            refused: &refused,
-            dead: &dead,
-        };
-        let next = self.next();
-        // An operator changes the state of the source, and forgets its link.
-        let taken = self.random.one_in(20);
-        if taken {
-            self.declare(SourceState::Restored);
-        }
-        let done = self.session().mark(&mark, &next).await.unwrap();
-        let expected = self.tables.mark(&mark);
-        let expected = expected.map(|marked| (marked, self.tables.read(&next)));
-        assert_eq!(done, expected, "{mark:?} {next:?}");
-        if taken {
-            self.declare(SourceState::Attached);
-        }
+    async fn age(&self, id: u128) {
+        let text = "UPDATE solid_engine_outbox SET delivered_at = (unixepoch() - 7200) * 1000000 WHERE id = ?1";
+        self.application.execute(text, [wire(id)]).unwrap();
     }
 
-    /// Some deliveries become old.
-    fn age(&mut self) {
-        for id in self.some(6) {
-            let Some(line) = self.tables.lines.get_mut(&id) else {
-                continue;
-            };
-            if line.delivered > 0 {
-                line.delivered = self.tables.date - 2 * HOUR;
-                let text = "UPDATE solid_engine_outbox SET delivered_at = (unixepoch() - 7200) * 1000000 WHERE id = ?1";
-                self.application.execute(text, [wire(id)]).unwrap();
-            }
-        }
-    }
-
-    async fn clean(&mut self) {
-        let random = &mut self.random;
-        let control = &self.tables.control;
-        let mut old = Old {
-            link: control.link + random.one_in(10) as u128,
-            keep: random
-                .pick(&[Duration::ZERO, Duration::from_micros(HOUR as u64)])
-                .unwrap(),
-            from: random.below(control.marks as usize + 2) as u64,
-            rows: 1000,
-        };
-        // The rows of one mark have no order: a page ends with all of them.
-        let marks: Vec<u64> = self.tables.ended(&old).iter().map(|l| l.mark).collect();
-        let ends = (1..=marks.len()).filter(|n| marks.get(*n) != Some(&marks[n - 1]));
-        let ends: Vec<usize> = ends.collect();
-        if let Some(rows) = random.pick(&ends).filter(|_| random.one_in(2)) {
-            old.rows = rows;
-        }
-        // A delivery of this very microsecond is not old yet.
-        std::thread::sleep(Duration::from_micros(2));
-        let done = self.session().clean(&old).await.unwrap();
-        let before = self.tables.lines.len();
-        assert_eq!(done, self.tables.clean(&old), "{old:?}");
-        self.done[0] += before - self.tables.lines.len();
-    }
-
-    /// The transaction of a command, and what it has looked at before.
-    async fn change(&mut self) {
-        let ids = self.some(20);
-        let found = self.session().examine(&ids).await.unwrap();
-        let expected = self.tables.look(&ids);
-        assert_eq!(format!("{found:?}"), format!("{expected:?}"));
-
-        let (jobs, uncertain, delivered) = (self.some(20), self.some(5), self.some(5));
-        let random = &mut self.random;
-        let control = &self.tables.control;
-        let mut mark = || random.below(control.marks as usize + 2) as u64;
-        let (above, first, last) = (mark(), mark(), mark());
-        let change = Change {
-            former: control.engine + random.one_in(10) as u128,
-            engine: ENGINE,
-            link: random.next() as u128 + 1,
-            marks: control.marks + 1 + random.below(1000) as u64,
-            jobs,
-            uncertain,
-            delivered,
-            lost: Lost {
-                waiting: random.one_in(4),
-                // Most rows are not lost.
-                above: if random.one_in(3) {
-                    above
-                } else {
-                    control.marks
-                },
-                between: if random.one_in(3) {
-                    (first, last)
-                } else {
-                    (1, 0)
-                },
-            },
-            action: "reconcile",
-            statement: random.one_in(2).then(|| "é'".into()),
-        };
-        let lost: BTreeSet<u128> = self.tables.lost(&change).into_iter().collect();
-        let count = self.session().count_lost(&change).await.unwrap();
-        assert_eq!(count, lost.len() as u64, "{change:?}");
-        let link = self.tables.control.link;
-        if self.random.one_in(10) {
-            // Somebody else changes the source before the transaction.
-            self.tables.control.link += 1;
-            let text = "UPDATE solid_engine_outbox_source SET link = ?1";
-            let link = wire(self.tables.control.link);
-            self.application.execute(text, [link]).unwrap();
-        }
-        let becomes_uncertain = |id: &&u128| {
-            let line = self.tables.lines.get(id);
-            !lost.contains(id) && line.is_some_and(|l| l.state != RowState::Uncertain)
-        };
-        let others = change.uncertain.iter().filter(becomes_uncertain).count();
-        let has_row = |id: &&u128| self.tables.lines.contains_key(id);
-        let details = format!(
-            "rows uncertain: {}, rows whose job goes on: {}",
-            lost.len() + others,
-            change.delivered.iter().filter(has_row).count()
-        );
-        let done = self.session().change(&change).await;
-        if let Err(why) = self.tables.change(link, &change) {
-            assert_eq!(done.unwrap_err(), format!("reconcile: {why}"));
-            self.done[2] += 1;
-            return;
-        }
-        done.unwrap();
-        let said = [change.statement, Some(details)];
-        self.log("reconcile", ENGINE, change.former, said);
-        self.done[1] += 1;
-    }
-
-    /// An operator declares a restore, or the engine gives the source up. Then the source goes to an engine by a command.
-    async fn leave(&mut self) {
-        match self.random.one_in(2) {
-            true => self.declare(SourceState::Restored),
-            false => self.release().await,
-        }
-        while self.tables.control.state != SourceState::Attached {
-            self.verify();
-            self.change().await;
-        }
-    }
-
-    async fn release(&mut self) {
-        let (dead, link) = (self.some(12), self.random.next() as u128 + 1);
-        self.session().examine(&[]).await.unwrap();
-        if self.random.one_in(4) {
-            let done = self.session().release(ENGINE + 1, link, &dead).await;
-            assert_eq!(done.unwrap_err(), "release: its link has changed");
-            return;
-        }
-        self.session().release(ENGINE, link, &dead).await.unwrap();
-        let control = &mut self.tables.control;
-        for id in dead {
-            if let Some(line) = self.tables.lines.get_mut(&id) {
-                if line.state == RowState::Delivered && line.mark > control.finished {
-                    line.state = RowState::Dead;
-                }
-            }
-        }
-        (control.state, control.engine) = (SourceState::Released, 0);
-        (control.link, control.finished) = (link, control.marks);
-        self.log("release", 0, ENGINE, [None, None]);
-        self.done[3] += 1;
-    }
-
-    /// The last line of the log of the source.
-    fn log(&self, action: &str, engine: u128, former: u128, said: [Option<String>; 2]) {
-        let text = "SELECT action, coalesce(engine_id, zeroblob(16)), coalesce(former_engine_id, zeroblob(16)), statement, details
-            FROM solid_engine_outbox_log ORDER BY rowid DESC LIMIT 1";
-        let written = self.application.query_row(text, [], |r| {
-            let id = |column| r.get(column).map(u128::from_be_bytes);
-            let action: String = r.get(0)?;
-            Ok((action, id(1)?, id(2)?, [r.get(3)?, r.get(4)?]))
-        });
-        assert_eq!(written.unwrap(), (action.into(), engine, former, said));
-    }
-
-    fn declare(&mut self, state: SourceState) {
+    async fn declare(&self, state: SourceState) {
         let text = "UPDATE solid_engine_outbox_source SET state = ?1";
         self.application.execute(text, [state as i16]).unwrap();
-        self.tables.control.state = state;
     }
 
-    /// A relay opens the source, in the same session or in another one.
-    async fn open(&mut self) {
-        if self.random.one_in(2) {
-            self.session = None;
-            self.session = Some(open(&self.dir.file()).await);
-        }
-        let (ids, link) = (self.some(6), self.random.next() as u128 + 1);
-        let found = self.session().look(&ids).await.unwrap();
-        let expected = self.tables.look(&ids);
-        assert_eq!(format!("{found:?}"), format!("{expected:?}"));
-        self.session().take(link).await.unwrap();
-        self.tables.control.link = link;
+    async fn link(&self, link: u128) {
+        let text = "UPDATE solid_engine_outbox_source SET link = ?1";
+        self.application.execute(text, [wire(link)]).unwrap();
     }
 
-    fn session(&mut self) -> &mut Session {
-        self.session.as_mut().unwrap()
+    /// Another transaction has the whole file, or nothing.
+    async fn begin(&self, _: usize, _: &[u128]) -> Option<Transaction> {
+        None
     }
 
-    fn verify(&self) {
-        assert_eq!(control(&self.application), self.tables.control);
-        let mut text = self
-            .application
-            .prepare_cached(
-                "SELECT id, state, coalesce(mark, 0), refusal, coalesce(delivered_at > (unixepoch() - 3600) * 1000000, false)
-                 FROM solid_engine_outbox ORDER BY id",
-            )
-            .unwrap();
-        let rows = text.query_map([], |r| {
-            let id = u128::from_be_bytes(r.get(0)?);
-            Ok((id, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?))
-        });
-        let found: Vec<(u128, i16, u64, Option<i16>, bool)> =
-            rows.unwrap().collect::<Result<_, _>>().unwrap();
-        let expected = self.tables.lines.iter().map(|(id, l)| {
-            let refusal = l.refusal.map(|r| r as i16);
-            let is_recent = l.delivered > self.tables.date - HOUR;
-            (*id, l.state as i16, l.mark, refusal, is_recent)
-        });
-        assert_eq!(found, expected.collect::<Vec<_>>());
-    }
+    async fn end(&self, _: bool) {}
 }
 
 #[test]
 fn every_answer_is_the_one_of_the_tables_in_memory() {
-    let seeds = std::env::var("OUTBOX_SEEDS").unwrap_or("1:10".into());
-    let (first, count) = seeds.split_once(':').unwrap();
-    let (first, count): (u64, u64) = (first.parse().unwrap(), count.parse().unwrap());
-    let mut done = [0; 4];
-    run(async {
-        for seed in first..first + count {
-            let mut comparison = Comparison::new(seed).await;
-            for step in 0..300 {
-                println!("OUTBOX_SEEDS={seed}:1, step {step}");
-                comparison.step().await;
-            }
-            let control = &comparison.tables.control;
-            assert!(control.marks > 20 && control.last_mark > 0, "{control:?}");
-            for (sum, number) in done.iter_mut().zip(comparison.done) {
-                *sum += number;
-            }
-        }
-    });
-    // A few seeds are enough for every kind of order, one is not.
-    assert!(count < 5 || done.into_iter().all(|n| n > 0), "{done:?}");
+    run(compare(async |_| Compared::new()));
 }
 
 /// What one row needs to be delivered, and what a relay asks after it.
