@@ -3,7 +3,7 @@ use crate::cluster::Cluster;
 use crate::program_common::{alone, finish};
 use crate::site::*;
 use solid_engine_core::NackKind;
-use solid_engine_outbox::settings::Settings;
+use solid_engine_outbox::settings::{Place, Settings};
 use solid_engine_protocol::{Request, Response};
 use std::path::Path;
 use std::process::Command;
@@ -130,7 +130,10 @@ fn the_documentation_is_exact() {
     let day = Duration::from_secs(86_400);
     assert_eq!(described.keep_delivered, Some(30 * day));
     let file = Path::new("/etc/solid-engine/database-authority.pem");
-    assert_eq!(described.tls_ca.as_deref(), Some(file));
+    let Place::PostgreSql { tls_ca, .. } = &described.place else {
+        panic!("{:?}", described.place);
+    };
+    assert_eq!(tls_ca.as_deref(), Some(file));
     let old = "UPDATE app.solid_engine_outbox SET delivered_at = delivered_at - interval '31 days'";
     site.0.sql(old);
     let server = start(ENGINE, &format!("{quick}{retention}"));

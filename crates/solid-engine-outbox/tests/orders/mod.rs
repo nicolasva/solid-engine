@@ -80,6 +80,7 @@ fn sides(owner: u128, phase: Option<Phase>) -> Sides {
         is_copy: false,
         jobs: Jobs::default(),
         date: DATE,
+        declaration: "",
     }
 }
 

@@ -1,5 +1,5 @@
 use solid_engine_core::config::Config;
-#[cfg(feature = "outbox-postgres")]
+#[cfg(any(feature = "outbox-postgres", feature = "outbox-sqlite"))]
 use solid_engine_outbox::{
     command,
     order::{Arguments, Order, USAGE as SOURCES},
@@ -14,7 +14,7 @@ const USAGE: &str = "usage: solid-engine-server [--config solid-engine.toml]
        solid-engine-server --config solid-engine.toml --activate-partitions
          [--copy <directory> [--confirm-irreversible <storage.data_dir>]]
        solid-engine-server --config solid-engine.toml --outbox --remove-marker [--confirm <storage.data_dir>]";
-#[cfg(not(feature = "outbox-postgres"))]
+#[cfg(not(any(feature = "outbox-postgres", feature = "outbox-sqlite")))]
 const SOURCES: &str = "";
 
 fn main() {
@@ -22,7 +22,7 @@ fn main() {
     let mut cfg = Config::default();
     let (mut activate, mut copy, mut confirmation) = (false, None, None);
     let (mut sources, mut remove_marker, mut confirmed) = (false, false, None);
-    #[cfg(feature = "outbox-postgres")]
+    #[cfg(any(feature = "outbox-postgres", feature = "outbox-sqlite"))]
     let (mut described, mut named, mut arguments) = (Vec::new(), None, Arguments::default());
     while let Some(a) = args.next() {
         match a.as_str() {
@@ -32,9 +32,9 @@ fn main() {
                     .unwrap_or_else(|| die("--config requires a path"));
                 let text =
                     std::fs::read_to_string(&path).unwrap_or_else(|e| die(&format!("{path}: {e}")));
-                #[cfg(not(feature = "outbox-postgres"))]
+                #[cfg(not(any(feature = "outbox-postgres", feature = "outbox-sqlite")))]
                 let read = Config::from_toml(&text);
-                #[cfg(feature = "outbox-postgres")]
+                #[cfg(any(feature = "outbox-postgres", feature = "outbox-sqlite"))]
                 let read = Config::from_toml_with_sources(&text).and_then(|cfg| {
                     described = Settings::read(&text)?;
                     Ok(cfg)
@@ -54,7 +54,7 @@ fn main() {
             }
             "--outbox" => {
                 sources = true;
-                #[cfg(feature = "outbox-postgres")]
+                #[cfg(any(feature = "outbox-postgres", feature = "outbox-sqlite"))]
                 {
                     named = args.next_if(|a| !a.starts_with('-'));
                 }
@@ -70,7 +70,7 @@ fn main() {
                 println!("{USAGE}{SOURCES}");
                 return;
             }
-            #[cfg(feature = "outbox-postgres")]
+            #[cfg(any(feature = "outbox-postgres", feature = "outbox-sqlite"))]
             other
                 if arguments
                     .read(other, || args.next())
@@ -78,7 +78,7 @@ fn main() {
             other => die(&format!("unknown argument: {other}")),
         }
     }
-    #[cfg(feature = "outbox-postgres")]
+    #[cfg(any(feature = "outbox-postgres", feature = "outbox-sqlite"))]
     if named.is_some() || arguments != Arguments::default() {
         let other = activate || remove_marker || copy.is_some() || confirmation.is_some();
         let Some(name) = named.filter(|_| !other) else {
@@ -100,9 +100,9 @@ fn main() {
         return remove_outbox_marker(cfg, confirmed.as_deref());
     }
     stop::watch();
-    #[cfg(not(feature = "outbox-postgres"))]
+    #[cfg(not(any(feature = "outbox-postgres", feature = "outbox-sqlite")))]
     let server = Server::start(cfg);
-    #[cfg(feature = "outbox-postgres")]
+    #[cfg(any(feature = "outbox-postgres", feature = "outbox-sqlite"))]
     let server = Server::start_with_sources(cfg, described);
     let server = server.unwrap_or_else(|e| die(&format!("failed to start: {e}")));
     if let Some(addr) = server.tcp_addr() {
@@ -220,7 +220,7 @@ Without it, solid-engine 1.4.2 and older can use this directory again. To remove
 }
 
 /// Command for one source of the configuration, without starting the engine.
-#[cfg(feature = "outbox-postgres")]
+#[cfg(any(feature = "outbox-postgres", feature = "outbox-sqlite"))]
 fn source_command(cfg: Config, described: &[Settings], name: &str, order: &Order) {
     let Some(settings) = described.iter().find(|s| s.name == name) else {
         die(&format!(

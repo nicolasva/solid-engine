@@ -12,12 +12,7 @@ use std::time::Duration;
 pub struct Settings {
     /// For the messages and the commands. The source itself has an identity.
     pub name: String,
-    /// Environment variable that has the address of the database.
-    pub url_env: String,
-    /// PEM file with the authority of its certificate, which a database on another machine needs.
-    pub tls_ca: Option<PathBuf>,
-    /// Schema of its tables.
-    pub schema: String,
+    pub place: Place,
     /// Channels of the engine, by their name in the rows.
     pub channels: BTreeMap<String, ChannelRef>,
     /// Rows that a turn delivers at most.
@@ -30,6 +25,20 @@ pub struct Settings {
     pub look_ahead_ms: u64,
     /// A delivered row whose job has ended is deleted after this time. Without it, no row is ever deleted.
     pub keep_delivered: Option<Duration>,
+}
+
+/// Where the tables of a source are.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Place {
+    PostgreSql {
+        /// Environment variable that has the address of the database.
+        url_env: String,
+        /// PEM file with the authority of its certificate, which a database on another machine needs.
+        tls_ca: Option<PathBuf>,
+        schema: String,
+    },
+    /// File of a database of this machine.
+    Sqlite(PathBuf),
 }
 
 #[derive(Deserialize)]
@@ -52,10 +61,10 @@ struct Section {
 struct Source {
     name: String,
     kind: Kind,
-    url_env: String,
+    url_env: Option<String>,
     tls_ca: Option<PathBuf>,
-    #[serde(default = "schema")]
-    schema: String,
+    schema: Option<String>,
+    path: Option<PathBuf>,
     channels: BTreeMap<String, u16>,
     #[serde(default = "batch")]
     batch: u64,
@@ -69,6 +78,7 @@ struct Source {
 #[serde(rename_all = "lowercase")]
 enum Kind {
     PostgreSql,
+    Sqlite,
 }
 
 fn checkpoint_ms() -> u64 {
@@ -77,10 +87,6 @@ fn checkpoint_ms() -> u64 {
 
 fn look_ahead_ms() -> u64 {
     60_000
-}
-
-fn schema() -> String {
-    "public".into()
 }
 
 fn batch() -> u64 {
@@ -113,7 +119,6 @@ impl Settings {
         let (mut names, mut channels) = (BTreeSet::new(), BTreeSet::new());
         let mut all = Vec::new();
         for source in section.sources {
-            let Kind::PostgreSql = source.kind;
             let refused = |e: String| format!("[[outbox.sources]] {:?}: {e}", source.name);
             // It is an argument of the commands.
             let simple = |c: char| c.is_ascii_alphanumeric() || c == '-' || c == '_';
@@ -133,6 +138,8 @@ impl Settings {
                     return Err(refused(format!("the channel {channel} is given twice")));
                 }
             }
+            let addresses = (source.url_env, source.tls_ca, source.schema, source.path);
+            let place = place(source.kind, addresses).map_err(refused)?;
             within("batch", source.batch, 1..=1000).map_err(refused)?;
             within("poll_ms", source.poll_ms, 1..=10_000).map_err(refused)?;
             let (keep, horizon) = (source.keep_delivered, source.restore_horizon);
@@ -140,9 +147,7 @@ impl Settings {
             let channel = |(name, id)| (name, ChannelRef::legacy(id));
             all.push(Self {
                 name: source.name,
-                url_env: source.url_env,
-                tls_ca: source.tls_ca,
-                schema: source.schema,
+                place,
                 channels: source.channels.into_iter().map(channel).collect(),
                 batch: source.batch as usize,
                 poll_ms: source.poll_ms,
@@ -152,6 +157,35 @@ impl Settings {
             });
         }
         Ok(all)
+    }
+}
+
+/// Each kind of database has its own settings, and refuses those of the others.
+fn place(
+    kind: Kind,
+    addresses: (
+        Option<String>,
+        Option<PathBuf>,
+        Option<String>,
+        Option<PathBuf>,
+    ),
+) -> Result<Place, String> {
+    let missing = |field| format!("missing field `{field}`");
+    match (kind, addresses) {
+        (Kind::PostgreSql, (url_env, tls_ca, schema, None)) => Ok(Place::PostgreSql {
+            url_env: url_env.ok_or_else(|| missing("url_env"))?,
+            tls_ca,
+            schema: schema.unwrap_or_else(|| "public".into()),
+        }),
+        (Kind::PostgreSql, _) => Err("path is only for sqlite".into()),
+        (Kind::Sqlite, (None, None, None, path)) => {
+            let path = path.ok_or_else(|| missing("path"))?;
+            if !path.is_absolute() {
+                return Err("path must be absolute".into());
+            }
+            Ok(Place::Sqlite(path))
+        }
+        (Kind::Sqlite, _) => Err("url_env, tls_ca and schema are not for sqlite".into()),
     }
 }
 

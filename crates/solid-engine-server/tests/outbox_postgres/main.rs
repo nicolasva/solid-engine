@@ -10,6 +10,8 @@ mod documentation;
 #[path = "../full_disk/mod.rs"]
 mod full_disk;
 mod limits;
+#[path = "../outbox_databases/mod.rs"]
+mod outbox_databases;
 #[path = "../program_common/mod.rs"]
 mod program_common;
 mod proxy;
@@ -18,8 +20,9 @@ mod random;
 mod restores;
 mod site;
 
+use outbox_databases::commands;
 use program_common::{alone, finish};
-use proxy::{Fault, Proxy, FAR};
+use proxy::{interruptions, Fault, Proxy, FAR};
 use site::*;
 use solid_engine_core::config::Config;
 use solid_engine_core::{now_ms, JobState, NackKind};
@@ -33,29 +36,6 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 const ROW: &str = "channel, payload";
-
-/// The application commits these rows together.
-fn insert_numbers(site: &Site, from: usize, to: usize) {
-    let payload = "convert_to('row ' || lpad(n::text, 3, '0'), 'UTF8')";
-    let rows = format!("SELECT 'mails', {payload} FROM generate_series({from}, {to}) n");
-    site.insert(ROW, &rows);
-}
-
-/// Payloads of these rows.
-fn numbers(from: usize, to: usize) -> Vec<String> {
-    (from..=to).map(|n| format!("row {n:03}")).collect()
-}
-
-/// The next payloads of a channel, whatever their order.
-fn run_all(client: &mut Worker, channel: u16, number: usize) -> Vec<String> {
-    let mut payloads: Vec<String> = (0..number).map(|_| run(client, channel)).collect();
-    payloads.sort_unstable();
-    payloads
-}
-
-fn settled(site: &Site) {
-    wait("a source without anything to do", || site.is_settled());
-}
 
 #[test]
 #[ignore = "needs the programs of PostgreSQL: OUTBOX_POSTGRES_BIN"]
@@ -363,7 +343,7 @@ fn a_source_goes_to_another_engine_and_comes_back() {
     let moves = [(ENGINE, second), (second, ENGINE), (ENGINE, second)];
     for (round, (own, next)) in moves.into_iter().enumerate() {
         let (from, to) = (round * 20 + 1, round * 20 + 20);
-        insert_numbers(&site, from, to);
+        site.insert_numbers(from, to);
         let server = site.start(&mut site.program(own, ORDERS));
         let mut client = server.client();
         assert_eq!(run_all(&mut client, MAILS, 20), numbers(from, to));
@@ -698,7 +678,7 @@ fn the_database_can_be_away() {
     let mut client = server.client();
     // It crashes while the relay works.
     for round in 0..3 {
-        insert_numbers(&site, round * 40 + 1, round * 40 + 40);
+        site.insert_numbers(round * 40 + 1, round * 40 + 40);
         site.0.crash();
         site.0.up("");
     }
@@ -729,7 +709,7 @@ fn a_long_absence_loses_nothing() {
         site.start(&mut program)
     };
     let server = start();
-    insert_numbers(&site, 1, 200);
+    site.insert_numbers(1, 200);
     let pending = "SELECT count(*) FROM app.solid_engine_outbox WHERE state = 0";
     wait("the delivery of the rows", || site.0.sql(pending) == "0");
     proxy.away(true);
@@ -742,7 +722,7 @@ fn a_long_absence_loses_nothing() {
     };
     direct(&server, 1);
     for batch in 1..4 {
-        insert_numbers(&site, batch * 200 + 1, batch * 200 + 200);
+        site.insert_numbers(batch * 200 + 1, batch * 200 + 200);
         std::thread::sleep(Duration::from_millis(500));
     }
     ran.extend((0..50).map(|_| run(&mut client, MAILS)));
@@ -793,7 +773,7 @@ fn a_database_on_another_machine_is_served() {
     assert_eq!(code, Some(0), "{text}");
 
     let server = site.start(&mut program(name, &section));
-    insert_numbers(&site, 1, 50);
+    site.insert_numbers(1, 50);
     assert_eq!(server.runs(&site), numbers(1, 50));
     let encrypted = "SELECT bool_and(ssl) FROM pg_stat_ssl JOIN pg_stat_activity USING (pid) WHERE usename = 'relay'";
     assert_eq!(site.0.sql(encrypted), "t");
@@ -817,18 +797,18 @@ fn the_old_rows_go_away_while_the_server_works() {
     let table = "app.solid_engine_outbox";
     site.0.sql(&format!("REVOKE DELETE ON {table} FROM relay"));
     let server = site.start(&mut site.program(ENGINE, &section));
-    insert_numbers(&site, 1, 20);
+    site.insert_numbers(1, 20);
     assert_eq!(server.runs(&site), numbers(1, 20));
     let refused = "its old rows stay for the moment: missing right (SQLSTATE 42501)";
     server.says(refused);
-    insert_numbers(&site, 21, 40);
+    site.insert_numbers(21, 40);
     assert_eq!(server.runs(&site), numbers(21, 40));
     server.stop();
     site.0.sql(&format!("GRANT DELETE ON {table} TO relay"));
 
     let server = site.start(&mut site.program(ENGINE, &section));
     // This one has not ended.
-    insert_numbers(&site, 41, 41);
+    site.insert_numbers(41, 41);
     let job = claim(&mut server.client(), MAILS, 40_000).unwrap();
     let left = "SELECT string_agg(convert_from(payload, 'UTF8'), ' ' ORDER BY payload)";
     let left = format!("{left} FROM {table}");
@@ -848,7 +828,7 @@ fn the_old_rows_go_away_while_the_server_works() {
     let rows = format!("SELECT (left({id})::uuid, 'mails', 'old' FROM generate_series(1, 20) n");
     site.insert("id, channel, payload", &rows);
     assert_eq!(server.runs(&site).len(), 20);
-    insert_numbers(&site, 42, 42);
+    site.insert_numbers(42, 42);
     assert_eq!(server.runs(&site), numbers(42, 42));
     let name = format!("'app.solid_engine_outbox_' || to_char({day}, 'YYYYMMDD')");
     let drop = |keep: &str| {
@@ -867,7 +847,7 @@ fn the_old_rows_go_away_while_the_server_works() {
         site.0.sql(&format!("SELECT to_regclass({name}) IS NULL")),
         "t"
     );
-    insert_numbers(&site, 43, 60);
+    site.insert_numbers(43, 60);
     assert_eq!(server.runs(&site), numbers(43, 60));
     server.stop();
     assert!(site.says(&[]).contains("both sides have the same history"));
@@ -1103,6 +1083,47 @@ fn a_broken_source_leaves_the_others_alone() {
     assert_eq!(printed.matches("source orders").count(), 1, "{printed}");
 }
 
+#[test]
+#[cfg(feature = "outbox-sqlite")]
+#[ignore = "needs the programs of PostgreSQL: OUTBOX_POSTGRES_BIN"]
+fn both_kinds_of_sources_are_served_together() {
+    let _alone = alone();
+    let site = Site::attached("both-kinds");
+    let path = site.data("shop.sqlite3");
+    let file = rusqlite::Connection::open(&path).unwrap();
+    let tables = include_str!("../../../solid-engine-outbox/sql/sqlite.sql");
+    file.execute_batch(&format!("PRAGMA journal_mode = WAL; {tables}"))
+        .unwrap();
+    let shop = format!(
+        "[[outbox.sources]]\nname = \"shop\"\nkind = \"sqlite\"\npath = \"{}\"\nchannels = {{ parcels = 7 }}\n",
+        path.display()
+    );
+    let both = format!("{ORDERS}{shop}");
+    let source = "SELECT hex(source_id) FROM solid_engine_outbox_source";
+    let source: String = file.query_row(source, [], |r| r.get(0)).unwrap();
+    let source = solid_engine_storage::outbox::name(number(&source));
+    let mut attach = site.program(ENGINE, &both);
+    attach.args(["--outbox", "shop", "--attach", "--confirm", &source]);
+    let (code, text) = finish(&mut attach);
+    assert_eq!(code, Some(0), "{text}");
+    let server = site.start(&mut site.program(ENGINE, &both));
+    let mut client = server.client();
+    for n in 0..20 {
+        let (mail, parcel) = (format!("mail {n}"), format!("parcel {n}"));
+        site.insert(ROW, &format!("VALUES ('mails', '{mail}')"));
+        let row = "INSERT INTO solid_engine_outbox (channel, payload) VALUES ('parcels', ?1)";
+        file.execute(row, [parcel.as_bytes()]).unwrap();
+        assert_eq!(run(&mut client, MAILS), mail);
+        assert_eq!(run(&mut client, 7), parcel);
+    }
+    // One of them goes away.
+    site.0.crash();
+    let row = "INSERT INTO solid_engine_outbox (channel, payload) VALUES ('parcels', x'61')";
+    file.execute_batch(row).unwrap();
+    assert_eq!(run(&mut client, 7), "a");
+    server.stop();
+}
+
 /// Other transactions have some rows, or a whole table; a shard is full.
 #[test]
 #[ignore = "needs the programs of PostgreSQL: OUTBOX_POSTGRES_BIN"]
@@ -1117,7 +1138,7 @@ fn what_cannot_be_delivered_leaves_the_other_rows_alone() {
     let table = "app.solid_engine_outbox";
     // The operator has two rows before the relay sees them: one is not wanted any more.
     server.signal("-STOP");
-    insert_numbers(&site, 1, 50);
+    site.insert_numbers(1, 50);
     let row = format!("{table} WHERE payload = 'row 002'");
     operator.run(&format!(
         "BEGIN; UPDATE {table} SET state = 4 WHERE payload = 'row 001'; SELECT FROM {row} FOR UPDATE"
@@ -1143,94 +1164,18 @@ fn what_cannot_be_delivered_leaves_the_other_rows_alone() {
     server.stop();
 }
 
-/// A command loses one of the messages that it exchanges with the database, or is killed between two changes of its files, each one in turn. It is
-/// then given again.
-fn a_command_goes_on(name: &str, fault: Fault) {
-    let site = Site::new(name);
-    site.copy(ENGINE, "new");
-    let proxy = Proxy::start(&site);
-    let source = site.control("source_id");
-    let log = "SELECT count(*) FILTER (WHERE action = 'attach') - count(*) FILTER (WHERE action = 'release') FROM app.solid_engine_outbox_log";
-    let mut interrupted = 0;
-    let mut message = 0;
-    loop {
-        message += 1;
-        let mut struck = false;
-        if fault == Fault::Change {
-            // The first attachment of a directory also writes its identity and its marker.
-            std::fs::remove_dir_all(site.data(ENGINE)).unwrap();
-            site.copy("new", ENGINE);
-        }
-        for (action, after, done, balance) in [
-            (
-                "--attach",
-                "both sides have the same history",
-                "it is already attached",
-                "1",
-            ),
-            (
-                "--release",
-                "it can be attached to this engine",
-                "it is already released",
-                "0",
-            ),
-        ] {
-            let confirmed = [action, "--confirm", &source];
-            let mut program = site.program(ENGINE, ORDERS);
-            program.args(["--outbox", "orders"]).args(confirmed);
-            if proxy.interrupt(&mut program, fault, message) {
-                struck = true;
-                let shown = site.says(&[]);
-                if shown.contains("not finished") {
-                    interrupted += 1;
-                    // No job of the source starts, and the command is the only way out.
-                    let server = site.serve();
-                    server.says("a command was interrupted: stop the server and give it again");
-                    server.stop();
-                    if action == "--release" {
-                        let why = "its release is not finished: --release goes on";
-                        site.refused(ENGINE, &["--attach"], why);
-                    }
-                }
-                let (code, text) = site.command(ENGINE, &confirmed);
-                assert!(code == Some(0) || text.contains(done), "{message}: {text}");
-            }
-            let shown = site.says(&[]);
-            assert!(shown.contains(after), "{message}: {shown}");
-            assert_eq!(site.0.sql(log), balance, "{message}");
-            assert!(site.file_is_final(), "{message}");
-        }
-        if !struck {
-            break;
-        }
-    }
-    println!(
-        "{fault:?}: {} moments, {interrupted} interrupted commands",
-        message - 1
-    );
-    assert!(interrupted > 0);
-}
-
 #[test]
 #[ignore = "needs the programs of PostgreSQL: OUTBOX_POSTGRES_BIN"]
 fn a_killed_command_goes_on() {
     let _alone = alone();
-    a_command_goes_on("killed", Fault::Kill);
+    commands::go_on::<Site>("killed", |site| interruptions(site, Fault::Kill));
 }
 
 #[test]
 #[ignore = "needs the programs of PostgreSQL: OUTBOX_POSTGRES_BIN"]
 fn a_command_without_its_answer_goes_on() {
     let _alone = alone();
-    a_command_goes_on("cut", Fault::Cut);
-}
-
-#[test]
-#[cfg(target_os = "linux")]
-#[ignore = "needs the programs of PostgreSQL: OUTBOX_POSTGRES_BIN, and strace"]
-fn a_command_killed_between_two_changes_goes_on() {
-    let _alone = alone();
-    a_command_goes_on("changes", Fault::Change);
+    commands::go_on::<Site>("cut", |site| interruptions(site, Fault::Cut));
 }
 
 #[test]
@@ -1277,18 +1222,4 @@ fn the_other_command_lines_are_refused() {
     let (code, text) = run(&["--help"]);
     assert_eq!(code, Some(0), "{text}");
     assert!(text.contains("--outbox <name of a source>"), "{text}");
-}
-
-#[test]
-#[ignore = "needs the programs of PostgreSQL: OUTBOX_POSTGRES_BIN"]
-fn every_row_is_accounted_for_whatever_stops() {
-    let _alone = alone();
-    campaign::run();
-}
-
-#[test]
-#[ignore = "needs the programs of PostgreSQL: OUTBOX_POSTGRES_BIN"]
-fn every_row_is_accounted_for_whatever_comes_back() {
-    let _alone = alone();
-    campaign::run_with_restores();
 }

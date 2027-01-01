@@ -186,6 +186,11 @@ jobs:
           cargo clippy -p solid-engine-outbox -p solid-engine-server --all-targets
           --features solid-engine-outbox/postgres,solid-engine-server/outbox-postgres --
           -D warnings -D clippy::allow_attributes -D clippy::allow_attributes_without_reason -D clippy::undocumented_unsafe_blocks
+      - name: clippy outbox et serveur avec SQLite
+        run: >
+          cargo clippy -p solid-engine-outbox -p solid-engine-server --all-targets
+          --features solid-engine-outbox/sqlite,solid-engine-server/outbox-sqlite --
+          -D warnings -D clippy::allow_attributes -D clippy::allow_attributes_without_reason -D clippy::undocumented_unsafe_blocks
       - name: clippy bibliothèques solid-* (features de validation)
         run: >
           cargo clippy -p solid-wal -p solid-snapshot -p solid-spsc -p solid-mpsc
@@ -282,6 +287,47 @@ jobs:
           sudo mount -t tmpfs -o size=48m,mode=1777 tmpfs /mnt/small
           OUTBOX_SMALL_DISK=/mnt/small cargo test --locked -p solid-engine-server --features outbox-postgres --test outbox_postgres -- \
             --include-ignored --exact limits::a_full_disk_loses_nothing
+
+  outbox-sqlite:
+    name: outbox, SQLite
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: ${{ env.RUST_TOOLCHAIN }}
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: outbox-sqlite
+      - name: strace
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends strace
+      - name: requêtes et transactions
+        run: cargo test --locked -p solid-engine-outbox --features sqlite
+      # The server is also killed at chosen calls to the system.
+      - name: serveur réel
+        run: >
+          OUTBOX_STRACE=1 cargo test --locked -p solid-engine-server --features outbox-sqlite --test outbox_sqlite --
+          --include-ignored --skip a_full_disk_loses_nothing
+      - name: disque plein
+        run: |
+          sudo mkdir /mnt/small
+          sudo mount -t tmpfs -o size=48m,mode=1777 tmpfs /mnt/small
+          OUTBOX_SMALL_DISK=/mnt/small cargo test --locked -p solid-engine-server --features outbox-sqlite --test outbox_sqlite -- \
+            --include-ignored --exact limits::a_full_disk_loses_nothing
+      - name: coupures de courant
+        run: >
+          OUTBOX_MACHINES=$PWD/qualification/outbox_machines.sh OUTBOX_LIVES=40
+          cargo test --locked -p solid-engine-server --features outbox-sqlite --test outbox_sqlite --
+          --exact campaign::every_row_is_accounted_for_whatever_stops
+      # Both kinds of sources in one server.
+      - name: avec PostgreSQL
+        run: >
+          OUTBOX_POSTGRES_BIN=$(ls -d /usr/lib/postgresql/*/bin | tail -1)
+          cargo test --locked -p solid-engine-server --features outbox-sqlite,outbox-postgres --test outbox_postgres --
+          --ignored --exact both_kinds_of_sources_are_served_together
 
   loom:
     name: modèles Loom et contrôles négatifs

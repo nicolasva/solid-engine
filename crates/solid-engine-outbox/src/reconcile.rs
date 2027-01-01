@@ -24,9 +24,6 @@ pub const GIVEN_UP: &str =
     "an order has given it to another engine: this directory must stay aside";
 pub const COPY: &str =
     "outbox/COPY is in its directory, which is a copy, or whose backup is not over";
-/// How an operator says, in the source, that one side was restored.
-pub const DECLARATION: &str =
-    "UPDATE solid_engine_outbox_source SET state = 3, link = gen_random_uuid()";
 
 /// Sides that come from a copy, as an operator says.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -54,6 +51,8 @@ pub struct Sides {
     pub jobs: Jobs,
     /// Of this command, in microseconds.
     pub date: u64,
+    /// How an operator says, in the source, that one side was restored.
+    pub declaration: &'static str,
 }
 
 /// What a command has to do.
@@ -272,7 +271,8 @@ impl Sides {
         let own = self.file.as_ref().filter(|f| !has_no_job(f));
         if !self.is_required() && own.is_some_and(|f| self.verify(f).is_ok()) {
             return Err(format!(
-                "both sides have the same history, and nothing says that one of them was restored. If one was, declare it in the source first: {DECLARATION}"
+                "both sides have the same history, and nothing says that one of them was restored. If one was, declare it in the source first: {}",
+                self.declaration
             ));
         }
         self.check(restored)?;

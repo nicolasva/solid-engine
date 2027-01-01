@@ -6,11 +6,10 @@
 //! the file says that it is done. An interruption leaves a file that says so. No relay opens the source then, and the same command goes on from
 //! there: the source tells whether the transaction was committed.
 
+use crate::database::{Address, Session};
 use crate::order::{Action, Order, Proof};
-use crate::postgres::{Address, Session};
 use crate::reconcile::{
-    has_no_job, is_almost_done, last_step, Engine, Sides, Work, COPY, DECLARATION, GIVEN_UP,
-    REQUIRED,
+    has_no_job, is_almost_done, last_step, Engine, Sides, Work, COPY, GIVEN_UP, REQUIRED,
 };
 use crate::relay::End;
 use crate::settings::Settings;
@@ -35,7 +34,7 @@ pub fn run(cfg: &Arc<Config>, settings: &Settings, order: &Order) -> Result<Stri
 
 async fn execute(cfg: &Arc<Config>, settings: &Settings, order: &Order) -> Result<String, String> {
     let mut command = Command::open(cfg, settings).await?;
-    let source = name(command.session.source);
+    let source = name(command.session.source());
     let confirmation = order.confirmation.as_deref();
     if let Some(other) = confirmation.filter(|c| *c != source) {
         return Err(format!(
@@ -82,7 +81,7 @@ async fn execute(cfg: &Arc<Config>, settings: &Settings, order: &Order) -> Resul
     let report = command.report(&work).await?;
     if confirmation.is_none() {
         let warning = command.warning().await?;
-        let doubt = doubt(&work, &order.action);
+        let doubt = doubt(&work, &order.action, command.sides.declaration);
         return Ok(format!("{title} {can}{report}{warning}{doubt}\n{confirm}"));
     }
     command.give(work, order).await?;
@@ -91,7 +90,7 @@ async fn execute(cfg: &Arc<Config>, settings: &Settings, order: &Order) -> Resul
 
 /// What nothing shows here. The rows that wait in the source would run again if it was restored. And a restored source does not name the engines that
 /// it has had since its backup: one that still runs goes on with the jobs that it has released.
-fn doubt(work: &Work, action: &Action) -> String {
+fn doubt(work: &Work, action: &Action, declaration: &str) -> String {
     let is_blind = match action {
         Action::Attach => true,
         Action::Replace { proof, .. } => matches!(proof, Proof::Isolated(_)),
@@ -102,7 +101,7 @@ fn doubt(work: &Work, action: &Action) -> String {
             "\nIf another engine has had this source since the backup, stop it first: the jobs that it has released go on, and these rows are the same ones.".into()
         }
         Work::Plan(_) if is_blind => format!(
-            "\nIf this database was restored from a backup, some of these rows may already have been executed. Declare it first: {DECLARATION}"
+            "\nIf this database was restored from a backup, some of these rows may already have been executed. Declare it first: {declaration}"
         ),
         _ => String::new(),
     }
@@ -147,8 +146,8 @@ impl<'a> Command<'a> {
         let address = Address::of(settings)?;
         let dir = cfg.storage.data_dir.as_deref().unwrap_or_default();
         let mut stopped = Stopped::open(Path::new(dir), cfg)?;
-        let mut session = Session::open(&address, &settings.schema, PATIENCE).await?;
-        let source = session.source;
+        let mut session = Session::open(&address, PATIENCE).await?;
+        let source = session.source();
         let (mut engine, mut is_copy, mut file) = (0, false, None);
         if let Some(directory) = stopped.directory() {
             engine = directory.engine();
@@ -190,6 +189,7 @@ impl<'a> Command<'a> {
             is_copy,
             jobs,
             date,
+            declaration: address.declaration(),
         };
         Ok(Self {
             cfg,
@@ -266,7 +266,7 @@ impl<'a> Command<'a> {
 
     /// The source goes to this engine, or stays there.
     async fn give(&mut self, work: Work, order: &Order) -> Result<(), String> {
-        let (source, marks) = (self.session.source, self.sides.found.control.marks);
+        let (source, marks) = (self.session.source(), self.sides.found.control.marks);
         let mut plan = match work {
             Work::Plan(plan) => plan,
             Work::LastStep => {
@@ -362,7 +362,7 @@ impl<'a> Command<'a> {
 
     /// The source and the engine do not have the same history: this is written as soon as it is known.
     fn require_reconciliation(&mut self, why: &str) -> Result<(), String> {
-        let source = self.session.source;
+        let source = self.session.source();
         let file = self.stopped.directory().and_then(|d| d.file(source));
         change(file.ok_or(GONE)?, |s| s.required = true)
             .map_err(|e| format!("{why}, and its file does not say it: {e}"))

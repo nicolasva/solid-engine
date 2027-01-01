@@ -30,8 +30,9 @@ tokio = { version = "1", features = ["rt", "sync", "time"], optional = true }
 
 [features]
 default = ["split-done"]
-# Relays of the sources in PostgreSQL databases (section `[outbox]` of the settings). Without it, the server has no driver and refuses the section.
+# Relays of the sources in the databases of this kind (section `[outbox]` of the settings). Without any, the server has no driver and refuses the section.
 outbox-postgres = ["dep:futures-util", "dep:solid-engine-outbox", "dep:tokio", "solid-engine-outbox/postgres"]
+outbox-sqlite = ["dep:futures-util", "dep:solid-engine-outbox", "dep:tokio", "solid-engine-outbox/sqlite"]
 dense-done = ["solid-engine-core/dense-done"]
 slot64 = ["solid-engine-core/slot64"]
 split-done = ["solid-engine-core/split-done"]
@@ -64,6 +65,10 @@ mut_spsc_no_fence = ["spsc-stats", "solid-spsc/mut_no_fence"]
 [[test]]
 name = "outbox_postgres"
 required-features = ["outbox-postgres"]
+
+[[test]]
+name = "outbox_sqlite"
+required-features = ["outbox-sqlite"]
 
 [[test]]
 name = "snapshot_worker_faults"
@@ -119,6 +124,7 @@ name = "c1_capture_consistency"
 [dev-dependencies]
 crc32fast.workspace = true
 libc = "0.2"
+rusqlite = { version = "0.44", features = ["backup", "bundled"] }
 solid-engine-core = { path = "../solid-engine-core", default-features = false, features = ["test-support"] }
 
 [[test]]

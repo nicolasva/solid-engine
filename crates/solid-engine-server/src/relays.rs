@@ -9,7 +9,7 @@ use solid_engine_core::channel_ref::ChannelRef;
 use solid_engine_core::partition::Partition;
 use solid_engine_core::shard::Shard;
 use solid_engine_core::{now_ms, EngineError, ErrorCode, Result as EngineResult};
-use solid_engine_outbox::postgres::{Address, Session};
+use solid_engine_outbox::database::{Address, Session};
 use solid_engine_outbox::reconcile::GIVEN_UP;
 use solid_engine_outbox::relay::{serve, Done, End, Host, Orders};
 use solid_engine_outbox::settings::Settings;
@@ -168,7 +168,7 @@ impl Shards<'_> {
             }
             Err(e) => return ControlFlow::Continue(e.to_string()),
         }
-        let mut database = match Session::open(address, &settings.schema, Duration::ZERO).await {
+        let mut database = match Session::open(address, Duration::ZERO).await {
             Ok(session) => session,
             Err(why) => return ControlFlow::Continue(why),
         };

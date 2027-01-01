@@ -1,5 +1,6 @@
 //! A journal that cannot grow, a disk without any room left, and a table that is much larger than the memory of the engine.
 use crate::full_disk::start_after_full_disk;
+use crate::outbox_databases::memory::{self, ROWS};
 use crate::program_common::{alone, end, try_serve};
 use crate::site::*;
 use solid_engine_core::shard_for;
@@ -9,7 +10,6 @@ use std::fs;
 use std::io::Write;
 use std::path::PathBuf;
 use std::process::Command;
-use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering::SeqCst};
 use std::time::Duration;
 
 const ROW: &str = "channel, payload";
@@ -154,15 +154,11 @@ fn a_full_disk_loses_nothing() {
     fs::remove_dir_all(&data).unwrap();
 }
 
-/// The engine was away for a long time, and one row is enormous: the relay never has more than what its limits allow.
 #[test]
 #[ignore = "needs the programs of PostgreSQL: OUTBOX_POSTGRES_BIN"]
 fn a_large_table_takes_little_memory() {
     let _alone = alone();
-    const ROWS: usize = 40_000;
-    const MEGABYTES: usize = 160;
     let site = Site::attached("large");
-    // It is refused without being read.
     site.insert(
         ROW,
         "VALUES ('mails', convert_to(repeat('x', 300000000), 'UTF8'))",
@@ -170,51 +166,5 @@ fn a_large_table_takes_little_memory() {
     let payload = "convert_to(rpad('row ' || n, 4000), 'UTF8')";
     let rows = format!("SELECT 'mails', {payload} FROM generate_series(1, {ROWS}) n");
     site.insert(ROW, &rows);
-    let limits = "[limits]\nmax_jobs_per_shard = 1000\n[jobs]\ncompleted_retention_ms = 100\n";
-    let server = site.start(&mut site.program(ENGINE, &format!("{limits}{ORDERS}")));
-    let memory = || {
-        let process = server.running.0.id().to_string();
-        let said = Command::new("ps")
-            .args(["-o", "rss=", "-p", &process])
-            .output();
-        let kilobytes = String::from_utf8(said.unwrap().stdout).unwrap();
-        kilobytes.trim().parse::<usize>().unwrap() / 1024
-    };
-    let (first, mut most) = (memory(), 0);
-    let (runs, over) = (AtomicUsize::new(0), AtomicBool::new(false));
-    /// The workers stop, whatever happens to the one who waits for them.
-    struct Over<'a>(&'a AtomicBool);
-    impl Drop for Over<'_> {
-        fn drop(&mut self) {
-            self.0.store(true, SeqCst);
-        }
-    }
-    std::thread::scope(|s| {
-        let _over = Over(&over);
-        for _ in 0..64 {
-            s.spawn(|| {
-                let mut client = server.client();
-                while !over.load(SeqCst) {
-                    if let Some(job) = claim(&mut client, MAILS, 100) {
-                        assert_eq!(job.payload.len(), 4000);
-                        ack(&mut client, &job);
-                        runs.fetch_add(1, SeqCst);
-                    }
-                }
-            });
-        }
-        let done = || runs.load(SeqCst);
-        wait_for_all("the end of every job", done, || {
-            most = most.max(memory());
-            std::thread::sleep(Duration::from_millis(50));
-            done() >= ROWS
-        });
-    });
-    settled(&site);
-    assert_eq!(runs.load(SeqCst), ROWS);
-    let refused = "SELECT count(*) FROM app.solid_engine_outbox WHERE state = 2 AND refusal = 2";
-    assert_eq!(site.0.sql(refused), "1");
-    println!("{MEGABYTES} MB of payloads, memory of the server: {first} MB at its start, {most} MB at most");
-    assert!(most < MEGABYTES / 2, "{most} MB");
-    server.stop();
+    memory::a_large_table_takes_little(&site, 0);
 }

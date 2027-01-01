@@ -179,6 +179,7 @@ impl World {
             older: None,
             is_copy: self.is_copy,
             date: self.date * 1000,
+            declaration: "",
         }
     }
 

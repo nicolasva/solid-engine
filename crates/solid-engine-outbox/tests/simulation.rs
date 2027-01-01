@@ -19,7 +19,7 @@ use solid_engine_core::record::Record;
 use solid_engine_core::shard::Shard;
 use solid_engine_core::*;
 use solid_engine_outbox::relay::{serve, Done, End, Host, Orders};
-use solid_engine_outbox::settings::Settings;
+use solid_engine_outbox::settings::{Place, Settings};
 use solid_engine_outbox::source::{
     Batch, Change, Control, Database, Found, Mark, Marked, Next, Old, Refusal, Row, RowState,
     SourceState,
@@ -569,8 +569,7 @@ impl Site {
     fn new(s: usize, random: &mut Random) -> Self {
         let settings = Settings {
             name: format!("source-{s}"),
-            url_env: String::new(),
-            schema: String::new(),
+            place: Place::Sqlite("/source".into()),
             channels: channels(s)
                 .into_iter()
                 .map(|(n, c)| (n.into(), c))
@@ -579,7 +578,6 @@ impl Site {
             poll_ms: 1 + random.below(100) as u64,
             checkpoint_ms: [100, 400, 3_000][random.below(3)],
             look_ahead_ms: [0, 100, 1_000][random.below(3)],
-            tls_ca: None,
             keep_delivered: [None, Some(0), Some(200), Some(2_000)][random.below(4)]
                 .map(Duration::from_millis),
         };

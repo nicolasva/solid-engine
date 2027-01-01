@@ -1,12 +1,13 @@
 //! Between the program and PostgreSQL. It counts the messages of both, and one of them never arrives: the program is killed at this moment, or its
-//! connection is cut. A program can also be killed between two changes of its own files.
+//! connection is cut.
+use crate::outbox_databases::commands::Interruptions;
+use crate::program_common::finish;
 use crate::site::Site;
 use std::io::{Read, Write};
 use std::net::Shutdown;
 use std::os::unix::net::{UnixListener, UnixStream};
-use std::os::unix::process::ExitStatusExt;
 use std::path::PathBuf;
-use std::process::{Command, Stdio};
+use std::process::{Command, Output, Stdio};
 use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU32, Ordering::SeqCst};
 use std::sync::Arc;
 use std::time::Duration;
@@ -18,14 +19,7 @@ pub const FAR: usize = 1_000_000_000;
 pub enum Fault {
     Kill,
     Cut,
-    /// It has nothing to do with the messages: the program is killed when it asks the system for a change in its directory, or for the disk to have
-    /// the former ones. This needs `strace`.
-    Change,
 }
-
-/// What the program asks for. Some systems do not have the last ones.
-const CHANGES: &str =
-    "fsync,fdatasync,ftruncate,mkdirat,renameat,renameat2,unlinkat,?mkdir,?rename,?unlink";
 
 pub struct Proxy {
     dir: PathBuf,
@@ -120,34 +114,19 @@ impl Proxy {
         self.process.store(process, SeqCst);
     }
 
-    /// Runs a program that has this fault at one of its messages, or of its changes, counted from 1. False if it has ended before.
-    pub fn interrupt(&self, program: &mut Command, fault: Fault, number: usize) -> bool {
-        let mut strace = Command::new("strace");
-        let program = match fault {
-            Fault::Change => {
-                self.between(program, fault, FAR);
-                let kill = format!("inject={CHANGES}:signal=KILL:when={number}");
-                let only = format!("trace={CHANGES}");
-                strace.args(["-f", "-qq", "-o", "/dev/null", "-e", &only, "-e", &kill]);
-                strace.arg(program.get_program()).args(program.get_args());
-                for (name, value) in program.get_envs() {
-                    strace.env(name, value.unwrap());
-                }
-                &mut strace
-            }
-            _ => {
-                self.between(program, fault, number);
-                program
-            }
-        };
+    /// Runs a program that has this fault at one of its messages, counted from 1.
+    pub fn run(&self, program: &mut Command, fault: Fault, number: usize) -> Output {
+        self.between(program, fault, number);
         let program = program.stdout(Stdio::piped()).stderr(Stdio::piped());
         let program = program.spawn().unwrap();
         self.watch(program.id());
-        let ended = program.wait_with_output().unwrap();
-        let struck = match fault {
-            Fault::Change => ended.status.signal() == Some(9),
-            _ => self.left.load(SeqCst) < 1,
-        };
+        program.wait_with_output().unwrap()
+    }
+
+    /// The same. False if it has ended before.
+    fn interrupt(&self, program: &mut Command, fault: Fault, number: usize) -> bool {
+        let ended = self.run(program, fault, number);
+        let struck = self.left.load(SeqCst) < 1;
         assert_ne!(struck, ended.status.success(), "{number}: {ended:?}");
         struck
     }
@@ -155,5 +134,22 @@ impl Proxy {
     /// Messages since the program was told to connect through here.
     pub fn count(&self, message: usize) -> usize {
         message - self.left.load(SeqCst) as usize
+    }
+}
+
+/// A command loses one of its messages, each one in turn.
+pub fn interruptions(site: &Site, fault: Fault) -> Interruptions {
+    let proxy = Proxy::start(site);
+    let whole = proxy.clone();
+    Interruptions {
+        interrupt: Box::new(move |program, number| proxy.interrupt(program, fault, number)),
+        count: Box::new(move |program| {
+            whole.between(program, fault, FAR);
+            let (code, text) = finish(program);
+            assert_eq!(code, Some(0), "{text}");
+            Some(whole.count(FAR))
+        }),
+        are_changes: false,
+        are_exact: true,
     }
 }

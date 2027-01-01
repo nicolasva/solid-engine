@@ -45,7 +45,7 @@ jobs:
               cd ..
               campaign() {
                 cargo test --locked -p solid-engine-server --features outbox-postgres --test outbox_postgres -- --include-ignored --nocapture \
-                  --exact every_row_is_accounted_for_whatever_stops
+                  --exact campaign::every_row_is_accounted_for_whatever_stops
               }
               status=0
               for seed in $(seq ${{ github.run_number }}001 ${{ github.run_number }}050); do

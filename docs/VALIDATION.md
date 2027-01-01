@@ -52,6 +52,8 @@ A test that does not run is not a success: `qualification/long_tests.py list` fa
 
 ## Transactional outbox (experimental)
 
+### In PostgreSQL
+
 The option `outbox-postgres` of the server, with real PostgreSQL servers and synthetic data. It is **qualified with reservations as an experimental feature, not for production**. Results of December 2026, before the release of 1.5.0:
 
 | Campaign | Result |
@@ -68,6 +70,24 @@ The campaign that failed stopped because the engine refused the end of a journal
 Not established: weeks of use, a production application, a database at a real distance, a managed database, a failover to a replica, a review by someone else than the author. Some machines have delays ten times higher than the others: one of four in the last measure, with the three versions of PostgreSQL alike, and it was the only one whose disk was irregular (0.09 to 0.38 ms for one synchronization). The disk is the probable cause, not proved. Just after 2 million rows were written, one transaction of the application in a hundred also waited for more than 2.6 s.
 
 The commands are in [`qualification/README.md`](../qualification/README.md); `ci.yml` runs the tests of the option with PostgreSQL at every push.
+
+### In a SQLite file
+
+The option `outbox-sqlite`, with real files and synthetic data, on one laptop (macOS, and Linux in a container), on 2027-01-01. It is **experimental, not for production**:
+
+| Campaign | Result |
+|---|---|
+| Kills of the server around its commits, files kept busy, damaged ends of journals | Every row had one admission, the right state and the right number of executions |
+| Power cuts of a virtual disk (ext4) | 10 campaigns of 10, 206 cuts. One more could not start, for lack of a virtual disk: it is not counted |
+| Restores of the file, of the engine or of both, replacement of an engine | 4 campaigns of 4 |
+| Commands killed at each of their calls to the disk, or refused by it | Each one is done or not done, and can be given again |
+| Full disk, file replaced under the server, reader that stays, locks of another process | As documented |
+| Constant load, 200 transactions per second | One run of 15 minutes: 180,004 jobs, none missing nor received twice, 25 MB of memory |
+| 16 defects put in the code on purpose | 15 are seen by a test. The last one changes nothing that can be observed: another check of the same transaction covers it |
+
+Two of these defects, a mark that does not wait for the disk and a read that does not wait for it, are seen by the power cuts only in some of their campaigns: one campaign that passes proves little there.
+
+Not established: everything that is missing for PostgreSQL above, and also a long constant load, other file systems than ext4 and APFS, and a power cut of a real machine.
 
 ## Concurrency verification
 

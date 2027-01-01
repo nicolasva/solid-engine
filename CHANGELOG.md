@@ -1,5 +1,11 @@
 # Changelog
 
+## Unreleased
+
+### Added
+
+- **Experimental: the same jobs, in a SQLite file** ([SQLITE.md](crates/solid-engine-outbox/SQLITE.md)), for an application on the machine of the server. It is another option of the build, `outbox-sqlite`, with the guarantees and the commands of a source in PostgreSQL. It contains SQLite. A source in PostgreSQL does not change, nor its tables.
+
 ## 1.5.0 (2027-01-01)
 
 **One optional and experimental addition.** Without it, nothing changes on disk, on the wire or in the configuration, and the server has no new dependency.

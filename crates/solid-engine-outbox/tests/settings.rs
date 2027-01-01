@@ -1,7 +1,7 @@
 //! Section `[outbox]` of the configuration.
 
 use solid_engine_core::channel_ref::ChannelRef;
-use solid_engine_outbox::settings::Settings;
+use solid_engine_outbox::settings::{Place, Settings};
 use std::collections::BTreeMap;
 use std::time::Duration;
 
@@ -21,9 +21,11 @@ fn a_source_has_reasonable_values_unless_the_file_has_others() {
     };
     let orders = Settings {
         name: "orders".into(),
-        url_env: "ORDERS_URL".into(),
-        tls_ca: None,
-        schema: "public".into(),
+        place: Place::PostgreSql {
+            url_env: "ORDERS_URL".into(),
+            tls_ca: None,
+            schema: "public".into(),
+        },
         channels: channels(&[("mails", 7), ("bills", 8)]),
         batch: 200,
         poll_ms: 100,
@@ -63,9 +65,11 @@ fn a_source_has_reasonable_values_unless_the_file_has_others() {
     };
     let stock = Settings {
         name: "2_stock-FR".into(),
-        url_env: "STOCK_URL".into(),
-        tls_ca: Some("/etc/ssl/stock.pem".into()),
-        schema: "Stock é".into(),
+        place: Place::PostgreSql {
+            url_env: "STOCK_URL".into(),
+            tls_ca: Some("/etc/ssl/stock.pem".into()),
+            schema: "Stock é".into(),
+        },
         channels: channels(&[("", 0)]),
         batch: 1000,
         poll_ms: 1,
@@ -73,6 +77,32 @@ fn a_source_has_reasonable_values_unless_the_file_has_others() {
         ..orders.clone()
     };
     assert_eq!(Settings::read(&two), Ok(vec![both(orders), both(stock)]));
+}
+
+#[test]
+fn a_file_has_its_own_settings() {
+    let shop = r#"
+        [[outbox.sources]]
+        name = "shop"
+        kind = "sqlite"
+        path = "/var/lib/shop/production.sqlite3"
+        channels = { mails = 7 }
+    "#;
+    let read = Settings::read(shop).unwrap().remove(0);
+    let path = "/var/lib/shop/production.sqlite3".into();
+    assert_eq!((read.place, read.batch), (Place::Sqlite(path), 200));
+    let with = |line: &str| format!("{shop}\n{line}");
+    for (text, why) in [
+        (shop.replace("path =", "#"), "missing field `path`"),
+        (shop.replace("/var", "var"), "path must be absolute"),
+        (with("url_env = \"A\""), "are not for sqlite"),
+        (with("schema = \"a\""), "are not for sqlite"),
+        (with("tls_ca = \"/a\""), "are not for sqlite"),
+        (format!("{ORDERS}path = \"/a\""), "path is only for sqlite"),
+    ] {
+        let e = Settings::read(&text).expect_err(&text);
+        assert!(e.contains(why), "{why}: {e}");
+    }
 }
 
 #[test]

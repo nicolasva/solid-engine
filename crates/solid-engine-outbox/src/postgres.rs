@@ -7,7 +7,6 @@
 //! those before it durable. The reads of an opening and of a mark therefore belong to a transaction that writes, and nothing uses them before its
 //! commit; a read alone asks the server how far its disk is, and makes a commit of its own if something is missing.
 
-use crate::settings::Settings;
 use crate::source::{
     Batch, Change, Control, Database, Date, Found, Known, Lost, Mark, Marked, Next, Old, Row,
     RowState, SourceState,
@@ -27,6 +26,9 @@ use tokio_postgres::config::{Host, SslMode};
 use tokio_postgres::types::{accepts, to_sql_checked, FromSql, IsNull, ToSql, Type};
 use tokio_postgres::{Client, Config, Error, NoTls, Row as Columns, Statement};
 
+/// How an operator says, in the source, that one side was restored.
+pub const DECLARATION: &str =
+    "UPDATE solid_engine_outbox_source SET state = 3, link = gen_random_uuid()";
 /// Version of the tables.
 const FORMAT: i16 = 1;
 /// The oldest server that is qualified.
@@ -616,12 +618,11 @@ impl Database for Session {
 }
 
 impl Address {
-    /// The environment variable of these settings has it.
-    pub fn of(settings: &Settings) -> Result<Self, String> {
-        let variable = &settings.url_env;
+    /// This environment variable has it.
+    pub fn of(variable: &str, authority: Option<&Path>) -> Result<Self, String> {
         let url = std::env::var(variable);
         let url = url.map_err(|_| format!("the environment variable {variable} has no address"))?;
-        Self::read(&url, settings.tls_ca.as_deref()).map_err(|e| format!("{variable}: {e}"))
+        Self::read(&url, authority).map_err(|e| format!("{variable}: {e}"))
     }
 
     /// `authority`: the one of the certificate of the server. A database on another machine needs it.
